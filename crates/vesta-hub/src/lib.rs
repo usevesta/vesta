@@ -9,7 +9,9 @@
 //! |---|---|
 //! | `GET /api/v1/health` | `{ "status": "ok" }` (liveness, no session needed) |
 //! | `GET /api/v1/session?code=…` | Redeems a one-time login code: session cookie + `303 → /` |
-//! | `GET /api/v1/devices` | `Snapshot`: `{ "devices": [...] }` |
+//! | `GET /api/v1/devices` | `Snapshot`: `{ "devices": [...], "rooms": [...] }` |
+//! | `PATCH /api/v1/devices/{id}` | Admins: `DeviceUpdate` → `Device`: renames a thing, its parts, its room; saved, then every WebSocket session gets a fresh `snapshot` |
+//! | `DELETE /api/v1/devices/{id}` | Admins: removes a thing from the home (its loop stops, it leaves the saved config); every WebSocket session gets a fresh `snapshot` |
 //! | `GET /api/v1/dashboard` | `Dashboard`, with an `ETag` |
 //! | `PUT /api/v1/dashboard` | Saves a `Dashboard` (`If-Match` required; see `dashboard.rs`) |
 //! | `GET /api/v1/ws` | WebSocket: `ServerMessage` / `ClientMessage` |
@@ -27,7 +29,8 @@
 //! | `POST /api/v1/account-sessions/{id}/add` | Admins: `AccountChoice` → adds and saves the chosen things; every WebSocket session gets a fresh `snapshot` |
 //! | `DELETE /api/v1/account-sessions/{id}` | Admins: drops a sign-in |
 //!
-//! Codes and details of the sign-in routes: `accounts.rs`.
+//! Codes and details of the sign-in routes: `accounts.rs`; of the routes
+//! that change the home's things: `devices.rs`.
 //!
 //! Codes and details of the phone routes: `phones.rs`. With
 //! [`HubOptions::simulated_phones`] (development only) there are also
@@ -71,7 +74,9 @@ mod api;
 mod assets;
 mod auth;
 mod dashboard;
+mod devices;
 mod http;
+mod json_text;
 mod memory_link;
 mod phones;
 mod pin;

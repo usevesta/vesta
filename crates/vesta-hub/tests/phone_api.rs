@@ -357,6 +357,12 @@ fn settings_routes() -> Vec<(Method, &'static str, Option<Value>)> {
             Some(json!({})),
         ),
         (Method::DELETE, "/api/v1/account-sessions/nothing", None),
+        (
+            Method::PATCH,
+            "/api/v1/devices/nothing",
+            Some(json!({ "name": "x" })),
+        ),
+        (Method::DELETE, "/api/v1/devices/nothing", None),
     ]
 }
 
@@ -433,6 +439,62 @@ async fn every_role_reads_the_home_and_only_admins_change_settings() {
         .await
         .unwrap();
     assert_eq!(loopback.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn only_admins_rename_or_remove_things() {
+    let (_hub, link) = home().await;
+    let rename = json!({ "name": "Mine now", "room": { "kind": "new", "name": "My room" } });
+    for id in [MEMBER, GUEST] {
+        let mut phone = http(&link, id).await;
+        let renamed = try_call(
+            &mut phone,
+            &Method::PATCH,
+            "/api/v1/devices/living_room_light",
+            Some(&rename),
+        )
+        .await
+        .unwrap();
+        assert!(
+            renamed.refused(),
+            "{id}: {} {}",
+            renamed.status,
+            renamed.json
+        );
+        let removed = call(&mut phone, Method::DELETE, "/api/v1/devices/garage").await;
+        assert!(
+            removed.refused(),
+            "{id}: {} {}",
+            removed.status,
+            removed.json
+        );
+
+        // Nothing changed, and they still see the room names.
+        let devices = call(&mut phone, Method::GET, "/api/v1/devices").await;
+        let light = &devices.json["devices"][0];
+        assert_eq!(light["name"], "Living Room Light", "{id}");
+        assert_eq!(devices.json["devices"].as_array().unwrap().len(), 3, "{id}");
+        assert_eq!(
+            devices.json["rooms"],
+            json!([{ "id": "living_room", "name": "Living room" }]),
+            "{id}"
+        );
+    }
+
+    // An admin's phone may, like the panel.
+    let mut admin = http(&link, ADMIN).await;
+    let renamed = try_call(
+        &mut admin,
+        &Method::PATCH,
+        "/api/v1/devices/living_room_light",
+        Some(&rename),
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.json);
+    assert_eq!(renamed.json["name"], "Mine now");
+    let removed = call(&mut admin, Method::DELETE, "/api/v1/devices/garage").await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
