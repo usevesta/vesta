@@ -79,6 +79,7 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 | The app, `pnpm tauri dev` | The Hub listens where Vite proxies `/api` (`127.0.0.1:8181`, or `VESTA_HUB_ORIGIN`) and allows exactly the dev server's origin (`http://localhost:1420`); the window opens `http://localhost:1420/api/v1/session?code=…` through the proxy, with hot reload. |
 | `vesta-hubd` | Logs a one-time sign-in URL at start-up (like Jupyter). `--ui web/dist` serves the UI on the hub's own origin; `--allow-origin http://localhost:5173` lets the Vite dev UI use a session. |
 | `vesta-hubd --dev` | `ApiAuth::Disabled` (below). |
+| The phone's app (built without `hub`) | Its proxy (`127.0.0.1`, the port of the last run when free) serves the embedded UI; the window opens the proxy's one-time URL, and again with a fresh one whenever the proxy switches homes (which ends every session). IPC for the exact proxy origin, the phone commands only ([Phones](#phones)). |
 | A paired phone (`vesta-hubd --data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
 
 ## The app shell
@@ -139,8 +140,15 @@ gives the phone's WebView the same guarantees the Hub gives the wall panel:
   WebSocket included; the app signs the WebView in again.
 
 The session code is a copy of the small part of `auth.rs` the phone needs (phones build without
-the Hub); the two should become shared code. A phone on a computer, for development, is the
-`phone` example of `crates/vesta-link` (see the README).
+the Hub); the two should become shared code. The phone's app (`apps/tauri/src-tauri/src/phone`)
+is this on a phone; a phone on a computer, without the app, is the `phone` example of
+`crates/vesta-link` (see the README).
+
+The phone's page gets Tauri IPC for the proxy's exact origin (`http://127.0.0.1:<port>`, never a
+pattern) and only for the phone commands (`phone_state`, `phone_join`, `phone_show`,
+`phone_remove`, `phone_dismiss`), plus on Android and iOS five commands of Tauri's barcode scanner
+(camera permission: check, ask, open the app's settings; scan; cancel). Not the kiosk commands:
+a phone is not a wall panel. Navigation away from that origin is refused.
 
 ## `ApiAuth::Disabled`
 

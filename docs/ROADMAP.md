@@ -8,14 +8,15 @@ Status: **pre-alpha, design phase.** Nothing here is a promise; it is the curren
 Goal: a real home controlled from a wall tablet and phones on the same network.
 - Hub on an Android wall tablet (`hub` feature). `vesta-hubd` on macOS/Linux is the development loop from day one. Status: the hub runs in the app, kept running by a foreground service with the screen off, in Doze and in the background, and comes back after a power cut or a crash when VESTA is the tablet's Home screen (opt-in, "Open VESTA when this tablet starts"); checked on an Android 15 emulator, not yet on a real tablet. Starting the hub from the service itself (without the panel) comes with wiring phones into the app (`docs/architecture/android-hub.md`).
 - Tuya local driver: lights, switches, blinds, garage door, fans.
-- Pairing with a QR code and per-home device keys (LAN only). Status: implemented for the home network in `crates/vesta-link`, with the panel's "Add a phone" screens and `vesta-hubd --data-dir`; not wired into the app, and no phone app scans the code yet (`docs/architecture/pairing.md`, "Implementation status").
+- Pairing with a QR code and per-home device keys (LAN only). Status: implemented for the home network in `crates/vesta-link`, with the panel's "Add a phone" screens and `vesta-hubd --data-dir`; not wired into the app; the phone's app scans the code (next line) (`docs/architecture/pairing.md`, "Implementation status").
+- The phone's app (the app built without `hub`): scan the code on the wall panel (or open its link from the phone's camera app), "<home> is ready", then the home's panel through the encrypted link, several homes with a switch and "Remove this home", and the link's outcomes in plain words. Keys: Android Keystore (sealed, out of backups) and the macOS keychain; Windows and Linux keep `0600` files. Status: Android checked on an emulator (joining by the link from an intent, the panel, a restart, removal; the in-app scanner only up to the camera, see `docs/architecture/pairing.md`, "The phone's app"), macOS checked end to end with a debug build; iOS not built (no Apple developer account here); opening the app straight from the phone's camera needs the pairing domain's verification files.
 - Dashboard rendered from `dashboard.json`, basic in-app editor (now with an arrange mode: press and hold a tile, then drag), themes, kiosk basics.
 - First run: a new installation (`vesta-hubd --home DIR`, or the app) is a real, empty home that the panel walks through naming, the settings PIN, bringing things in and a first screen, with a sample home to look at first. Status: implemented, checked in a browser; not yet on the tablet (`docs/architecture/first-run.md`).
 - Safe degradation from day one (see `AGENTS.md`, rule 7).
 
 ### v1.1 — Away from home
 - Remote access over iroh (NAT traversal, relay fallback).
-- Multiple homes per client app.
+- Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
 
 ### v2 — Doorbell, door access & energy
