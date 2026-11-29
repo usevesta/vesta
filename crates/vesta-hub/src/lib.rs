@@ -14,12 +14,12 @@
 //! | `PUT /api/v1/dashboard` | Saves a `Dashboard` (`If-Match` required; see `dashboard.rs`) |
 //! | `GET /api/v1/ws` | WebSocket: `ServerMessage` / `ClientMessage` |
 //! | `GET /api/v1/phones` | Admins: `PhoneList`, the phones added to this home |
-//! | `PATCH /api/v1/phones/{id}` | Admins: renames a phone (`PhoneUpdate` → `Phone`) |
-//! | `DELETE /api/v1/phones/{id}` | Admins: removes a phone |
+//! | `PATCH /api/v1/phones/{id}` | Admins: renames a phone (`PhoneUpdate` → `Phone`; the settings PIN for anyone but a guest) |
+//! | `DELETE /api/v1/phones/{id}` | Admins: removes a phone (`RemovePhone`: the settings PIN for anyone but a guest) |
 //! | `GET /api/v1/pairing` | Admins: `PairingStatus` (the code to scan while "Add a phone" is open) |
 //! | `POST /api/v1/pairing` | Admins: `OpenPairing` → shows a code; the settings PIN for anyone but a short-stay guest |
 //! | `DELETE /api/v1/pairing` | Admins: stops showing the code |
-//! | `PUT /api/v1/settings-pin` | Admins: `SetPin`, chooses or changes the settings PIN |
+//! | `PUT /api/v1/settings-pin` | Admins: `SetPin`, chooses or changes the settings PIN; every admin session hears about it |
 //! | `GET /api/v1/accounts` | Admins: `AccountProviders`, the apps things can be brought in from |
 //! | `POST /api/v1/accounts/{provider}/sessions` | Admins: starts a sign-in → `AccountSession` |
 //! | `GET /api/v1/account-sessions/{id}` | Admins: `AccountSession`, what the sign-in shows now |
@@ -293,17 +293,17 @@ impl Hub {
         self
     }
 
-    /// Keeps the settings PIN in `store` (e.g. a [`JsonPinFile`] in the
-    /// Hub's data directory) and starts with the PIN it holds. Without
-    /// this the PIN lives in memory and a restart forgets it. Fails when
-    /// the stored PIN cannot be read: better not to start than to start
-    /// unprotected.
-    pub fn with_pin_store(self, store: impl PinStore) -> anyhow::Result<Self> {
-        self.phones
-            .pins
-            .set_store(Arc::new(store))
-            .context("could not load the settings PIN")?;
-        Ok(self)
+    /// Keeps the settings PIN and its count of wrong guesses in `store`
+    /// (e.g. a [`JsonPinFile`] in the Hub's data directory) and starts
+    /// with what it holds. Without this they live in a [`MemoryPinStore`]
+    /// that holds nothing: a home with phones of people who live here then
+    /// fails closed. A record this Hub cannot read (damaged, newer) does
+    /// not stop the home: only the PIN fails closed (set but unknown, see
+    /// `pin.rs`), and the log says why.
+    #[must_use]
+    pub fn with_pin_store(self, store: impl PinStore) -> Self {
+        self.phones.pins.set_store(Arc::new(store));
+        self
     }
 
     /// Issues one-time login codes for the panel; `None` when

@@ -3,4 +3,8 @@
 /**
  * `PATCH /api/v1/phones/{id}`: what the household may change about a phone.
  */
-export type PhoneUpdate = { name?: string, };
+export type PhoneUpdate = { name?: string, 
+/**
+ * The settings PIN. Needed to rename anyone who is not a guest.
+ */
+pin?: string, };

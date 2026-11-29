@@ -106,9 +106,11 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         // exists unless one is registered (`vesta_drivers::account_providers`).
         hub = hub.with_accounts(vesta_drivers::account_providers());
         // The settings PIN survives restarts as a hash in the app's private
-        // data folder. (Phones themselves need the link, which is not
-        // wired into the app yet: `HubOptions::phone_link`.)
-        let hub = hub.with_pin_store(JsonPinFile::new(data_dir.join(SETTINGS_PIN_FILE)))?;
+        // data folder, with its count of wrong guesses. A file the app
+        // cannot read does not stop the panel: only the PIN stays locked.
+        // (Phones themselves need the link, which is not wired into the
+        // app yet: `HubOptions::phone_link`.)
+        let hub = hub.with_pin_store(JsonPinFile::new(data_dir.join(SETTINGS_PIN_FILE)));
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \

@@ -3,7 +3,8 @@
 //! - On connect the client receives a `snapshot`, then `state`, `event`,
 //!   `availability` and `dashboard_changed` updates as they happen.
 //! - Admins also receive `phones_changed` and `pairing_alert` (see
-//!   `phones.rs`). A session that falls behind those gets a bare
+//!   `phones.rs`; the settings PIN's alerts come from the Hub itself, with
+//!   or without a link). A session that falls behind those gets a bare
 //!   `phones_changed`: reload the list.
 //! - A paired phone's role is looked up again for every command and every
 //!   admin message (`access.rs`), so promoting or demoting it takes effect
@@ -125,6 +126,7 @@ async fn session(
     } else {
         None
     };
+    let mut pin_alerts = may_hear_about_phones(&identity).then(|| phones.pin_alerts());
     send(&mut tx, &ServerMessage::Snapshot(runtime.snapshot())).await?;
 
     let mut keepalive = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -181,6 +183,18 @@ async fn session(
                         Some(_) => {}
                         // Removing a phone is announced: its own socket
                         // ends here.
+                        None => return close_removed(&mut tx).await,
+                    }
+                }
+            }
+            alert = phones::next_pin_alert(&mut pin_alerts), if pin_alerts.is_some() => {
+                if let Some(alert) = alert {
+                    // Like the news about phones: admins only, as of now.
+                    match roles.current(&identity).await {
+                        Some(role) if access::hears_about_phones(role) => {
+                            send(&mut tx, &alert).await?;
+                        }
+                        Some(_) => {}
                         None => return close_removed(&mut tx).await,
                     }
                 }

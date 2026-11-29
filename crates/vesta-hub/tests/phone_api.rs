@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tower::ServiceExt;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp};
-use vesta_hub::{Hub, HubOptions, MemoryLink, Registry};
+use vesta_hub::{Hub, HubOptions, MemoryLink, MemoryPinStore, Registry};
 
 const HOME: &str = r#"{
   "schema_version": 1,
@@ -542,6 +542,126 @@ async fn only_admins_hear_about_phones() {
             .news_within(Duration::from_millis(200))
             .await
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn only_admin_phones_hear_that_the_settings_pin_changed() {
+    let (hub, link) = home().await;
+    let _hub = hub.with_pin_store(MemoryPinStore::cleared());
+    let mut admin = Socket::open(&link, ADMIN).await;
+    let mut member = Socket::open(&link, MEMBER).await;
+    let mut guest = Socket::open(&link, GUEST).await;
+
+    // Only an admin may choose it, from a phone as from the panel.
+    for id in [MEMBER, GUEST] {
+        let mut phone = http(&link, id).await;
+        let body = json!({ "new": "73519264" });
+        let reply = try_call(
+            &mut phone,
+            &Method::PUT,
+            "/api/v1/settings-pin",
+            Some(&body),
+        )
+        .await
+        .unwrap();
+        assert!(reply.refused(), "{id}: {} {}", reply.status, reply.json);
+    }
+    let mut phone = http(&link, ADMIN).await;
+    let body = json!({ "new": "73519264" });
+    let chosen = try_call(
+        &mut phone,
+        &Method::PUT,
+        "/api/v1/settings-pin",
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
+
+    assert_eq!(
+        admin.news_within(Duration::from_millis(500)).await,
+        [json!({ "type": "pairing_alert", "kind": "pin_chosen" })]
+    );
+    for socket in [&mut member, &mut guest] {
+        assert!(
+            socket
+                .news_within(Duration::from_millis(200))
+                .await
+                .is_empty()
+        );
+    }
+
+    // A member made admin while connected hears the next one.
+    link.set_role(MEMBER, PhoneRole::Admin, None).unwrap();
+    let body = json!({ "current": "73519264", "new": "20481357" });
+    let changed = try_call(
+        &mut phone,
+        &Method::PUT,
+        "/api/v1/settings-pin",
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    let pin_news = |news: Vec<Value>| -> Vec<Value> {
+        news.into_iter()
+            .filter(|message| message["type"] == "pairing_alert")
+            .collect()
+    };
+    let changed_alert = json!({ "type": "pairing_alert", "kind": "pin_changed" });
+    assert_eq!(
+        pin_news(member.news_within(Duration::from_millis(500)).await),
+        std::slice::from_ref(&changed_alert)
+    );
+    assert_eq!(
+        pin_news(admin.news_within(Duration::from_millis(500)).await),
+        [changed_alert]
+    );
+    assert!(
+        guest
+            .news_within(Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_admin_phone_also_needs_the_pin_to_remove_someone_who_lives_here() {
+    // Today the settings PIN is asked of every caller, like for opening a
+    // window: an admin phone is not trusted more than the panel yet.
+    let (hub, link) = home().await;
+    let _hub = hub.with_pin_store(MemoryPinStore::cleared());
+    let mut admin = http(&link, ADMIN).await;
+    let body = json!({ "new": "73519264" });
+    let chosen = try_call(
+        &mut admin,
+        &Method::PUT,
+        "/api/v1/settings-pin",
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
+
+    let path = format!("/api/v1/phones/{MEMBER}");
+    let refused = call(&mut admin, Method::DELETE, &path).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.error(), Some("pin_required"));
+    assert!(link.phone(MEMBER).await.is_some());
+
+    let body = json!({ "pin": "73519264" });
+    let removed = try_call(&mut admin, &Method::DELETE, &path, Some(&body))
+        .await
+        .unwrap();
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert!(link.phone(MEMBER).await.is_none());
+
+    // A guest's phone takes none.
+    let path = format!("/api/v1/phones/{GUEST}");
+    assert_eq!(
+        call(&mut admin, Method::DELETE, &path).await.status,
+        StatusCode::NO_CONTENT
     );
 }
 

@@ -105,6 +105,7 @@ export type * from "./PowerMeterFeatures";
 export type * from "./PowerMeterState";
 export type * from "./QrMatrix";
 export type * from "./RejectReason";
+export type * from "./RemovePhone";
 export type * from "./RobotVacuumCapability";
 export type * from "./RobotVacuumCommand";
 export type * from "./RobotVacuumFeatures";

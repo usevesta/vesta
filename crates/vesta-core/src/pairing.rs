@@ -22,6 +22,61 @@ use ts_rs::TS;
 
 /// Longest name of a phone, in characters ("Móvil de la abuela").
 pub const MAX_PHONE_NAME_CHARS: usize = 40;
+
+/// Trims, drops control characters and cuts to [`MAX_PHONE_NAME_CHARS`].
+/// `None` when nothing is left. The one rule for a phone's name, wherever
+/// it comes from: the name a phone suggests when it joins (`vesta-link`)
+/// and the one the household types (the Hub refuses a typed name that this
+/// would change, see [`typed_phone_name`]).
+///
+/// Names are shown to the household ("(name) was added", the list with
+/// "Remove"), so characters nobody can see are dropped too: the ones that
+/// reorder the text around them (bidirectional marks, embeddings,
+/// overrides, isolates) and the zero-width and other format characters.
+/// Otherwise one phone could be made to look like another. (This also
+/// removes the zero-width joiners inside some emoji.)
+pub fn clean_phone_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .take(MAX_PHONE_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// A name the household typed, trimmed; `None` when [`clean_phone_name`]
+/// would change more than the spaces around it (an invisible or
+/// text-reordering character, a control character, too long) or nothing
+/// is left. Refused rather than cleaned: what is saved is what was typed.
+pub fn typed_phone_name(name: &str) -> Option<String> {
+    clean_phone_name(name).filter(|cleaned| cleaned.chars().count() == name.trim().chars().count())
+}
+
+/// Unicode format characters (category Cf) and other invisible ones.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// A pairing window never stays open longer than this.
 pub const MAX_PAIRING_WINDOW_SECS: u64 = 600;
 /// How often the secret in the QR code is replaced while the window is open.
@@ -68,11 +123,41 @@ pub struct PhoneList {
 }
 
 /// `PATCH /api/v1/phones/{id}`: what the household may change about a phone.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
 pub struct PhoneUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The settings PIN. Needed to rename anyone who is not a guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+impl fmt::Debug for PhoneUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneUpdate")
+            .field("name", &self.name)
+            .field("pin", &self.pin.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `DELETE /api/v1/phones/{id}` body (optional): removing anyone who is
+/// not a guest takes the settings PIN. In the body, so it never travels in
+/// a URL (or a log line that prints one).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct RemovePhone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+impl fmt::Debug for RemovePhone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemovePhone")
+            .field("pin", &self.pin.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Who the next phone is for. Fixed when the window opens, so a phone can
@@ -181,6 +266,13 @@ pub struct PairingStatus {
     /// A settings PIN has been chosen. Without one, the panel asks to
     /// choose it before adding anyone who is not a guest.
     pub pin_set: bool,
+    /// There is a settings PIN (or this home must have one: it has phones
+    /// of people who live here) but this Hub cannot check it: its record
+    /// is missing, damaged or from a newer version. Nothing that needs the
+    /// PIN can be done, and no new one can be chosen from the panel, until
+    /// the owner fixes it (`docs/architecture/pairing.md`). `pin_set` is
+    /// `true` then.
+    pub pin_unknown: bool,
     /// Too many wrong PINs: no attempt is accepted before this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_retry_at: Option<Timestamp>,
@@ -209,10 +301,14 @@ pub enum PairingAlertKind {
     CodeReused,
     /// The pairing window closed by itself (time limit).
     WindowClosed,
+    /// The first settings PIN of this home was chosen.
+    PinChosen,
+    /// The settings PIN was changed.
+    PinChanged,
 }
 
-/// WebSocket: something about pairing the people at the panel must see.
-/// Sent to admins only.
+/// WebSocket: something about pairing (or the settings PIN) the people at
+/// the panel and every admin must see. Sent to admins only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
 pub struct PairingAlert {
@@ -433,5 +529,71 @@ mod tests {
         };
         let printed = format!("{set:?}");
         assert!(!printed.contains("2468") && !printed.contains("1357"));
+        let update = PhoneUpdate {
+            name: Some("Hall phone".to_owned()),
+            pin: Some("2468".to_owned()),
+        };
+        let printed = format!("{update:?}");
+        assert!(printed.contains("Hall phone") && !printed.contains("2468"));
+        let remove = RemovePhone {
+            pin: Some("2468".to_owned()),
+        };
+        assert!(!format!("{remove:?}").contains("2468"));
+    }
+
+    #[test]
+    fn names_are_cleaned_of_what_nobody_can_see() {
+        // Nothing invisible survives: zero-width, marks, joiners, tags.
+        assert_eq!(
+            clean_phone_name("Ha\u{200B}ll\u{200F} ph\u{2060}o\u{FEFF}ne\u{E0041}\u{00AD}")
+                .as_deref(),
+            Some("Hall phone")
+        );
+        assert_eq!(clean_phone_name("\u{200B}\u{200E}\u{FEFF}"), None);
+        assert_eq!(
+            clean_phone_name("  Hall phone\n").as_deref(),
+            Some("Hall phone")
+        );
+        assert_eq!(
+            clean_phone_name("Tel\u{0}e\u{7}fono").as_deref(),
+            Some("Telefono")
+        );
+        // A name cannot reorder the sentence it is shown in.
+        assert_eq!(
+            clean_phone_name("\u{202E}enohp\u{202C} \u{2066}x\u{2069}").as_deref(),
+            Some("enohp x")
+        );
+        assert_eq!(
+            clean_phone_name("Móvil de la abuela").as_deref(),
+            Some("Móvil de la abuela")
+        );
+        assert_eq!(clean_phone_name(" \t\u{202E} "), None);
+        let long = "é".repeat(MAX_PHONE_NAME_CHARS + 10);
+        assert_eq!(
+            clean_phone_name(&long).map(|n| n.chars().count()),
+            Some(MAX_PHONE_NAME_CHARS)
+        );
+    }
+
+    #[test]
+    fn a_typed_name_is_kept_as_typed_or_refused() {
+        assert_eq!(
+            typed_phone_name("  Robin's phone ").as_deref(),
+            Some("Robin's phone")
+        );
+        let longest = "é".repeat(MAX_PHONE_NAME_CHARS);
+        assert_eq!(typed_phone_name(&longest), Some(longest.clone()));
+        for refused in [
+            "",
+            "   ",
+            "a\nb",
+            // Looks like "Sam's phone" in a list, is something else.
+            "Sam's phone\u{200B}",
+            "\u{202E}enohp s'maS",
+            "Sam\u{2066}'s phone",
+            &"x".repeat(MAX_PHONE_NAME_CHARS + 1),
+        ] {
+            assert_eq!(typed_phone_name(refused), None, "{refused:?}");
+        }
     }
 }
