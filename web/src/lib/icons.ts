@@ -24,11 +24,13 @@ import {
   BellRing,
   Blinds,
   CalendarClock,
+  CameraOff,
   CarFront,
   Cctv,
   Check,
   ChevronsDown,
   ChevronsUp,
+  ChevronsUpDown,
   CircleCheck,
   CircleQuestionMark,
   Clock,
@@ -67,6 +69,7 @@ import {
   RobotVacuum,
   RotateCcw,
   RotateCw,
+  ScanQrCode,
   Maximize2,
   Settings,
   ShieldCheck,
@@ -153,6 +156,11 @@ export const ICONS = {
   pages: LayoutList,
   // Phones that can use the home
   phone: Smartphone,
+  // The phone's own screens: reading the code on the wall panel, the camera
+  // turned off for the app, choosing which home is on screen.
+  scan_code: ScanQrCode,
+  camera_off: CameraOff,
+  switch_home: ChevronsUpDown,
   household: UserRound,
   guest: UserRoundPlus,
   can_change_settings: ShieldCheck,

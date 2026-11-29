@@ -689,3 +689,14 @@ label:active > [data-slot="widget-icon"] {
   animation-play-state: paused !important;
 }
 /* ===== end of asleep ====================================================== */
+
+/*
+ * The phone reading the code on the wall panel: the camera shows behind the
+ * page (`src/phone/ScanScreen.tsx`), so everything above it is see-through
+ * while the attribute is set.
+ */
+html[data-scanning],
+html[data-scanning] body,
+html[data-scanning] #root {
+  background: transparent !important;
+}

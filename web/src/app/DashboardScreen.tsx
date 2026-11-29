@@ -25,6 +25,7 @@ import {
   type SaveDashboard,
 } from '@/editor/editor-store'
 import type { HomeItem } from '@/editor/model'
+import { useCanChangeSettings } from '@/app/viewer'
 import { isIconName } from '@/lib/icons'
 import type { SceneEditing } from '@/scenes/scenes'
 
@@ -97,6 +98,8 @@ export function DashboardScreen({
   headerExtra,
 }: DashboardScreenProps) {
   const { t } = useTranslation()
+  // A member's or a guest's phone cannot arrange the screens (`app/viewer.ts`).
+  const canEdit = useCanChangeSettings()
   const session = useEditorStore((s) => s.session)
   const addRequested = useEditorStore((s) => s.addRequested)
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null)
@@ -153,6 +156,7 @@ export function DashboardScreen({
             rowSpan={widget.row_span}
             className="[-webkit-touch-callout:none]"
             onPointerDown={(event) => {
+              if (!canEdit) return
               // React passes on presses from dialogs a tile opened (they are not inside it on the page).
               if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return
               // Fetch arrange mode while the finger rests, so it is there when the hold completes.
@@ -178,7 +182,7 @@ export function DashboardScreen({
       headerExtra={
         <>
           {headerExtra}
-          {dashboard !== null && (
+          {dashboard !== null && canEdit && (
             <span ref={editSlot} className="contents">
               <HeaderButton
                 icon="edit"

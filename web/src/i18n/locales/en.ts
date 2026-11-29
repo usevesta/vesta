@@ -83,6 +83,7 @@ export const en = {
     open: 'Settings',
     title: 'Settings',
     description: 'The things in your home and the apps they come from, the phones that can use your home, and how this screen looks.',
+    screenOnly: 'How this screen looks. The rest can only be changed by someone who can change settings.',
     display: 'This screen',
   },
   phones: {
@@ -744,6 +745,104 @@ export const en = {
   unknownWidget: {
     title: "This tile can't be shown",
     body: 'It needs a newer version of the app.',
+  },
+  phone: {
+    yourHome: 'Your home',
+    back: 'Back',
+    scan: {
+      title: 'Scan the code on your wall panel',
+      body: 'The code is on your wall panel, in Settings → Phones → Add a phone.',
+      addTitle: 'Add another home',
+      start: 'Scan the code',
+      cameraWhy: 'VESTA uses the camera only to read the code.',
+      cameraOffTitle: 'The camera is off for VESTA',
+      cameraOffBody: "To read the code, turn on the camera for VESTA in this phone's settings.",
+      cameraAskBody: 'To read the code, VESTA needs the camera. Tap below and allow it.',
+      openSettings: 'Open settings',
+      noCamera: 'This device has no camera to read the code with.',
+      devHint: 'Development build: paste the link from the code into the window VESTA was started from, then press Enter.',
+      pointAt: 'Point the camera at the code on your wall panel',
+      cancel: 'Cancel',
+      failed: "The camera didn't start. Try again.",
+    },
+    joining: {
+      title: 'Adding this phone…',
+      body: 'Keep this phone near your wall panel for a moment.',
+    },
+    joined: {
+      title: '{{name}} is ready',
+      body: 'This phone can now use {{name}}.',
+      show: 'Show {{name}}',
+      later: 'Not now',
+    },
+    join: {
+      scanAgain: 'Scan again',
+      code_used: {
+        title: 'Someone else used this code',
+        body: "Ask for a new code on the wall panel, and check its list of phones for one you don't recognise.",
+      },
+      code_gone: {
+        title: 'The code is no longer on screen',
+        body: 'Ask for a new one: on the wall panel, Settings → Phones → Add a phone.',
+      },
+      not_vesta: {
+        title: 'This is not a VESTA code',
+        body: 'Scan the code on your wall panel, in Settings → Phones → Add a phone.',
+      },
+      not_at_home: {
+        title: 'You need to be at home, on the same Wi-Fi',
+        body: "Connect this phone to your home's Wi-Fi, then scan the code again.",
+      },
+      busy: {
+        title: 'The wall panel is busy',
+        body: 'Scan the code again in a moment.',
+      },
+      outdated: {
+        title: 'Something needs an update',
+        body: 'This app or your wall panel is out of date. Update both, then scan the code again.',
+      },
+      failed: {
+        title: "That didn't work",
+        body: 'Scan the code again. If it keeps happening, close VESTA and open it again.',
+      },
+    },
+    gone: {
+      scan: 'Scan a new code',
+      remove: 'Remove {{name}} from this phone',
+      other: 'Show another home',
+      removed: {
+        title: 'This phone was removed from {{name}}',
+        body: 'To use {{name}} again, ask someone at home to add this phone again.',
+      },
+      guest_time_over: {
+        title: 'Your time as a guest of {{name}} is over',
+        body: 'To use {{name}} again, ask someone there for a new code.',
+      },
+      add_again: {
+        title: 'Add this phone to {{name}} again',
+        body: 'This phone was restored or reset, and it has to be added again. Scan a new code on the wall panel.',
+      },
+    },
+    homes: {
+      title: 'Your homes',
+      description: 'The homes this phone can use. Removing one here only affects this phone.',
+      open: 'Your homes. On screen: {{name}}',
+      showing: 'On screen',
+      add: 'Add another home',
+      remove: 'Remove this home',
+      removeTitle: 'Remove {{name}} from this phone?',
+      removeBody: 'This phone will no longer be able to use {{name}}. To use it again, someone at home has to add this phone again.',
+      removeConfirm: 'Remove',
+      failed: "That didn't work. Try again.",
+    },
+    unreachable: {
+      title: "Can't reach {{name}} right now",
+      body: 'This phone keeps trying. For now it only works at home, on the same Wi-Fi.',
+    },
+    settingUp: {
+      title: '{{name}} is still being set up',
+      body: 'Finish setting it up on the wall panel, then come back.',
+    },
   },
   firstRun: {
     progress: 'Step {{number}} of {{of}}',
