@@ -37,6 +37,9 @@ This is enforced in three places, so no single mistake opens a door:
 
 People never write commands. In the screen editor (press and hold a tile, or **Edit**): **Add → Scenes → Add a scene** → type a name, tick the lights, plugs, fans and blinds that belong to it, **Save how they are now**. The Hub reads the current state of the ticked endpoints and stores the commands that reproduce it; the scene's button is added to the page.
 
+- The list offers what the home has now, grouped by room under the rooms' own names (as named in **Things in your home**). A thing removed from the home is not offered; one ticked and then removed while the dialog is open is left out, and the Hub would skip it anyway.
+- The name follows the rule for every name typed on the panel, like the names of phones, things and rooms (`vesta_core::text::typed_name`): spaces around it are dropped, and a name with a control character or one nobody can see or that reorders the text, or longer than 64 characters, is refused (`422 invalid_name`), never silently changed.
+
 | Current state | Stored steps |
 |---|---|
 | Light off | `on_off.off` (nothing else: a brightness would switch it back on) |
@@ -51,7 +54,8 @@ People never write commands. In the screen editor (press and hold a tile, or **E
 
 - Steps run in order within a device and side by side across devices.
 - After a step fails, the remaining steps of that endpoint are skipped; after `offline` or `timeout`, so are the remaining steps of that device.
-- The answer lists the endpoints that did not take their command, with the usual command error codes. The button then says, in plain words, "2 things did not respond".
+- The answer lists the endpoints that did not take their command (`failed`, with the usual command error codes) and, apart, the ones the scene names that are no longer in the home (`missing`: removed from the settings since the scene was saved; nothing is sent to them). The rest of the scene runs either way. The button then says, in plain words, "2 things did not respond" or "done, but 1 thing in it is no longer in your home".
+- Removing a thing from the home does not change the scenes that name it: they keep their steps (the same thing may come back), and those steps are reported as missing for as long as it is gone.
 - A scene someone started runs to the end even if their screen drops the connection right after the press.
 
 ## Who may do what
@@ -76,9 +80,9 @@ All under the local endpoint (and, for paired phones, through their link), with 
 | `POST /api/v1/scenes/capture` | admin | `CaptureScene { name, icon?, targets }` → `201` `CapturedScene { scene, skipped }` |
 | `PATCH /api/v1/scenes/{id}` | admin | `SceneUpdate { name?, icon? }` → `Scene` |
 | `DELETE /api/v1/scenes/{id}` | admin | → `204` |
-| `POST /api/v1/scenes/{id}/activate` | admin, member | → `SceneResult { scene_id, targets, failed: [{ target, error }] }` |
+| `POST /api/v1/scenes/{id}/activate` | admin, member | → `SceneResult { scene_id, targets, failed: [{ target, error }], missing: [target] }` |
 
-Errors are `{ "error": "<code>" }`: `403 not_allowed`, `404 unknown_scene`, `409 too_many_scenes`, `422 invalid_scene`, `422 nothing_to_save`, `500 save_failed`; a body that is not a valid request gets `invalid_request`.
+Errors are `{ "error": "<code>" }`: `403 not_allowed`, `404 unknown_scene`, `409 too_many_scenes`, `422 invalid_name` (a typed name the shared rule refuses), `422 invalid_scene`, `422 nothing_to_save`, `500 save_failed`; a body that is not a valid request gets `invalid_request`.
 
 Activation is an HTTP request rather than a WebSocket message: a scene has one answer for many commands, needs the caller's role, and has no optimistic state to reconcile (each device's `state` messages update the tiles as usual).
 
@@ -106,7 +110,7 @@ The screens give the home 15 s to answer a request about scenes and 30 s to answ
 
 Limits: 32 scenes, 128 steps per scene, names up to 64 characters. `vesta-hubd --dev` keeps scenes in memory. A real home's `scenes.json` is never committed (it is in `.gitignore`, like `config.json` and `dashboard.json`).
 
-A `scenes.json` that cannot be read or is not valid never stops the Hub (`Hub::with_scenes_file`): the home runs without scenes, new ones are kept in memory only, the file is left untouched for someone to look at, and the error is logged.
+A `scenes.json` that cannot be read or is not valid never stops the Hub (`Hub::with_scenes_file`): the home runs without scenes, new ones are kept in memory only, the file is left untouched for someone to look at, and the error is logged. A file that names a thing no longer in the home is valid: it loads whole, and the Hub logs which steps cannot run.
 
 ## On the dashboard
 

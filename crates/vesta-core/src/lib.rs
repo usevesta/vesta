@@ -91,7 +91,7 @@ pub use room::{MAX_ROOM_NAME_CHARS, Room};
 pub use scene::{
     CaptureScene, CapturedScene, MAX_SCENE_NAME_CHARS, MAX_SCENE_STEPS, MAX_SCENES,
     SCENES_SCHEMA_VERSION, Scene, SceneError, SceneFailure, SceneFileError, SceneResult, SceneStep,
-    SceneUpdate, Scenes, valid_scene_icon, valid_scene_name,
+    SceneUpdate, Scenes, typed_scene_name, valid_scene_icon, valid_scene_name,
 };
 pub use text::{clean_name, typed_name};
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};

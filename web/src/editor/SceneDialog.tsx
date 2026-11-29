@@ -7,12 +7,13 @@ import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { groupByRoom, type HomeItem } from '@/editor/model'
+import type { HomeItem } from '@/editor/model'
 import { isIconName } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import {
-  canBeInScene,
+  chosenTargets,
   MAX_SCENE_NAME_CHARS,
+  sceneChoices,
   type CaptureOutcome,
   type SceneEditing,
   type SceneSummary,
@@ -38,8 +39,11 @@ function SceneForm({ items, capture, onSaved, onCancel }: Omit<SceneDialogProps,
   const [saving, setSaving] = useState(false)
   const [problem, setProblem] = useState<Problem | null>(null)
 
-  const groups = groupByRoom(items.filter(canBeInScene))
-  const canSubmit = name.trim() !== '' && chosen.size > 0 && !saving
+  // What the home has now, under its rooms' own names.
+  const groups = sceneChoices(items)
+  // In the order the home lists them, whatever order they were ticked in.
+  const targets = chosenTargets(items, chosen)
+  const canSubmit = name.trim() !== '' && targets.length > 0 && !saving
 
   const toggle = (target: Target) => {
     setProblem(null)
@@ -55,8 +59,6 @@ function SceneForm({ items, capture, onSaved, onCancel }: Omit<SceneDialogProps,
     if (!canSubmit) return
     setSaving(true)
     setProblem(null)
-    // In the order the home lists them, whatever order they were ticked in.
-    const targets = items.filter((item) => chosen.has(item.target)).map((item) => item.target)
     void capture(name.trim(), targets).then((outcome) => {
       setSaving(false)
       if (outcome.ok) onSaved(outcome.scene, outcome.skipped)

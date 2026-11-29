@@ -83,9 +83,15 @@ export function decodeCapturedScene(value: unknown): CapturedScene | null {
 
 export function decodeSceneResult(value: unknown): SceneResult | null {
   if (!isRecord(value)) return null
-  const { scene_id: sceneId, targets, failed } = value
+  const { scene_id: sceneId, targets, failed, missing } = value
   if (typeof sceneId !== 'string' || typeof targets !== 'number' || !Array.isArray(failed)) return null
-  return { scene_id: sceneId, targets, failed: failed as SceneResult['failed'] }
+  if (missing !== undefined && !Array.isArray(missing)) return null
+  return {
+    scene_id: sceneId,
+    targets,
+    failed: failed as SceneResult['failed'],
+    missing: (missing ?? []).filter((target: unknown): target is Target => typeof target === 'string'),
+  }
 }
 
 function url(path: string, options: SceneRequestOptions): string {
@@ -119,6 +125,8 @@ export type CaptureSceneResult =
   | { readonly status: 'nothing_to_save' }
   /** The home holds as many scenes as it can. */
   | { readonly status: 'too_many' }
+  /** The name breaks the rule for every typed name (invisible characters, too long). */
+  | { readonly status: 'invalid_name' }
   /** Refused, unreachable, or not stored. */
   | { readonly status: 'failed' }
 
@@ -155,7 +163,10 @@ export async function captureScene(
     }
     if (response.status === 409) return { status: 'too_many' }
     if (!response.ok) {
-      return (await errorCode(response)) === 'nothing_to_save' ? { status: 'nothing_to_save' } : { status: 'failed' }
+      const code = await errorCode(response)
+      if (code === 'nothing_to_save') return { status: 'nothing_to_save' }
+      if (code === 'invalid_name') return { status: 'invalid_name' }
+      return { status: 'failed' }
     }
     let captured: CapturedScene | null
     try {

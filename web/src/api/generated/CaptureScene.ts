@@ -6,4 +6,8 @@ import type { Target } from "./Target";
  * a new scene. The Hub builds the steps; the client only says what is part
  * of the scene.
  */
-export type CaptureScene = { name: string, icon?: string, targets: Array<Target>, };
+export type CaptureScene = { 
+/**
+ * As typed: see [`typed_scene_name`].
+ */
+name: string, icon?: string, targets: Array<Target>, };

@@ -119,7 +119,7 @@ describe('scenes, end to end', () => {
     await waitUntil(() => light().on === false)
 
     const result = await activateScene(saved, base())
-    expect(result).toEqual({ scene_id: saved, targets: 2, failed: [] })
+    expect(result).toEqual({ scene_id: saved, targets: 2, failed: [], missing: [] })
     await waitUntil(() => light().on === true && light().level === 40)
 
     // Someone switches it off right after: it stays off.

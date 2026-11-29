@@ -2,9 +2,14 @@ import { describe, expect, it, vi } from 'vitest'
 
 import type { CapabilityKind, EndpointType, Widget } from '@/api/generated'
 import { bindWidget, type BindingContext } from '@/live/bindings'
+import { applySnapshot, EMPTY_DEVICE_DATA } from '@/live/device-store'
+import { homeItems } from '@/live/editor'
+import { sampleSnapshot } from '@/live/test-fixtures'
 import {
   canBeInScene,
+  chosenTargets,
   sceneButtonWidget,
+  sceneChoices,
   sceneFeedback,
   sceneFeedbackMessage,
   sceneIdOf,
@@ -38,6 +43,41 @@ describe('what a scene can hold', () => {
   })
 })
 
+describe('"Save how they are now"', () => {
+  const snapshot = sampleSnapshot()
+
+  it('groups the choices under the rooms\' own names', () => {
+    const named = homeItems(
+      applySnapshot(EMPTY_DEVICE_DATA, { ...snapshot, rooms: [{ id: 'living_room', name: 'Salón de abajo' }] }),
+    )
+    const groups = sceneChoices(named)
+    expect(groups[0]?.room).toEqual({ id: 'living_room', name: 'Salón de abajo' })
+    // Only what a scene can hold: no garage door, door or doorbell.
+    const offered = groups.flatMap((group) => group.items.map((item) => item.target))
+    expect(offered).toContain('living_room_light/main')
+    expect(offered).not.toContain('garage_door/main')
+    expect(offered).not.toContain('front_door_strike/main')
+  })
+
+  it('does not offer a thing that was removed from the home', () => {
+    const without = homeItems(
+      applySnapshot(EMPTY_DEVICE_DATA, {
+        ...snapshot,
+        devices: snapshot.devices.filter((device) => device.id !== 'living_room_fan'),
+      }),
+    )
+    const offered = sceneChoices(without).flatMap((group) => group.items.map((item) => item.target))
+    expect(offered).not.toContain('living_room_fan/light')
+    expect(offered).toContain('living_room_light/main')
+
+    // Ticked while it was there, removed while the dialog was open: not sent.
+    const ticked = new Set(['living_room_fan/light', 'living_room_light/main'])
+    expect(chosenTargets(without, ticked)).toEqual(['living_room_light/main'])
+    const all = homeItems(applySnapshot(EMPTY_DEVICE_DATA, snapshot))
+    expect(chosenTargets(all, ticked)).toEqual(['living_room_light/main', 'living_room_fan/light'])
+  })
+})
+
 describe('scene tiles', () => {
   it('name their scene in props', () => {
     const widget = sceneButtonWidget('good_night', 4)
@@ -56,21 +96,35 @@ describe('scene tiles', () => {
 
 describe('what to say after a scene ran', () => {
   it('says done when everything responded', () => {
-    expect(sceneFeedback({ ok: true, targets: 5, failed: 0 })).toEqual({ kind: 'done' })
+    expect(sceneFeedback({ ok: true, targets: 5, failed: 0, missing: 0 })).toEqual({ kind: 'done' })
     expect(sceneFeedbackMessage({ kind: 'done' })).toEqual({ key: 'scene.done', n: 0 })
   })
 
   it('counts the things that did not respond', () => {
-    const one = sceneFeedback({ ok: true, targets: 5, failed: 1 })
+    const one = sceneFeedback({ ok: true, targets: 5, failed: 1, missing: 0 })
     expect(one).toEqual({ kind: 'partial', failed: 1 })
     expect(sceneFeedbackMessage(one)).toEqual({ key: 'scene.oneFailed', n: 1 })
 
-    const two = sceneFeedback({ ok: true, targets: 5, failed: 2 })
+    const two = sceneFeedback({ ok: true, targets: 5, failed: 2, missing: 0 })
     expect(sceneFeedbackMessage(two)).toEqual({ key: 'scene.someFailed', n: 2 })
   })
 
+  it('says in plain words when things in it are no longer in the home', () => {
+    const one = sceneFeedback({ ok: true, targets: 3, failed: 0, missing: 1 })
+    expect(one).toEqual({ kind: 'gone', missing: 1 })
+    expect(sceneFeedbackMessage(one)).toEqual({ key: 'scene.oneGone', n: 1 })
+    expect(sceneFeedbackMessage(sceneFeedback({ ok: true, targets: 3, failed: 0, missing: 2 }))).toEqual({
+      key: 'scene.someGone',
+      n: 2,
+    })
+    expect(sceneFeedback({ ok: true, targets: 2, failed: 0, missing: 2 })).toEqual({ kind: 'allGone' })
+    // Both at once: one count, one sentence.
+    const mixed = sceneFeedback({ ok: true, targets: 4, failed: 1, missing: 1 })
+    expect(sceneFeedbackMessage(mixed)).toEqual({ key: 'scene.mixed', n: 2 })
+  })
+
   it('tells nothing responding apart from the button not working', () => {
-    expect(sceneFeedback({ ok: true, targets: 2, failed: 2 })).toEqual({ kind: 'none' })
+    expect(sceneFeedback({ ok: true, targets: 2, failed: 2, missing: 0 })).toEqual({ kind: 'none' })
     expect(sceneFeedbackMessage({ kind: 'none' }).key).toBe('scene.noneResponded')
     expect(sceneFeedback({ ok: false })).toEqual({ kind: 'failed' })
     expect(sceneFeedbackMessage({ kind: 'failed' }).key).toBe('scene.failed')

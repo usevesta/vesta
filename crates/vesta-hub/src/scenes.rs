@@ -15,16 +15,24 @@
 //! time).
 //!
 //! Errors are `{ "error": "<code>" }`: `403 not_allowed`, `404
-//! unknown_scene`, `409 too_many_scenes`, `422 invalid_scene`, `422
-//! nothing_to_save` (none of the endpoints has a state a scene can hold),
-//! `500 save_failed`.
+//! unknown_scene`, `409 too_many_scenes`, `422 invalid_name` (a typed name
+//! the shared rule refuses: [`typed_scene_name`]), `422 invalid_scene`,
+//! `422 nothing_to_save` (none of the endpoints has a state a scene can
+//! hold), `500 save_failed`.
 //!
 //! The one-shot rule: activating a scene sends each step once through
 //! [`Runtime::execute`], the same path as a tap on a widget, with the
-//! caller's [`CommandRights`] and `confirmed: false`. The Hub keeps no "expected state" and never sends a
-//! step again, so a wall switch pressed afterwards simply wins (AGENTS.md
-//! rule 7). Steps run in order within a device and side by side across
-//! devices; a device that does not respond fails its own steps only.
+//! caller's [`CommandRights`] and `confirmed: false`. The Hub keeps no
+//! "expected state" and never sends a step again, so a wall switch pressed
+//! afterwards simply wins (AGENTS.md rule 7). Steps run in order within a
+//! device and side by side across devices; a device that does not respond
+//! fails its own steps only.
+//!
+//! Things can be removed from the home while scenes still name them
+//! (`devices.rs`). A scene file that names one still loads (a warning is
+//! logged), saving a scene leaves it out (`skipped`), and activating sends
+//! nothing to it and reports it in `SceneResult::missing`; the rest of the
+//! scene runs.
 //!
 //! Scenes never hold sensitive commands and never touch what guards access
 //! to the home, EV chargers or robot vacuums. That is enforced three times:
@@ -57,7 +65,7 @@ use tokio::task::JoinSet;
 use vesta_core::{
     CaptureScene, CapturedScene, CommandError, CommandRequest, DeviceId, RejectReason, Scene,
     SceneError, SceneFailure, SceneId, SceneResult, SceneStep, SceneUpdate, Scenes, Target,
-    valid_scene_icon, valid_scene_name,
+    typed_scene_name, valid_scene_icon,
 };
 
 use crate::access::CommandRights;
@@ -236,15 +244,17 @@ async fn run_step(
     rights: CommandRights,
     scene: &SceneId,
     step: &SceneStep,
-) -> Result<(), CommandError> {
-    let endpoint_type = runtime
-        .endpoint(&step.target, |_, endpoint| endpoint.endpoint_type)
-        .ok_or(CommandError::Unsupported)?;
+) -> Result<(), StepError> {
+    let Some(endpoint_type) = runtime.endpoint(&step.target, |_, endpoint| endpoint.endpoint_type)
+    else {
+        // Removed from the home since the scene was saved (or never there).
+        return Err(StepError::Missing);
+    };
     if !step.allowed_on(endpoint_type) {
         tracing::warn!(%scene, endpoint = %step.target, "refused a scene step that is not allowed");
-        return Err(CommandError::Rejected {
+        return Err(StepError::Command(CommandError::Rejected {
             reason: RejectReason::NotAllowed,
-        });
+        }));
     }
     runtime
         .execute(
@@ -257,38 +267,66 @@ async fn run_step(
             rights,
         )
         .await
+        .map_err(StepError::Command)
+}
+
+/// Why one step was not taken.
+enum StepError {
+    /// The endpoint is no longer in the home: nothing was sent.
+    Missing,
+    /// The endpoint is there and did not take the command.
+    Command(CommandError),
+}
+
+/// What became of one device's steps.
+#[derive(Default)]
+struct DeviceOutcome {
+    failed: Vec<SceneFailure>,
+    missing: Vec<Target>,
+}
+
+impl DeviceOutcome {
+    fn done_with(&self, target: &Target) -> bool {
+        self.missing.contains(target) || self.failed.iter().any(|failure| &failure.target == target)
+    }
 }
 
 /// One device's steps, in order. After a step fails, the rest of that
 /// endpoint's steps are not sent; after `offline` or `timeout`, neither is
 /// anything else for the device (it would only wait for the same answer).
+/// An endpoint that is no longer in the home is reported as missing, and
+/// the device's other endpoints still get theirs.
 async fn run_device(
     runtime: Arc<Runtime>,
     rights: CommandRights,
     scene: SceneId,
     steps: Vec<SceneStep>,
-) -> Vec<SceneFailure> {
-    let mut failed: Vec<SceneFailure> = Vec::new();
+) -> DeviceOutcome {
+    let mut outcome = DeviceOutcome::default();
     let mut unreachable: Option<CommandError> = None;
     for step in &steps {
-        if failed.iter().any(|failure| failure.target == step.target) {
+        if outcome.done_with(&step.target) {
             continue;
         }
-        let outcome = match &unreachable {
-            Some(error) => Err(error.clone()),
+        let result = match &unreachable {
+            Some(error) => Err(StepError::Command(error.clone())),
             None => run_step(&runtime, rights, &scene, step).await,
         };
-        if let Err(error) = outcome {
-            if matches!(error, CommandError::Offline | CommandError::Timeout) {
-                unreachable = Some(error.clone());
+        match result {
+            Ok(()) => {}
+            Err(StepError::Missing) => outcome.missing.push(step.target.clone()),
+            Err(StepError::Command(error)) => {
+                if matches!(error, CommandError::Offline | CommandError::Timeout) {
+                    unreachable = Some(error.clone());
+                }
+                outcome.failed.push(SceneFailure {
+                    target: step.target.clone(),
+                    error,
+                });
             }
-            failed.push(SceneFailure {
-                target: step.target.clone(),
-                error,
-            });
         }
     }
-    failed
+    outcome
 }
 
 /// Sends every step of `scene` once, for a caller with `rights`: in order
@@ -319,26 +357,32 @@ pub(crate) async fn run(
         ));
     }
     let mut failed = Vec::new();
+    let mut missing = Vec::new();
     while let Some(done) = devices.join_next().await {
         match done {
-            Ok(failures) => failed.extend(failures),
+            Ok(outcome) => {
+                failed.extend(outcome.failed);
+                missing.extend(outcome.missing);
+            }
             Err(error) => tracing::error!(scene = %scene.id, %error, "scene task failed"),
         }
     }
     // In the scene's own order, whichever device answered first.
-    failed.sort_by_key(|failure: &SceneFailure| {
-        targets.iter().position(|target| **target == failure.target)
-    });
+    let order = |of: &Target| targets.iter().position(|target| *target == of);
+    failed.sort_by_key(|failure: &SceneFailure| order(&failure.target));
+    missing.sort_by_key(|target: &Target| order(target));
     tracing::info!(
         scene = %scene.id,
         endpoints = targets.len(),
         failed = failed.len(),
+        missing = missing.len(),
         "scene activated"
     );
     SceneResult {
         scene_id: scene.id.clone(),
         targets: u32::try_from(targets.len()).unwrap_or(u32::MAX),
         failed,
+        missing,
     }
 }
 
@@ -397,6 +441,11 @@ fn invalid(message: impl Into<String>) -> Response {
     )
 }
 
+/// A typed name the shared rule refuses (as for phones and things).
+fn invalid_name() -> Response {
+    error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name", None)
+}
+
 fn edit_error(edit: EditError) -> Response {
     match edit {
         EditError::UnknownScene => error(StatusCode::NOT_FOUND, "unknown_scene", None),
@@ -441,10 +490,9 @@ async fn capture(
         Ok(Json(request)) => request,
         Err(rejection) => return bad_body(&rejection),
     };
-    let name = request.name.trim().to_owned();
-    if !valid_scene_name(&name) {
-        return invalid("the name is empty or too long");
-    }
+    let Some(name) = typed_scene_name(&request.name) else {
+        return invalid_name();
+    };
     if request
         .icon
         .as_deref()
@@ -493,6 +541,12 @@ async fn update(
         Ok(Json(update)) => update,
         Err(rejection) => return bad_body(&rejection),
     };
+    let name = match update.name.as_deref().map(typed_scene_name) {
+        Some(None) => return invalid_name(),
+        Some(Some(name)) => Some(name),
+        None => None,
+    };
+    let icon = update.icon;
     let changed = ctx
         .book
         .change(move |scenes| {
@@ -501,10 +555,10 @@ async fn update(
                 .iter_mut()
                 .find(|scene| scene.id == id)
                 .ok_or(EditError::UnknownScene)?;
-            if let Some(name) = update.name {
-                name.trim().clone_into(&mut scene.name);
+            if let Some(name) = name {
+                scene.name = name;
             }
-            if let Some(icon) = update.icon {
+            if let Some(icon) = icon {
                 scene.icon = Some(icon);
             }
             Ok(scene.clone())
@@ -764,15 +818,20 @@ mod tests {
         assert_eq!(body["icon"], "moon");
         assert_eq!(body["id"], "good_night", "the id never changes");
 
-        let (status, body) = call(
-            &router,
-            Method::PATCH,
-            "/api/v1/scenes/good_night",
-            Some(json!({ "name": "   " })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(body["error"], "invalid_scene");
+        // A typed name follows the rule for every name: refused, not cleaned.
+        for refused in ["   ", "Night\u{200B}", "\u{202E}thgiN", "Ni\nght"] {
+            let (status, body) = call(
+                &router,
+                Method::PATCH,
+                "/api/v1/scenes/good_night",
+                Some(json!({ "name": refused })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
+            assert_eq!(body["error"], "invalid_name");
+        }
+        let (_, body) = call(&router, Method::GET, "/api/v1/scenes", None).await;
+        assert_eq!(body["scenes"][0]["name"], "Night", "nothing changed");
 
         let (status, body) = call(
             &router,

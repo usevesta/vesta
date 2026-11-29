@@ -81,6 +81,8 @@ describe('saving a scene', () => {
     expect(await captureScene(request, { fetch: nothing.fetch })).toEqual({ status: 'nothing_to_save' })
     const full = fakeFetch(() => json({ error: 'too_many_scenes' }, 409))
     expect(await captureScene(request, { fetch: full.fetch })).toEqual({ status: 'too_many' })
+    const badName = fakeFetch(() => json({ error: 'invalid_name' }, 422))
+    expect(await captureScene(request, { fetch: badName.fetch })).toEqual({ status: 'invalid_name' })
     const invalid = fakeFetch(() => json({ error: 'invalid_scene' }, 422))
     expect(await captureScene(request, { fetch: invalid.fetch })).toEqual({ status: 'failed' })
     const forbidden = fakeFetch(() => json({ error: 'not_allowed' }, 403))
@@ -115,12 +117,21 @@ describe('pressing a scene', () => {
       scene_id: 'good_night',
       targets: 3,
       failed: [{ target: 'porch_light/main', error: { code: 'offline' } }],
+      missing: ['hall_lamp/main'],
     }
     const { calls, fetch } = fakeFetch(() => json(answer))
     expect(await activateScene('good_night', { fetch })).toEqual(answer)
     expect(calls).toHaveLength(1)
     expect(calls[0]?.url).toBe('/api/v1/scenes/good_night/activate')
     expect(calls[0]?.init?.method).toBe('POST')
+  })
+
+  it('reads an answer without `missing` as nothing missing', async () => {
+    const answer = { scene_id: 'good_night', targets: 1, failed: [] }
+    expect(await activateScene('good_night', { fetch: fakeFetch(() => json(answer)).fetch })).toEqual({
+      ...answer,
+      missing: [],
+    })
   })
 
   it('is null when the scene is gone or the home cannot be reached', async () => {

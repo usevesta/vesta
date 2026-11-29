@@ -4,4 +4,8 @@
  * `PATCH /api/v1/scenes/{id}`: a new name and/or icon. The steps of a
  * scene do not change; save a new one instead.
  */
-export type SceneUpdate = { name?: string, icon?: string, };
+export type SceneUpdate = { 
+/**
+ * As typed: see [`typed_scene_name`].
+ */
+name?: string, icon?: string, };

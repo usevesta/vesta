@@ -146,7 +146,18 @@ pub enum SceneError {
     },
 }
 
-/// A trimmed, non-empty name of at most [`MAX_SCENE_NAME_CHARS`] characters.
+/// A scene name a person typed on the panel, trimmed. `None` when nothing
+/// is left, it is longer than [`MAX_SCENE_NAME_CHARS`], or it holds a
+/// control character or one nobody can see or that reorders the text:
+/// refused, not cleaned, like the names of phones, things and rooms
+/// ([`crate::text::typed_name`]).
+pub fn typed_scene_name(name: &str) -> Option<String> {
+    crate::text::typed_name(name, MAX_SCENE_NAME_CHARS)
+}
+
+/// A stored scene name: trimmed, non-empty, at most
+/// [`MAX_SCENE_NAME_CHARS`] characters. (Names saved from the panel also
+/// passed [`typed_scene_name`].)
 pub fn valid_scene_name(name: &str) -> bool {
     let name = name.trim();
     !name.is_empty() && name.chars().count() <= MAX_SCENE_NAME_CHARS
@@ -299,6 +310,7 @@ pub enum SceneFileError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
 pub struct CaptureScene {
+    /// As typed: see [`typed_scene_name`].
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -319,6 +331,7 @@ pub struct CapturedScene {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
 pub struct SceneUpdate {
+    /// As typed: see [`typed_scene_name`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,14 +339,19 @@ pub struct SceneUpdate {
 }
 
 /// Answer to `POST /api/v1/scenes/{id}/activate`: every command was sent
-/// once. `failed` lists the endpoints that did not take theirs; nothing is
-/// sent again later.
+/// once. `failed` lists the endpoints that did not take theirs, `missing`
+/// the ones that are no longer in the home; nothing is sent again later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SceneResult {
     pub scene_id: SceneId,
-    /// How many endpoints the scene touches.
+    /// How many endpoints the scene names, `missing` ones included.
     pub targets: u32,
+    /// In the home, but did not take their command.
     pub failed: Vec<SceneFailure>,
+    /// Named by the scene but no longer in the home (removed from the
+    /// settings, or gone from the config): nothing was sent to them. The
+    /// rest of the scene ran.
+    pub missing: Vec<Target>,
 }
 
 /// One endpoint that did not take a scene's command, and why (the same
@@ -823,6 +841,28 @@ mod tests {
             document(too_many).validate(),
             Err(SceneError::TooManyScenes { .. })
         ));
+    }
+
+    #[test]
+    fn typed_names_follow_the_rule_for_every_name() {
+        assert_eq!(
+            typed_scene_name("  Buenas noches ").as_deref(),
+            Some("Buenas noches")
+        );
+        let longest = "ñ".repeat(MAX_SCENE_NAME_CHARS);
+        assert_eq!(typed_scene_name(&longest), Some(longest));
+        for refused in [
+            "",
+            "   ",
+            "Good\nnight",
+            // Looks like "Good night" in a list, is something else.
+            "Good night\u{200B}",
+            "\u{202E}thgin dooG",
+            "Good\u{2066} night",
+            &"x".repeat(MAX_SCENE_NAME_CHARS + 1),
+        ] {
+            assert_eq!(typed_scene_name(refused), None, "{refused:?}");
+        }
     }
 
     #[test]

@@ -414,6 +414,7 @@ export const en = {
       nothing: 'None of these could be saved right now. Check that they respond and try again.',
       limit: 'Your home already has as many scenes as it can keep.',
       failed: 'Could not save. Try again.',
+      badName: 'This name has characters that cannot be shown, or is too long. Type it again.',
       saved: '{{name}} saved',
       savedOneSkipped: '{{name}} saved. 1 thing was left out because it cannot be set right now.',
       savedSomeSkipped: '{{name}} saved. {{n}} things were left out because they cannot be set right now.',
@@ -469,6 +470,10 @@ export const en = {
     oneFailed: '{{name}}: 1 thing did not respond',
     someFailed: '{{name}}: {{n}} things did not respond',
     noneResponded: '{{name}}: nothing responded',
+    oneGone: '{{name}}: done, but 1 thing in it is no longer in your home',
+    someGone: '{{name}}: done, but {{n}} things in it are no longer in your home',
+    allGone: '{{name}}: nothing in it is in your home any more',
+    mixed: '{{name}}: {{n}} things did not respond or are no longer in your home',
     failed: '{{name}} could not be started. Try again.',
   },
   doorbell: {

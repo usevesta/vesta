@@ -74,7 +74,7 @@ export function startLiveScenes(): () => void {
 export async function runLiveScene(id: string, options: RequestOptions = {}): Promise<SceneRunOutcome> {
   const result = await activateScene(id, options)
   if (result === null) return { ok: false }
-  return { ok: true, targets: result.targets, failed: result.failed.length }
+  return { ok: true, targets: result.targets, failed: result.failed.length, missing: result.missing.length }
 }
 
 /** Remove a scene from the home. Resolves to whether it is gone. Never throws. */
@@ -107,6 +107,8 @@ export async function captureLiveScene(
       return { ok: false, reason: 'nothing' }
     case 'too_many':
       return { ok: false, reason: 'limit' }
+    case 'invalid_name':
+      return { ok: false, reason: 'badName' }
     case 'failed':
       return { ok: false, reason: 'failed' }
   }

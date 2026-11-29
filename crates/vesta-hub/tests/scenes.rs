@@ -266,7 +266,11 @@ where
 
 /// A router for HTTP calls plus a WebSocket to the same Hub.
 async fn served() -> (Router, Ws) {
-    let hub = hub().await;
+    served_with(hub().await).await
+}
+
+/// The same for `hub`.
+async fn served_with(hub: Hub) -> (Router, Ws) {
     let router = hub.router();
     let listener = bind_loopback("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -362,7 +366,7 @@ async fn capture_saves_how_things_are_and_activating_brings_them_back() {
     let result = activate(&router, "movie_night").await;
     assert_eq!(
         result,
-        json!({ "scene_id": "movie_night", "targets": 3, "failed": [] })
+        json!({ "scene_id": "movie_night", "targets": 3, "failed": [], "missing": [] })
     );
     wait_for(&router, LIGHT, "on at 40", |caps| {
         is_on(caps) && caps["level"]["state"]["level"] == 40
@@ -442,10 +446,19 @@ async fn capture_leaves_out_what_a_scene_never_touches() {
 #[tokio::test]
 async fn capture_checks_the_request() {
     let (router, _ws) = served().await;
-    for name in ["", "   ", &"x".repeat(65)] {
+    // Names follow the rule for every name typed on the panel (phones,
+    // things, rooms): kept as typed, or refused.
+    for name in [
+        "",
+        "   ",
+        &"x".repeat(65),
+        "Night\u{200B}",
+        "\u{202E}thgiN",
+        "Ni\tght",
+    ] {
         let (status, body) = capture(&router, name, &[LIGHT]).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name:?}");
-        assert_eq!(body["error"], "invalid_scene");
+        assert_eq!(body["error"], "invalid_name");
     }
     let (status, body) = post(
         &router,
@@ -530,15 +543,97 @@ async fn an_offline_device_fails_only_its_own_steps() {
         json!({
             "scene_id": "leaving",
             "targets": 4,
-            "failed": [
-                { "target": PORCH, "error": { "code": "offline" } },
-                { "target": "ghost/main", "error": { "code": "unsupported" } }
-            ]
+            "failed": [{ "target": PORCH, "error": { "code": "offline" } }],
+            "missing": ["ghost/main"]
         })
     );
     // The rest of the home did what the scene says.
     wait_for(&router, LIGHT, "on", is_on).await;
     wait_for(&router, FAN_LIGHT, "on", is_on).await;
+}
+
+#[tokio::test]
+async fn a_thing_removed_from_the_home_is_left_out_and_said_so() {
+    let dir = TempDir::new();
+    let path = dir.0.join("scenes.json");
+    let (router, mut ws) = served_with(hub().await.with_scenes_file(&path)).await;
+    wait_for(&router, LIGHT, "off", is_off).await;
+
+    // Saved while the fan (and its light) were in the home.
+    let (status, body) = capture(&router, "Evening", &[LIGHT, FAN_LIGHT, BLIND]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["skipped"], json!([]));
+
+    // Then the fan is removed from the home, from the settings.
+    let (status, _) = call(
+        &router,
+        Method::DELETE,
+        "/api/v1/devices/living_room_fan",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Its steps are not sent and it is named as no longer in the home; the
+    // rest of the scene runs.
+    tap(
+        &mut ws,
+        LIGHT,
+        json!({ "capability": "on_off", "action": "on" }),
+    )
+    .await;
+    wait_for(&router, LIGHT, "on", is_on).await;
+    let result = activate(&router, "evening").await;
+    assert_eq!(
+        result,
+        json!({ "scene_id": "evening", "targets": 3, "failed": [], "missing": [FAN_LIGHT] })
+    );
+    wait_for(&router, LIGHT, "off", is_off).await;
+
+    // A new scene does not take it: it is not there.
+    let (status, body) = capture(&router, "Later", &[FAN_LIGHT, LIGHT]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["skipped"], json!([FAN_LIGHT]));
+    let (status, body) = capture(&router, "Fan only", &[FAN_LIGHT]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"], "nothing_to_save");
+
+    // After a restart without the fan, the file still names it and still
+    // loads whole: the scene is unchanged and runs the same way.
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(on_disk.contains(FAN_LIGHT), "{on_disk}");
+    let mut config: Value = serde_json::from_str(HOME).unwrap();
+    config["devices"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|device| device["id"] != "living_room_fan");
+    let again = Hub::start(
+        &HubConfig::from_json(&config.to_string()).unwrap(),
+        Dashboard::from_json(DASHBOARD).unwrap(),
+        &registry(),
+        HubOptions {
+            auth: ApiAuth::Disabled,
+            ..HubOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_scenes_file(&path);
+    let router = again.router();
+    let (_, listed) = get(&router, "/api/v1/scenes").await;
+    let ids: Vec<&str> = listed["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|scene| scene["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["evening", "later"]);
+    for target in [LIGHT, BLIND] {
+        wait_for(&router, target, "online", |_| true).await;
+    }
+    let result = activate(&router, "evening").await;
+    assert_eq!(result["failed"], json!([]));
+    assert_eq!(result["missing"], json!([FAN_LIGHT]));
 }
 
 #[tokio::test]
@@ -905,7 +1000,7 @@ async fn members_activate_scenes_and_guests_do_not() {
             assert_eq!(reply.0, StatusCode::OK, "{id}: {}", reply.1);
             assert_eq!(
                 reply.1,
-                json!({ "scene_id": "leaving", "targets": 1, "failed": [] }),
+                json!({ "scene_id": "leaving", "targets": 1, "failed": [], "missing": [] }),
                 "{id}"
             );
             wait_light(&link, false).await;
