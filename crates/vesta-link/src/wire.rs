@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
+use crate::lookup::LookupSecret;
 use crate::payload::{PairingSecret, SECRET_LEN};
 
 /// "Add a phone". Accepted only while a pairing window is open.
@@ -89,9 +90,52 @@ pub(crate) enum PairResponse {
         /// Guests: when their access ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<Timestamp>,
+        /// What the home's name on the home network is derived from
+        /// (`lookup`), so this phone finds the home when its address
+        /// changes. Required: a phone of this version refuses an answer
+        /// without it ("the home answered something this version does not
+        /// understand") rather than join a home it could never find again.
+        /// An older phone ignores it and pairs as before.
+        lookup: LookupSecret,
     },
     /// Another phone already used this code.
     AlreadyUsed,
     /// Wrong or expired code, or the home could not save the phone.
     Refused,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// A home and a phone of different versions: a newer phone refuses an
+    /// answer without the lookup secret (`PairError::Protocol`, "the home
+    /// answered something this version does not understand"); an older
+    /// phone reads a newer home's answer and ignores the secret.
+    #[test]
+    fn the_lookup_secret_is_required_and_ignored_by_older_phones() {
+        let older_home = r#"{"result":"paired","home_id":"h","home_name":"Home","role":"member"}"#;
+        assert!(serde_json::from_str::<PairResponse>(older_home).is_err());
+
+        let newer_home = serde_json::to_string(&PairResponse::Paired {
+            home_id: "h".to_owned(),
+            home_name: "Home".to_owned(),
+            role: PhoneRole::Member,
+            expires_at: None,
+            lookup: LookupSecret::from_bytes([3; 32]),
+        })
+        .unwrap();
+        // The answer as an older phone reads it.
+        #[derive(Deserialize)]
+        #[serde(tag = "result", rename_all = "snake_case")]
+        enum Before {
+            Paired { home_id: String, role: PhoneRole },
+        }
+        let Before::Paired { home_id, role } = serde_json::from_str(&newer_home).unwrap();
+        assert_eq!((home_id.as_str(), role), ("h", PhoneRole::Member));
+        let back: PairResponse = serde_json::from_str(&newer_home).unwrap();
+        assert!(matches!(back, PairResponse::Paired { lookup, .. } if lookup.expose() == &[3; 32]));
+    }
 }

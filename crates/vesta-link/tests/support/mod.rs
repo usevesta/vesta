@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
+use vesta_link::lookup::Announcer;
 use vesta_link::{Clock, LinkHost, LinkOptions};
 
 /// The wall clock and the monotonic clock, both moved by hand.
@@ -134,9 +135,33 @@ impl HomeDouble {
         bind: Option<SocketAddr>,
         clock: Arc<TestClock>,
     ) -> Result<Self, vesta_link::LinkHostError> {
+        Self::try_start_with(dir, name, bind, clock, None).await
+    }
+
+    /// A home announced by `announcer` on the network it stands for.
+    pub async fn announced_in(
+        dir: PathBuf,
+        name: &str,
+        bind: Option<SocketAddr>,
+        clock: Arc<TestClock>,
+        announcer: Arc<dyn Announcer>,
+    ) -> Self {
+        Self::try_start_with(dir, name, bind, clock, Some(announcer))
+            .await
+            .unwrap()
+    }
+
+    async fn try_start_with(
+        dir: PathBuf,
+        name: &str,
+        bind: Option<SocketAddr>,
+        clock: Arc<TestClock>,
+        announcer: Option<Arc<dyn Announcer>>,
+    ) -> Result<Self, vesta_link::LinkHostError> {
         let mut options = LinkOptions::new(&dir, name);
         options.bind = bind;
         options.clock = clock.clone();
+        options.announcer = announcer;
         let host = LinkHost::start(options).await?;
         let log = Log::default();
         let streams = host.api_streams().unwrap();

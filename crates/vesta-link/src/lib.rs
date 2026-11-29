@@ -4,7 +4,12 @@
 //! authenticated connection a phone uses afterwards. Protocol and threat
 //! model: `docs/architecture/pairing.md`.
 //!
-//! - Always compiled: the pairing link ([`payload`]) and the wire messages.
+//! - Always compiled: the pairing link ([`payload`]), the wire messages,
+//!   and how a home is found again on the home network when its address
+//!   changes ([`lookup`]: the per-home secret, the name derived from it, the
+//!   seam for announcing and looking up, and an in-memory network).
+//! - `mdns`: real multicast DNS for that (`lookup::Mdns`); desktops and
+//!   Android, never iOS.
 //! - `hub`: the home's identity, the list of phones (`clients.json`), the
 //!   pairing window and the accepting endpoint ([`LinkHost`], which
 //!   implements [`vesta_core::PhoneLink`]).
@@ -32,8 +37,11 @@
 //! keys). Nothing here invents cryptography: secrets come from the OS
 //! CSPRNG and are compared in constant time.
 //!
-//! v1 runs on the home network only: relays are off, nothing is published.
+//! v1 runs on the home network only: relays are off, nothing is published
+//! beyond the home network. Multicast DNS stays on it (link-local multicast,
+//! never forwarded by a router).
 
+pub mod lookup;
 pub mod payload;
 mod wire;
 

@@ -4,15 +4,19 @@
 //!
 //! v1 (`pairing.md`, "Endpoint configuration"): relays disabled, no address
 //! lookup services, so nothing is published and nothing leaves the home
-//! network. The handshake of every incoming connection is completed before
-//! a single byte of a request is read, so QUIC early data is never acted
-//! on (see `serve` below and the tests).
+//! network. With an [`Announcer`] the home is also announced on the home
+//! network under a name derived from its lookup secret (`lookup`), so its
+//! phones find it when its address changes.
+//!
+//! The handshake of every incoming connection is completed before a single
+//! byte of a request is read, so QUIC early data is never acted on (see
+//! `serve` below and the tests).
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -21,19 +25,20 @@ use iroh::endpoint::{
     AfterHandshakeOutcome, Builder, Connection, EndpointHooks, Incoming, IncomingAddr,
     QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
 };
-use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr};
+use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr, Watcher};
 use jiff::Timestamp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use vesta_core::pairing::{
     LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream,
 };
 
+use crate::lookup::{Announcement, Announcer, LookupSecret};
 use crate::payload::{DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, is_home_network};
 use crate::store::{
     LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port, load_or_create_identity,
-    save_link_port,
+    load_or_create_lookup_secret, save_link_port,
 };
 use crate::window::{Moment, OpenError, OsSecrets, Pairing, Presented, WindowView};
 use crate::wire::{ALPN_API, ALPN_PAIR, MAX_REQUEST_BYTES, PairRequest, PairResponse, close};
@@ -104,6 +109,12 @@ pub struct LinkOptions {
     pub clock: Arc<dyn Clock>,
     /// How long a phone has to send its pairing request once connected.
     pub pair_timeout: Duration,
+    /// Announces the home on the home network while the link runs, so its
+    /// phones find it when its address or port changes (`lookup::Mdns` for
+    /// a real home). `None`: not announced, and phones only know the
+    /// addresses they cached. Either way every phone added gets the lookup
+    /// secret, so it can find the home once it is announced.
+    pub announcer: Option<Arc<dyn Announcer>>,
 }
 
 impl LinkOptions {
@@ -115,6 +126,7 @@ impl LinkOptions {
             bind: None,
             clock: Arc::new(SystemClock),
             pair_timeout: PAIR_TIMEOUT,
+            announcer: None,
         }
     }
 }
@@ -187,6 +199,8 @@ struct Shared {
     home_name: String,
     pair_timeout: Duration,
     streams: mpsc::Sender<PhoneStream>,
+    /// Given to every phone that joins; never logged.
+    lookup: LookupSecret,
 }
 
 impl Shared {
@@ -278,6 +292,7 @@ impl Shared {
             home_name: self.home_name.clone(),
             role: phone.role,
             expires_at: phone.expires_at,
+            lookup: self.lookup.clone(),
         }
     }
 
@@ -375,6 +390,8 @@ pub struct LinkHost {
     endpoint: Endpoint,
     pairing_domain: String,
     streams: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
+    /// The home's announcement on the home network, while there is one.
+    announcement: Mutex<Option<Arc<dyn Announcement>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -426,7 +443,8 @@ async fn bind_where_last_time(
             tracing::warn!(
                 port,
                 "the port the link used last time is taken: listening on another one; \
-                 phones that knew the old one cannot reach the home until they are added again"
+                 phones that knew the old one find the home again only by looking it up on \
+                 the home network (when it is announced there)"
             );
         }
     }
@@ -437,12 +455,7 @@ async fn bind_where_last_time(
             .await
             .map_err(|err| LinkHostError::Bind(err.to_string()))?,
     };
-    let bound = endpoint
-        .bound_sockets()
-        .into_iter()
-        .filter(|addr| addr.port() != 0)
-        .min_by_key(|addr| addr.is_ipv6())
-        .map(|addr| addr.port());
+    let bound = link_port(&endpoint);
     if may_save
         && let Some(port) = bound
         && Some(port) != last
@@ -458,6 +471,136 @@ async fn bind_where_last_time(
         }
     }
     Ok(endpoint)
+}
+
+/// Where `endpoint` answers on the home network: the addresses it listens
+/// on that can only be on the home network (private, unique-local,
+/// link-local) or on this device, private IPv4 first.
+fn home_addrs(endpoint: &Endpoint) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|a| !a.ip().is_unspecified())
+        .collect();
+    for addr in endpoint.addr().ip_addrs() {
+        if !addrs.contains(addr) {
+            addrs.push(*addr);
+        }
+    }
+    // Only addresses of the home network (or this device): a public
+    // address in the code would invite pairing from outside.
+    addrs.retain(|a| {
+        is_home_network(a.ip())
+            // Link-local IPv6 needs a zone the link cannot carry.
+            && !matches!(a.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+    });
+    // Private IPv4 first, this device last.
+    addrs.sort_by_key(|a| match a.ip() {
+        ip if ip.is_loopback() => 3,
+        IpAddr::V4(ip) if ip.is_private() => 0,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 2,
+    });
+    addrs.truncate(MAX_ADDR_HINTS);
+    addrs
+}
+
+/// The port the link listens on: its IPv4 socket's (the one `link.json`
+/// remembers), else its IPv6 one's.
+fn link_port(endpoint: &Endpoint) -> Option<u16> {
+    endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|addr| addr.port() != 0)
+        .min_by_key(|addr| addr.is_ipv6())
+        .map(|addr| addr.port())
+}
+
+/// The addresses announced for the home: those of [`home_addrs`] on the
+/// link's port (one port per announcement).
+fn announced_ips(endpoint: &Endpoint, port: u16) -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for addr in home_addrs(endpoint) {
+        if addr.port() == port && !ips.contains(&addr.ip()) {
+            ips.push(addr.ip());
+        }
+    }
+    ips
+}
+
+/// Starts announcing the home and a task that keeps the announcement in
+/// step with its addresses. Announcing is a convenience: when it cannot
+/// start (no multicast here), the link runs without it and says so.
+fn announce(
+    endpoint: &Endpoint,
+    lookup: &LookupSecret,
+    announcer: &dyn Announcer,
+) -> Option<(Arc<dyn Announcement>, JoinHandle<()>)> {
+    let port = link_port(endpoint)?;
+    let ips = announced_ips(endpoint, port);
+    match announcer.announce(&lookup.name(), port, &ips) {
+        Ok(announcement) => {
+            let announcement: Arc<dyn Announcement> = Arc::from(announcement);
+            // Weak: the home holds the only strong reference, so dropping it
+            // stops the announcement at once.
+            let follow = tokio::spawn(follow_addrs(
+                endpoint.clone(),
+                port,
+                ips,
+                Arc::downgrade(&announcement),
+            ));
+            Some((announcement, follow))
+        }
+        Err(err) => {
+            tracing::warn!(
+                "the home is not announced on the home network ({err}): phones reach it at the \
+                 addresses they know, but cannot find it if its address changes"
+            );
+            None
+        }
+    }
+}
+
+/// Keeps the announcement in step with where the home answers. iroh
+/// watches the device's network interfaces, so a new address (a new DHCP
+/// lease, another router) is announced without restarting anything.
+async fn follow_addrs(
+    endpoint: Endpoint,
+    port: u16,
+    first: Vec<IpAddr>,
+    announcement: Weak<dyn Announcement>,
+) {
+    let mut watcher = endpoint.watch_addr();
+    let (ips, changes) = watch::channel(first);
+    let feed = async {
+        while watcher.updated().await.is_ok() {
+            let now = announced_ips(&endpoint, port);
+            ips.send_if_modified(|current| {
+                let changed = *current != now;
+                *current = now;
+                changed
+            });
+        }
+    };
+    tokio::select! {
+        () = feed => {}
+        () = keep_announced(changes, announcement) => {}
+    }
+}
+
+/// Announces the addresses again whenever they change, for as long as the
+/// announcement lives.
+async fn keep_announced(
+    mut ips: watch::Receiver<Vec<IpAddr>>,
+    announcement: Weak<dyn Announcement>,
+) {
+    while ips.changed().await.is_ok() {
+        let now = ips.borrow_and_update().clone();
+        let Some(announcement) = announcement.upgrade() else {
+            return;
+        };
+        announcement.update(&now);
+    }
 }
 
 /// One source of incoming connections: an IPv4 address or an IPv6 /64 (a
@@ -541,17 +684,19 @@ impl LinkHost {
             bind,
             clock,
             pair_timeout,
+            announcer,
         } = options;
         let dir = data_dir.clone();
-        let (secret_key, store, last_port) = tokio::task::spawn_blocking(move || {
+        let (secret_key, store, last_port, lookup) = tokio::task::spawn_blocking(move || {
             let key = load_or_create_identity(&dir)?;
             let store = PhoneStore::open(&dir)?;
+            let lookup = load_or_create_lookup_secret(&dir)?;
             // Only needed when the caller leaves the address to us.
             let last_port = match bind {
                 Some(_) => Ok(None),
                 None => load_link_port(&dir),
             };
-            Ok::<_, StoreError>((key, store, last_port))
+            Ok::<_, StoreError>((key, store, last_port, lookup))
         })
         .await
         .map_err(|err| LinkHostError::Bind(err.to_string()))??;
@@ -572,6 +717,7 @@ impl LinkHost {
             home_name,
             pair_timeout,
             streams: streams_tx,
+            lookup,
         });
 
         // `Minimal`: no address lookup service at all, so nothing is
@@ -602,15 +748,21 @@ impl LinkHost {
             None => bind_where_last_time(data_dir, last_port, builder).await?,
         };
 
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(accept_loop(endpoint.clone(), shared.clone())),
             tokio::spawn(tick_loop(shared.clone())),
         ];
+        let announcement = announcer.and_then(|announcer| {
+            let (announcement, follow) = announce(&endpoint, &shared.lookup, announcer.as_ref())?;
+            tasks.push(follow);
+            Some(announcement)
+        });
         Ok(Self {
             shared,
             endpoint,
             pairing_domain,
             streams: Mutex::new(Some(streams_rx)),
+            announcement: Mutex::new(announcement),
             tasks,
         })
     }
@@ -623,33 +775,7 @@ impl LinkHost {
 
     /// Where the home answers: the address hints of the pairing link.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        let mut addrs: Vec<SocketAddr> = self
-            .endpoint
-            .bound_sockets()
-            .into_iter()
-            .filter(|a| !a.ip().is_unspecified())
-            .collect();
-        for addr in self.endpoint.addr().ip_addrs() {
-            if !addrs.contains(addr) {
-                addrs.push(*addr);
-            }
-        }
-        // Only addresses of the home network (or this device): a public
-        // address in the code would invite pairing from outside.
-        addrs.retain(|a| {
-            is_home_network(a.ip())
-                // Link-local IPv6 needs a zone the link cannot carry.
-                && !matches!(a.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
-        });
-        // Private IPv4 first, this device last.
-        addrs.sort_by_key(|a| match a.ip() {
-            ip if ip.is_loopback() => 3,
-            IpAddr::V4(ip) if ip.is_private() => 0,
-            IpAddr::V4(_) => 1,
-            IpAddr::V6(_) => 2,
-        });
-        addrs.truncate(MAX_ADDR_HINTS);
-        addrs
+        home_addrs(&self.endpoint)
     }
 
     /// Streams opened by paired phones on `vesta/api/1`, for the Hub to
@@ -676,10 +802,19 @@ impl LinkHost {
         Some(phone)
     }
 
-    /// Stops listening and closes every connection.
+    /// Stops announcing the home, stops listening and closes every
+    /// connection.
     pub async fn shutdown(&self) {
         for task in &self.tasks {
             task.abort();
+        }
+        let announcement = self
+            .announcement
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(announcement) = announcement {
+            announcement.stop().await;
         }
         self.endpoint.close().await;
         // The data directory is free for the next hub (a restart).
@@ -1003,6 +1138,59 @@ mod tests {
         drop(held);
         assert!(sources.take(noisy).is_some());
         assert!(sources.0.lock().unwrap().is_empty());
+    }
+
+    /// What iroh's network monitor reports is fed through a channel; the
+    /// announcement follows every change without the home restarting.
+    #[tokio::test]
+    async fn the_announcement_follows_the_homes_addresses() {
+        use crate::lookup::MemoryNetwork;
+
+        let network = MemoryNetwork::new();
+        let name = LookupSecret::generate().unwrap().name();
+        let first: IpAddr = "192.168.1.20".parse().unwrap();
+        let moved: IpAddr = "192.168.1.31".parse().unwrap();
+        let v6: IpAddr = "fd00::31".parse().unwrap();
+        let announcement: Arc<dyn Announcement> =
+            Arc::from(network.announce(&name, 4000, &[first]).unwrap());
+        let at = |ips: &[IpAddr]| -> Vec<SocketAddr> {
+            ips.iter().map(|ip| SocketAddr::new(*ip, 4000)).collect()
+        };
+        assert_eq!(network.announced(&name), at(&[first]));
+
+        let (ips, changes) = watch::channel(vec![first]);
+        let wait_for = |want: Vec<SocketAddr>| {
+            let network = network.clone();
+            let name = name.clone();
+            async move {
+                for _ in 0..1000 {
+                    if network.announced(&name) == want {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!("announced {:?}, not {want:?}", network.announced(&name));
+            }
+        };
+        let changing = async {
+            // A new lease: the new address replaces the old one.
+            ips.send_replace(vec![moved]);
+            wait_for(at(&[moved])).await;
+            // Cable out: nothing is announced.
+            ips.send_replace(Vec::new());
+            wait_for(Vec::new()).await;
+            // Back, with IPv6 too.
+            ips.send_replace(vec![moved, v6]);
+            wait_for(at(&[moved, v6])).await;
+            drop(ips);
+        };
+        tokio::join!(
+            keep_announced(changes, Arc::downgrade(&announcement)),
+            changing
+        );
+
+        announcement.stop().await;
+        assert!(network.announced(&name).is_empty());
     }
 
     #[test]

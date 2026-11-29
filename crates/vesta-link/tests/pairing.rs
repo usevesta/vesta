@@ -1065,3 +1065,48 @@ async fn the_default_endpoint_offers_dialable_addresses() {
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A home of an older version answers without the lookup secret: this
+/// phone refuses to join it, with the error that says "the home answered
+/// something this version does not understand", instead of joining a home
+/// it could never find again by name.
+#[tokio::test]
+async fn an_older_home_without_a_lookup_secret_is_refused_clearly() {
+    let older = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(vesta_link::SecretKey::generate())
+        .relay_mode(iroh::RelayMode::Disabled)
+        .alpns(vec![vesta_link::ALPN_PAIR.to_vec()])
+        .clear_ip_transports()
+        .bind_addr(loopback())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let addr = older
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.port() != 0)
+        .unwrap();
+    let answering = older.clone();
+    tokio::spawn(async move {
+        let conn = answering.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        recv.read_to_end(4096).await.unwrap();
+        let answer = br#"{"result":"paired","home_id":"h","home_name":"Home","role":"member"}"#;
+        send.write_all(answer).await.unwrap();
+        send.finish().unwrap();
+        conn.closed().await;
+    });
+    let link = PairingPayload {
+        hub: older.id(),
+        secret: PairingSecret::generate().unwrap(),
+        addrs: vec![addr],
+    }
+    .to_link("pair.usevesta.com")
+    .unwrap();
+    let err = client::pair(&link, "Hall phone", &phone())
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairError::Protocol);
+    older.close().await;
+}

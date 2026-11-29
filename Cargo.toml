@@ -75,6 +75,15 @@ hyper-util = { version = "0.1", default-features = false }
 # anything), ring like the rest of the workspace.
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
+# Multicast DNS (RFC 6762/6763), so phones find their home again on the
+# home network when its address changes (`vesta-link`, feature `mdns`;
+# `pairing.md`, "Finding the hub on the home network"). The most used
+# pure-Rust implementation, maintained, with both halves (announcing and
+# looking up) and no async runtime of its own (one thread per daemon). It
+# sends only the records it is given, so every name on the network is the
+# one VESTA derives. Not iroh's own mDNS lookup, which announces the home's
+# key in the clear. Without `logging`: nothing here collects `log` records.
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 percent-encoding = "2.3"
 # QR encoder for the "Add a phone" code on the Hub's screen. The most used
 # pure-Rust encoder, maintained, no dependencies without its image/SVG
