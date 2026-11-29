@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged by Tauri into the iOS app's Info.plist on every `tauri ios build` /
+  `ios dev` (after Info.plist, so these win there). The sentences iOS shows
+  under its own questions, in English; the Spanish ones are in
+  ios/es.lproj/InfoPlist.strings, which ios-project.yml puts in the app.
+  - Local Network: asked the first time the app reaches the home network,
+    which is when it adds itself to a home (it dials the code's addresses).
+    Without it this phone cannot reach the home at all, not even at home.
+  - Camera: asked when the app first opens its code scanner.
+  The app should say why before each question appears, in its own words.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>es</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>VESTA uses your home network to connect to your home.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>VESTA uses the camera to scan the code shown on the wall panel.</string>
+</dict>
+</plist>
