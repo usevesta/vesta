@@ -129,8 +129,10 @@ export function HomeMenu({ home }: { home: PhoneHome }) {
       <AlertDialog open={confirm} onOpenChange={setConfirm}>
         <AlertDialogContent className="gap-6 p-6 data-[size=default]:max-w-md data-[size=default]:sm:max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle className="text-2xl">{t('phone.homes.removeTitle', { name })}</AlertDialogTitle>
-            <AlertDialogDescription className="text-base">{t('phone.homes.removeBody', { name })}</AlertDialogDescription>
+            <AlertDialogTitle className="text-2xl wrap-anywhere">{t('phone.homes.removeTitle', { name })}</AlertDialogTitle>
+            <AlertDialogDescription className="text-base wrap-anywhere">
+              {t('phone.homes.removeBody', { name })}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="-mx-6 -mb-6 p-6">
             <AlertDialogCancel className="h-auto min-h-14 flex-1 text-lg">{t('common.cancel')}</AlertDialogCancel>
