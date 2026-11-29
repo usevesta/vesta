@@ -463,6 +463,11 @@ admins only, see `crates/vesta-hub/src/devices.rs`) the household changes how a 
 | Show a plain on/off part as a light, a plug or a switch ("this plug powers a lamp"). Only between `light`, `outlet` and `switch`, as shown and as the driver reports it. | `endpoints.<id>.type` (none when it is what the driver says) |
 | Remove a thing from the home. Its loop stops; nothing is sent to the device, which keeps working with its own switch or app. Screens are not rewritten: a tile whose thing is gone says "Not in your home". | the entry is taken out of `devices` |
 
+Names of things, parts and rooms follow the rule a phone's name follows (`vesta_core::text`):
+kept as typed (trimmed), or refused when they are empty, too long (64 characters for a thing, 40
+for a room) or hold a control character or one nobody can see (zero-width, text-reordering
+marks), so one thing cannot be made to look like another in a list.
+
 Only a driver reports, and nothing in the panel changes: which endpoints a device has, their
 capabilities and features, their state, and every endpoint type outside that on/off trio. A
 door, gate or lock (sensitive opening) is set by the installer in `config.json`, never from the

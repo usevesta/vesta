@@ -57,20 +57,12 @@ pub enum RoomChoice {
     New { name: String },
 }
 
-/// `raw` as a name: trimmed, at most `max` characters, not empty and
-/// without control characters. `None` when it is not a usable name.
-pub fn clean_name(raw: &str, max: usize) -> Option<String> {
-    let name = raw.trim();
-    let usable =
-        !name.is_empty() && name.chars().count() <= max && !name.chars().any(char::is_control);
-    usable.then(|| name.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::text::typed_name;
 
     #[test]
     fn updates_read_the_panel_json() {
@@ -122,15 +114,31 @@ mod tests {
     }
 
     #[test]
-    fn names_are_cleaned() {
+    fn typed_names_follow_the_shared_rule() {
+        // The names of things and rooms are typed like a phone's: kept as
+        // typed, or refused (`crate::text::typed_name`).
         assert_eq!(
-            clean_name("  Luz del salón ", 40).as_deref(),
+            typed_name("  Luz del salón ", MAX_DEVICE_NAME_CHARS).as_deref(),
             Some("Luz del salón")
         );
-        assert_eq!(clean_name(&"ñ".repeat(40), 40).map(|n| n.len()), Some(80));
-        for refused in ["", "   ", "a\nb", "tab\there"] {
-            assert_eq!(clean_name(refused, 40), None, "{refused:?}");
+        let longest = "ñ".repeat(MAX_DEVICE_NAME_CHARS);
+        assert_eq!(typed_name(&longest, MAX_DEVICE_NAME_CHARS), Some(longest));
+        for refused in [
+            "",
+            "   ",
+            "a\nb",
+            "tab\there",
+            // Looks like "Hall lamp" in the list, is something else.
+            "Hall lamp\u{200B}",
+            "\u{202E}pmal llaH",
+            "Hall\u{2066} lamp",
+            &"x".repeat(MAX_DEVICE_NAME_CHARS + 1),
+        ] {
+            assert_eq!(
+                typed_name(refused, MAX_DEVICE_NAME_CHARS),
+                None,
+                "{refused:?}"
+            );
         }
-        assert_eq!(clean_name(&"a".repeat(41), 40), None);
     }
 }

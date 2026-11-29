@@ -386,6 +386,20 @@ mod tests {
             (
                 lamp,
                 Some("application/json"),
+                r#"{ "name": "Desk\u200Blamp" }"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_name",
+            ),
+            (
+                lamp,
+                Some("application/json"),
+                r#"{ "room": { "kind": "new", "name": "\u202Eydut" } }"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_room",
+            ),
+            (
+                lamp,
+                Some("application/json"),
                 r#"{ "room": { "kind": "new", "name": "" } }"#,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_room",

@@ -39,7 +39,7 @@ use vesta_core::{
     DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
     EndpointOverride, EventBus, EventSink, HubConfig, MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS,
     RejectReason, Room, RoomChoice, RoomConfig, RoomId, Snapshot, Subscription, Target, Timestamp,
-    clean_name,
+    typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -304,7 +304,7 @@ impl Runtime {
         let mut next = config.clone();
         let mut new_rooms = BTreeMap::new();
         if let Some(name) = update.name {
-            next.name = clean_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?;
+            next.name = typed_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?;
             // Otherwise an older name on the one part would still show.
             if let Some(only) = &single
                 && let Some(presentation) = next.endpoints.get_mut(only)
@@ -325,7 +325,7 @@ impl Runtime {
             let presentation = next.endpoints.entry(endpoint_id.clone()).or_default();
             if let Some(name) = change.name {
                 presentation.name =
-                    Some(clean_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?);
+                    Some(typed_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?);
             }
             if let Some(kind) = change.endpoint_type {
                 let default = reported
@@ -415,7 +415,7 @@ impl Runtime {
             }
             RoomChoice::New { name } => {
                 let name =
-                    clean_name(&name, MAX_ROOM_NAME_CHARS).ok_or(ChangeError::InvalidRoom)?;
+                    typed_name(&name, MAX_ROOM_NAME_CHARS).ok_or(ChangeError::InvalidRoom)?;
                 let same = |other: &str| vesta_core::room::same_name(other, &name);
                 if let Some(room) = shown.iter().find(|room| same(&room.name)) {
                     return Ok(Some(room.id.clone()));
@@ -1932,6 +1932,17 @@ mod tests {
             ("desk_lamp", json!({ "name": "" })),
             ("desk_lamp", json!({ "name": long })),
             ("desk_lamp", json!({ "name": "two\nlines" })),
+            // What nobody can see is refused, not cleaned (the rule
+            // phones follow too: `vesta_core::text`).
+            ("desk_lamp", json!({ "name": "Desk lamp\u{200B}" })),
+            (
+                "desk_lamp",
+                json!({ "room": { "kind": "new", "name": "\u{202E}cittA" } }),
+            ),
+            (
+                "ceiling_fan",
+                json!({ "endpoints": { "light": { "name": "Fan\u{2066} light" } } }),
+            ),
             (
                 "desk_lamp",
                 json!({ "room": { "kind": "new", "name": " " } }),
