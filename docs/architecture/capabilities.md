@@ -449,6 +449,46 @@ pub trait DriverState: Send + Sync {
 }
 ```
 
+## What the household can change
+
+From the panel (Settings → "Things in your home"; `PATCH` and `DELETE /api/v1/devices/{id}`,
+admins only, see `crates/vesta-hub/src/devices.rs`) the household changes how a thing is
+*presented*, never what it can do:
+
+| The household can | Saved in `config.json` as |
+|---|---|
+| Rename a thing. A thing with one part *is* that part: the part takes the name (an older name on the part is dropped). | the device's `name` |
+| Rename each part of a thing with several (the fan, its light). | `endpoints.<id>.name` |
+| Choose the room: one the home has, none, or a new one typed in any language. The thing and all its parts move there. | the device's `room`; a new room's name in `rooms` |
+| Show a plain on/off part as a light, a plug or a switch ("this plug powers a lamp"). Only between `light`, `outlet` and `switch`, as shown and as the driver reports it. | `endpoints.<id>.type` (none when it is what the driver says) |
+| Remove a thing from the home. Its loop stops; nothing is sent to the device, which keeps working with its own switch or app. Screens are not rewritten: a tile whose thing is gone says "Not in your home". | the entry is taken out of `devices` |
+
+Only a driver reports, and nothing in the panel changes: which endpoints a device has, their
+capabilities and features, their state, and every endpoint type outside that on/off trio. A
+door, gate or lock (sensitive opening) is set by the installer in `config.json`, never from the
+panel, so the panel can never make an opening command stop asking for confirmation. A meter's
+`role` stays the installer's too.
+
+**Rooms.** A room is an id on devices and endpoints and, optionally, a name of its own:
+
+```json
+{ "rooms": { "habitacion_de_invitados": { "name": "Habitación de invitados" } } }
+```
+
+`rooms` is optional and was added within `schema_version` 1 (an older file without it reads the
+same; a room without an entry is named after its id: `living_room` → "Living room"). The
+snapshot carries `rooms: [{ "id", "name" }]` for every room something is in, so screens never
+show an id. A room typed in the panel is the home's room of that name if there is one (case and
+spaces aside); otherwise the hub makes an id from the name (`habitacion_de_invitados`; `room`,
+`room_2`, … for names in other scripts) and saves the name. A room with nothing left in it keeps
+its saved name but is no longer offered; typed again, it is the same room.
+
+**Saving.** Like adding a device (see [`accounts.md`](accounts.md)): saved through the home's
+`ConfigStore` first, then live, and every WebSocket session gets a fresh snapshot; a failed save
+changes nothing. `JsonConfigStore` edits only that device's entry (and `rooms`) and keeps every
+other byte of a file laid out the usual way; otherwise it writes the same content again. The file
+stays owner-only and is replaced atomically.
+
 ## Matter Mapping (reference)
 
 | VESTA | Matter cluster |

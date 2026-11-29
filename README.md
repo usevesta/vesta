@@ -12,8 +12,9 @@ platform: install it, scan a QR code, hang it on the wall.
 - **The UI is data**: pages and widgets come from a dashboard the home serves, rendered through
   a widget registry and themed with CSS variables only.
 - **Set up from the screen, never from files**: "Connect an app" brings in the things a household
-  already uses with another app, "Add a phone" pairs a phone by scanning a code, and holding a
-  tile rearranges the screen. The first two are early: see
+  already uses with another app, "Things in your home" renames them, moves them to a room or
+  removes them, "Add a phone" pairs a phone by scanning a code, and holding a tile rearranges
+  the screen. The first two are early: see
   [Setting up from the screen](#setting-up-from-the-screen).
 - **If VESTA fails, the home keeps working** like a normal home.
 
@@ -78,6 +79,11 @@ app (Smart Life / Tuya Smart) is written but not offered: it needs VESTA's own r
 Tuya (`VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the hub's environment, and a hub started
 with `--config`), VESTA has none yet, and it has never run against the real service. See
 [`docs/architecture/accounts.md`](docs/architecture/accounts.md).
+
+**Things in your home** lists every thing by room: rename it, move it to a room (or type a new
+one, in any language) or remove it from the home; the hub saves the change to its config and
+every screen shows it at once (see "What the household can change" in
+[`docs/architecture/capabilities.md`](docs/architecture/capabilities.md)).
 
 **Add a phone** shows a code for a phone to scan. With `--dev` alone the phones are simulated (a
 restart forgets them, and the settings PIN): the code leads nowhere, so two routes that only
