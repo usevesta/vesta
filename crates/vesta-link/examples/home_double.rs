@@ -1,5 +1,5 @@
 //! A stand-in for a home that answers HTTP on the link, for trying the
-//! phone's side (`phone` example) without a hub that serves its API there.
+//! phone's side (`phone` example) without a hub.
 //! It is the double the proxy tests use (`tests/support/mod.rs`): a real
 //! `LinkHost` (pairing, keys, the list of phones) whose API streams get a
 //! tiny HTTP server with `/api/v1/health`, `/api/v1/echo` (what the home

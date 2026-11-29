@@ -103,7 +103,7 @@ reader; the link carries a secret, so keep it out of the shell history):
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
-cargo run -p vesta-link --features client --example join -- /tmp/vesta-phone
+cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone
 ```
 
 `--dev --data-dir` is real pairing with sign-in off, so `vesta-hubd` marks such a folder
@@ -116,6 +116,35 @@ live here and no PIN file keeps the PIN locked.
 `--home-name NAME` sets what phones call the home (default "Home"). What is built, what is not
 and where the code differs from the design:
 [`docs/architecture/pairing.md`](docs/architecture/pairing.md).
+
+#### A phone on a computer
+
+The same example plays the rest of a phone: the homes it was added to and the local proxy its
+app's WebView talks to. The proxy serves the UI itself (a built `web/dist`) on `127.0.0.1` and
+forwards only `/api` to the active home over the encrypted link:
+
+```sh
+cargo run -p vesta-link --features client --example phone -- homes /tmp/vesta-phone      # * marks the active one
+cargo run -p vesta-link --features client --example phone -- use /tmp/vesta-phone 2      # switch homes
+cargo run -p vesta-link --features client --example phone -- run /tmp/vesta-phone --ui web/dist [--port 9100]
+```
+
+`run` prints a one-time sign-in URL (valid once, for 60 s; press Enter for another). Open it in a
+browser on the same computer, or use it with `curl`:
+
+```sh
+curl -c jar -b jar "<the URL>"                                          # 303, the cookie lands in ./jar
+curl -b jar -H "Origin: http://127.0.0.1:9100" http://127.0.0.1:9100/api/v1/health
+```
+
+With a hub started with `--data-dir` (as above) this is the home's real panel, through the
+encrypted link. To try the phone's side without a hub, `home_double` is a stand-in home (echo and
+WebSocket routes, the one the proxy tests use); it prints its pairing link on standard output:
+
+```sh
+cargo run -p vesta-link --all-features --example home_double -- --bind 127.0.0.1:9101 > link.txt
+cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone < link.txt
+```
 
 Without `--dev` the hub needs a sign-in: it logs a one-time URL at start-up (single use, valid
 for 60 s) to open in a browser on the same machine. Add `--ui web/dist` (after `pnpm build`) to

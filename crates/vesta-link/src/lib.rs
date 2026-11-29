@@ -25,8 +25,8 @@
 //! ```
 //!
 //! `run` prints a one-time URL to open in a browser (or to hand to `curl`
-//! with a cookie jar). Against a hub that serves its API on the link, that
-//! is the home's real panel through the encrypted connection.
+//! with a cookie jar). Against `vesta-hubd --data-dir`, that is the home's
+//! real panel through the encrypted connection.
 //!
 //! Transport and authentication are iroh's (QUIC + TLS 1.3 with raw public
 //! keys). Nothing here invents cryptography: secrets come from the OS
