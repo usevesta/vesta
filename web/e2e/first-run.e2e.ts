@@ -10,7 +10,8 @@
  *
  *   pnpm test:e2e      # starts the hub with cargo (VESTA_HUB_URL does not apply: it needs an empty folder)
  */
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -30,6 +31,17 @@ import { createLiveHomeApi } from '@/live/setup'
 import { chooseFirstPin, connectPhones, loadPinStatus, usePhonesStore } from '@/phones/phones-store'
 import { thingCount } from '@/setup/logic'
 import { connectSetup, finishSetup, goTo, makeMyScreen, saveName, useSetupStore } from '@/setup/setup-store'
+
+/**
+ * The home itself, as the hub keeps it in its folder (`HomeFolder::HOME_FILES`):
+ * what the household made. The hub keeps files of its own there too (the
+ * link's key, the phones, where it listens, …): they are not the home.
+ */
+const HOME_FILES = ['config.json', 'dashboard.json', 'scenes.json', 'state']
+
+function homeFilesIn(dir: string): string[] {
+  return HOME_FILES.filter((name) => existsSync(join(dir, name)))
+}
 
 /** The hub tells screens to look again over the WebSocket; these steps ask by themselves. */
 const NO_EVENTS = { onMessage: () => () => undefined }
@@ -95,8 +107,8 @@ describe('the first run', () => {
     expect(await itemsNow()).toEqual([])
     const { dashboard } = await fetchVersionedDashboard({ baseUrl: running().baseUrl, fetch: running().fetch })
     expect(dashboard.pages).toEqual([])
-    // Only the link's own files: the home's come with the first saves.
-    expect((await readdir(folder)).filter((name) => name.endsWith('.json'))).toEqual([])
+    // Nothing of the home yet, whatever the hub keeps there for itself.
+    expect(homeFilesIn(folder)).toEqual([])
   })
 
   it('will not finish before a settings PIN is chosen', async () => {
@@ -113,6 +125,8 @@ describe('the first run', () => {
     expect(useSetupStore.getState().problem).toBeNull()
     expect(useSetupStore.getState().home).toEqual({ name: 'Casa de prueba', set_up: false })
     expect(useSetupStore.getState().step).toBe('pin')
+    // Its name is the first thing of the home that is saved.
+    expect(homeFilesIn(folder)).toEqual(['config.json'])
   })
 
   it('chooses the settings PIN', async () => {

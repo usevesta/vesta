@@ -50,16 +50,34 @@ impl Drop for TempDir {
     }
 }
 
-/// The files in `dir`, by name (folders such as `state/` left out).
-fn files_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_type().unwrap().is_file())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+/// The files of the home itself in `dir` (`HomeFolder::HOME_FILES`), by
+/// name. Whatever else the hub keeps there (its key, the phones,
+/// `link.json`, …) is not the home and is left out on purpose.
+fn home_files_in(dir: &Path) -> Vec<&'static str> {
+    HomeFolder::HOME_FILES
+        .into_iter()
+        .filter(|name| dir.join(name).exists())
+        .collect()
+}
+
+/// What the hub keeps in a home's folder besides the home: the link's key,
+/// the phones and their lock, where the link listens and how phones look
+/// the home up (`vesta-hubd --home`), the app's remembered port. Contents
+/// do not matter here: the folder never reads them.
+const HUB_OWN_FILES: [&str; 6] = [
+    "identity.key",
+    "clients.json",
+    "clients.lock",
+    "link.json",
+    "lookup.key",
+    "panel-port",
+];
+
+fn write_hub_own_files(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for name in HUB_OWN_FILES {
+        fs::write(dir.join(name), "{}").unwrap();
+    }
 }
 
 /// The made-up app without its waits.
@@ -194,9 +212,9 @@ async fn an_empty_folder_is_set_up_through_the_api_and_stays_set_up() {
     assert_eq!(get(&app, "/api/v1/devices").await["devices"], json!([]));
     assert_eq!(get(&app, "/api/v1/dashboard").await["pages"], json!([]));
     assert_eq!(
-        files_in(&dir.0),
-        Vec::<String>::new(),
-        "nothing is written before something is saved"
+        home_files_in(&dir.0),
+        Vec::<&str>::new(),
+        "nothing of the home is written before something is saved"
     );
 
     // The first run cannot end without a settings PIN, not even with a
@@ -418,13 +436,7 @@ async fn an_existing_home_comes_up_set_up_and_untouched() {
         fs::read_to_string(dir.file("dashboard.json")).unwrap(),
         dashboard
     );
-    let names = files_in(&dir.0);
-    assert!(
-        names
-            .iter()
-            .all(|name| name == "config.json" || name == "dashboard.json"),
-        "{names:?}"
-    );
+    assert_eq!(home_files_in(&dir.0), ["config.json", "dashboard.json"]);
 
     // A file that is there but broken stops the hub; it is never replaced.
     fs::write(dir.file("dashboard.json"), "{ not json").unwrap();
@@ -477,7 +489,7 @@ async fn what_the_home_route_refuses() {
         .unwrap();
     assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     // Nothing of that was saved.
-    assert_eq!(files_in(&dir.0), Vec::<String>::new());
+    assert_eq!(home_files_in(&dir.0), Vec::<&str>::new());
     assert_eq!(get(&app, "/api/v1/home").await, json!({ "set_up": false }));
 }
 
@@ -526,7 +538,11 @@ async fn scenes_are_kept_with_the_home_s_other_files() {
     )
     .await;
     assert_eq!(done.status, StatusCode::OK);
-    assert!(!dir.file("scenes.json").exists(), "{:?}", files_in(&dir.0));
+    assert_eq!(
+        home_files_in(&dir.0),
+        ["config.json"],
+        "no scenes, no screen yet"
+    );
     assert_eq!(get(&app, "/api/v1/scenes").await["scenes"], json!([]));
 
     // A scene saved afterwards lands in the home's folder...
@@ -580,5 +596,55 @@ async fn a_broken_scenes_file_does_not_hold_up_the_first_run() {
     assert_eq!(
         fs::read_to_string(dir.file("scenes.json")).unwrap(),
         "{ not json"
+    );
+}
+
+#[tokio::test]
+async fn the_hub_s_own_files_never_decide_whether_there_is_a_home() {
+    // A new home whose folder already holds what the hub keeps for itself
+    // (the link starts before the first run, a PIN may be chosen half way):
+    // still new, still not set up, and the first run goes on.
+    let dir = TempDir::new();
+    write_hub_own_files(&dir.0);
+    fs::write(dir.file("settings-pin.json"), "{ not a pin record").unwrap();
+    let folder = HomeFolder::load(&dir.0).unwrap();
+    assert!(folder.is_new());
+    assert_eq!(folder.config().setup, SetupState::Pending);
+    let hub = start(&dir.0).await;
+    let app = hub.router();
+    assert_eq!(get(&app, "/api/v1/home").await, json!({ "set_up": false }));
+    assert_eq!(get(&app, "/api/v1/devices").await["devices"], json!([]));
+    assert_eq!(home_files_in(&dir.0), Vec::<&str>::new());
+    let named = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/home",
+        Some(json!({ "name": "Casa" })),
+    )
+    .await;
+    assert_eq!(named.status, StatusCode::OK);
+    assert_eq!(home_files_in(&dir.0), ["config.json"]);
+    drop(app);
+    drop(hub);
+    // The hub's files were not touched by the home.
+    for name in HUB_OWN_FILES {
+        assert_eq!(fs::read_to_string(dir.file(name)).unwrap(), "{}", "{name}");
+    }
+
+    // A home that is set up, with the same files around it: set up.
+    let set_up = TempDir::new();
+    write_hub_own_files(&set_up.0);
+    fs::write(
+        set_up.file("config.json"),
+        r#"{ "schema_version": 1, "home_name": "Home" }"#,
+    )
+    .unwrap();
+    let folder = HomeFolder::load(&set_up.0).unwrap();
+    assert!(!folder.is_new());
+    assert!(folder.config().setup.is_done());
+    let hub = start(&set_up.0).await;
+    assert_eq!(
+        get(&hub.router(), "/api/v1/home").await,
+        json!({ "name": "Home", "set_up": true })
     );
 }
