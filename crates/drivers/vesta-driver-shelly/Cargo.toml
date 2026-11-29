@@ -1,0 +1,55 @@
+[package]
+name = "vesta-driver-shelly"
+description = "VESTA driver for Shelly devices of the current generations (Gen2 and later: Plus, Pro, Gen3, Gen4), over their local RPC API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# A pretend Shelly device on loopback (`mock`), for tests outside this crate
+# and the `mock_shelly` example. Never part of a hub.
+mock = ["dep:axum"]
+
+[dependencies]
+axum = { workspace = true, optional = true, features = ["http1", "json", "tokio", "ws"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+# The client nonce of the device's digest authentication.
+getrandom.workspace = true
+# Finding the devices on the home network (they announce `_shelly._tcp`).
+mdns-sd.workspace = true
+# Plain HTTP on the LAN: the devices' RPC endpoint (`POST /rpc`). The
+# library still wants a TLS set-up once another driver turns rustls on in
+# the same build (`rustls-no-provider`): it gets one that trusts nothing, so
+# no https:// address could ever be reached (see `src/http.rs`).
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# SHA-256 for the device's digest authentication (RFC 7616).
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+# The devices' push channel: their WebSocket at `ws://<device>/rpc`.
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+vesta-core.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio", "ws"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+# Captures the driver's log in a test, to prove the password is never in it.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[[example]]
+name = "mock_shelly"
+required-features = ["mock"]
+
+# Alone in its own process: it captures the log of every task.
+[[test]]
+name = "password_never_logged"
+required-features = ["mock"]
+
+[lints]
+workspace = true

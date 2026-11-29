@@ -1,0 +1,14 @@
+{
+  "id": 0,
+  "source": "timer",
+  "tag": null,
+  "output": false,
+  "brightness": 50,
+  "timer_started_at": 1626942399.36,
+  "timer_duration": 60,
+  "transition": {
+    "target": { "output": true, "brightness": 100 },
+    "started_at": 1626942399.36,
+    "duration": 20
+  }
+}

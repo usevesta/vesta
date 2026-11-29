@@ -19,7 +19,7 @@ fn config_example_parses_and_validates() {
         config.notifications,
         Some(NotificationsConfig::Ntfy { .. })
     ));
-    assert_eq!(config.devices.len(), 5);
+    assert_eq!(config.devices.len(), 6);
     let charger = config
         .device(&DeviceId::new("car_charger").unwrap())
         .unwrap();

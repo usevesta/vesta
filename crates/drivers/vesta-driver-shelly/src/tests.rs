@@ -1,0 +1,990 @@
+//! The driver and the panel's search against pretend devices on loopback
+//! ([`crate::mock`]), which answer like the documentation says real ones
+//! do. Nothing here talks to real hardware.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use vesta_core::account::FlowStep;
+use vesta_core::{
+    AccountFailure, AccountFlow, AccountProvider, AvailabilityChange, BusEvent, CapabilityState,
+    Command, CoverCommand, CoverMotion, CoverState, DeviceConfig, DeviceDriver, DeviceId,
+    EndpointId, EndpointType, EventSink, FoundStatus, LevelCommand, LevelState, OnOffCommand,
+    OnOffState, Percent, PowerMeterState, StateChange,
+};
+
+use super::*;
+use crate::discovery::Heard;
+use crate::mock::{MockDevice, MockShelly};
+
+fn quick() -> Timing {
+    Timing {
+        poll: Duration::from_millis(100),
+        request_timeout: Duration::from_millis(400),
+        reconcile: Duration::from_millis(300),
+        push_retry_min: Duration::from_millis(200),
+        push_retry_max: Duration::from_secs(1),
+        offline_after: 2,
+        max_backoff: Duration::from_millis(200),
+        command_budget: Duration::from_secs(2),
+        rediscover_after: Duration::from_millis(300),
+        rescan_every: Duration::from_secs(1),
+        listen: Duration::from_millis(20),
+    }
+}
+
+/// Hears exactly these devices.
+struct Fixed(Vec<Heard>);
+
+#[async_trait]
+impl Finder for Fixed {
+    async fn find(&self, _within: Duration) -> Vec<Heard> {
+        self.0.clone()
+    }
+}
+
+fn heard(mock: &MockShelly) -> Heard {
+    Heard {
+        ip: std::net::Ipv4Addr::LOCALHOST,
+        port: mock.addr().port(),
+    }
+}
+
+fn config_for(mock: &MockShelly, components: Vec<Component>) -> ShellyConfig {
+    let mut config = ShellyConfig::new(mock.host(), components);
+    config.device_id = Some(mock.id());
+    config
+}
+
+const PLUG: [Component; 1] = [Component::Switch { id: 0, power: true }];
+
+/// A running driver and what it publishes.
+struct Running {
+    driver: Arc<ShellyDriver>,
+    events: mpsc::Receiver<BusEvent>,
+    task: JoinHandle<Result<(), DriverError>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn start(config: ShellyConfig, finder: Arc<dyn Finder>) -> Running {
+    let timing = quick();
+    let driver = Arc::new(ShellyDriver::build(config, timing, finder).unwrap());
+    let (tx, events) = mpsc::channel(256);
+    let sink = EventSink::new(DeviceId::new("test_device").unwrap(), tx);
+    let looping = Arc::clone(&driver);
+    let task = tokio::spawn(async move { looping.run(sink).await });
+    Running {
+        driver,
+        events,
+        task,
+    }
+}
+
+fn nothing_heard() -> Arc<dyn Finder> {
+    Arc::new(Fixed(Vec::new()))
+}
+
+impl Running {
+    async fn next(&mut self) -> BusEvent {
+        timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .expect("nothing published within 5 s")
+            .expect("the driver stopped")
+    }
+
+    /// Skips events until `wanted` says yes.
+    async fn until(&mut self, wanted: impl Fn(&BusEvent) -> bool) -> BusEvent {
+        loop {
+            let event = self.next().await;
+            if wanted(&event) {
+                return event;
+            }
+        }
+    }
+
+    async fn online(&mut self, online: bool) {
+        self.until(|event| {
+            matches!(event, BusEvent::Availability(AvailabilityChange { online: o, .. }) if *o == online)
+        })
+        .await;
+    }
+
+    async fn state(&mut self, endpoint: &str, state: CapabilityState) {
+        self.until(|event| {
+            matches!(event, BusEvent::State(StateChange { target, state: s })
+                if target.endpoint().as_str() == endpoint && *s == state)
+        })
+        .await;
+    }
+
+    async fn run(&self, endpoint: &str, command: Command) -> Result<(), DriverError> {
+        self.driver
+            .execute(&EndpointId::new(endpoint).unwrap(), command)
+            .await
+    }
+}
+
+fn on(on: bool) -> CapabilityState {
+    OnOffState { on }.into()
+}
+
+#[tokio::test]
+async fn switches_a_plug_and_shows_its_power() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    let endpoints = device.driver.describe().endpoints;
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].id, "main");
+    assert!(endpoints[0].capabilities.power_meter.is_some());
+
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    device
+        .state(
+            "main",
+            PowerMeterState {
+                voltage_v: Some(225.9),
+                current_a: Some(0.0),
+                ..PowerMeterState::power(0.0)
+            }
+            .into(),
+        )
+        .await;
+
+    device
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    device.state("main", on(true)).await;
+    device
+        .until(|event| {
+            matches!(event, BusEvent::State(StateChange { state: CapabilityState::PowerMeter(p), .. })
+                if p.power_w == 42.5)
+        })
+        .await;
+    let switched: Vec<_> = mock
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "Switch.Set")
+        .collect();
+    assert_eq!(switched.len(), 1);
+    assert_eq!(switched[0].channel, "http");
+    assert_eq!(switched[0].params, json!({ "id": 0, "on": true }));
+
+    device
+        .run("main", Command::OnOff(OnOffCommand::Toggle))
+        .await
+        .unwrap();
+    device.state("main", on(false)).await;
+    assert!(mock.methods().contains(&"Switch.Toggle".to_owned()));
+
+    // Only requests of the closed list ever reached the device.
+    for method in mock.methods() {
+        assert!(rpc::Request::METHODS.contains(&method.as_str()), "{method}");
+    }
+}
+
+#[tokio::test]
+async fn the_push_channel_shows_a_button_press_at_once() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    // Read once over the push channel; no polling while it works.
+    let http_reads = |mock: &MockShelly| {
+        mock.calls()
+            .iter()
+            .filter(|call| call.channel == "http" && call.method == "Shelly.GetStatus")
+            .count()
+    };
+    let before = http_reads(&mock);
+
+    mock.change("switch:0", json!({ "output": true, "source": "button" }));
+    device.state("main", on(true)).await;
+    assert_eq!(http_reads(&mock), before, "the change came pushed");
+
+    // A change the device never announced shows with the next full
+    // status on the channel (every `reconcile`).
+    mock.change_quietly("switch:0", json!({ "output": false }));
+    device.state("main", on(false)).await;
+    assert_eq!(http_reads(&mock), before);
+    assert!(
+        mock.calls()
+            .iter()
+            .filter(|call| call.channel == "ws")
+            .count()
+            >= 2
+    );
+}
+
+#[tokio::test]
+async fn without_a_push_channel_the_device_is_read_now_and_then() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    mock.set_push(false);
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    mock.change_quietly("switch:0", json!({ "output": true }));
+    device.state("main", on(true)).await;
+    assert!(mock.calls().iter().all(|call| call.channel == "http"));
+
+    // A command is confirmed with a fresh reading, not the next poll.
+    device
+        .run("main", Command::OnOff(OnOffCommand::Off))
+        .await
+        .unwrap();
+    device.state("main", on(false)).await;
+
+    // Polling only, by choice.
+    drop(device);
+    let mut config = config_for(&mock, PLUG.to_vec());
+    config.push = false;
+    let mut polled = start(config, nothing_heard());
+    polled.online(true).await;
+    mock.set_push(true);
+    let before = mock.calls().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        mock.calls()[before..]
+            .iter()
+            .all(|call| call.channel == "http"),
+        "never opens the push channel"
+    );
+}
+
+#[tokio::test]
+async fn the_push_channel_comes_back_after_it_drops() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    let channels_opened = |mock: &MockShelly| {
+        mock.calls()
+            .iter()
+            .filter(|call| call.channel == "ws" && call.method == "Shelly.GetStatus")
+            .count()
+    };
+    let before = channels_opened(&mock);
+
+    // The device closes its WebSocket (a restart of its web server, a
+    // full channel list) and refuses new ones for a while.
+    mock.set_push(false);
+    mock.change_quietly("switch:0", json!({ "output": true }));
+    // Still read, now over HTTP: still responding.
+    device.state("main", on(true)).await;
+    mock.set_push(true);
+    // The channel opens again by itself, and pushes again.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while channels_opened(&mock) <= before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the channel never reopened"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    mock.change("switch:0", json!({ "output": false, "source": "button" }));
+    device.state("main", on(false)).await;
+    while let Ok(event) = device.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BusEvent::Availability(AvailabilityChange { online: false, .. })
+            ),
+            "never shown as not responding: it was"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_goes_away_becomes_unavailable_and_comes_back() {
+    for push in [true, false] {
+        let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+        let mut config = config_for(&mock, PLUG.to_vec());
+        config.push = push;
+        let mut device = start(config, nothing_heard());
+        device.online(true).await;
+        device.state("main", on(false)).await;
+
+        mock.set_away(true);
+        device.online(false).await;
+        assert!(
+            matches!(
+                device.run("main", Command::OnOff(OnOffCommand::On)).await,
+                Err(DriverError::Offline)
+            ),
+            "nothing is sent while it does not answer"
+        );
+
+        mock.change_quietly("switch:0", json!({ "output": true }));
+        mock.set_away(false);
+        device.online(true).await;
+        // What it says now, never what was shown before.
+        device.state("main", on(true)).await;
+        device
+            .run("main", Command::OnOff(OnOffCommand::Off))
+            .await
+            .unwrap();
+        device.state("main", on(false)).await;
+    }
+}
+
+#[tokio::test]
+async fn signs_in_to_a_protected_device() {
+    for push in [true, false] {
+        let mock = MockShelly::start(MockDevice::plug().with_password("s3cret pass"))
+            .await
+            .unwrap();
+        let mut config = config_for(&mock, PLUG.to_vec());
+        config.password = Some(Password::new("s3cret pass"));
+        config.push = push;
+        let mut device = start(config, nothing_heard());
+        device.online(true).await;
+        device.state("main", on(false)).await;
+        device
+            .run("main", Command::OnOff(OnOffCommand::On))
+            .await
+            .unwrap();
+        device.state("main", on(true)).await;
+
+        // The nonce expires: a new challenge, no fuss.
+        mock.expire_nonce();
+        device
+            .run("main", Command::OnOff(OnOffCommand::Off))
+            .await
+            .unwrap();
+        device.state("main", on(false)).await;
+
+        let calls = mock.calls();
+        let set: Vec<_> = calls.iter().filter(|c| c.method == "Switch.Set").collect();
+        assert!(set.iter().any(|c| c.authenticated));
+        assert!(
+            calls.iter().filter(|c| c.authenticated).count()
+                > calls.iter().filter(|c| !c.authenticated).count(),
+            "the nonce is reused, not asked for every time"
+        );
+        assert_eq!(mock.refused_passwords(), 0);
+        assert!(
+            !format!("{:?}", device.driver).contains("s3cret"),
+            "the password is never printed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_or_missing_password_never_shows_the_device() {
+    let mock = MockShelly::start(MockDevice::plug().with_password("right"))
+        .await
+        .unwrap();
+    let mut wrong = config_for(&mock, PLUG.to_vec());
+    wrong.password = Some(Password::new("wrong"));
+    let mut device = start(wrong, nothing_heard());
+    let missing = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    while let Ok(event) = device.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BusEvent::Availability(AvailabilityChange { online: true, .. })
+            ),
+            "{event:?}"
+        );
+        assert!(!matches!(event, BusEvent::State(_)), "{event:?}");
+    }
+    assert!(matches!(
+        device.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::Offline)
+    ));
+    // One refused proof per reading, never a burst (the device slows down
+    // guessers).
+    let refused = mock.refused_passwords();
+    let readings = mock
+        .calls()
+        .iter()
+        .filter(|call| call.method == "Shelly.GetStatus")
+        .count();
+    assert!(
+        refused >= 1 && refused as usize <= readings,
+        "{refused} of {readings}"
+    );
+    assert!(!mock.methods().contains(&"Switch.Set".to_owned()));
+    drop(missing);
+}
+
+#[tokio::test]
+async fn commands_map_to_the_closed_list() {
+    // A dimmer.
+    let mock = MockShelly::start(MockDevice::dimmer()).await.unwrap();
+    let light = [Component::Light {
+        id: 0,
+        power: false,
+    }];
+    let mut device = start(config_for(&mock, light.to_vec()), nothing_heard());
+    device.online(true).await;
+    let level = |n: u8| Percent::new(n).unwrap();
+    device
+        .run(
+            "main",
+            Command::Level(LevelCommand::Set {
+                level: level(30),
+                transition_ms: Some(300),
+            }),
+        )
+        .await
+        .unwrap();
+    device.state("main", on(true)).await;
+    device
+        .state("main", LevelState { level: level(30) }.into())
+        .await;
+    device
+        .run(
+            "main",
+            Command::Level(LevelCommand::Set {
+                level: level(0),
+                transition_ms: None,
+            }),
+        )
+        .await
+        .unwrap();
+    device
+        .run("main", Command::OnOff(OnOffCommand::Off))
+        .await
+        .unwrap();
+    device
+        .run("main", Command::OnOff(OnOffCommand::Toggle))
+        .await
+        .unwrap();
+    let sent: Vec<(String, Value)> = mock
+        .calls()
+        .into_iter()
+        .filter(|call| !call.method.starts_with("Shelly."))
+        .map(|call| (call.method, call.params))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                "Light.Set".to_owned(),
+                json!({ "id": 0, "on": true, "brightness": 30, "transition_duration": 0.3 })
+            ),
+            ("Light.Set".to_owned(), json!({ "id": 0, "brightness": 0 })),
+            ("Light.Set".to_owned(), json!({ "id": 0, "on": false })),
+            ("Light.Toggle".to_owned(), json!({ "id": 0 })),
+        ]
+    );
+    assert!(matches!(
+        device.run("main", Command::Cover(CoverCommand::Open)).await,
+        Err(DriverError::Unsupported)
+    ));
+    assert!(matches!(
+        device
+            .run("light_7", Command::OnOff(OnOffCommand::On))
+            .await,
+        Err(DriverError::UnknownEndpoint(_))
+    ));
+
+    // A calibrated shutter.
+    let mock = MockShelly::start(MockDevice::shutter(true)).await.unwrap();
+    let cover = [Component::Cover {
+        id: 0,
+        position: true,
+        power: true,
+    }];
+    let mut device = start(config_for(&mock, cover.to_vec()), nothing_heard());
+    device.online(true).await;
+    let stopped_at = |position: u8| -> CapabilityState {
+        CoverState {
+            position: Some(level(position)),
+            motion: CoverMotion::Stopped,
+            open: None,
+        }
+        .into()
+    };
+    device.state("main", stopped_at(100)).await;
+    device
+        .run("main", Command::Cover(CoverCommand::Close))
+        .await
+        .unwrap();
+    device
+        .state(
+            "main",
+            CoverState {
+                position: Some(level(100)),
+                motion: CoverMotion::Closing,
+                open: None,
+            }
+            .into(),
+        )
+        .await;
+    device
+        .run("main", Command::Cover(CoverCommand::Stop))
+        .await
+        .unwrap();
+    device
+        .run(
+            "main",
+            Command::Cover(CoverCommand::SetPosition {
+                position: level(40),
+            }),
+        )
+        .await
+        .unwrap();
+    mock.finish_moving("cover:0");
+    device.state("main", stopped_at(40)).await;
+    device
+        .run("main", Command::Cover(CoverCommand::Open))
+        .await
+        .unwrap();
+    let sent: Vec<(String, Value)> = mock
+        .calls()
+        .into_iter()
+        .filter(|call| !call.method.starts_with("Shelly."))
+        .map(|call| (call.method, call.params))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("Cover.Close".to_owned(), json!({ "id": 0 })),
+            ("Cover.Stop".to_owned(), json!({ "id": 0 })),
+            (
+                "Cover.GoToPosition".to_owned(),
+                json!({ "id": 0, "pos": 40 })
+            ),
+            ("Cover.Open".to_owned(), json!({ "id": 0 })),
+        ]
+    );
+
+    // Not calibrated: no positions, and none is ever asked for.
+    let mock = MockShelly::start(MockDevice::shutter(false)).await.unwrap();
+    let cover = [Component::Cover {
+        id: 0,
+        position: false,
+        power: true,
+    }];
+    let mut device = start(config_for(&mock, cover.to_vec()), nothing_heard());
+    device.online(true).await;
+    assert!(
+        !device.driver.describe().endpoints[0]
+            .capabilities
+            .cover
+            .as_ref()
+            .unwrap()
+            .features
+            .position
+    );
+    assert!(matches!(
+        device
+            .run(
+                "main",
+                Command::Cover(CoverCommand::SetPosition {
+                    position: level(40)
+                })
+            )
+            .await,
+        Err(DriverError::Unsupported)
+    ));
+    assert!(!mock.methods().contains(&"Cover.GoToPosition".to_owned()));
+
+    // Meters take no commands.
+    let mock = MockShelly::start(MockDevice::pro_3em()).await.unwrap();
+    let mut device = start(
+        config_for(&mock, vec![Component::Em { id: 0 }]),
+        nothing_heard(),
+    );
+    device.online(true).await;
+    assert!(matches!(
+        device.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn a_device_watched_only_is_never_switched() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut config = config_for(&mock, PLUG.to_vec());
+    config.read_only = true;
+    let mut device = start(config, nothing_heard());
+    let endpoint = &device.driver.describe().endpoints[0];
+    assert!(endpoint.capabilities.on_off.as_ref().unwrap().read_only());
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    assert!(matches!(
+        device.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::ReadOnly)
+    ));
+    assert!(
+        mock.methods()
+            .iter()
+            .all(|method| method.starts_with("Shelly.Get"))
+    );
+}
+
+#[tokio::test]
+async fn meters_report_power_and_energy() {
+    let mock = MockShelly::start(MockDevice::pro_em()).await.unwrap();
+    let components = vec![
+        Component::Switch {
+            id: 0,
+            power: false,
+        },
+        Component::Em1 { id: 0 },
+        Component::Em1 { id: 1 },
+    ];
+    let mut device = start(config_for(&mock, components), nothing_heard());
+    let endpoints = device.driver.describe().endpoints;
+    let ids: Vec<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["switch_0", "em1_0", "em1_1"]);
+    assert_eq!(endpoints[1].endpoint_type, EndpointType::Meter);
+    device.online(true).await;
+    device
+        .state(
+            "em1_1",
+            PowerMeterState {
+                energy_wh: Some(0.0),
+                energy_exported_wh: Some(0.0),
+                voltage_v: Some(236.1),
+                current_a: Some(4.029),
+                ..PowerMeterState::power(951.2)
+            }
+            .into(),
+        )
+        .await;
+    // The grid channel starts exporting.
+    mock.change("em1:0", json!({ "act_power": -480.0, "current": 2.1 }));
+    device
+        .until(|event| {
+            matches!(event, BusEvent::State(StateChange { target, state: CapabilityState::PowerMeter(p) })
+                if target.endpoint().as_str() == "em1_0" && p.power_w == -480.0)
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_different_device_at_the_address_is_never_controlled() {
+    let mock = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    mock.replace_with("shellyplusplugs-0000000000ff");
+    device.online(false).await;
+    assert!(matches!(
+        device.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::Offline)
+    ));
+    assert!(!mock.methods().contains(&"Switch.Set".to_owned()));
+}
+
+#[tokio::test]
+async fn follows_the_device_to_its_new_address() {
+    let old = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let new = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let stranger = MockShelly::start(MockDevice::plug().with_id("shellyplusplugs-0000000000ff"))
+        .await
+        .unwrap();
+    let finder = Arc::new(Fixed(vec![heard(&stranger), heard(&new)]));
+    let mut device = start(config_for(&old, PLUG.to_vec()), finder);
+    device.online(true).await;
+    // Its address changed (a new lease after a power cut).
+    old.set_away(true);
+    device.online(false).await;
+    device.online(true).await;
+    device
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    assert!(new.methods().contains(&"Switch.Set".to_owned()));
+    assert!(!stranger.methods().contains(&"Switch.Set".to_owned()));
+    assert!(!old.methods().contains(&"Switch.Set".to_owned()));
+}
+
+#[test]
+fn the_config_example_builds_an_energy_meter() {
+    let example: Value =
+        serde_json::from_str(include_str!("../../../../config.example.json")).unwrap();
+    let devices = example["devices"].as_array().unwrap();
+    let ours: Vec<_> = devices
+        .iter()
+        .filter(|d| d["driver"] == "shelly" && d["id"] == "energy_meter")
+        .collect();
+    assert_eq!(ours.len(), 1);
+    let driver =
+        ShellyDriver::from_config(&ours[0]["config"], &DriverContext::in_memory()).unwrap();
+    let ids: Vec<String> = driver
+        .describe()
+        .endpoints
+        .iter()
+        .map(|e| e.id.to_string())
+        .collect();
+    assert_eq!(ids, ["switch_0", "em1_0", "em1_1"]);
+    // The door strike sketched there (a pulse on a relay) is not something
+    // this driver does: it refuses the entry rather than make an
+    // unconfirmed on/off of a door.
+    let strike = devices
+        .iter()
+        .find(|d| d["id"] == "front_door_strike")
+        .unwrap();
+    assert!(ShellyDriver::from_config(&strike["config"], &DriverContext::in_memory()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Finding devices from the panel
+// ---------------------------------------------------------------------------
+
+fn provider(mocks: &[&MockShelly]) -> ShellyDevices {
+    ShellyDevices::with_finder(Arc::new(Fixed(mocks.iter().map(|m| heard(m)).collect())))
+        .with_waits(Duration::from_millis(10), Duration::from_millis(500))
+}
+
+async fn settled(flow: &mut dyn AccountFlow) -> FlowStep {
+    for _ in 0..200 {
+        let step = flow.step().await;
+        if !matches!(step, FlowStep::Working { .. }) {
+            return step;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("still looking");
+}
+
+fn entry(config: &DeviceConfig) -> ShellyConfig {
+    ShellyConfig::from_value(&config.config).unwrap()
+}
+
+#[tokio::test]
+async fn finds_devices_and_hands_over_their_entries() {
+    let plug = MockShelly::start(MockDevice::plug().with_name("Desk lamp"))
+        .await
+        .unwrap();
+    let relays = MockShelly::start(
+        MockDevice::pro_4pm()
+            .with_name("Kitchen box")
+            .with_part_name("switch:1", "Extractor fan"),
+    )
+    .await
+    .unwrap();
+    let sensor = MockShelly::start(MockDevice::sensor()).await.unwrap();
+    let known = MockShelly::start(MockDevice::shutter(true)).await.unwrap();
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "study_blind", "name": "Study blind", "driver": "shelly",
+            "config": { "host": "192.0.2.40", "device_id": known.id(),
+                        "components": [{ "type": "cover", "id": 0, "position": true }] }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "desk_lamp", "name": "Another lamp", "driver": "sim", "config": {}
+        }))
+        .unwrap(),
+    ];
+    let shelly = provider(&[&plug, &relays, &sensor, &known]);
+    assert_eq!(shelly.info().id, "shelly_devices");
+    assert_eq!(shelly.info().name, "Shelly");
+    let mut flow = shelly.begin(home).await.unwrap();
+    assert!(matches!(flow.step().await, FlowStep::Working { .. }));
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let shown: Vec<(&str, EndpointType, FoundStatus)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.kind, thing.status))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Desk lamp", EndpointType::Outlet, FoundStatus::Ready),
+            ("Kitchen box", EndpointType::Switch, FoundStatus::Ready),
+            (
+                "Shelly PlusHT",
+                EndpointType::Sensor,
+                FoundStatus::Unsupported
+            ),
+            (
+                "Study blind",
+                EndpointType::WindowCovering,
+                FoundStatus::AlreadyAdded
+            ),
+        ],
+        "sorted by name; the one already here under the home's name"
+    );
+    // Only "who are you" for a device already here.
+    assert_eq!(known.methods(), ["Shelly.GetDeviceInfo"]);
+
+    let chosen: Vec<String> = found
+        .iter()
+        .filter(|thing| thing.status == FoundStatus::Ready)
+        .map(|thing| thing.id.clone())
+        .collect();
+    let entries = flow.finish(&chosen).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    let box_entry = &entries[1];
+    assert_eq!(box_entry.id, "kitchen_box");
+    assert_eq!(box_entry.name, "Kitchen box");
+    assert_eq!(box_entry.driver, "shelly");
+    let config = entry(box_entry);
+    assert_eq!(config.host, relays.host());
+    assert_eq!(
+        config.device_id.as_deref(),
+        Some("shellypro4pm-000000000001")
+    );
+    assert_eq!(config.password, None);
+    assert_eq!(
+        config.components,
+        (0..4)
+            .map(|id| Component::Switch { id, power: true })
+            .collect::<Vec<_>>()
+    );
+    let fan = box_entry
+        .endpoints
+        .get(&EndpointId::new("switch_1").unwrap())
+        .unwrap();
+    assert_eq!(fan.name.as_deref(), Some("Extractor fan"));
+
+    let lamp = &entries[0];
+    // "desk_lamp" is taken by another driver's device.
+    assert_eq!(lamp.id, "desk_lamp_2");
+    assert_eq!(
+        lamp.endpoints
+            .get(&EndpointId::main())
+            .and_then(|e| e.endpoint_type),
+        Some(EndpointType::Outlet)
+    );
+    // Every entry builds a working driver.
+    for entry in &entries {
+        let driver = ShellyDriver::from_config(&entry.config, &DriverContext::in_memory()).unwrap();
+        assert!(!driver.describe().endpoints.is_empty());
+    }
+    // Handed over once.
+    assert_eq!(flow.finish(&chosen).await.err(), Some(AccountFailure::Gone));
+    // Nothing was switched or set while looking.
+    for mock in [&plug, &relays, &sensor, &known] {
+        assert!(
+            mock.methods().iter().all(|m| m.starts_with("Shelly.Get")),
+            "{:?}",
+            mock.methods()
+        );
+    }
+}
+
+#[tokio::test]
+async fn asks_for_a_password_only_when_a_device_has_one() {
+    let open = MockShelly::start(MockDevice::dimmer().with_name("Hall dimmer"))
+        .await
+        .unwrap();
+    let locked = MockShelly::start(
+        MockDevice::plug()
+            .with_name("Heater")
+            .with_password("pässword 1"),
+    )
+    .await
+    .unwrap();
+    let other = MockShelly::start(
+        MockDevice::pm_mini()
+            .with_name("Solar plug")
+            .with_password("another one"),
+    )
+    .await
+    .unwrap();
+
+    // Without any password, no question.
+    let mut flow = provider(&[&open]).begin(Vec::new()).await.unwrap();
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Review { .. }
+    ));
+
+    let mut flow = provider(&[&open, &locked, &other])
+        .begin(Vec::new())
+        .await
+        .unwrap();
+    let FlowStep::Ask { input, error, .. } = settled(flow.as_mut()).await else {
+        panic!("expected the password question");
+    };
+    assert_eq!(input.kind, vesta_core::AccountInputKind::Secret);
+    assert_eq!(error, None);
+
+    for wrong in ["nope", ""] {
+        assert_eq!(flow.answer(wrong).await, Err(AccountFailure::WrongAnswer));
+        assert!(matches!(
+            flow.step().await,
+            FlowStep::Ask {
+                error: Some(AccountFailure::WrongAnswer),
+                ..
+            }
+        ));
+    }
+    flow.answer("pässword 1").await.unwrap();
+    let FlowStep::Review { found } = flow.step().await else {
+        panic!("expected the list");
+    };
+    let names: Vec<(&str, FoundStatus)> =
+        found.iter().map(|t| (t.name.as_str(), t.status)).collect();
+    assert_eq!(
+        names,
+        [
+            ("Hall dimmer", FoundStatus::Ready),
+            ("Heater", FoundStatus::Ready)
+        ],
+        "the one with another password is left out this time"
+    );
+    let entries = flow
+        .finish(&found.iter().map(|t| t.id.clone()).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let heater = entries.iter().find(|e| e.name == "Heater").unwrap();
+    assert_eq!(entry(heater).password, Some(Password::new("pässword 1")));
+    let dimmer = entries.iter().find(|e| e.name == "Hall dimmer").unwrap();
+    assert_eq!(entry(dimmer).password, None);
+    assert_eq!(
+        entry(dimmer).components,
+        [Component::Light {
+            id: 0,
+            power: false
+        }]
+    );
+    // What the panel can see never holds it.
+    assert!(!format!("{found:?}").contains("pässword"));
+    assert!(!format!("{heater:?}").contains("pässword"));
+    assert!(locked.refused_passwords() >= 1);
+
+    // The added heater works with the password it was given.
+    let mut device = start(entry(heater), nothing_heard());
+    device.online(true).await;
+    device
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    device.state("main", on(true)).await;
+}
+
+#[tokio::test]
+async fn nothing_found_says_so() {
+    let mut flow = provider(&[]).begin(Vec::new()).await.unwrap();
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    ));
+    // Something that does not answer like a Shelly device is not listed.
+    let not_shelly = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = Heard {
+        ip: std::net::Ipv4Addr::LOCALHOST,
+        port: not_shelly.local_addr().unwrap().port(),
+    };
+    let shelly = ShellyDevices::with_finder(Arc::new(Fixed(vec![silent])))
+        .with_waits(Duration::from_millis(10), Duration::from_millis(200));
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    ));
+}

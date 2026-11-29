@@ -1,0 +1,13 @@
+{
+  "id": "shellypro4pm-000000000001",
+  "mac": "000000000001",
+  "model": "SPSW-004PE16EU",
+  "gen": 2,
+  "fw_id": "20210720-153353/0.6.7-gc36674b",
+  "ver": "0.6.7",
+  "app": "FourPro",
+  "auth_en": true,
+  "auth_domain": "shellypro4pm-000000000001",
+  "discoverable": false,
+  "enhanced_security": false
+}

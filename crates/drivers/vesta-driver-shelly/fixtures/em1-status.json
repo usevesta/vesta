@@ -1,0 +1,12 @@
+{
+  "id": 0,
+  "voltage": 236.1,
+  "current": 4.029,
+  "act_power": 951.2,
+  "aprt_power": 951.9,
+  "pf": 1,
+  "freq": 50,
+  "calibration": "factory",
+  "errors": ["out_of_range:current"],
+  "flags": ["count_disabled"]
+}

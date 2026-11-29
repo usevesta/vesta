@@ -91,6 +91,25 @@
         "read_only": false,
         "meters": { "grid": true, "house": true, "solar": false, "battery": false }
       }
+    },
+    {
+      "id": "energy_meter",
+      "name": "Energy Meter",
+      "room": "utility_room",
+      "driver": "shelly",
+      "config": {
+        "host": "192.0.2.21",
+        "device_id": "shellyproem50-000000000001",
+        "components": [
+          { "type": "switch", "id": 0 },
+          { "type": "em1", "id": 0 },
+          { "type": "em1", "id": 1 }
+        ]
+      },
+      "endpoints": {
+        "em1_0": { "name": "Grid" },
+        "em1_1": { "name": "Solar panels", "role": "solar" }
+      }
     }
   ]
 }
