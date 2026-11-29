@@ -75,7 +75,7 @@ function decodeText(value: unknown): LocalizedText | null {
   return { en: value.en, es: value.es }
 }
 
-/** null when any entry is not a text. */
+/** null when any entry is not a text: instructions with a step missing would mislead. */
 function decodeTexts(value: unknown): LocalizedText[] | null {
   if (!Array.isArray(value)) return null
   const texts: LocalizedText[] = []
@@ -108,10 +108,17 @@ function decodeInput(value: unknown): AccountInput | null {
   return { kind: value.kind, label, max_chars: maxChars }
 }
 
+/**
+ * One thing the app knows about. null: a thing this version cannot show
+ * (a kind of thing it does not know yet), left out of the list rather
+ * than failing all of it. A state it does not know means "cannot be added
+ * from here": nothing is added that the screen does not understand.
+ */
 function decodeFound(value: unknown): FoundThing | null {
-  if (!isRecord(value) || !isString(value.id) || !isString(value.name)) return null
-  if (!isOneOf(ENDPOINT_TYPES, value.kind) || !isOneOf(FOUND_STATUSES, value.status)) return null
-  return { id: value.id, name: value.name, kind: value.kind, status: value.status }
+  if (!isRecord(value) || !isString(value.id) || value.id === '' || !isString(value.name)) return null
+  if (!isOneOf(ENDPOINT_TYPES, value.kind)) return null
+  const status = isOneOf(FOUND_STATUSES, value.status) ? value.status : 'unsupported'
+  return { id: value.id, name: value.name, kind: value.kind, status }
 }
 
 function decodeStep(value: unknown): AccountStep | null {
@@ -141,13 +148,7 @@ function decodeStep(value: unknown): AccountStep | null {
     }
     case 'review': {
       if (!Array.isArray(value.found)) return null
-      const found: FoundThing[] = []
-      for (const entry of value.found) {
-        const thing = decodeFound(entry)
-        if (thing === null) return null
-        found.push(thing)
-      }
-      return { step: 'review', found }
+      return { step: 'review', found: value.found.map(decodeFound).filter((thing) => thing !== null) }
     }
     case 'done': {
       const { added } = value

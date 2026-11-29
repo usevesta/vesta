@@ -247,6 +247,8 @@ export function demoDashboard(t: TFunction): Dashboard {
         widgets: [
           clock,
           tile('door-button', 'front_door/main', 2, 1),
+          // The sample scene (`demo-scenes.ts`).
+          { ...tile('scene-button', undefined, 2, 1), props: { scene: 'good_night' } },
           tile('camera-preview', 'front_door_camera/main', 2, 2),
           tile('light-control', 'living_room_light/main', 2, 1),
           tile('cover-control', 'garage_door/main', 2, 1),

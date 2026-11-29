@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { createLiveAccountsApi } from '@/live/accounts'
+import { createLiveAccountsApi, startLiveAccounts } from '@/live/accounts'
+import { openFlow, useAccountsStore } from '@/accounts/accounts-store'
 
 const PROVIDER = { id: 'sample', name: 'Sample', summary: { en: 'Things', es: 'Cosas' } }
 const TEXT = { en: 'Text', es: 'Texto' }
@@ -68,6 +69,10 @@ describe('a sign-in', () => {
     const { api, fetchMock } = setup(() => Promise.resolve(reply(204)))
     await api.cancel('abc/1')
     expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('DELETE')
+    expect(fetchMock.mock.calls[0]?.[1]?.keepalive).toBeUndefined()
+    // When the page goes away, the request has to outlive it.
+    await api.cancel('abc/1', { keepalive: true })
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ method: 'DELETE', keepalive: true })
     await expect(setup(() => Promise.reject(new TypeError('offline'))).api.cancel('x')).resolves.toBeUndefined()
   })
 
@@ -84,8 +89,52 @@ describe('a sign-in', () => {
     })
   })
 
+  it.each([
+    [409, 'busy', 'busy'],
+    [503, 'unavailable', 'busy'],
+    [422, 'nothing_chosen', 'refused'],
+    [422, 'unknown_thing', 'refused'],
+    [422, 'invalid_request', 'refused'],
+    [502, undefined, 'unreachable'],
+  ] as const)('reads %i %s as "%s"', async (status, error, problem) => {
+    const answer = reply(status, error === undefined ? undefined : { error })
+    expect(await setup(() => Promise.resolve(answer)).api.add('x', { things: ['a'] })).toEqual({ ok: false, problem })
+  })
+
+  it('says an app the home does not offer is not offered, not gone', async () => {
+    const unknown = () => Promise.resolve(reply(404, { error: 'unknown_provider' }))
+    expect(await setup(unknown).api.start('old app')).toEqual({ ok: false, problem: 'not_offered' })
+  })
+
   it('does not trust an answer that is not a sign-in', async () => {
     const odd = { ...SESSION, step: { step: 'dance' } }
     expect(await setup(() => Promise.resolve(reply(200, odd))).api.read('x')).toEqual({ ok: false, problem: 'unreachable' })
+  })
+})
+
+describe('the page going away', () => {
+  it('drops the sign-in on screen at the home, with a request that outlives the page', async () => {
+    const fetchMock = vi.fn<typeof fetch>((_url, init) =>
+      Promise.resolve(init?.method === 'POST' ? reply(200, SESSION) : reply(200, { providers: [PROVIDER] })),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const page = new EventTarget()
+    const stop = startLiveAccounts(page)
+    try {
+      await openFlow(PROVIDER)
+      expect(useAccountsStore.getState().flow?.step.step).toBe('ask')
+      page.dispatchEvent(new Event('pagehide'))
+      const last = fetchMock.mock.calls.at(-1)
+      expect(last?.[0]).toBe('/api/v1/account-sessions/abc%2F1')
+      expect(last?.[1]).toMatchObject({ method: 'DELETE', keepalive: true })
+      expect(useAccountsStore.getState().flow).toBeNull()
+    } finally {
+      stop()
+      vi.unstubAllGlobals()
+    }
+    // Stopped: the page going away no longer reaches a home.
+    const calls = fetchMock.mock.calls.length
+    page.dispatchEvent(new Event('pagehide'))
+    expect(fetchMock.mock.calls).toHaveLength(calls)
   })
 })

@@ -7,7 +7,7 @@
 import { create } from 'zustand'
 
 import type { AccountProviderInfo, AccountSession } from '@/api/generated'
-import type { AccountsApi, SessionResult } from '@/accounts/api'
+import { isRetryable, type AccountsApi, type RetryableProblem, type SessionResult } from '@/accounts/api'
 import {
   cleanAnswer,
   isWaiting,
@@ -22,8 +22,11 @@ export interface AccountFlow {
   readonly step: FlowStep
   /** An answer or a choice is on its way to the home. */
   readonly busy: boolean
-  /** The home did not answer the last thing sent; it can be sent again. */
-  readonly unsent: boolean
+  /**
+   * The last thing sent did not get through (the home did not answer, or
+   * was busy); it can be sent again. null: nothing waiting to be resent.
+   */
+  readonly unsent: RetryableProblem | null
 }
 
 export interface AccountsState {
@@ -55,15 +58,19 @@ function stopPolling(): void {
   pollTimer = null
 }
 
-/** Forget the sign-in on screen and tell the home to drop it. */
-function endSession(): void {
+/**
+ * Forget the sign-in on screen and tell the home to drop it. `keepalive`:
+ * the page is going away, and the request must outlive it.
+ */
+function endSession(keepalive = false): void {
   stopPolling()
   generation += 1
   asked += 1
   failures = 0
   const id = sessionId
   sessionId = null
-  if (id !== null) void api?.cancel(id)
+  if (id === null || api === null) return
+  void (keepalive ? api.cancel(id, { keepalive }) : api.cancel(id))
 }
 
 function setFlow(flow: AccountFlow | null): void {
@@ -74,7 +81,7 @@ function fail(reason: FlowProblem): void {
   stopPolling()
   const { flow } = useAccountsStore.getState()
   if (flow === null) return
-  setFlow({ provider: flow.provider, step: { step: 'failed', reason }, busy: false, unsent: false })
+  setFlow({ provider: flow.provider, step: { step: 'failed', reason }, busy: false, unsent: null })
 }
 
 function schedule(delayMs: number = pollDelayMs(failures)): void {
@@ -90,7 +97,7 @@ function schedule(delayMs: number = pollDelayMs(failures)): void {
 function show(session: AccountSession): void {
   if (useAccountsStore.getState().flow === null) return
   failures = 0
-  setFlow({ provider: session.provider, step: session.step, busy: false, unsent: false })
+  setFlow({ provider: session.provider, step: session.step, busy: false, unsent: null })
   schedule()
 }
 
@@ -108,29 +115,33 @@ async function poll(): Promise<void> {
     show(result.session)
     return
   }
-  if (result.problem !== 'unreachable') {
+  if (!isRetryable(result.problem)) {
     fail(result.problem)
     return
   }
+  // Not answered, or busy with this sign-in: ask again, more slowly.
   failures += 1
   if (failures >= POLL_GIVE_UP_AFTER) {
-    fail('unreachable')
+    fail(result.problem)
     return
   }
   schedule()
 }
 
-/** After something was sent: the next step, or a way to send it again. */
+/**
+ * After something was sent: the next step, a way to send it again when
+ * that may help, or why it stopped (a refusal that no resend can change).
+ */
 function settle(before: AccountFlow, result: SessionResult): void {
   if (result.ok) {
     show(result.session)
     return
   }
-  if (result.problem !== 'unreachable') {
+  if (!isRetryable(result.problem)) {
     fail(result.problem)
     return
   }
-  setFlow({ ...before, busy: false, unsent: true })
+  setFlow({ ...before, busy: false, unsent: result.problem })
 }
 
 /** Use `next` as the home. Returns a function that disconnects it. */
@@ -160,7 +171,7 @@ export async function openFlow(provider: AccountProviderInfo): Promise<void> {
   if (current === null) return
   endSession()
   const mine = generation
-  setFlow({ provider, step: { step: 'starting' }, busy: false, unsent: false })
+  setFlow({ provider, step: { step: 'starting' }, busy: false, unsent: null })
   const result = await current.start(provider.id)
   if (generation !== mine || api !== current) {
     // The person left meanwhile: do not leave a sign-in open behind them.
@@ -169,6 +180,8 @@ export async function openFlow(provider: AccountProviderInfo): Promise<void> {
   }
   if (!result.ok) {
     fail(result.problem)
+    // The list on screen offered an app this home no longer has.
+    if (result.problem === 'not_offered') void loadProviders()
     return
   }
   sessionId = result.session.id
@@ -178,6 +191,15 @@ export async function openFlow(provider: AccountProviderInfo): Promise<void> {
 /** Leave the sign-in screen at any point: the home drops the sign-in. */
 export function closeFlow(): void {
   endSession()
+  setFlow(null)
+}
+
+/**
+ * The page is going away (a reload, the app's view closing): the home
+ * drops the sign-in on screen, by a request that outlives the page.
+ */
+export function leaveAccountsForGood(): void {
+  endSession(true)
   setFlow(null)
 }
 
@@ -197,7 +219,7 @@ export async function submitAnswer(value: string): Promise<void> {
   const cleaned = cleanAnswer(value)
   if (cleaned === '') return
   const mine = generation
-  setFlow({ ...flow, busy: true, unsent: false })
+  setFlow({ ...flow, busy: true, unsent: null })
   const result = await current.answer(id, { value: cleaned })
   if (generation !== mine) return
   settle(flow, result)
@@ -210,7 +232,7 @@ export async function addThings(things: readonly string[]): Promise<void> {
   const id = sessionId
   if (current === null || id === null || flow?.step.step !== 'review' || flow.busy || things.length === 0) return
   const mine = generation
-  setFlow({ ...flow, busy: true, unsent: false })
+  setFlow({ ...flow, busy: true, unsent: null })
   const result = await current.add(id, { things: [...things] })
   if (generation !== mine) return
   settle(flow, result)

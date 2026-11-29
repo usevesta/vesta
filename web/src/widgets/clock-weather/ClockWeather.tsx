@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '@/components/Icon'
 import { Card } from '@/components/ui/card'
 import { useNow } from '@/lib/use-now'
-import { cn } from '@/lib/utils'
 import { clockFormats, clockParts } from '@/widgets/clock-weather/clock-format'
 import type { WidgetStatusProps } from '@/widgets/types'
 
@@ -20,7 +19,7 @@ export interface ClockWeatherProps extends WidgetStatusProps {
  * set it beside.
  */
 export function ClockWeather({ label, pending = false, unavailable = false }: ClockWeatherProps) {
-  const { i18n } = useTranslation()
+  const { t, i18n } = useTranslation()
   const now = useNow('minute')
   const language = i18n.resolvedLanguage ?? i18n.language
   const formats = useMemo(() => clockFormats(language), [language])
@@ -33,10 +32,7 @@ export function ClockWeather({ label, pending = false, unavailable = false }: Cl
       data-pending={pending || undefined}
       data-unavailable={unavailable || undefined}
       aria-busy={pending || undefined}
-      className={cn(
-        'glass-surface @container h-full justify-center text-base [--card-spacing:--spacing(4)] md:[--card-spacing:--spacing(5)]',
-        unavailable && 'opacity-60',
-      )}
+      className="glass-surface @container h-full justify-center text-base [--card-spacing:--spacing(4)] md:[--card-spacing:--spacing(5)]"
     >
       <div className="flex flex-col gap-3 px-(--card-spacing) @sm:flex-row @sm:items-end @sm:justify-between @sm:gap-6">
         <time
@@ -53,6 +49,13 @@ export function ClockWeather({ label, pending = false, unavailable = false }: Cl
             {formats.weekday.format(now)}
           </span>
           <span className="text-xl leading-tight font-medium text-balance @lg:text-2xl">{formats.day.format(now)}</span>
+          {/* Said in words at full strength, like every tile (never a dimmed tile). */}
+          {unavailable && (
+            <span className="mt-1 inline-flex items-center gap-1.5 text-sm leading-tight text-muted-foreground">
+              <Icon name="unavailable" className="size-4 shrink-0" />
+              {t('widget.unavailable')}
+            </span>
+          )}
           {label !== undefined && label !== '' && (
             <span className="mt-1 inline-flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
               <Icon name="home" className="size-4 shrink-0" />

@@ -26,6 +26,7 @@ import {
 } from '@/editor/editor-store'
 import type { HomeItem } from '@/editor/model'
 import { isIconName } from '@/lib/icons'
+import type { SceneEditing } from '@/scenes/scenes'
 
 /** Arrange mode is loaded on first use: most screens never need it. */
 const loadEditScreen = () => import('@/editor/EditScreen').then((module) => ({ default: module.EditScreen }))
@@ -45,6 +46,8 @@ export interface DashboardScreenProps {
   /** `items` reflects the home (otherwise missing things are not called missing). */
   itemsReady: boolean
   save: SaveDashboard
+  /** Scenes for the screen editor (see `SceneEditing`). */
+  scenes?: SceneEditing
   /** Above the content (connection state). */
   banner?: ReactNode
   /** Extra header items before the edit button (demo badge). */
@@ -89,6 +92,7 @@ export function DashboardScreen({
   items,
   itemsReady,
   save,
+  scenes,
   banner,
   headerExtra,
 }: DashboardScreenProps) {
@@ -207,6 +211,7 @@ export function DashboardScreen({
             items={items}
             itemsReady={itemsReady}
             save={save}
+            scenes={scenes}
             banner={banner}
             selectedPageId={selectedPageId ?? page?.id ?? null}
             onSelectPage={setSelectedPageId}

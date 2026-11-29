@@ -1,7 +1,9 @@
 //! The VESTA app (`com.usevesta.app`).
 //!
 //! - With `--features hub` (wall tablet, desktop panel) it runs the Hub
-//!   in-process and shows the wall panel served by it (see [`hub`]).
+//!   in-process and shows the wall panel served by it (see [`hub`]). On
+//!   Android the Hub outlives the panel's window and keeps running with the
+//!   screen off (see `android_home`).
 //! - Without it, it is a client. Pairing and the `vesta-link` proxy come
 //!   later; for now it shows the bundled UI.
 //!
@@ -18,6 +20,8 @@ compile_error!(
      (AGENTS.md rule 4)"
 );
 
+#[cfg(all(feature = "hub", target_os = "android"))]
+mod android_home;
 #[cfg(feature = "hub")]
 mod hub;
 mod kiosk;
@@ -56,16 +60,32 @@ fn try_run() -> anyhow::Result<()> {
             kiosk::kiosk_restore_brightness,
             kiosk::kiosk_enter,
             kiosk::kiosk_exit,
+            kiosk::kiosk_keep_running,
+            kiosk::kiosk_allow_notice,
+            kiosk::kiosk_allow_battery,
+            kiosk::kiosk_set_open_on_start,
         ])
         .setup(|app| setup(app).map_err(Into::into))
         .build(tauri::generate_context!())?;
-    app.run(|_app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|_app, event| match event {
+        // Android destroyed the panel's last window (the task swiped away
+        // from Recents): the home keeps running, and the window opens again
+        // with the app.
+        #[cfg(all(feature = "hub", target_os = "android"))]
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } if android_home::keep_process(_app) => {
+            tracing::info!("the panel's window is gone; the home keeps running");
+            api.prevent_exit();
+        }
+        RunEvent::Exit =>
+        {
             #[cfg(feature = "hub")]
             if let Some(hub) = _app.try_state::<hub::InProcessHub>() {
                 hub.stop();
             }
         }
+        _ => {}
     });
     Ok(())
 }
@@ -76,12 +96,23 @@ fn setup(app: &mut App) -> anyhow::Result<()> {
 
     #[cfg(feature = "hub")]
     let panel = {
-        let (hub, panel) = hub::start(&handle)?;
+        #[cfg(target_os = "android")]
+        let on_stopped = {
+            let handle = handle.clone();
+            move || android_home::stopped(&handle)
+        };
+        #[cfg(not(target_os = "android"))]
+        let on_stopped = || {};
+        let hub = hub::start(&handle, on_stopped)?;
+        let panel = hub.panel()?;
         app.manage(hub);
         panel
     };
     #[cfg(not(feature = "hub"))]
     let panel = panel::Panel::Bundled;
 
-    panel::open(&handle, panel)
+    panel::open(&handle, panel)?;
+    #[cfg(all(feature = "hub", target_os = "android"))]
+    android_home::start(&handle);
+    Ok(())
 }

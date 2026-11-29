@@ -13,10 +13,28 @@ import type { AccountAnswer, AccountChoice, AccountProviderInfo, AccountSession 
 export type SessionProblem =
   /** There is no such sign-in (any more). */
   | 'gone'
+  /** This home does not offer that app (any more): starting it again cannot help. */
+  | 'not_offered'
   /** Only someone who can change settings may do this. */
   | 'not_allowed'
+  /** The home is busy with this sign-in, or cannot do it just now. Worth asking again in a moment. */
+  | 'busy'
+  /** The home will not take what was sent: sending it again cannot help. */
+  | 'refused'
   /** The home did not answer, or said something odd. Worth asking again. */
   | 'unreachable'
+
+/** Problems that sending the same thing again may fix. */
+export type RetryableProblem = Extract<SessionProblem, 'busy' | 'unreachable'>
+
+export function isRetryable(problem: SessionProblem): problem is RetryableProblem {
+  return problem === 'busy' || problem === 'unreachable'
+}
+
+export interface CancelOptions {
+  /** The page is going away (reload, the app closing): the request must outlive it. */
+  readonly keepalive?: boolean
+}
 
 export type SessionResult =
   | { readonly ok: true; readonly session: AccountSession }
@@ -37,5 +55,5 @@ export interface AccountsApi {
   /** The things the person chose to add. */
   add: (sessionId: string, choice: AccountChoice) => Promise<SessionResult>
   /** Leave: the sign-in and everything it learned are dropped. */
-  cancel: (sessionId: string) => Promise<void>
+  cancel: (sessionId: string, options?: CancelOptions) => Promise<void>
 }

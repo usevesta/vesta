@@ -25,6 +25,11 @@ export function localized(text: LocalizedText, language: string): string {
 /** Why a sign-in stopped: what the home said, or what went wrong on the way. */
 export type FlowProblem = AccountFailure | Exclude<SessionProblem, 'gone'>
 
+/** "Try again" (a fresh sign-in) cannot help: the person may not, or the app is not offered. */
+export function canRetry(problem: FlowProblem): boolean {
+  return problem !== 'not_allowed' && problem !== 'not_offered'
+}
+
 /** What the screen shows: the home's step, or one of the screen's own. */
 export type FlowStep =
   | Exclude<AccountStep, { step: 'failed' }>

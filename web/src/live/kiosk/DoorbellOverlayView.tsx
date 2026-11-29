@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -47,6 +47,7 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
   const ringing = useKioskStore((s) => s.ringing)
   const ringingUntil = useKioskStore((s) => s.ringingUntil)
   const [confirming, setConfirming] = useState(false)
+  const title = useRef<HTMLHeadingElement>(null)
   // A ring that ended takes its question with it: the next ring must never
   // start on "Open the door?", one tap away from opening.
   if (!ringing && confirming) setConfirming(false)
@@ -76,12 +77,15 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
     >
       <DialogContent
         showCloseButton={false}
-        // Focus stays on the overlay itself: a key pressed as the bell rings must not close it.
+        // Focus goes to the title, not to a button: a key pressed as the bell
+        // rings must not close the overlay or open the door. Keyboards see it
+        // there; screen readers say it first.
         onOpenAutoFocus={(event) => {
           event.preventDefault()
-          if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+          title.current?.focus()
         }}
-        className="top-0 left-0 flex h-dvh w-full max-w-none translate-x-0 translate-y-0 flex-col gap-5 rounded-none bg-background p-5 ring-0 outline-none sm:max-w-none md:gap-6 md:p-8"
+        // Clear of the notch, the rounded corners and the home bar on a phone.
+        className="top-0 left-0 flex h-dvh w-full max-w-none translate-x-0 translate-y-0 flex-col gap-5 rounded-none bg-background pt-[max(1.25rem,env(safe-area-inset-top))] pr-[max(1.25rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1.25rem,env(safe-area-inset-left))] ring-0 outline-none sm:max-w-none md:gap-6 md:pt-[max(2rem,env(safe-area-inset-top))] md:pr-[max(2rem,env(safe-area-inset-right))] md:pb-[max(2rem,env(safe-area-inset-bottom))] md:pl-[max(2rem,env(safe-area-inset-left))]"
       >
         <DialogHeader className="flex-row items-center gap-4 text-left md:gap-6">
           <span className="relative flex size-16 shrink-0 items-center justify-center md:size-20">
@@ -94,7 +98,11 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
             </span>
           </span>
           <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <DialogTitle className="text-3xl leading-tight font-semibold text-balance md:text-5xl">
+            <DialogTitle
+              ref={title}
+              tabIndex={-1}
+              className="rounded-lg text-3xl leading-tight font-semibold text-balance outline-none focus-visible:ring-3 focus-visible:ring-ring md:text-5xl"
+            >
               {t('doorbell.title')}
             </DialogTitle>
             <DialogDescription className="truncate text-lg md:text-2xl">{doorbell?.endpoint.name ?? ''}</DialogDescription>
@@ -106,7 +114,10 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
           <p className="text-lg text-balance md:text-xl">{t('camera.notAvailable')}</p>
         </div>
 
-        <div className="flex flex-col-reverse gap-3 sm:flex-row md:gap-4">
+        {/* In the order they are seen, top to bottom on a phone and left to right
+            on a tablet, so moving through them with a keyboard or a screen reader
+            meets them in that order too. */}
+        <div className="flex flex-col gap-3 sm:flex-row md:gap-4">
           <Button
             variant="secondary"
             className="h-auto min-h-16 flex-1 gap-3 rounded-2xl text-xl md:min-h-20 md:text-2xl"

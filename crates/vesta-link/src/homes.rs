@@ -70,7 +70,8 @@ impl HomesError {
 /// One home as this phone knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeEntry {
-    /// What the home told this phone when it joined, and where it answers.
+    /// What the home told this phone when it joined (its name as of the
+    /// last connection, [`Homes::learn_home_name`]), and where it answers.
     pub home: Home,
     /// A name given on this phone ("rename locally"); `None`: the home's own.
     pub name: Option<String>,
@@ -307,6 +308,30 @@ impl Homes {
                 .find(|home| home.hub == *hub)
                 .ok_or(HomesError::NotFound)?;
             home.addrs = home_addrs(seen.iter().chain(home.addrs.iter()).copied());
+            Ok(())
+        })
+    }
+
+    /// The home's own name as it says it now: it may have been named or
+    /// renamed after this phone joined. Cleaned like the name it sent then;
+    /// one with nothing left to show is ignored. A name given on this phone
+    /// still wins on screen. Nothing is written when nothing changed.
+    pub fn learn_home_name(&self, hub: &EndpointId, home_name: &str) -> Result<(), HomesError> {
+        let Some(home_name) = vesta_core::clean_name(home_name, MAX_HOME_NAME_CHARS) else {
+            return Ok(());
+        };
+        match self.get(hub) {
+            Some(entry) if entry.home.home_name == home_name => return Ok(()),
+            Some(_) => {}
+            None => return Err(HomesError::NotFound),
+        }
+        self.change(|file| {
+            let home = file
+                .homes
+                .iter_mut()
+                .find(|home| home.hub == *hub)
+                .ok_or(HomesError::NotFound)?;
+            home.home_name = home_name;
             Ok(())
         })
     }
@@ -639,6 +664,53 @@ mod tests {
         std::fs::write(&leftover, b"half").unwrap();
         open(&dir);
         assert!(!leftover.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_home_s_name_is_learnt_and_a_name_given_here_still_wins() {
+        let dir = temp_dir();
+        let homes = open(&dir);
+        let home = homes.add(joined("Home", PhoneRole::Member)).unwrap();
+        let hub = home.home.hub;
+
+        homes
+            .learn_home_name(&hub, "  Casa de\u{200B} prueba ")
+            .unwrap();
+        assert_eq!(homes.get(&hub).unwrap().home.home_name, "Casa de prueba");
+        assert_eq!(
+            open(&dir).get(&hub).unwrap().display_name(),
+            "Casa de prueba"
+        );
+
+        // Nothing to show: the phone keeps what it has.
+        homes.learn_home_name(&hub, " \u{200B} ").unwrap();
+        assert_eq!(homes.get(&hub).unwrap().home.home_name, "Casa de prueba");
+
+        // The same name again writes nothing.
+        let written = std::fs::metadata(dir.join(HOMES_FILE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        homes.learn_home_name(&hub, "Casa de prueba").unwrap();
+        let after = std::fs::metadata(dir.join(HOMES_FILE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(written, after);
+
+        homes.rename(&hub, "Mi casa").unwrap();
+        homes.learn_home_name(&hub, "Casa de la playa").unwrap();
+        let entry = homes.get(&hub).unwrap();
+        assert_eq!(entry.home.home_name, "Casa de la playa");
+        assert_eq!(entry.display_name(), "Mi casa");
+
+        homes.remove(&hub).unwrap();
+        assert!(matches!(
+            homes.learn_home_name(&hub, "Casa"),
+            Err(HomesError::NotFound)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

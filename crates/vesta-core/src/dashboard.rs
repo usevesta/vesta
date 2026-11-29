@@ -41,6 +41,30 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
+    /// Theme preset of a new home: the frontend's own default.
+    pub const NEW_HOME_PRESET: &'static str = "default";
+    /// Screensaver of a new home, in seconds.
+    pub const NEW_HOME_SCREENSAVER_SEC: u32 = 120;
+
+    /// The screen of a home nobody has set up yet: no pages, the default
+    /// look, large touch targets. The first run fills it.
+    pub fn new_home() -> Self {
+        Self {
+            schema_version: DASHBOARD_SCHEMA_VERSION,
+            theme: Theme {
+                preset: Self::NEW_HOME_PRESET.to_owned(),
+                auto_dark_mode: true,
+                touch_scale: TouchScale::Large,
+            },
+            kiosk: Kiosk {
+                screensaver_timeout_sec: Self::NEW_HOME_SCREENSAVER_SEC,
+                wake_on: Vec::new(),
+            },
+            doorbell_overlay: None,
+            pages: Vec::new(),
+        }
+    }
+
     /// Parses and validates a `dashboard.json` document.
     pub fn from_json(json: &str) -> Result<Self, ConfigError> {
         let dashboard: Self = serde_json::from_str(json)?;

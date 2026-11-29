@@ -391,6 +391,15 @@ pub trait PhoneLink: Send + Sync + 'static {
     fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
         None
     }
+
+    /// What the household calls the home now, for the link to tell every
+    /// phone that joins from here on ("(home name) is ready"). The Hub
+    /// calls it when it starts and whenever the name changes (the first
+    /// run names a new home after the link started), always with a name:
+    /// until the home has one, the link keeps the name it was started
+    /// with. Phones that joined before learn the new one from the Hub's
+    /// API. The default does nothing.
+    fn set_home_name(&self, _name: &str) {}
 }
 
 /// What a [`PhoneStream`] carries: bytes in both directions.
