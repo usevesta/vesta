@@ -200,6 +200,11 @@ fn load(args: &Args) -> anyhow::Result<(HubConfig, Dashboard)> {
     Ok((config, dashboard))
 }
 
+/// `scenes.json`, in the same folder as the dashboard file.
+fn scenes_path(dashboard: &Path) -> PathBuf {
+    dashboard.with_file_name("scenes.json")
+}
+
 /// Where drivers keep their per-device state: `--state-dir`, else `state/`
 /// next to the config file; in memory with `--dev`.
 fn driver_state(args: &Args) -> StateStorage {
@@ -478,6 +483,9 @@ async fn main() -> anyhow::Result<()> {
     // `--dev` keeps edits in memory: a restart resets the simulated home.
     if let Some(path) = &args.dashboard {
         hub = hub.with_dashboard_store(JsonFileStore::new(path));
+        // Scenes live next to the dashboard; the file appears with the
+        // first scene someone saves. A broken one never stops the hub.
+        hub = hub.with_scenes_file(scenes_path(path));
     }
     // Devices added from the panel ("connect an app") are saved to the
     // config they belong to; `--dev` keeps them in memory too.
@@ -725,6 +733,18 @@ mod tests {
         let dev = parse(&["vesta-hubd", "--dev"]);
         assert_eq!(options(&dev).unwrap().driver_state, StateStorage::Memory);
         assert!(Args::try_parse_from(["vesta-hubd", "--dev", "--state-dir", "/tmp/x"]).is_err());
+    }
+
+    #[test]
+    fn scenes_are_kept_next_to_the_dashboard() {
+        assert_eq!(
+            scenes_path(Path::new("/home/vesta/dashboard.json")),
+            PathBuf::from("/home/vesta/scenes.json")
+        );
+        assert_eq!(
+            scenes_path(Path::new("dashboard.json")),
+            PathBuf::from("scenes.json")
+        );
     }
 
     #[test]

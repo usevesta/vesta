@@ -534,6 +534,21 @@ impl Runtime {
             .is_some_and(|device| device.endpoint(target.endpoint()).is_some())
     }
 
+    /// Looks at one endpoint and its device as they are right now. `None`
+    /// when the target does not exist.
+    pub(crate) fn endpoint<T>(
+        &self,
+        target: &Target,
+        look: impl FnOnce(&vesta_core::Device, &Endpoint) -> T,
+    ) -> Option<T> {
+        let devices = self.read();
+        let device = devices
+            .iter()
+            .find(|device| &device.id == target.device())?;
+        let endpoint = device.endpoint(target.endpoint())?;
+        Some(look(device, endpoint))
+    }
+
     /// Runs one command for a caller with `rights` (`access.rs`). Checks, in
     /// order: the target exists and supports the command (`unsupported`),
     /// the caller may send it (`rejected` / `not_allowed`), sensitive
