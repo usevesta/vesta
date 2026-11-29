@@ -394,6 +394,9 @@ pub struct LinkHost {
     shared: Arc<Shared>,
     endpoint: Endpoint,
     pairing_domain: String,
+    /// Listens on every interface (the default), not on one address given
+    /// in [`LinkOptions::bind`].
+    everywhere: bool,
     streams: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
     /// The home's announcement on the home network, while there is one.
     announcement: Mutex<Option<Arc<dyn Announcement>>>,
@@ -510,6 +513,17 @@ fn home_addrs(endpoint: &Endpoint) -> Vec<SocketAddr> {
     addrs
 }
 
+/// Whether a phone on the home network could reach a code that carries
+/// `addrs` (from [`home_addrs`]): at least one address other than this
+/// device's own. A link listening on every interface with no such address
+/// (no Wi-Fi or cable yet, or only public addresses) shows no code at all,
+/// rather than one nobody can use; it shows one as soon as an address
+/// comes up. A link bound to one address on purpose ([`LinkOptions::bind`],
+/// loopback in tests) is taken at its word.
+fn reachable_from_home_network(addrs: &[SocketAddr], everywhere: bool) -> bool {
+    !everywhere || addrs.iter().any(|addr| !addr.ip().is_loopback())
+}
+
 /// The port the link listens on: its IPv4 socket's (the one `link.json`
 /// remembers), else its IPv6 one's.
 fn link_port(endpoint: &Endpoint) -> Option<u16> {
@@ -578,13 +592,22 @@ async fn follow_addrs(
     let mut watcher = endpoint.watch_addr();
     let (ips, changes) = watch::channel(first);
     let feed = async {
-        while watcher.updated().await.is_ok() {
+        // Look once as soon as the watch is in place, then at every change:
+        // iroh learns the device's addresses a moment after binding, often
+        // between the first look (`first`, then empty) and the start of the
+        // watch, and a change made before the watch starts is never
+        // reported to it. Without this look the home could stay
+        // unannounced until its addresses next changed.
+        loop {
             let now = announced_ips(&endpoint, port);
             ips.send_if_modified(|current| {
                 let changed = *current != now;
                 *current = now;
                 changed
             });
+            if watcher.updated().await.is_err() {
+                break;
+            }
         }
     };
     tokio::select! {
@@ -753,6 +776,7 @@ impl LinkHost {
             None => bind_where_last_time(data_dir, last_port, builder).await?,
         };
 
+        let everywhere = bind.is_none_or(|addr| addr.ip().is_unspecified());
         let mut tasks = vec![
             tokio::spawn(accept_loop(endpoint.clone(), shared.clone())),
             tokio::spawn(tick_loop(shared.clone())),
@@ -766,6 +790,7 @@ impl LinkHost {
             shared,
             endpoint,
             pairing_domain,
+            everywhere,
             streams: Mutex::new(Some(streams_rx)),
             announcement: Mutex::new(announcement),
             tasks,
@@ -842,11 +867,19 @@ impl LinkHost {
         self.shared.lock().store.release();
     }
 
+    /// Where a code shown now would send phones, if a phone on the home
+    /// network could reach any of it (see [`reachable_from_home_network`]).
+    fn code_addrs(&self) -> Option<Vec<SocketAddr>> {
+        let addrs = self.local_addrs();
+        reachable_from_home_network(&addrs, self.everywhere).then_some(addrs)
+    }
+
     fn ticket(&self, view: WindowView) -> Result<PairingTicket, LinkError> {
+        let addrs = self.code_addrs().ok_or(LinkError::Unavailable)?;
         let payload = PairingPayload {
             hub: self.endpoint.id(),
             secret: view.secret,
-            addrs: self.local_addrs(),
+            addrs,
         };
         let link = payload
             .to_link(&self.pairing_domain)
@@ -870,6 +903,13 @@ impl PhoneLink for LinkHost {
     }
 
     async fn open_window(&self, grant: PairingGrant) -> Result<PairingTicket, LinkError> {
+        if self.code_addrs().is_none() {
+            tracing::warn!(
+                "phones cannot be added right now: this device has no address on the home \
+                 network yet (no Wi-Fi or cable), so no phone could reach a code"
+            );
+            return Err(LinkError::Unavailable);
+        }
         let now = Moment {
             wall: self.shared.clock.now(),
             mono: self.shared.clock.monotonic(),
@@ -1144,6 +1184,33 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// No code at all rather than one nobody can use: a home listening on
+    /// every interface with nothing but this device's own addresses (no
+    /// Wi-Fi or cable yet) offers no code; one with a home-network address
+    /// does. A link bound to loopback on purpose (tests, the examples) is
+    /// taken at its word.
+    #[test]
+    fn a_code_needs_an_address_a_phone_can_reach() {
+        let addrs = |list: &[&str]| -> Vec<SocketAddr> {
+            list.iter().map(|addr| addr.parse().unwrap()).collect()
+        };
+        assert!(!reachable_from_home_network(&[], true));
+        assert!(!reachable_from_home_network(
+            &addrs(&["127.0.0.1:4242", "[::1]:4242"]),
+            true
+        ));
+        for reachable in ["192.168.1.20:4242", "[fd00::20]:4242", "10.0.2.15:4242"] {
+            assert!(reachable_from_home_network(
+                &addrs(&[reachable, "127.0.0.1:4242"]),
+                true
+            ));
+        }
+        assert!(reachable_from_home_network(
+            &addrs(&["127.0.0.1:4242"]),
+            false
+        ));
+    }
 
     #[test]
     fn one_source_cannot_hold_every_pending_slot() {
