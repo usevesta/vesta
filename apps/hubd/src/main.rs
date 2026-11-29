@@ -844,7 +844,8 @@ mod tests {
             link.shutdown().await;
         }
         // Started again on that folder: the link's files are not a home.
-        let (hub, _, link) = start_home(&args, &dir).await.unwrap();
+        let restart = Arc::new(vesta_link::lookup::MemoryNetwork::new());
+        let (hub, _, link) = start_home(&args, &dir, restart).await.unwrap();
         assert!(HomeFolder::load(&dir).unwrap().is_new());
         drop(hub);
         if let Some(link) = link {
