@@ -30,7 +30,7 @@ pub mod store;
 pub mod window;
 
 #[cfg(feature = "hub")]
-pub use host::{ApiStream, Clock, LinkHost, LinkHostError, LinkOptions, SystemClock};
+pub use host::{Clock, LinkHost, LinkHostError, LinkOptions, SystemClock};
 pub use iroh::{EndpointId, SecretKey};
 pub use payload::{
     DEFAULT_PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network,

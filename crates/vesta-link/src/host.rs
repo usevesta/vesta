@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, IncomingAddr, RecvStream,
-    SendStream, VarInt, presets,
+    AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, IncomingAddr, QuicTransportConfig,
+    RecvStream, SendStream, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr};
 use jiff::Timestamp;
@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use vesta_core::pairing::{
-    LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole,
+    LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream,
 };
 
 use crate::payload::{DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, is_home_network};
@@ -49,6 +49,10 @@ const MAX_PENDING: usize = 64;
 const MAX_PENDING_PER_SOURCE: usize = 8;
 /// Open connections per phone.
 const MAX_CONNS_PER_PHONE: usize = 4;
+/// Streams a phone may have open at once on one connection: one per
+/// HTTP connection its app's proxy forwards (a WebView keeps about six,
+/// plus the WebSocket). More wait on the phone's side until one ends.
+const MAX_STREAMS_PER_CONN: u32 = 16;
 /// API streams waiting for the Hub to serve them.
 const STREAM_BACKLOG: usize = 64;
 /// How often the window and guests' end times are checked without anyone
@@ -117,27 +121,12 @@ pub enum LinkHostError {
 }
 
 /// One stream opened by a paired phone on `vesta/api/1`: plain bytes in
-/// both directions (the Hub serves HTTP on it). The phone is named by its
-/// opaque id; look its role up on every request with [`LinkHost::phone`].
-pub struct ApiStream {
-    phone_id: String,
+/// both directions (the Hub serves HTTP on it). It reaches the Hub inside a
+/// [`PhoneStream`] that names the phone by its opaque id; look its role up
+/// on every request with [`LinkHost::phone`].
+struct ApiStream {
     recv: RecvStream,
     send: SendStream,
-}
-
-impl ApiStream {
-    /// The [`Phone::id`] of the phone that opened this stream.
-    pub fn phone_id(&self) -> &str {
-        &self.phone_id
-    }
-}
-
-impl std::fmt::Debug for ApiStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiStream")
-            .field("phone_id", &self.phone_id)
-            .finish_non_exhaustive()
-    }
 }
 
 impl AsyncRead for ApiStream {
@@ -190,7 +179,7 @@ struct Shared {
     clock: Arc<dyn Clock>,
     home_name: String,
     pair_timeout: Duration,
-    streams: mpsc::Sender<ApiStream>,
+    streams: mpsc::Sender<PhoneStream>,
 }
 
 impl Shared {
@@ -378,7 +367,7 @@ pub struct LinkHost {
     shared: Arc<Shared>,
     endpoint: Endpoint,
     pairing_domain: String,
-    streams: Mutex<Option<mpsc::Receiver<ApiStream>>>,
+    streams: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -497,6 +486,13 @@ impl LinkHost {
             .relay_mode(RelayMode::Disabled)
             .clear_address_lookup()
             .alpns(vec![ALPN_PAIR.to_vec(), ALPN_API.to_vec()])
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONN))
+                    // Phones never open one-way streams.
+                    .max_concurrent_uni_streams(VarInt::from_u32(0))
+                    .build(),
+            )
             .hooks(Gate(shared.clone()));
         if let Some(addr) = bind {
             builder = builder
@@ -560,9 +556,10 @@ impl LinkHost {
     }
 
     /// Streams opened by paired phones on `vesta/api/1`, for the Hub to
-    /// serve its API on. There is one receiver: the first caller gets it.
-    /// While nobody takes it (or it is full), phones' streams are refused.
-    pub fn api_streams(&self) -> Option<mpsc::Receiver<ApiStream>> {
+    /// serve its API on (also [`PhoneLink::take_streams`]). There is one
+    /// receiver: the first caller gets it. While nobody takes it (or it is
+    /// full), phones' streams are refused.
+    pub fn api_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
         self.streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -699,6 +696,14 @@ impl PhoneLink for LinkHost {
     fn subscribe(&self) -> broadcast::Receiver<LinkEvent> {
         self.shared.events.subscribe()
     }
+
+    async fn phone(&self, id: &str) -> Option<Phone> {
+        LinkHost::phone(self, id)
+    }
+
+    fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
+        self.api_streams()
+    }
 }
 
 async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
@@ -812,11 +817,7 @@ async fn serve_api(shared: &Shared, conn: Connection) {
         if recv.is_0rtt() {
             break;
         }
-        let stream = ApiStream {
-            phone_id: phone_id.clone(),
-            recv,
-            send,
-        };
+        let stream = PhoneStream::new(phone_id.clone(), ApiStream { recv, send });
         // Nobody serving, or too many waiting: the stream is dropped,
         // which resets it for the phone.
         let _ = shared.streams.try_send(stream);

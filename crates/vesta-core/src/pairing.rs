@@ -1,6 +1,8 @@
 //! "Add a phone": what the panel and the Hub say to each other about paired
 //! phones and the pairing window, and the seam ([`PhoneLink`]) between the
-//! Hub's API (`vesta-hub`) and the secure link (`vesta-link`).
+//! Hub's API (`vesta-hub`) and the secure link (`vesta-link`): the list of
+//! phones, the pairing window, and the streams paired phones open to use
+//! the home ([`PhoneStream`]), on which the Hub serves its API.
 //!
 //! Protocol and threat model: `docs/architecture/pairing.md`. Nothing the
 //! API serializes carries a key or a pairing secret: a phone is named by an
@@ -8,11 +10,14 @@
 //! drawn on its own screen ([`QrMatrix`]).
 
 use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{broadcast, mpsc};
 use ts_rs::TS;
 
 /// Longest name of a phone, in characters ("Móvil de la abuela").
@@ -307,6 +312,99 @@ pub trait PhoneLink: Send + Sync + 'static {
     /// Changes to tell the admins about. A receiver that lags should
     /// reload [`PhoneLink::phones`].
     fn subscribe(&self) -> broadcast::Receiver<LinkEvent>;
+
+    /// The phone with this [`Phone::id`] as it is now: `None` once it was
+    /// removed or its time as a guest ended. The Hub asks on every request
+    /// a phone makes, so a role is never cached per connection. The default
+    /// looks through [`PhoneLink::phones`].
+    async fn phone(&self, id: &str) -> Option<Phone> {
+        self.phones().await.into_iter().find(|phone| phone.id == id)
+    }
+
+    /// The streams paired phones open to this home, for the Hub to serve
+    /// its API on. There is one receiver: the first call takes it, later
+    /// calls get `None`. `None` as well for a link that carries no traffic
+    /// (the default).
+    fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
+        None
+    }
+}
+
+/// What a [`PhoneStream`] carries: bytes in both directions.
+pub trait StreamIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> StreamIo for T {}
+
+/// One stream a paired phone opened to this home, over a connection the
+/// link has already authenticated: plain bytes both ways (the Hub serves
+/// HTTP/1.1 and WebSocket upgrades on it), and the opaque id of the phone
+/// that opened it. The phone's role is deliberately not part of it: look
+/// it up with [`PhoneLink::phone`] for every request.
+pub struct PhoneStream {
+    phone_id: String,
+    io: Box<dyn StreamIo>,
+}
+
+impl PhoneStream {
+    pub fn new(phone_id: impl Into<String>, io: impl StreamIo) -> Self {
+        Self {
+            phone_id: phone_id.into(),
+            io: Box::new(io),
+        }
+    }
+
+    /// The [`Phone::id`] of the phone that opened this stream.
+    pub fn phone_id(&self) -> &str {
+        &self.phone_id
+    }
+}
+
+impl fmt::Debug for PhoneStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneStream")
+            .field("phone_id", &self.phone_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for PhoneStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PhoneStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
 }
 
 #[cfg(test)]
