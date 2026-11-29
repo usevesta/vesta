@@ -95,8 +95,97 @@ protocol version and address; it sends nothing to them. A device that does not a
 (`python -m tinytuya scan`) or skipped. Running it again updates keys and versions and keeps the
 names, rooms and presentation set since.
 
-Roadmap: adding devices by scanning the QR code the Smart Life app shows ("link a third-party
-service"), so no developer account and no tinytuya are needed.
+### From the wall panel, by signing in to the app (written, not live yet)
+
+`src/account` implements the other way in: on the panel, the person types the "User Code" their
+Smart Life / Tuya Smart app shows (Me → gear → Account and Security), scans a code with the app,
+and VESTA reads the account's devices once (names, categories, data points, local keys), hears
+them on the home network for their address and protocol version, and adds the ones the person
+picks through the same mapping as `tuya-import`. No developer account, no tinytuya, no JSON.
+Nothing of the account is stored, and controlling devices never touches the service. The session
+ends as soon as the account was read: VESTA asks the service to end it (one request, 5 s at most)
+and drops its tokens. The same happens when the sign-in is cancelled, replaced or left idle while
+the account is being read. If that request fails (a warning in the hub's log, without tokens),
+VESTA still holds nothing; the session then lapses at the service by itself.
+
+**It is not offered today.** The service identifies each calling project by a client ID and a
+"schema" that Tuya issues per integrator. VESTA has not registered yet and must never use another
+project's, so the repository holds none. The hub offers the sign-in only when both environment
+variables `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` are set (`account::provider_from_env`).
+
+How it talks to the service (Tuya publishes no prose spec; read from the sources below and
+written anew, no code copied):
+
+| Step | Request |
+|---|---|
+| A code to scan | `POST https://apigw.iotbing.com/v1.0/m/life/home-assistant/qrcode/tokens?clientid=…&usercode=…&schema=…` → `result.qrcode`; the panel shows `tuyaSmart--qrLogin?token=<qrcode>` |
+| Scanned? | `GET …/qrcode/tokens/<qrcode>?clientid=…&usercode=…` → `access_token`, `refresh_token`, `expire_time`, `uid`, `terminal_id`, `endpoint` (the account's regional address), `username` |
+| Homes | `GET <endpoint>/v1.0/m/life/users/homes` → `ownerId` of each |
+| Devices | `GET <endpoint>/v1.0/m/life/ha/home/devices` (`homeId`) → `id`, `name`, `local_key`, `category`, `sub`, … |
+| Data points | `GET <endpoint>/v1.0/m/life/devices/<id>/status` → `dpStatusRelationDTOS`: `dpId`, `statusCode`, `valueType`, `valueDesc`, `valueConvert`, `supportLocal` |
+| Sign out | `POST <endpoint>/v1.0/m/token/terminal/expire` (`accessToken`, `terminalId`) |
+
+That list is closed (`src/account/api.rs`). Requests after the sign-in carry `X-appKey`,
+`X-requestId` (a random UUID), `X-sid` (empty), `X-time`, `X-token` and `X-sign`; their
+parameters and body travel as `encdata`, and the answer's `result` is encrypted the same way:
+
+```text
+hash_key = hex(MD5(request id ‖ refresh token))
+secret   = first 16 hex characters of HMAC-SHA256(key = request id, message = hash_key)
+encdata  = base64(nonce) ‖ base64(AES-128-GCM(secret, nonce, JSON)),  nonce = 12 characters
+X-sign   = hex(HMAC-SHA256(key = hash_key, message = "X-appKey=…||X-requestId=…||X-time=…||X-token=…" ‖ encdata…))
+result   = base64(nonce ‖ AES-128-GCM(secret, nonce, JSON))
+```
+
+(MD5 is the service's choice for deriving that key; TLS is what protects the connection.) The
+SDK also refreshes tokens (`GET /v1.0/m/token/<refresh token>`); VESTA uses a session for a few
+seconds and does not.
+
+The session's token and signature only go to the service itself: the regional address a sign-in
+names must be HTTPS on port 443, a name (never an IP address) under `iotbing.com` (the one host
+the SDK source names) or under `tuyacn.com`, `tuyaus.com`, `tuyaeu.com`, `tuyain.com` (Tuya's data
+centres as its public developer documentation lists them; the SDK source does not name them), with
+no credentials, path or parameters. Anything else fails the sign-in and is named in the hub's log.
+The plain-HTTP loopback address the tests' mock uses exists in test builds only.
+
+What comes from the account is bounded: at most 16 homes and 256 devices are read; names lose
+control, invisible and text-direction characters and are cut to 64 characters; IDs and the code to
+scan are letters, digits, `-`, `_` and `.` only (never just dots), so none can change a request's
+path.
+
+Only data points the device reports unconverted (`valueConvert: "default"`, `supportLocal: true`)
+are taken: for the others the service's code, type and range describe a converted value, not what
+the device says on the home network. Devices behind a gateway (`sub`), unknown categories and
+devices whose data points could not be read show as "not supported yet"; devices not heard on the
+network show as "not found" (the account knows neither the local address nor the protocol
+version).
+
+**Tested, but never tried against the real service** (no registration, no account here). Tests
+cover the signing and key derivation against values worked out apart from the code, every request
+and the whole sign-in against a mock on loopback built from the SDK's payload shapes. Those values
+and that mock encode this crate's reading of the SDK's source; none is an answer captured from the
+service. To confirm with a first real sign-in:
+
+- that the service accepts VESTA's registration, these exact requests and this signature;
+- that the regional address it names is under one of the domains above (if not, the sign-in fails
+  and the log says which host; add its domain only after checking it is Tuya's);
+- **what it answers while the code is not scanned yet, when the code expires and when the person
+  says no in the app. The SDK documents no refusal codes, so VESTA cannot tell these apart and
+  never reports "declined in the app".** Every refusal counts as "not yet" until VESTA's own
+  3-minute limit ("the code expired"). The one exception reads no meaning into a code: the
+  refusal of the first check (the code was just shown) is taken as the waiting answer, and when a
+  different code then comes 3 times in a row the sign-in stops early as "something went wrong",
+  with only that code in the log. A refused user code and a refused registration both show as
+  "the code was not accepted";
+- how long a code really lasts, and that asking every 3 s is welcome;
+- that `valueDesc` scales match what devices report locally (checked here only by reasoning from
+  the SDK's `default` conversion);
+- the exact words of the app's menus in each language, quoted in the on-screen instructions.
+
+Sources: [tuya-device-sharing-sdk](https://github.com/tuya/tuya-device-sharing-sdk) 0.2.15 (MIT,
+© 2023 Tuya): `tuya_sharing/user.py`, `customerapi.py`, `home.py`, `device.py`; Home Assistant's
+`homeassistant/components/tuya/config_flow.py` (Apache-2.0) for the order of calls and the
+scanned text.
 
 ## How it behaves
 

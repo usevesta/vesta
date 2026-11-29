@@ -43,9 +43,16 @@ pub mod tuya {
 ///
 /// | App | Feature | Offered when |
 /// |---|---|---|
+/// | Smart Life / Tuya Smart | `tuya` | the environment holds a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` (`vesta_driver_tuya::account`) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
     let mut providers: Vec<Arc<dyn AccountProvider>> = Vec::new();
+    // `None` without a registration: the app is then simply not offered.
+    #[cfg(feature = "tuya")]
+    providers.extend(
+        vesta_driver_tuya::account::provider_from_env()
+            .map(|app| own_devices_only(vesta_driver_tuya::import::DRIVER, app)),
+    );
     providers
 }
 
@@ -392,6 +399,25 @@ mod tests {
                 .all(|provider| provider.info().id != DemoApp::ID),
             "a real hub never offers the made-up app"
         );
+    }
+
+    /// Only reads the environment: it belongs to the whole process and
+    /// tests run in parallel, so nothing here sets or clears a variable.
+    #[cfg(feature = "tuya")]
+    #[test]
+    fn the_tuya_apps_are_offered_only_with_a_registration() {
+        use vesta_driver_tuya::account::{ENV_CLIENT_ID, ENV_SCHEMA, provider_from_env};
+
+        let offered = account_providers()
+            .iter()
+            .any(|provider| provider.info().id == "smart_life");
+        let registered =
+            std::env::var_os(ENV_CLIENT_ID).is_some() && std::env::var_os(ENV_SCHEMA).is_some();
+        if !registered {
+            assert!(!offered, "offered without a registration");
+            assert!(account_providers().is_empty());
+        }
+        assert_eq!(offered, provider_from_env().is_some());
     }
 
     #[test]

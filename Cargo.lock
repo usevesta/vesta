@@ -6467,10 +6467,14 @@ version = "0.1.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
+ "axum",
+ "base64 0.22.1",
  "crc32fast",
  "getrandom 0.3.4",
  "hmac",
  "md-5",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -6479,6 +6483,7 @@ dependencies = [
  "tokio",
  "tracing",
  "vesta-core",
+ "webpki-roots",
 ]
 
 [[package]]

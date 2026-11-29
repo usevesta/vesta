@@ -10,9 +10,17 @@ publish.workspace = true
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
+# Signing in to the household's app (`src/account`): the service's answers
+# are base64, its request key is derived with MD5 (the service's choice;
+# nothing here relies on MD5 for security).
+base64.workspace = true
 crc32fast.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+md-5 = "0.11"
+# HTTPS to the app's service, only while someone signs in (`src/account`).
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,9 +29,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 vesta-core.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
-md-5 = "0.11"
+axum = { workspace = true, features = ["http1", "tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints]
