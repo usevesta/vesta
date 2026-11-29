@@ -195,6 +195,33 @@ async fn a_phone_joins_by_scanning_the_code() {
 }
 
 #[tokio::test]
+async fn a_phone_that_joins_hears_the_name_the_home_has_now() {
+    // Started before the home had a name (the first run names it later).
+    let home = start().await;
+    let first = client::pair(&home.open(PhoneRole::Member).await, "Hall phone", &phone())
+        .await
+        .unwrap();
+    assert_eq!(first.home.home_name, "Test home");
+
+    home.host.set_home_name("  Casa de prueba ");
+    let next = home.host.window().await.unwrap().link;
+    let second = client::pair(&next, "Kitchen phone", &phone())
+        .await
+        .unwrap();
+    assert_eq!(second.home.home_name, "Casa de prueba");
+
+    // Through the trait the Hub holds; a name with nothing to show changes
+    // nothing.
+    let link: &dyn PhoneLink = &home.host;
+    link.set_home_name("Casa de la playa");
+    link.set_home_name(" \u{200B} ");
+    let next = home.host.window().await.unwrap().link;
+    let third = client::pair(&next, "Hall tablet", &phone()).await.unwrap();
+    assert_eq!(third.home.home_name, "Casa de la playa");
+    home.stop().await;
+}
+
+#[tokio::test]
 async fn a_wrong_code_is_refused_and_does_not_block_the_right_one() {
     let home = start().await;
     let link = home.open(PhoneRole::Member).await;

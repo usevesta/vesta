@@ -9,7 +9,7 @@
 //! on (see `serve` below and the tests).
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, IncomingAddr, QuicTransportConfig,
-    RecvStream, SendStream, VarInt, presets,
+    AfterHandshakeOutcome, Builder, Connection, EndpointHooks, Incoming, IncomingAddr,
+    QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointId, RelayMode, TransportAddr};
 use jiff::Timestamp;
@@ -31,7 +31,10 @@ use vesta_core::pairing::{
 };
 
 use crate::payload::{DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, is_home_network};
-use crate::store::{PhoneStore, RenameError, StoreError, load_or_create_identity};
+use crate::store::{
+    LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port, load_or_create_identity,
+    save_link_port,
+};
 use crate::window::{Moment, OpenError, OsSecrets, Pairing, Presented, WindowView};
 use crate::wire::{ALPN_API, ALPN_PAIR, MAX_REQUEST_BYTES, PairRequest, PairResponse, close};
 
@@ -88,11 +91,16 @@ impl Clock for SystemClock {
 pub struct LinkOptions {
     /// Where `identity.key` and `clients.json` live.
     pub data_dir: PathBuf,
-    /// What phones call this home ("(home name) is ready").
+    /// What phones that join are told the home is called ("(home name) is
+    /// ready"), until [`LinkHost::set_home_name`] says otherwise.
     pub home_name: String,
     /// Host of the link in the QR code; see [`DEFAULT_PAIRING_DOMAIN`].
     pub pairing_domain: String,
-    /// Where to listen. `None`: every interface, any free port.
+    /// Where to listen. `None`: every interface, on the port the link used
+    /// last time (remembered in `link.json` in `data_dir`, so phones find
+    /// the home where they left it after a restart), or any free port the
+    /// first time and when that one is taken. When set, it wins and
+    /// nothing is remembered.
     pub bind: Option<SocketAddr>,
     pub clock: Arc<dyn Clock>,
     /// How long a phone has to send its pairing request once connected.
@@ -177,7 +185,7 @@ struct Shared {
     state: Mutex<State>,
     events: broadcast::Sender<LinkEvent>,
     clock: Arc<dyn Clock>,
-    home_name: String,
+    home_name: Mutex<String>,
     pair_timeout: Duration,
     streams: mpsc::Sender<PhoneStream>,
 }
@@ -268,7 +276,11 @@ impl Shared {
     fn paired(&self, state: &State, phone: &Phone) -> PairResponse {
         PairResponse::Paired {
             home_id: state.store.home_id().to_owned(),
-            home_name: self.home_name.clone(),
+            home_name: self
+                .home_name
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             role: phone.role,
             expires_at: phone.expires_at,
         }
@@ -371,6 +383,88 @@ pub struct LinkHost {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Listens on the port the link used last time, so phones find the home at
+/// the addresses they cached (a wall tablet restarts after every power
+/// cut). Another port only when that one is taken, and then that one is
+/// remembered instead.
+async fn bind_where_last_time(
+    data_dir: PathBuf,
+    last_port: Result<Option<u16>, StoreError>,
+    builder: impl Fn() -> Builder,
+) -> Result<Endpoint, LinkHostError> {
+    let (last, may_save) = match last_port {
+        Ok(last) => (last, true),
+        Err(StoreError::NewerFile { .. }) => {
+            tracing::warn!(
+                "{LINK_FILE} was written by a newer version: listening on any free port \
+                 and leaving the file as it is"
+            );
+            (None, false)
+        }
+        Err(err) => {
+            tracing::warn!(
+                "could not read where the link listened last time ({err}); listening on any free port"
+            );
+            (None, true)
+        }
+    };
+    let mut endpoint = None;
+    if let Some(port) = last {
+        let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        // Both families on that port, as a phone may have cached either.
+        if let Ok(both) = builder()
+            .clear_ip_transports()
+            .bind_addr(v4)
+            .and_then(|b| b.bind_addr(v6))
+        {
+            endpoint = both.bind().await.ok();
+        }
+        // No IPv6 here (or only its port is taken): IPv4 on that port, IPv6
+        // wherever it can.
+        if endpoint.is_none()
+            && let Ok(v4_only) = builder().bind_addr(v4)
+        {
+            endpoint = v4_only.bind().await.ok();
+        }
+        if endpoint.is_none() {
+            tracing::warn!(
+                port,
+                "the port the link used last time is taken: listening on another one; \
+                 phones that knew the old one cannot reach the home until they are added again"
+            );
+        }
+    }
+    let endpoint = match endpoint {
+        Some(endpoint) => endpoint,
+        None => builder()
+            .bind()
+            .await
+            .map_err(|err| LinkHostError::Bind(err.to_string()))?,
+    };
+    let bound = endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|addr| addr.port() != 0)
+        .min_by_key(|addr| addr.is_ipv6())
+        .map(|addr| addr.port());
+    if may_save
+        && let Some(port) = bound
+        && Some(port) != last
+    {
+        let saved = tokio::task::spawn_blocking(move || save_link_port(&data_dir, port)).await;
+        match saved {
+            Ok(Ok(())) => tracing::info!(
+                port,
+                "the link listens on a new port, remembered for the next start"
+            ),
+            Ok(Err(err)) => tracing::warn!("could not remember the link's port: {err}"),
+            Err(err) => tracing::warn!("could not remember the link's port: {err}"),
+        }
+    }
+    Ok(endpoint)
+}
+
 /// One source of incoming connections: an IPv4 address or an IPv6 /64 (a
 /// single device owns a whole /64 worth of addresses).
 type Source = [u8; 8];
@@ -453,10 +547,16 @@ impl LinkHost {
             clock,
             pair_timeout,
         } = options;
-        let (secret_key, store) = tokio::task::spawn_blocking(move || {
-            let key = load_or_create_identity(&data_dir)?;
-            let store = PhoneStore::open(&data_dir)?;
-            Ok::<_, StoreError>((key, store))
+        let dir = data_dir.clone();
+        let (secret_key, store, last_port) = tokio::task::spawn_blocking(move || {
+            let key = load_or_create_identity(&dir)?;
+            let store = PhoneStore::open(&dir)?;
+            // Only needed when the caller leaves the address to us.
+            let last_port = match bind {
+                Some(_) => Ok(None),
+                None => load_link_port(&dir),
+            };
+            Ok::<_, StoreError>((key, store, last_port))
         })
         .await
         .map_err(|err| LinkHostError::Bind(err.to_string()))??;
@@ -474,36 +574,38 @@ impl LinkHost {
             }),
             events,
             clock,
-            home_name,
+            home_name: Mutex::new(home_name),
             pair_timeout,
             streams: streams_tx,
         });
 
         // `Minimal`: no address lookup service at all, so nothing is
         // published or resolved. Relays are off explicitly as well.
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
-            .relay_mode(RelayMode::Disabled)
-            .clear_address_lookup()
-            .alpns(vec![ALPN_PAIR.to_vec(), ALPN_API.to_vec()])
-            .transport_config(
-                QuicTransportConfig::builder()
-                    .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONN))
-                    // Phones never open one-way streams.
-                    .max_concurrent_uni_streams(VarInt::from_u32(0))
-                    .build(),
-            )
-            .hooks(Gate(shared.clone()));
-        if let Some(addr) = bind {
-            builder = builder
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key.clone())
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+                .alpns(vec![ALPN_PAIR.to_vec(), ALPN_API.to_vec()])
+                .transport_config(
+                    QuicTransportConfig::builder()
+                        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONN))
+                        // Phones never open one-way streams.
+                        .max_concurrent_uni_streams(VarInt::from_u32(0))
+                        .build(),
+                )
+                .hooks(Gate(shared.clone()))
+        };
+        let endpoint = match bind {
+            Some(addr) => builder()
                 .clear_ip_transports()
                 .bind_addr(addr)
-                .map_err(|err| LinkHostError::Bind(err.to_string()))?;
-        }
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|err| LinkHostError::Bind(err.to_string()))?;
+                .map_err(|err| LinkHostError::Bind(err.to_string()))?
+                .bind()
+                .await
+                .map_err(|err| LinkHostError::Bind(err.to_string()))?,
+            None => bind_where_last_time(data_dir, last_port, builder).await?,
+        };
 
         let tasks = vec![
             tokio::spawn(accept_loop(endpoint.clone(), shared.clone())),
@@ -564,6 +666,22 @@ impl LinkHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// What the home is called now (also [`PhoneLink::set_home_name`]):
+    /// every phone that joins from here on is told this name. Cleaned like
+    /// any name that comes from elsewhere; one with nothing left to show is
+    /// ignored. Phones that joined before learn it from the Hub's API.
+    pub fn set_home_name(&self, name: &str) {
+        let Some(name) = vesta_core::clean_name(name, vesta_core::MAX_HOME_NAME_CHARS) else {
+            tracing::debug!("a home name with nothing to show was ignored");
+            return;
+        };
+        *self
+            .shared
+            .home_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = name;
     }
 
     /// The phone with this id as it is now: `None` once it was removed or
@@ -699,6 +817,10 @@ impl PhoneLink for LinkHost {
 
     async fn phone(&self, id: &str) -> Option<Phone> {
         LinkHost::phone(self, id)
+    }
+
+    fn set_home_name(&self, name: &str) {
+        LinkHost::set_home_name(self, name);
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {

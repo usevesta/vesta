@@ -151,14 +151,15 @@ curl -X POST localhost:8080/api/v1/dev/code-reused                        # "Som
 ```
 
 With `--data-dir DIR` phones are added for real through `crates/vesta-link`, on the home network
-only: the hub keeps its key, its phones and the hashed settings PIN in DIR (readable by its owner
-only), and those two routes are gone. No app scans the code yet, so a small example joins in a
+only: the hub keeps its key, its phones, the hashed settings PIN and the port its link listens on
+(so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
+are gone. No app scans the code yet, so a small example joins in a
 phone's place. It reads the link the code holds from standard input (read the code with any QR
 reader; the link carries a secret, so keep it out of the shell history):
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
-cargo run -p vesta-link --features client --example join -- /tmp/vesta-phone
+cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone
 ```
 
 `--dev --data-dir` is real pairing with sign-in off, so `vesta-hubd` marks such a folder
@@ -169,10 +170,40 @@ folder), start it and choose a new one on
 the panel (every admin is told). Deleting the file is not enough: a home with phones of people who
 live here and no PIN file keeps the PIN locked.
 
-`--home-name NAME` sets what phones call the home (default "Home"); with `--home`, it is the name
-chosen on the panel, as of the hub's last start. What is built, what is not
-and where the code differs from the design:
+Phones are told the name the home has now (the config's `home_name`; with `--home`, the name
+chosen on the panel), also when it was named or renamed after the hub started; phones added before
+learn a new name when they next connect. `--home-name NAME` is only for a home with no name yet
+(default "Home"). What is built, what is not and where the code differs from the design:
 [`docs/architecture/pairing.md`](docs/architecture/pairing.md).
+
+#### A phone on a computer
+
+The same example plays the rest of a phone: the homes it was added to and the local proxy its
+app's WebView talks to. The proxy serves the UI itself (a built `web/dist`) on `127.0.0.1` and
+forwards only `/api` to the active home over the encrypted link:
+
+```sh
+cargo run -p vesta-link --features client --example phone -- homes /tmp/vesta-phone      # * marks the active one
+cargo run -p vesta-link --features client --example phone -- use /tmp/vesta-phone 2      # switch homes
+cargo run -p vesta-link --features client --example phone -- run /tmp/vesta-phone --ui web/dist [--port 9100]
+```
+
+`run` prints a one-time sign-in URL (valid once, for 60 s; press Enter for another). Open it in a
+browser on the same computer, or use it with `curl`:
+
+```sh
+curl -c jar -b jar "<the URL>"                                          # 303, the cookie lands in ./jar
+curl -b jar -H "Origin: http://127.0.0.1:9100" http://127.0.0.1:9100/api/v1/health
+```
+
+With a hub started with `--data-dir` (as above) this is the home's real panel, through the
+encrypted link. To try the phone's side without a hub, `home_double` is a stand-in home (echo and
+WebSocket routes, the one the proxy tests use); it prints its pairing link on standard output:
+
+```sh
+cargo run -p vesta-link --all-features --example home_double -- --bind 127.0.0.1:9101 > link.txt
+cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone < link.txt
+```
 
 Without `--dev` the hub needs a sign-in: it logs a one-time URL at start-up (single use, valid
 for 60 s) to open in a browser on the same machine. Add `--ui web/dist` (after `pnpm build`) to

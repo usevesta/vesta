@@ -1,10 +1,10 @@
 # Local session
 
 How the panel proves to its **local endpoint** that it is the panel. The local endpoint is the
-Hub on the wall tablet (and on a desktop running the app with `--features hub`), and later the
-`vesta-link` proxy on phones. Code: `crates/vesta-hub/src/auth.rs` (sessions),
-`crates/vesta-hub/src/assets.rs` (UI serving), `apps/tauri/src-tauri/src/{hub,panel}.rs` (the
-shell).
+Hub on the wall tablet (and on a desktop running the app with `--features hub`), and the
+`vesta-link` proxy on phones (see [Phones](#phones)). Code: `crates/vesta-hub/src/auth.rs`
+(sessions), `crates/vesta-hub/src/assets.rs` (UI serving), `apps/tauri/src-tauri/src/{hub,panel}.rs`
+(the shell), `crates/vesta-link/src/proxy/` (the phone's proxy).
 
 ## Why loopback is not enough
 
@@ -111,6 +111,37 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
   and `Referrer-Policy: no-referrer`. Tauri's own CSP for `tauri://` is off: the Hub serves the
   page and sends the policy.
 
+## Phones
+
+On a phone the local endpoint is the `vesta-link` proxy (`PhoneProxy`, feature `client`), and it
+gives the phone's WebView the same guarantees the Hub gives the wall panel:
+
+- It listens on `127.0.0.1` only and serves the bundled UI itself, with the same headers. The
+  frontend is the same build as on the panel; no page or script from a home ever reaches the
+  WebView.
+- The same sign-in: the app asks the proxy for a one-time code (`PhoneProxy::login_url`, 128
+  bits, single use, 60 s), opens the WebView at `/api/v1/session?code=…`, and the proxy answers
+  that route itself (it is never forwarded) with the same `HttpOnly; SameSite=Strict` cookie and
+  `303 → /`.
+- The same checks: exact `Host` and `Origin` (the proxy's own origin, port included, plus
+  origins configured explicitly) on every request, WebSocket upgrades included (`403`
+  otherwise), and the session cookie on every `/api/*` request (`401`). One check more than
+  the Hub: an `/api/*` request the browser marks as started by another site (`Sec-Fetch-Site:
+  same-site` or `cross-site`) is refused, since a page on another local port that navigates
+  the browser to an API URL sends the cookie and no `Origin`. Then the cookie is
+  stripped and the request travels to the active home over the encrypted link; the home learns
+  who is calling from the phone's key, never from a cookie.
+- What comes back is filtered: a short list of headers, harmless content types only, and a
+  sandboxing `Content-Security-Policy` on every answer, so a hostile home (a malicious QR
+  sticker) cannot set cookies on the app's origin, redirect it or run code there.
+- **One home at a time.** Cookies ignore ports, so a second home on a second port would share
+  the cookie anyway. Switching homes ends every session and every open connection, the
+  WebSocket included; the app signs the WebView in again.
+
+The session code is a copy of the small part of `auth.rs` the phone needs (phones build without
+the Hub); the two should become shared code. A phone on a computer, for development, is the
+`phone` example of `crates/vesta-link` (see the README).
+
 ## `ApiAuth::Disabled`
 
 No authentication: every request to the loopback listener that passes the local-only guard
@@ -131,4 +162,6 @@ running a `--dev` hub, any program and any local web page can control the simula
 | Script injection in the panel | `script-src 'self'`; the cookie is `HttpOnly`. |
 | Port squatting by a local app | The shell only ever opens the port it bound itself; a taken port just means another free one. |
 | A desktop browser sending the cookie to other local servers it visits on the same host | Possible with `vesta-hubd` in a desktop browser (cookies ignore ports). Not in the app: its webview has its own cookie store and cannot leave the panel's origin. |
+| Another app on a phone calls the proxy | No cookie: `401`, and nothing reaches the home. |
+| A home the phone was tricked into joining (a malicious QR sticker) | Its answers cannot set cookies, redirect, or run as a page on the app's origin (filtered headers and types, `sandbox` policy); switching away from it ends its sessions and sockets. |
 | Malware with the user's privileges reading the app's memory or webview storage | Out of scope: it already controls the device. |
