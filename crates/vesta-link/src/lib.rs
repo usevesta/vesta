@@ -10,7 +10,23 @@
 //!   implements [`vesta_core::PhoneLink`]).
 //! - `client`: joining a home from a pairing link ([`client::pair`]) and
 //!   connecting to it afterwards; the homes this phone was added to
-//!   ([`homes::Homes`]).
+//!   ([`homes::Homes`]); and the local proxy the app's WebView talks to
+//!   ([`proxy::PhoneProxy`]), which serves the bundled UI and forwards
+//!   only `/api/*` to the active home over the link.
+//!
+//! A phone on a computer, for the developer loop:
+//!
+//! ```sh
+//! # a home that answers HTTP on the link (a test double; prints the link)
+//! cargo run -p vesta-link --all-features --example home_double
+//! # join it (the link is read from standard input), then run the proxy
+//! cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone
+//! cargo run -p vesta-link --features client --example phone -- run /tmp/vesta-phone --ui web/dist
+//! ```
+//!
+//! `run` prints a one-time URL to open in a browser (or to hand to `curl`
+//! with a cookie jar). Against a hub that serves its API on the link, that
+//! is the home's real panel through the encrypted connection.
 //!
 //! Transport and authentication are iroh's (QUIC + TLS 1.3 with raw public
 //! keys). Nothing here invents cryptography: secrets come from the OS
@@ -27,6 +43,8 @@ pub mod client;
 pub mod homes;
 #[cfg(feature = "hub")]
 mod host;
+#[cfg(feature = "client")]
+pub mod proxy;
 #[cfg(feature = "hub")]
 pub mod store;
 #[cfg(feature = "hub")]

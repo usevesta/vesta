@@ -12,8 +12,19 @@ default = []
 # The home's side: identity, the list of phones, the pairing window and the
 # accepting endpoint. Never enabled in iOS builds.
 hub = []
-# A phone's side: scanning a pairing link and joining a home.
-client = []
+# A phone's side: scanning a pairing link and joining a home, the homes this
+# phone was added to, and the local proxy the app's WebView talks to. Only
+# this feature compiles the proxy and uses hyper directly (its HTTP/1
+# server and client; iroh already depends on hyper's client for relays), so
+# hub-only builds do not carry the proxy.
+client = [
+    "dep:bytes",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:percent-encoding",
+    "tokio/net",
+]
 
 [dependencies]
 async-trait.workspace = true
@@ -28,21 +39,39 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tracing.workspace = true
 vesta-core.workspace = true
+# The phone's local proxy (feature `client`); see the workspace manifest.
+bytes = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio"] }
+# Checking UI and API paths before anything is served or forwarded.
+percent-encoding = { workspace = true, optional = true }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["sink", "std"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# The proxy tests' WebSocket client and the test double's echo.
+tokio-tungstenite.workspace = true
 
 [[example]]
 name = "pair_in_process"
 required-features = ["hub", "client"]
 
 [[example]]
-name = "join"
+name = "phone"
 required-features = ["client"]
+
+[[example]]
+name = "home_double"
+required-features = ["hub", "client"]
 
 [[test]]
 name = "pairing"
+required-features = ["hub", "client"]
+
+[[test]]
+name = "proxy"
 required-features = ["hub", "client"]
 
 [lints]
