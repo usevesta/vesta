@@ -336,6 +336,16 @@ async fn the_webview_reads_its_home_through_the_proxy() {
                 .any(|(name, value)| name == "host" && *value == proxy.addr().to_string())
         );
     }
+    // Besides, the proxy asked the home's name once, for its one
+    // connection (in the background).
+    let asked = tokio::time::timeout(Duration::from_secs(5), async {
+        while home.log.names_asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(asked.is_ok(), "the proxy asks the home's name");
+    assert_eq!(home.log.names_asked(), 1);
     home.stop().await;
 }
 

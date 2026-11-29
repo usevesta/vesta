@@ -40,8 +40,8 @@ use vesta_core::{
     AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, DeviceConfig,
     DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
     EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig, MAX_DEVICE_NAME_CHARS,
-    MAX_ROOM_NAME_CHARS, RejectReason, Room, RoomChoice, RoomConfig, RoomId, SetupState, Snapshot,
-    Subscription, Target, Timestamp, typed_home_name, typed_name,
+    MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice, RoomConfig, RoomId, SetupState,
+    Snapshot, Subscription, Target, Timestamp, typed_home_name, typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -75,6 +75,9 @@ pub(crate) struct Runtime {
     /// The home's name and whether it is set up (`config.json`'s
     /// `home_name` and `setup`). Never held across an `.await`.
     home: RwLock<HomeSettings>,
+    /// The link to the home's phones, told the home's name as it changes
+    /// ([`PhoneLink::set_home_name`]): what a phone that joins hears.
+    phone_link: Option<Arc<dyn PhoneLink>>,
     /// Builds the drivers of devices added later.
     registry: Registry,
     /// Where added, changed and removed devices are saved.
@@ -142,6 +145,7 @@ impl Runtime {
                 name: config.home_name.trim().to_owned(),
                 setup: config.setup,
             }),
+            phone_link: options.phone_link.clone(),
             registry: registry.clone(),
             store: RwLock::new(Arc::new(MemoryConfigStore)),
             driver_state: options.driver_state.clone(),
@@ -155,6 +159,9 @@ impl Runtime {
             slow_command_timeout: options.slow_command_timeout,
         });
         tasks.spawn(record_updates(Arc::clone(&runtime), rx));
+        // The link may have been started with another name (a new home is
+        // named later, on the panel).
+        runtime.tell_link(&runtime.home.read().unwrap_or_else(PoisonError::into_inner));
         runtime
     }
 
@@ -552,10 +559,24 @@ impl Runtime {
         *self.home.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
         self.changed
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if next.name != current.name {
+            self.tell_link(&next);
+        }
         if next.setup != current.setup {
             tracing::info!("the home is set up: the panel shows it from now on");
         }
         Ok(next.info())
+    }
+
+    /// Tells the link what the home is called now, for the phones that join
+    /// from here on. Nothing while the home has no name: the link keeps the
+    /// one it was started with.
+    fn tell_link(&self, home: &HomeSettings) {
+        if let Some(link) = &self.phone_link
+            && !home.name.is_empty()
+        {
+            link.set_home_name(&home.name);
+        }
     }
 
     /// Stops the loops of devices added after start (the others belong to

@@ -102,8 +102,8 @@ const DEV_DASHBOARD: &str = vesta_drivers::demo::DASHBOARD;
 /// The devices' state, next to the config file unless `--state-dir` says.
 const DEFAULT_STATE_DIR: &str = "state";
 /// What phones are told the home is called while it has no name yet (a
-/// new `--home`). They hear the name chosen on the panel once the hub is
-/// started again.
+/// new `--home`). Once it has one (the first run), phones that join hear
+/// that, and phones added before learn it when they next connect.
 const UNNAMED_HOME: &str = "Home";
 
 #[derive(Debug, Parser)]
@@ -188,8 +188,9 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
-    /// What phones call this home when they are added. (With `--home`, the
-    /// name chosen on the panel.)
+    /// What phones that are added call this home while its config gives it
+    /// no name. Otherwise they hear the config's name, as `/api/v1/home`
+    /// says it (with `--home`, the name chosen on the panel).
     #[arg(long, value_name = "NAME", default_value = UNNAMED_HOME)]
     home_name: String,
 

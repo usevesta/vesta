@@ -95,8 +95,11 @@ describe('the first run', () => {
     expect(await itemsNow()).toEqual([])
     const { dashboard } = await fetchVersionedDashboard({ baseUrl: running().baseUrl, fetch: running().fetch })
     expect(dashboard.pages).toEqual([])
-    // Only the link's own files: the home's come with the first saves.
-    expect((await readdir(folder)).filter((name) => name.endsWith('.json'))).toEqual([])
+    // Only the link's own files (where it listens, `link.json`, is written
+    // as it starts; its phones, `clients.json`, when one is added): the
+    // home's come with the first saves.
+    const linkFiles = ['link.json', 'clients.json']
+    expect((await readdir(folder)).filter((name) => name.endsWith('.json') && !linkFiles.includes(name))).toEqual([])
   })
 
   it('will not finish before a settings PIN is chosen', async () => {

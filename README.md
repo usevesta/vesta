@@ -166,9 +166,10 @@ folder), start it and choose a new one on
 the panel (every admin is told). Deleting the file is not enough: a home with phones of people who
 live here and no PIN file keeps the PIN locked.
 
-`--home-name NAME` sets what phones call the home (default "Home"); with `--home`, it is the name
-chosen on the panel, as of the hub's last start. What is built, what is not
-and where the code differs from the design:
+Phones are told the name the home has now (the config's `home_name`; with `--home`, the name
+chosen on the panel), also when it was named or renamed after the hub started; phones added before
+learn a new name when they next connect. `--home-name NAME` is only for a home with no name yet
+(default "Home"). What is built, what is not and where the code differs from the design:
 [`docs/architecture/pairing.md`](docs/architecture/pairing.md).
 
 #### A phone on a computer

@@ -194,6 +194,12 @@ impl Upstream {
                     // "connected" finds it.
                     *self.conn() = Some(conn.clone());
                     self.set(LinkState::Connected);
+                    // What the home is called now, in the background.
+                    tokio::spawn(super::home_name::learn(
+                        conn.clone(),
+                        homes.clone(),
+                        home.hub,
+                    ));
                     let why = conn.closed().await;
                     self.conn().take();
                     if why == ConnectError::NotPaired {

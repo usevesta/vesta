@@ -40,6 +40,7 @@
 //! `413` (request body too large). The app learns *why* from
 //! [`PhoneProxy::status`], typed ([`LinkState`]).
 
+mod home_name;
 mod session;
 mod ui;
 mod upstream;
@@ -101,8 +102,10 @@ pub struct Limits {
     /// Streams open to the home at once: one per WebView connection that
     /// made an `/api/*` request, kept while that connection lives (the hub
     /// closes a stream idle for 30 s). Well under what the hub allows a
-    /// phone's connection (16). Beyond this a request waits up to
-    /// `wait_for_home` for one to free up, then gets `503`.
+    /// phone's connection (16), which also leaves room for the one the
+    /// proxy opens itself after each connection, briefly, to ask the
+    /// home's name. Beyond this a request waits up to `wait_for_home` for
+    /// one to free up, then gets `503`.
     pub max_streams: usize,
     /// Largest request head (and the home's response head), in bytes.
     pub max_header_bytes: usize,

@@ -18,8 +18,10 @@
 //!   name sent in the same request.
 //! - **Saved, then live** (`Runtime::update_home`): `config.json` first;
 //!   then every WebSocket session is sent a fresh `snapshot`, so every
-//!   screen asks again what to show. The request runs in a task of its
-//!   own.
+//!   screen asks again what to show, and a new name goes to the link
+//!   (`PhoneLink::set_home_name`), so a phone that joins next hears it.
+//!   Phones that joined before read it here when they next connect. The
+//!   request runs in a task of its own.
 //! - The first run cannot be started again from here (`set_up: false` is
 //!   `422 invalid_update`).
 

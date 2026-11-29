@@ -23,7 +23,7 @@ the app's data folder (`~/Library/Application Support/com.usevesta.app/` on macO
 | `scenes.json` | The household's scenes ([`scenes.md`](scenes.md)) | When the first scene is saved. A new home has none, and the first run writes none. A broken one does not stop the Hub or hold up the first run: the home runs without scenes and the file is left alone |
 | `state/` | What devices remember across restarts (never secrets) | By the devices |
 | `settings-pin.json` | The settings PIN, hashed (see [`pairing.md`](pairing.md)) | When one is chosen; owner-only |
-| `identity.key`, `clients.json` | The hub's key and the phones of the home (`vesta-hubd --home` only: the app has no link yet) | When the hub starts / a phone is added |
+| `identity.key`, `link.json`, `clients.json` | The hub's key, the port the link listens on (so phones find the home again after a restart) and the phones of the home (`vesta-hubd --home` only: the app has no link yet) | When the hub starts (`link.json` again if that port was taken) / a phone is added |
 
 `vesta-hubd --home` creates the folder readable by its owner only (`0700`), refuses one marked
 `DEVELOPMENT-ONLY` by `--dev`, and keeps everything else as `--config`/`--dashboard`/`--data-dir`
@@ -63,6 +63,12 @@ Finishing the first run removes `setup`. It cannot be set back from the panel.
 - Saved first (`ConfigStore::set_home`, the rest of the file's text kept), then live; every
   WebSocket session then gets a fresh snapshot, and the panel asks `GET /home` again on every
   snapshot, so a second screen notices when the first run ends elsewhere.
+- **Phones hear the name the home has now.** The Hub tells the link the home's name when it
+  starts and whenever it changes (`PhoneLink::set_home_name`), so a phone that joins after the
+  first run is told the chosen name ("Casa is ready"), not the one the link was started with
+  ("Home" for a new home). A phone added earlier asks `GET /home` each time it connects to the
+  home and keeps the answer in its list of homes; a name given to the home on that phone still
+  wins there.
 - `vesta-hubd --dev` runs the simulated home, which is set up: the development loop never meets
   the first run and stays one command. To try the first run: `vesta-hubd --home <empty folder>`
   (add `--demo-app` for "Connect an app"), or `?demo=1&first_run=1` with no hub at all.
@@ -138,6 +144,7 @@ is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 | Refusals; finishing without a PIN changes nothing, also with sign-in off | same |
 | Everyone reads `GET /home`, only admins `PATCH` it, through a phone's tunnel; it is not the "household" level scenes are activated with | `tests/phone_api.rs`, unit tests in `access.rs` |
 | `config.json` created by its first save, owner-only; `set_home` keeps the rest of the text | unit tests in `runtime.rs` |
+| A phone that joins after the home was named (or renamed) is told its name; one added before learns it when it next connects, and its own name for the home still wins | `crates/vesta-hub/tests/phone_proxy.rs` (the real link, the Hub and the phone's proxy); `crates/vesta-link/tests/pairing.rs`; unit test in `vesta-link`'s `homes.rs` |
 | `vesta-hubd --home`: flags, a new folder is a real empty home, owner-only | unit tests in `apps/hubd/src/main.rs` |
 | The app: an empty data folder is a real, empty home; a home from before stays set up | unit test in `apps/tauri/src-tauri/src/hub.rs` |
 | Steps, resuming, "make my screen for me" (things only, no scene buttons), the store, the live API, leaving the sample home, what the sample home starts with | `web/src/setup/*.test.ts`, `web/src/live/setup.test.ts`, `web/src/app/sample-home.test.ts`, `web/src/demo/demo-start.test.ts` |
@@ -145,9 +152,10 @@ is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 
 ## Honest limits
 
-- **Phones learn the name at the next restart.** The link to phones is started with the name the
-  home has when the Hub starts ("Home" for a new one); a phone added before the next restart is
-  told that one. (The app has no link yet.)
+- **A phone hears a new name when it next connects**, not while it stays connected: renaming
+  the home does not reach a phone's list of homes until the app connects again (it starts, or
+  the phone changes networks). What the app shows inside the home comes from `GET /home` and is
+  current. (The app has no link yet.)
 - **Not checked in the app.** The flow was walked in a desktop browser against `vesta-hubd
   --home` (and in demo mode); the app's change (`hub.rs`) was checked by its unit test and a
   desktop compile, not by running the app or on Android (running it would use the app's real

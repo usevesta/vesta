@@ -73,13 +73,20 @@ pub struct Seen {
     pub stream: usize,
 }
 
-/// Every request the home saw, in order.
+/// Every request the home saw, in order, but the proxy's own question
+/// for the home's name after each connection (`GET /api/v1/home`), which
+/// is only counted.
 #[derive(Debug, Clone, Default)]
-pub struct Log(Arc<Mutex<Vec<Seen>>>);
+pub struct Log(Arc<Mutex<Vec<Seen>>>, Arc<AtomicUsize>);
 
 impl Log {
     pub fn all(&self) -> Vec<Seen> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// How many times a phone asked the home's name.
+    pub fn names_asked(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 
     pub fn targets(&self) -> Vec<String> {
@@ -259,6 +266,13 @@ async fn answer(
         .iter()
         .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("?").to_owned()))
         .collect();
+    let path = request.uri().path().to_owned();
+    if path == "/api/v1/home" {
+        // As the Hub answers it (`vesta_core::HomeInfo`).
+        log.1.fetch_add(1, Ordering::SeqCst);
+        let json = serde_json::json!({ "name": name, "set_up": true });
+        return full(StatusCode::OK, "application/json", json.to_string());
+    }
     log.0.lock().unwrap().push(Seen {
         method: request.method().to_string(),
         target: target.clone(),
@@ -266,7 +280,6 @@ async fn answer(
         phone: phone.to_owned(),
         stream,
     });
-    let path = request.uri().path().to_owned();
     match path.as_str() {
         "/api/v1/health" => full(StatusCode::OK, "application/json", r#"{"status":"ok"}"#),
         "/api/v1/echo" => {

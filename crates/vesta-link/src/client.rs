@@ -25,7 +25,8 @@ use crate::payload::{PairingPayload, PayloadError, is_home_network};
 use crate::wire::{ALPN_API, ALPN_PAIR, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close};
 
 /// Longest home name this phone shows; a longer one from the home is cut.
-pub const MAX_HOME_NAME_CHARS: usize = 40;
+/// The home's own limit.
+pub const MAX_HOME_NAME_CHARS: usize = vesta_core::MAX_HOME_NAME_CHARS;
 
 /// How long the phone waits for the home at each step (see
 /// [`connect_within`] for a different wait).
