@@ -6582,13 +6582,19 @@ dependencies = [
 name = "vesta-drivers"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "futures-util",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
+ "tower",
  "vesta-core",
+ "vesta-driver-shelly",
  "vesta-driver-sim",
  "vesta-driver-tuya",
  "vesta-driver-v2c",
+ "vesta-hub",
 ]
 
 [[package]]

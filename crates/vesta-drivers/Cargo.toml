@@ -15,6 +15,8 @@ sim = ["dep:vesta-driver-sim"]
 v2c = ["dep:vesta-driver-v2c"]
 # Tuya devices over the local network (protocol 3.3, 3.4, 3.5).
 tuya = ["dep:vesta-driver-tuya"]
+# Shelly devices, Gen2 and later (local RPC API), found on the home network.
+shelly = ["dep:vesta-driver-shelly"]
 
 [dependencies]
 serde_json.workspace = true
@@ -23,9 +25,22 @@ vesta-core.workspace = true
 vesta-driver-sim = { workspace = true, optional = true }
 vesta-driver-v2c = { workspace = true, optional = true }
 vesta-driver-tuya = { workspace = true, optional = true }
+vesta-driver-shelly = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+# A Shelly device added through the Hub's session API and switched, end to
+# end (tests/shelly_hub.rs): the Hub, and the driver's pretend device.
+vesta-driver-shelly = { workspace = true, features = ["mock"] }
+vesta-hub.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+tokio-tungstenite.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[[test]]
+name = "shelly_hub"
+required-features = ["shelly"]
 
 [lints]
 workspace = true
