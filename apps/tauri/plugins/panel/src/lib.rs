@@ -60,6 +60,12 @@ pub enum PanelEvent {
     /// open as an app, or the other way round): open the panel window again
     /// once the old one is gone.
     Moved,
+    /// Android recreated the activity for a configuration change the app
+    /// does not handle itself (the navigation mode, font or display size,
+    /// the system's colours). The window stays, but its WebView reloads the
+    /// page it first opened, the panel's one-time sign-in link, which is
+    /// spent by then: sign it in again.
+    Recreated,
     /// Android stopped the home's foreground service while the hub ran.
     HomeStopped,
 }
@@ -144,6 +150,23 @@ mod android {
             )
         }
 
+        /// Loads `url` in the WebView of the activity on screen (a fresh
+        /// sign-in link after Android rebuilt it, [`PanelEvent::Recreated`]).
+        /// `false` when there is no WebView there.
+        pub fn load_panel(&self, url: &str) -> Result<bool, PluginInvokeError> {
+            #[derive(Serialize)]
+            struct Load<'a> {
+                url: &'a str,
+            }
+            #[derive(serde::Deserialize)]
+            struct Loaded {
+                loaded: bool,
+            }
+            self.0
+                .run_mobile_plugin::<Loaded>("loadPanel", Load { url })
+                .map(|answer| answer.loaded)
+        }
+
         /// What Android lets the home do with the screen off (the app's
         /// `KeepRunning`, see `KeepRunning.kt`).
         pub fn keep_running<T: DeserializeOwned>(&self) -> Result<T, PluginInvokeError> {
@@ -184,6 +207,10 @@ mod tests {
         let event = |json: &str| serde_json::from_str::<PanelEvent>(json).ok();
         assert_eq!(event(r#"{"kind":"shown"}"#), Some(PanelEvent::Shown));
         assert_eq!(event(r#"{"kind":"moved"}"#), Some(PanelEvent::Moved));
+        assert_eq!(
+            event(r#"{"kind":"recreated"}"#),
+            Some(PanelEvent::Recreated)
+        );
         assert_eq!(
             event(r#"{"kind":"home_stopped"}"#),
             Some(PanelEvent::HomeStopped)

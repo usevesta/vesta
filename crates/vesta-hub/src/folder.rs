@@ -9,16 +9,24 @@
 //! | `state/` | What devices remember across restarts (never secrets) | By the devices |
 //! | `settings-pin.json` | The settings PIN, hashed | When one is chosen; owner-only |
 //!
-//! (`vesta-hubd --home` also keeps the link's files there: the hub's key and
-//! the phones of the home.)
+//! Those are the **home**: what the household made, [`HomeFolder::HOME_FILES`]
+//! (the settings PIN aside: the household chooses it during the first run,
+//! before the home is set up). The hub keeps **files of its own** in the same
+//! folder: with `vesta-hubd --home`, the link's key, the list of phones and
+//! their lock file, where the link listens (`link.json`) and how phones look
+//! the home up (`lookup.key`); in the app, the remembered port
+//! (`panel-port`). (A development-only marker left by `--dev --data-dir`
+//! makes `vesta-hubd --home` refuse the folder outright.) None of them is the
+//! home: they may be there before the first run is over, and they never
+//! decide whether there is a home or whether it is set up.
 //!
-//! A folder with none of these is a **new home**: no name, no things, an
-//! empty screen, and not set up, so the panel shows the first run. Nothing
-//! is written until something is saved. Each file that is missing is read
-//! as a new home's (no `dashboard.json` yet: an empty screen; no
-//! `scenes.json`: no scenes), and a config or dashboard that is there but
-//! cannot be read or is not valid stops the hub, as before: it is never
-//! replaced by a new one. A broken `scenes.json` does not stop it (the home
+//! Only `config.json` decides. A folder without one is a **new home**: no
+//! name, no things, an empty screen, and not set up, so the panel shows the
+//! first run. Nothing of the home is written until something is saved.
+//! Each file that is missing is read as a new home's (no `dashboard.json`
+//! yet: an empty screen; no `scenes.json`: no scenes), and a config or
+//! dashboard that is there but cannot be read or is not valid stops the
+//! hub, as before: it is never replaced by a new one. A broken `scenes.json` does not stop it (the home
 //! runs without scenes and the file is left alone, see
 //! [`Hub::with_scenes_file`]), so it never holds up the first run.
 //!
@@ -49,6 +57,15 @@ impl HomeFolder {
     pub const SCENES_FILE: &'static str = "scenes.json";
     pub const STATE_DIR: &'static str = "state";
     pub const SETTINGS_PIN_FILE: &'static str = "settings-pin.json";
+    /// What the household made: the home itself. None of them exists until
+    /// something of it is saved. Everything else in the folder is the hub's
+    /// own (see the module docs).
+    pub const HOME_FILES: [&'static str; 4] = [
+        Self::CONFIG_FILE,
+        Self::DASHBOARD_FILE,
+        Self::SCENES_FILE,
+        Self::STATE_DIR,
+    ];
 
     /// Reads the home in `dir` (which need not exist yet). Missing files
     /// are a new home's; files that are there must be valid.
@@ -87,7 +104,9 @@ impl HomeFolder {
         &self.dashboard
     }
 
-    /// Nothing of the home has been saved yet: no `config.json`.
+    /// Nothing of the home has been saved yet: no `config.json`. The hub's
+    /// own files in the folder (its key, the phones, `link.json`, …) do not
+    /// count either way.
     pub fn is_new(&self) -> bool {
         !self.config_found
     }

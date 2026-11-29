@@ -32,6 +32,7 @@
       body: 'Its web browser is too old to show your home. Your home keeps working as usual.',
       steps: [
         'On an Android tablet: open the Play Store and update “Android System WebView” and “Google Chrome”, then open this app again.',
+        'On a tablet without the Play Store: look for an update in its own app store or in Settings (system update), then open this app again. If there is none, this tablet cannot show your home, but a newer one can.',
         'On an iPad or iPhone: go to Settings, General, Software Update.',
         'On a computer: update your web browser.',
       ],
@@ -42,6 +43,7 @@
       body: 'Su navegador es demasiado antiguo para mostrar tu casa. Tu casa sigue funcionando como siempre.',
       steps: [
         'En una tableta Android: abre Play Store, actualiza «Android System WebView» y «Google Chrome», y vuelve a abrir esta app.',
+        'En una tableta sin Play Store: busca una actualización en su propia tienda de apps o en Ajustes (actualización del sistema), y vuelve a abrir esta app. Si no hay ninguna, esta tableta no puede mostrar tu casa, pero una más nueva sí.',
         'En un iPad o iPhone: ve a Ajustes, General, Actualización de software.',
         'En un ordenador: actualiza el navegador.',
       ],
