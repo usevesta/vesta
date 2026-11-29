@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-vesta-panel"
-description = "Native side of the VESTA app's panel window: loopback-only cleartext, screen controls and the home's foreground service (Android today)"
+description = "Native side of the VESTA app's panel window: loopback-only cleartext, screen controls and the home's foreground service (Android), the idle timer (iOS)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -74,6 +74,10 @@ name = "phone"
 required-features = ["client"]
 
 [[example]]
+name = "phone_check"
+required-features = ["client"]
+
+[[example]]
 name = "home_double"
 required-features = ["hub", "client"]
 

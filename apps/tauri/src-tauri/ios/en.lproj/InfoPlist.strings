@@ -1,0 +1,4 @@
+/* The Local Network question (iOS 14+), see Info.ios.plist. */
+"NSLocalNetworkUsageDescription" = "VESTA uses your home network to connect to your home.";
+/* The camera question, when the code scanner first opens. */
+"NSCameraUsageDescription" = "VESTA uses the camera to scan the code shown on the wall panel.";

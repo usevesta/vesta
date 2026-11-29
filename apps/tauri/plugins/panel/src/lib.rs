@@ -23,6 +23,13 @@
 //!   foreground (the shell reopens the panel window if Android destroyed
 //!   it), or Android stopped the home's service.
 //!
+//! **iOS and iPadOS** (`ios/`, a Swift package linked into the app; see
+//! `src/ios.rs`):
+//! - [`Panel`]: keeps the screen on while the app is in the foreground
+//!   (the idle timer).
+//! - Nothing for the safe area: WKWebView reports it to the page by
+//!   itself (`ios/Sources/PanelPlugin.swift`).
+//!
 //! The page never calls this plugin: it declares no commands, so no
 //! capability can grant them. The app's kiosk commands and its hub call it
 //! from Rust. Other platforms get an empty plugin.
@@ -33,7 +40,7 @@ use tauri::plugin::{Builder, TauriPlugin};
 /// The plugin name (`tauri-plugin-<name>`).
 const NAME: &str = "vesta-panel";
 
-/// Registers the plugin; on Android it manages a [`Panel`].
+/// Registers the plugin; on Android and iOS it manages a [`Panel`].
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new(NAME)
         .setup(|_app, _api| {
@@ -42,6 +49,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 use tauri::Manager;
                 let handle = _api.register_android_plugin(android::PACKAGE, android::CLASS)?;
                 _app.manage(Panel(handle));
+            }
+            #[cfg(target_os = "ios")]
+            {
+                use tauri::Manager;
+                _app.manage(ios::register(&_api)?);
             }
             Ok(())
         })
@@ -73,6 +85,11 @@ pub enum PanelEvent {
 
 #[cfg(target_os = "android")]
 pub use android::Panel;
+#[cfg(target_os = "ios")]
+pub use ios::Panel;
+
+#[cfg(target_os = "ios")]
+mod ios;
 
 #[cfg(target_os = "android")]
 mod android {

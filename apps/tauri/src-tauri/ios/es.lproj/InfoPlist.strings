@@ -1,0 +1,4 @@
+/* La pregunta de Red local (iOS 14+), ver Info.ios.plist. */
+"NSLocalNetworkUsageDescription" = "VESTA usa la red de tu casa para conectarse con tu casa.";
+/* La pregunta de la cámara, cuando se abre el lector de códigos por primera vez. */
+"NSCameraUsageDescription" = "VESTA usa la cámara para escanear el código que muestra la pantalla.";

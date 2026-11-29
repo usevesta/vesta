@@ -20,6 +20,10 @@
     "targets": "all",
     "category": "Utility",
     "shortDescription": "Smart home wall panel",
+    "iOS": {
+      "minimumSystemVersion": "16.4",
+      "template": "ios-project.yml"
+    },
     "macOS": {
       "files": {
         "Resources/en.lproj/InfoPlist.strings": "./macos/en.lproj/InfoPlist.strings",

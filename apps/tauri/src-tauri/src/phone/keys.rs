@@ -7,7 +7,7 @@
 //! | Android | sealed with an AES-256-GCM key in the Android Keystore (`tauri-plugin-vesta-phone`), the sealed file in the no-backup folder | the no-backup folder |
 //! | macOS | the login keychain (a generic password per home); a debug build started with `VESTA_DEV_FILE_KEYS=1` uses `0600` files instead (development only) | the app's data folder |
 //! | Windows, Linux | **a `0600` file per home**: DPAPI and Secret Service are not wired yet | the app's data folder |
-//! | iOS | not built (the Keychain, `…ThisDeviceOnly`, comes with the iOS app) | |
+//! | iOS | the Keychain (a generic password per home, `WhenUnlockedThisDeviceOnly`: never in a backup, never on another device) | the app's data folder |
 //!
 //! None of them is faked: the file store is the documented fallback for a
 //! device without a keystore, and says so in the log.
@@ -58,9 +58,26 @@ pub fn for_platform<R: Runtime>(
                 return Ok((dir, Box::new(keys)));
             }
             tracing::info!("this computer's keys for its homes are in the login keychain");
-            Ok((dir, Box::new(macos::Keychain::default())))
+            Ok((dir, Box::new(keychain::Keychain::default())))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        {
+            // The simulator only: a build that is not signed (`tauri ios
+            // dev` without a team) has no application identifier, and iOS
+            // refuses it the Keychain. A device build is always signed.
+            #[cfg(target_abi = "sim")]
+            if keychain::refused_for_lack_of_entitlements() {
+                tracing::warn!(
+                    "the simulator gives this unsigned build no Keychain: its keys for its homes \
+                     are files only it can read (a signed build uses the Keychain)"
+                );
+                let keys = vesta_link::client::FileKeyStore::new(dir.join("keys"));
+                return Ok((dir, Box::new(keys)));
+            }
+            tracing::info!("this phone's keys for its homes are in the Keychain, this device only");
+            Ok((dir, Box::new(keychain::Keychain::default())))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             tracing::warn!(
                 "no keystore is wired on this platform yet: this device's keys for its homes are \
@@ -128,24 +145,39 @@ mod android {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    //! The login keychain, as generic passwords (service
-    //! `com.usevesta.app.home-key`, account: the home's public key). The
-    //! legacy file keychain, which an unsigned or ad-hoc signed debug build
-    //! can use; macOS ties each item to the app that made it, so a rebuilt
-    //! debug app is asked once whether it may use its own items. The
-    //! data-protection keychain (`…ThisDeviceOnly`) needs a signed app with
-    //! a keychain entitlement (`pairing.md`, "Identities").
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod keychain {
+    //! The keychain, as generic passwords (service
+    //! `com.usevesta.app.home-key`, account: the home's public key).
+    //!
+    //! - macOS: the login keychain, the legacy file keychain, which an
+    //!   unsigned or ad-hoc signed debug build can use; macOS ties each item
+    //!   to the app that made it, so a rebuilt debug app is asked once
+    //!   whether it may use its own items. The data-protection keychain
+    //!   (`…ThisDeviceOnly`) needs a signed app with a keychain entitlement
+    //!   (`pairing.md`, "Identities").
+    //! - iOS: the app's own Keychain, each key `WhenUnlockedThisDeviceOnly`:
+    //!   readable only while the phone is unlocked, left out of backups and
+    //!   never moved to another device (a restored phone is asked to be
+    //!   added again, `homes.rs`).
 
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
+    #[cfg(target_os = "macos")]
+    use security_framework::passwords::set_generic_password;
+    use security_framework::passwords::{delete_generic_password, get_generic_password};
+    #[cfg(target_os = "ios")]
+    use security_framework::{
+        access_control::{ProtectionMode, SecAccessControl},
+        passwords::{PasswordOptions, set_generic_password_options},
     };
     use vesta_link::client::{KeyStore, KeyStoreError};
     use vesta_link::{EndpointId, SecretKey};
 
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
+    /// `errSecMissingEntitlement`: an app with neither an application
+    /// identifier nor keychain access groups (not signed).
+    #[cfg(target_abi = "sim")]
+    const MISSING_ENTITLEMENT: i32 = -34018;
 
     pub struct Keychain {
         service: String,
@@ -157,6 +189,16 @@ mod macos {
                 service: "com.usevesta.app.home-key".to_owned(),
             }
         }
+    }
+
+    /// Whether iOS refuses this app the Keychain because it is not signed
+    /// (an item nobody saves is looked up: "not found" means it may use it).
+    #[cfg(target_abi = "sim")]
+    pub fn refused_for_lack_of_entitlements() -> bool {
+        matches!(
+            get_generic_password(&Keychain::default().service, "probe"),
+            Err(error) if error.code() == MISSING_ENTITLEMENT
+        )
     }
 
     impl Keychain {
@@ -176,10 +218,42 @@ mod macos {
         )))
     }
 
+    /// macOS: a login keychain item.
+    #[cfg(target_os = "macos")]
+    fn save_item(
+        service: &str,
+        account: &str,
+        bytes: &[u8],
+    ) -> Result<(), security_framework::base::Error> {
+        set_generic_password(service, account, bytes)
+    }
+
+    /// iOS: an item this device only, readable while it is unlocked. One
+    /// already there is deleted first rather than updated, so the new one
+    /// is made with this class whatever the old one had.
+    #[cfg(target_os = "ios")]
+    fn save_item(
+        service: &str,
+        account: &str,
+        bytes: &[u8],
+    ) -> Result<(), security_framework::base::Error> {
+        match delete_generic_password(service, account) {
+            Ok(()) => {}
+            Err(error) if error.code() == NOT_FOUND => {}
+            Err(error) => return Err(error),
+        }
+        let mut options = PasswordOptions::new_generic_password(service, account);
+        options.set_access_control(SecAccessControl::create_with_protection(
+            Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+            0,
+        )?);
+        set_generic_password_options(bytes, options)
+    }
+
     impl KeyStore for Keychain {
         fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
             let mut bytes = key.to_bytes();
-            let saved = set_generic_password(&self.service, &hub.to_string(), &bytes);
+            let saved = save_item(&self.service, &hub.to_string(), &bytes);
             bytes.fill(0);
             saved.map_err(io)
         }

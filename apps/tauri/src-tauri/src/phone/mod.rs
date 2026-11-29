@@ -32,6 +32,8 @@
 mod android;
 #[cfg(all(desktop, debug_assertions))]
 mod dev;
+#[cfg(any(all(target_os = "ios", debug_assertions), test))]
+mod dev_ios;
 mod keys;
 pub mod state;
 mod ui;
@@ -409,6 +411,9 @@ pub struct PhoneShell {
 }
 
 impl PhoneShell {
+    /// For the links that do not come through the page: Android's camera
+    /// app, and the development builds' terminal (desktop) or file (iOS).
+    #[cfg_attr(not(any(debug_assertions, target_os = "android")), allow(dead_code))]
     pub fn phone(&self) -> &Arc<Phone> {
         &self.phone
     }
@@ -452,11 +457,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
         .flatten();
     // Tauri's mobile dev mode loads dev server pages through its own
     // proxy, which drops the sign-in path. Fail loudly, as the hub does.
-    #[cfg(mobile)]
+    #[cfg(target_os = "android")]
     if dev_url.is_some() {
         anyhow::bail!(
             "`tauri android dev` does not work for the phone's app either: build and install a \
              debug APK instead (README, \"The phone's app\")"
+        );
+    }
+    #[cfg(target_os = "ios")]
+    if dev_url.is_some() {
+        anyhow::bail!(
+            "`tauri ios dev` does not work for the phone's app: build a debug app and install \
+             it instead (README, \"iOS and iPadOS\")"
         );
     }
 
@@ -471,7 +483,9 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
     let settings = Settings {
         name: suggested_name(app),
         client: ClientOptions::default(),
-        camera: cfg!(mobile),
+        // Not the iOS simulator, which has no camera: the scan screen says
+        // so instead of offering a scanner that cannot start.
+        camera: cfg!(all(mobile, not(target_abi = "sim"))),
         dev_join: cfg!(all(desktop, debug_assertions)),
     };
     let (phone, sign_in) = async_runtime::block_on(async {
@@ -505,6 +519,8 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
     android::start(app);
     #[cfg(all(desktop, debug_assertions))]
     dev::read_links(app);
+    #[cfg(all(target_os = "ios", debug_assertions))]
+    dev_ios::watch_for_links(app);
     Ok(())
 }
 

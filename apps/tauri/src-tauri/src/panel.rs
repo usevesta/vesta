@@ -82,12 +82,24 @@ pub(crate) fn grant_for(origin: &str, remote: bool) -> Grant {
     }
 }
 
-/// The window may only go where it started (`allowed`, as
-/// `scheme://host:port`): same scheme, host and port.
+/// The window may only go where it started (`allowed`, from
+/// [`origin_of`]): same scheme, host and port. A URL without a host
+/// (`data:`, `about:blank`) is on no one's origin.
 pub(crate) fn may_navigate(allowed: &str, target: &Url) -> bool {
-    let origin = target.origin();
-    // Opaque origins (`data:`, `file:`, …) all serialize as `null`.
-    origin.is_tuple() && origin.ascii_serialization() == allowed
+    target.host().is_some() && origin_of(target) == allowed
+}
+
+/// `scheme://host[:port]`, as the URL standard writes a web origin (the
+/// default port left out). Not `Url::origin` itself: for a scheme the
+/// standard does not know, such as the bundled UI's `tauri://localhost`
+/// (iOS, macOS, Linux), that origin is opaque and written `null`, which
+/// would refuse the panel's own first page.
+pub(crate) fn origin_of(url: &Url) -> String {
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        (Some(host), None) => format!("{}://{host}", url.scheme()),
+        (None, _) => format!("{}:", url.scheme()),
+    }
 }
 
 /// Grants the page its IPC and opens the panel window.
@@ -131,12 +143,11 @@ fn show<R: Runtime>(
         Panel::Local(url) => (WebviewUrl::External(url), true),
     };
     let origin = match &url {
-        WebviewUrl::External(url) => url.origin(),
+        WebviewUrl::External(url) => origin_of(url),
         // The bundled UI: `tauri://localhost` (`http://tauri.localhost` on
         // Windows and Android), or the dev server in development.
-        _ => app_url(app)?.origin(),
-    }
-    .ascii_serialization();
+        _ => origin_of(&app_url(app)?),
+    };
 
     if grant {
         let Grant {
@@ -158,15 +169,13 @@ fn show<R: Runtime>(
     }
 
     let allowed = origin.clone();
-    let builder = WebviewWindowBuilder::new(app, label, url).on_navigation(
-        move |target| {
-            let allowed_here = may_navigate(&allowed, target);
-            if !allowed_here {
-                tracing::warn!(target = %target.origin().ascii_serialization(), "blocked navigation away from the panel");
-            }
-            allowed_here
-        },
-    );
+    let builder = WebviewWindowBuilder::new(app, label, url).on_navigation(move |target| {
+        let allowed_here = may_navigate(&allowed, target);
+        if !allowed_here {
+            tracing::warn!(target = %origin_of(target), "blocked navigation away from the panel");
+        }
+        allowed_here
+    });
     // A wall panel's window, or a phone-sized one for the phone's app on a
     // computer (development).
     #[cfg(all(desktop, feature = "hub"))]
@@ -211,6 +220,66 @@ mod tests {
 
     fn origin(url: &str) -> String {
         Url::parse(url).unwrap().origin().ascii_serialization()
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    /// iOS (and macOS or Linux without the hub): the bundled UI's origin
+    /// is opaque for the URL standard, and still the panel's own.
+    #[test]
+    fn the_bundled_ui_stays_on_its_own_origin() {
+        let panel = url("tauri://localhost");
+        assert!(!panel.origin().is_tuple());
+        assert_ne!(panel.origin(), panel.origin());
+        let allowed = origin_of(&panel);
+        assert_eq!(allowed, "tauri://localhost");
+        assert!(may_navigate(&allowed, &url("tauri://localhost/index.html")));
+        assert!(may_navigate(
+            &allowed,
+            &url("tauri://localhost/settings?tab=1#top")
+        ));
+        for refused in [
+            "tauri://elsewhere/index.html",
+            "tauri://localhost:8080/",
+            "https://localhost/",
+            "about:blank",
+        ] {
+            assert!(!may_navigate(&allowed, &url(refused)), "{refused}");
+        }
+        assert_eq!(origin_of(&url("about:blank")), "about:");
+    }
+
+    /// For every web origin: what the URL standard's origins say, and
+    /// written as it writes them.
+    #[test]
+    fn web_origins_compare_as_the_standard_does() {
+        let urls = [
+            "http://127.0.0.1:8181/api/v1/session?code=x",
+            "http://127.0.0.1:8181/",
+            "http://127.0.0.1:8182/",
+            "https://127.0.0.1:8181/",
+            "http://localhost:8181/",
+            "http://tauri.localhost/index.html",
+            "http://tauri.localhost:80/",
+            "https://tauri.localhost/",
+            "http://[::1]:8181/",
+            "about:blank",
+        ]
+        .map(url);
+        for target in &urls {
+            for panel in &urls {
+                assert_eq!(
+                    may_navigate(&origin_of(panel), target),
+                    target.origin() == panel.origin(),
+                    "{target} on {panel}"
+                );
+            }
+            if target.origin().is_tuple() {
+                assert_eq!(origin_of(target), target.origin().ascii_serialization());
+            }
+        }
     }
 
     /// IPC goes to exactly the origin the shell bound, port included, and

@@ -1,0 +1,4 @@
+# Swift Package Manager's build output and state (`Package.resolved` is
+# committed: it pins what Tauri's Swift API pulls in).
+/.build
+/.swiftpm

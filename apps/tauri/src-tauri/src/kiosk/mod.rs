@@ -131,12 +131,13 @@ pub trait KioskHost: Send + Sync + 'static {
     }
 }
 
-/// A platform without any of these controls.
-#[cfg(any(target_os = "ios", test))]
+/// A platform without any of these controls (the trait's defaults, in
+/// tests).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsupported;
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 impl KioskHost for Unsupported {
     fn capabilities(&self) -> KioskCapabilities {
         KioskCapabilities::default()
