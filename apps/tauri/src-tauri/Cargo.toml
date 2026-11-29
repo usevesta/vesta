@@ -78,8 +78,11 @@ base64.workspace = true
 tauri-plugin-barcode-scanner.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
-# The safe area and the idle timer (Swift).
+# The idle timer (Swift).
 tauri-plugin-vesta-panel.workspace = true
+# The phone's per-home keys in the iOS Keychain, this device only
+# (`phone/keys.rs`); the same crate as on macOS.
+security-framework.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
