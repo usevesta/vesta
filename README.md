@@ -274,12 +274,16 @@ terminal it was started from; `read_code`, above, turns a screenshot of the code
 
 ```sh
 cd apps/tauri
-pnpm tauri build --debug --bundles app      # without --features hub
-# A home to join, on a spare port (sign in with the link it prints, open
-# Settings → Phones → Add a phone, and read the code)
-cargo run -p vesta-hubd -- --home /tmp/vesta-test-home --ui ../../web/dist --port 18471
-# The phone: paste the link into its terminal and press Enter
-../../target/debug/vesta-app
+# The home: the app with the hub, on a scratch folder (both builds write
+# target/debug/vesta-app, so keep a copy of this one), or `vesta-hubd --home`
+pnpm tauri build --features hub --debug --bundles app
+cp -R ../../target/debug/bundle/macos/VESTA.app /tmp/VESTA-home.app
+VESTA_DEV_HOME=/tmp/vesta-app-home /tmp/VESTA-home.app/Contents/MacOS/vesta-app &
+# The phone, built without the hub
+pnpm tauri build --debug --bundles app
+# On the home's panel: Settings → Phones → Add a phone; screenshot the code
+# (code.png), and hand its link straight to the phone
+cargo run -p vesta-hub --example read_code -- code.png | ../../target/debug/vesta-app
 ```
 
 On macOS the app keeps its key for each home in the login keychain. A rebuilt debug app is a new
