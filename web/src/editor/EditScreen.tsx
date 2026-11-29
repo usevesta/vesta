@@ -32,6 +32,7 @@ import { newPageId, widgetLabel, type DraftPage, type DraftWidget, type HomeItem
 import { PageNameDialog, TileNameDialog } from '@/editor/NameDialogs'
 import { PagesDialog } from '@/editor/PagesDialog'
 import { TileSheet } from '@/editor/TileSheet'
+import { cn } from '@/lib/utils'
 import type { SceneEditing } from '@/scenes/scenes'
 
 export interface EditScreenProps {
@@ -239,16 +240,19 @@ export function EditScreen({
     )
   }
 
+  // Smaller on a phone, where the tiles need the room.
   const editBanner = (
-    <div role="status" className="px-4 pb-3 md:px-6">
+    <div role="status" className="px-4 pb-3 max-sm:pb-2 md:px-6">
       <div
-        className={
-          stale
-            ? 'flex min-h-14 items-center gap-3 rounded-xl border border-destructive/50 bg-card px-4 py-3 text-base'
-            : 'flex min-h-14 items-center gap-3 rounded-xl border border-dashed bg-card px-4 py-3 text-base text-muted-foreground'
-        }
+        className={cn(
+          'flex min-h-14 items-center gap-3 rounded-xl bg-card px-4 py-3 text-base max-sm:min-h-0 max-sm:gap-2 max-sm:px-3 max-sm:py-2 max-sm:text-sm',
+          stale ? 'border border-destructive/50' : 'border border-dashed text-muted-foreground',
+        )}
       >
-        <Icon name={stale ? 'warning' : 'edit'} className={stale ? 'size-6 shrink-0 text-destructive' : 'size-6 shrink-0'} />
+        <Icon
+          name={stale ? 'warning' : 'edit'}
+          className={cn('size-6 shrink-0 max-sm:size-5', stale && 'text-destructive')}
+        />
         <span>{stale ? t('editor.staleHint') : t('editor.hint')}</span>
       </div>
     </div>
@@ -266,6 +270,7 @@ export function EditScreen({
         pages={shellPages}
         activePageId={page?.id ?? null}
         onSelectPage={onSelectPage}
+        compactHeader
         banner={
           <>
             {banner}
@@ -278,6 +283,7 @@ export function EditScreen({
               icon="add"
               label={t('editor.add')}
               compact
+              dense
               disabled={saving || page === undefined}
               onClick={() => {
                 setAddOpen(true)
@@ -287,15 +293,25 @@ export function EditScreen({
               icon="pages"
               label={t('editor.pages')}
               compact
+              dense
               disabled={saving}
               onClick={() => {
                 setPagesOpen(true)
               }}
             />
-            <HeaderButton icon="close" label={t('common.cancel')} variant="outline" disabled={saving} onClick={cancel} />
+            <HeaderButton
+              icon="close"
+              label={t('common.cancel')}
+              compact
+              dense
+              variant="outline"
+              disabled={saving}
+              onClick={cancel}
+            />
             <HeaderButton
               icon="check"
               label={saving ? t('editor.saving') : t('editor.done')}
+              dense
               variant="default"
               busy={saving}
               onClick={done}

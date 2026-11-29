@@ -28,7 +28,9 @@ export function PageNav({ pages, activePageId, onSelectPage, className }: PageNa
     <nav
       aria-label={t('nav.label')}
       className={cn(
-        'glass-surface shrink-0 border-t border-sidebar-border bg-sidebar pb-[env(safe-area-inset-bottom)] text-sidebar-foreground md:border-t-0 md:border-r md:pb-0 md:pl-[env(safe-area-inset-left)]',
+        // Clear of the notch, the rounded corners and the home bar: the bar
+        // below on phones (also turned sideways), the rail beside on tablets.
+        'glass-surface shrink-0 border-t border-sidebar-border bg-sidebar pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-sidebar-foreground md:border-t-0 md:border-r md:pt-[env(safe-area-inset-top)] md:pr-0',
         className,
       )}
     >
