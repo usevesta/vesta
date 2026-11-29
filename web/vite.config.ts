@@ -18,6 +18,9 @@ const RUN_BY_TAURI = process.env.TAURI_ENV_PLATFORM !== undefined
 const HUB_DEV_ORIGIN =
   process.env.VESTA_HUB_ORIGIN ?? (RUN_BY_TAURI ? 'http://127.0.0.1:8181' : 'http://127.0.0.1:8080')
 
+/** Android's WebView is Chrome; iPads and iPhones use Safari's engine. */
+const BROWSER_FLOOR = ['chrome111', 'edge111', 'safari16.4', 'ios16.4', 'firefox128']
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -29,6 +32,12 @@ export default defineConfig({
   // Keep the app's Rust logs on screen under `pnpm tauri dev`.
   clearScreen: !RUN_BY_TAURI,
   build: {
+    // The oldest browsers the panel runs on: its colors need `oklch()` and
+    // `color-mix()` (Chrome 111, Safari 16.4; Tailwind 4 needs Firefox 128).
+    // Older ones get "This screen needs an update" from public/browser-check.js,
+    // which checks the same thing; the README says what to update.
+    target: BROWSER_FLOOR,
+    cssTarget: BROWSER_FLOOR,
     rolldownOptions: {
       output: {
         // Third-party code in its own chunk: the app's own code stays small

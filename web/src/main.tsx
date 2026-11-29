@@ -7,14 +7,19 @@ import App from '@/App'
 import { initI18n } from '@/i18n'
 import { startThemeSync } from '@/theme/theme-sync'
 
-initI18n()
-startThemeSync()
+/** `public/browser-check.js` already showed "This screen needs an update" instead. */
+const unsupported = document.documentElement.hasAttribute('data-unsupported')
 
-const root = document.getElementById('root')
-if (root === null) throw new Error('Missing #root element in index.html')
+if (!unsupported) {
+  initI18n()
+  startThemeSync()
 
-createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+  const root = document.getElementById('root')
+  if (root === null) throw new Error('Missing #root element in index.html')
+
+  createRoot(root).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  )
+}

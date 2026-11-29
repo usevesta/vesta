@@ -45,6 +45,20 @@ that step, add `--demo-app` for a made-up one whose things are simulated (and sa
 home in its own data folder. "Look around with a sample home first" shows a made-up home, kept on
 the screen only, until "Set up my home".
 
+## Screens it runs on
+
+The panel needs a browser engine at least as new as **Chrome 111** (Android's WebView included),
+**Safari 16.4** (every browser on iPadOS and iOS 16.4) or **Firefox 128**: its colors use
+`oklch()` and `color-mix()`. The build targets exactly that (`build.target` in
+`web/vite.config.ts`). An older screen does not show a broken panel: a small check that runs first
+(`web/public/browser-check.js`) shows "This screen needs an update", in English and Spanish, and
+says what to update.
+
+On Android the app draws with the system's WebView, which is updated through the **Play Store**
+("Android System WebView", and "Google Chrome" on Android 7 to 9), not with the tablet's system
+updates. A wall tablet that has not been updated in years usually only needs those two updated.
+On an iPad or iPhone the engine comes with the system (Settings › General › Software Update).
+
 ## Development loop
 
 No tablet or hardware needed: the hub can run a simulated home.
