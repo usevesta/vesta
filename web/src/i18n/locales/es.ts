@@ -81,7 +81,7 @@ export const es: Translation = {
   editor: {
     edit: 'Editar',
     editLabel: 'Cambiar lo que muestra esta pantalla',
-    hint: 'Mueve, cambia de tamaño, renombra o quita recuadros. Toca Listo para guardar.',
+    hint: 'Mantén pulsado un recuadro y arrástralo para moverlo. Toca un recuadro para cambiarlo. Toca Listo para guardar.',
     staleHint:
       'Acaban de cambiar esta pantalla desde otra pantalla o un móvil. Tus cambios aquí no se pueden guardar: toca Cancelar para ver la versión más reciente.',
     add: 'Añadir',
@@ -123,6 +123,15 @@ export const es: Translation = {
       removed: 'Se ha quitado {{name}} de esta página',
       undo: 'Deshacer',
       added: 'Se ha añadido {{name}}',
+      change: 'Cambiar {{name}}',
+      moved: '{{name}} está ahora en el puesto {{position}} de {{count}}',
+    },
+    options: {
+      description: 'Cambia su tamaño, su sitio o su nombre, o quítalo de esta página.',
+      size: 'Tamaño',
+      place: 'Sitio en la página: {{position}} de {{count}}',
+      earlier: 'Antes',
+      later: 'Después',
     },
     rename: {
       title: 'Renombrar',

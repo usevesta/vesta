@@ -62,6 +62,8 @@ export type MoveBy = -1 | 1
 
 export type EditAction =
   | { readonly type: 'moveWidget'; readonly pageId: string; readonly key: string; readonly by: MoveBy }
+  /** Drag and drop: put the tile at `toIndex` (its place on the page afterwards); the others close the gap. */
+  | { readonly type: 'reorderWidget'; readonly pageId: string; readonly key: string; readonly toIndex: number }
   | { readonly type: 'resizeWidget'; readonly pageId: string; readonly key: string; readonly size: SizePreset }
   | { readonly type: 'renameWidget'; readonly pageId: string; readonly key: string; readonly label: string }
   | { readonly type: 'removeWidget'; readonly pageId: string; readonly key: string }
@@ -132,6 +134,19 @@ export function applyEdit(draft: Draft, action: EditAction): Draft {
           action.by,
         )
         return widgets === page.widgets ? page : { ...page, widgets }
+      })
+
+    case 'reorderWidget':
+      return updatePage(draft, action.pageId, (page) => {
+        const from = page.widgets.findIndex((entry) => entry.key === action.key)
+        const entry = page.widgets[from]
+        if (entry === undefined || !Number.isFinite(action.toIndex)) return page
+        const to = Math.max(0, Math.min(Math.floor(action.toIndex), page.widgets.length - 1))
+        if (to === from) return page
+        const widgets = [...page.widgets]
+        widgets.splice(from, 1)
+        widgets.splice(to, 0, entry)
+        return { ...page, widgets }
       })
 
     case 'resizeWidget':

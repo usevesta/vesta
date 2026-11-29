@@ -3,10 +3,12 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import type { Dashboard } from '@/api/generated'
 import {
   cancelEditing,
+  clearAddRequest,
   dismissConflictNotice,
   editDraft,
   finishEditing,
   hasUnsavedChanges,
+  requestAdd,
   startEditing,
   useEditorStore,
   type SaveDashboard,
@@ -43,7 +45,7 @@ function recordingSave(outcome: SaveOutcome) {
 }
 
 beforeEach(() => {
-  useEditorStore.setState({ session: null, saving: false, conflictNotice: false })
+  useEditorStore.setState({ session: null, saving: false, conflictNotice: false, addRequested: false })
 })
 
 describe('edit session', () => {
@@ -58,7 +60,12 @@ describe('edit session', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]?.revision).toBe('rev-1')
     expect(calls[0]?.dashboard.pages[0]?.title).toBe('Inicio')
-    expect(useEditorStore.getState()).toEqual({ session: null, saving: false, conflictNotice: false })
+    expect(useEditorStore.getState()).toEqual({
+      session: null,
+      saving: false,
+      conflictNotice: false,
+      addRequested: false,
+    })
   })
 
   it('does not save when nothing changed', async () => {
@@ -76,7 +83,12 @@ describe('edit session', () => {
     const { save } = recordingSave({ ok: false, reason: 'conflict' })
     await expect(finishEditing(save)).resolves.toBe('conflict')
     // The screen goes back to showing the (reloaded) saved dashboard, and says why.
-    expect(useEditorStore.getState()).toEqual({ session: null, saving: false, conflictNotice: true })
+    expect(useEditorStore.getState()).toEqual({
+      session: null,
+      saving: false,
+      conflictNotice: true,
+      addRequested: false,
+    })
     dismissConflictNotice()
     expect(useEditorStore.getState().conflictNotice).toBe(false)
   })
@@ -137,5 +149,25 @@ describe('edit session', () => {
     expect(added?.highlightKey).toBe(key)
     renamePage('Other')
     expect(useEditorStore.getState().session?.highlightKey).toBeNull()
+    // Dragged to another place: it is the one to point out (and the draft is the new order).
+    if (key === undefined) throw new Error('no tile')
+    editDraft({ type: 'reorderWidget', pageId: 'home', key, toIndex: 0 })
+    const dragged = useEditorStore.getState().session
+    expect(dragged?.highlightKey).toBe(key)
+    expect(dragged?.draft.pages[0]?.widgets[0]?.key).toBe(key)
+    expect(hasUnsavedChanges()).toBe(true)
+  })
+
+  it('remembers a request to add things until the sheet is closed', () => {
+    expect(useEditorStore.getState().addRequested).toBe(false)
+    requestAdd()
+    expect(useEditorStore.getState().addRequested).toBe(true)
+    // Starting and leaving edit mode does not forget it: the sheet decides.
+    startEditing(DASHBOARD, 'r1')
+    expect(useEditorStore.getState().addRequested).toBe(true)
+    clearAddRequest()
+    expect(useEditorStore.getState().addRequested).toBe(false)
+    clearAddRequest()
+    expect(useEditorStore.getState().addRequested).toBe(false)
   })
 })

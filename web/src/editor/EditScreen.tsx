@@ -1,24 +1,26 @@
 /**
- * The screen in edit mode. Loaded only when someone taps "Edit", so the
- * wall panel's everyday screen stays small and quick to start.
+ * The screen while it is being arranged. Loaded only when someone holds a
+ * tile or taps "Edit", so the wall panel's everyday screen stays small and
+ * quick to start.
  */
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import type { Target } from '@/api/generated'
+import type { Target, Widget } from '@/api/generated'
 import { HeaderButton } from '@/app/HeaderButton'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
-import { DashboardGrid, DashboardGridItem } from '@/components/dashboard/DashboardGrid'
 import { Icon } from '@/components/Icon'
 import { AppShell } from '@/components/shell/AppShell'
 import { EmptyState } from '@/components/shell/EmptyState'
 import type { ShellPage } from '@/components/shell/PageNav'
 import { Button } from '@/components/ui/button'
 import { AddSheet } from '@/editor/AddSheet'
+import { ArrangeGrid } from '@/editor/ArrangeGrid'
 import { useDescribeTile } from '@/editor/describe'
 import {
   cancelEditing,
+  clearAddRequest,
   editDraft,
   finishEditing,
   hasUnsavedChanges,
@@ -26,15 +28,17 @@ import {
   type EditSession,
   type SaveDashboard,
 } from '@/editor/editor-store'
-import { EditTile } from '@/editor/EditTile'
-import { newPageId, widgetLabel, type DraftPage, type DraftWidget, type HomeItem } from '@/editor/model'
+import { newPageId, widgetLabel, type DraftPage, type DraftWidget, type HomeItem, type MoveBy } from '@/editor/model'
 import { PageNameDialog, TileNameDialog } from '@/editor/NameDialogs'
 import { PagesDialog } from '@/editor/PagesDialog'
+import { TileSheet } from '@/editor/TileSheet'
 
 export interface EditScreenProps {
   session: EditSession
   /** Revision of the saved dashboard now; differs from the session's when someone else saved. */
   revision: string | null
+  /** The everyday tile for a widget: arranging shows the screen as it really looks. */
+  renderWidget: (widget: Widget) => ReactNode
   items: readonly HomeItem[]
   itemsReady: boolean
   save: SaveDashboard
@@ -54,13 +58,23 @@ type Dialog =
 const NO_DIALOG: Dialog = { kind: 'none' }
 
 /**
- * Edit mode: the draft's pages with big controls on every tile, plus
- * "Add", "Pages", "Cancel" and "Done" in the header. Nothing is saved
- * before "Done"; other screens keep showing the saved dashboard.
+ * With nothing changed and nobody touching the screen for this long,
+ * arranging ends by itself: a sleeve or a cleaning cloth resting on a tile
+ * may have started it, and the wall panel must not stay jiggling.
+ */
+const IDLE_EXIT_MS = 60_000
+const INPUT_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'] as const
+
+/**
+ * Arrange mode: the draft's pages with their real tiles, jiggling, to drag
+ * into place; a tap on a tile opens its options. "Add", "Pages", "Cancel"
+ * and "Done" are in the header. Nothing is saved before "Done"; other
+ * screens keep showing the saved dashboard.
  */
 export function EditScreen({
   session,
   revision,
+  renderWidget,
   items,
   itemsReady,
   save,
@@ -72,8 +86,44 @@ export function EditScreen({
   const saving = useEditorStore((s) => s.saving)
   const describe = useDescribeTile()
   const [addOpen, setAddOpen] = useState(false)
+  // Asked for from outside (after bringing things in from an app).
+  const addRequested = useEditorStore((s) => s.addRequested)
   const [pagesOpen, setPagesOpen] = useState(false)
   const [dialog, setDialog] = useState<Dialog>(NO_DIALOG)
+  // The tile whose options are shown; kept while the sheet slides away.
+  const [optionsKey, setOptionsKey] = useState<string | null>(null)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  /** Said out loud by screen readers when a tile changed place. */
+  const [announcement, setAnnouncement] = useState('')
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const arm = () => {
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => {
+        // Never with changes to lose: those wait for "Done" or "Cancel".
+        if (hasUnsavedChanges() || useEditorStore.getState().saving) return
+        clearAddRequest()
+        cancelEditing()
+      }, IDLE_EXIT_MS)
+    }
+    for (const name of INPUT_EVENTS) window.addEventListener(name, arm, { capture: true, passive: true })
+    arm()
+    return () => {
+      if (timer !== null) clearTimeout(timer)
+      for (const name of INPUT_EVENTS) window.removeEventListener(name, arm, { capture: true })
+    }
+  }, [])
+
+  useEffect(() => {
+    // Screen readers only speak a live region when its text changes after it is on the page.
+    const timer = setTimeout(() => {
+      setAnnouncement(t('editor.hint'))
+    }, 300)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [t])
 
   const { pages } = session.draft
   const page = pages.find((candidate) => candidate.id === selectedPageId) ?? pages[0]
@@ -114,6 +164,17 @@ export function EditScreen({
     else cancelEditing()
   }
 
+  /** Say where the tile `key` is now (after a drag, the arrow keys or "Earlier" / "Later"). */
+  const announceMove = (pageId: string, key: string) => {
+    const widgets = useEditorStore.getState().session?.draft.pages.find((candidate) => candidate.id === pageId)?.widgets
+    const index = widgets?.findIndex((entry) => entry.key === key) ?? -1
+    const entry = widgets?.[index]
+    if (widgets === undefined || entry === undefined) return
+    setAnnouncement(
+      t('editor.tile.moved', { name: describeEntry(entry).name, position: index + 1, count: widgets.length }),
+    )
+  }
+
   const removeWidget = (pageId: string, entry: DraftWidget, index: number, name: string) => {
     editDraft({ type: 'removeWidget', pageId, key: entry.key })
     toast(t('editor.tile.removed', { name }), {
@@ -148,46 +209,29 @@ export function EditScreen({
       </div>
     )
   } else {
-    const count = page.widgets.length
     content = (
-      <DashboardGrid columns={page.grid_columns} keepOrder>
-        {page.widgets.map((entry, index) => {
-          const description = describeEntry(entry)
-          return (
-            <DashboardGridItem key={entry.key} colSpan={entry.widget.col_span} rowSpan={entry.widget.row_span}>
-              <EditTile
-                pageId={page.id}
-                columns={page.grid_columns}
-                entry={entry}
-                index={index}
-                count={count}
-                description={description}
-                highlighted={session.highlightKey === entry.key}
-                disabled={saving}
-                onRename={() => {
-                  setDialog({ kind: 'renameWidget', pageId: page.id, entry })
-                }}
-                onRemove={() => {
-                  removeWidget(page.id, entry, index, description.name)
-                }}
-              />
-            </DashboardGridItem>
-          )
-        })}
-        <DashboardGridItem colSpan={1} rowSpan={1}>
-          <Button
-            variant="outline"
-            className="h-full min-h-36 w-full flex-col gap-2 rounded-xl border-2 border-dashed text-lg"
-            disabled={saving}
-            onClick={() => {
-              setAddOpen(true)
-            }}
-          >
-            <Icon name="add" className="size-8" />
-            {t('editor.add')}
-          </Button>
-        </DashboardGridItem>
-      </DashboardGrid>
+      <ArrangeGrid
+        // Another page: another set of tiles to follow.
+        key={page.id}
+        page={page}
+        renderWidget={renderWidget}
+        describeEntry={describeEntry}
+        highlightKey={session.highlightKey}
+        disabled={saving}
+        onOptions={(entry) => {
+          setOptionsKey(entry.key)
+          setOptionsOpen(true)
+        }}
+        onRemove={(entry, index, name) => {
+          removeWidget(page.id, entry, index, name)
+        }}
+        onAdd={() => {
+          setAddOpen(true)
+        }}
+        onMoved={(key) => {
+          announceMove(page.id, key)
+        }}
+      />
     )
   }
 
@@ -207,6 +251,8 @@ export function EditScreen({
   )
 
   const renamed = dialog.kind === 'renameWidget' ? dialog : null
+  const optionsIndex = page?.widgets.findIndex((entry) => entry.key === optionsKey) ?? -1
+  const optionsEntry = page?.widgets[optionsIndex] ?? null
   const pageDialog = dialog.kind === 'addPage' || dialog.kind === 'renamePage' ? dialog : null
   const removedPage = dialog.kind === 'removePage' ? dialog.page : null
 
@@ -258,8 +304,11 @@ export function EditScreen({
 
       {page !== undefined && (
         <AddSheet
-          open={addOpen}
-          onOpenChange={setAddOpen}
+          open={addOpen || addRequested}
+          onOpenChange={(open) => {
+            setAddOpen(open)
+            if (!open) clearAddRequest()
+          }}
           pageTitle={page.title}
           columns={page.grid_columns}
           items={items}
@@ -268,9 +317,43 @@ export function EditScreen({
           onAdd={(widget) => {
             editDraft({ type: 'addWidget', pageId: page.id, widget })
             setAddOpen(false)
+            clearAddRequest()
           }}
         />
       )}
+
+      {page !== undefined && (
+        <TileSheet
+          open={optionsOpen}
+          onOpenChange={setOptionsOpen}
+          pageId={page.id}
+          columns={page.grid_columns}
+          entry={optionsEntry}
+          description={optionsEntry === null ? null : describeEntry(optionsEntry)}
+          index={optionsIndex}
+          count={page.widgets.length}
+          disabled={saving}
+          onMove={(by: MoveBy) => {
+            if (optionsEntry === null) return
+            editDraft({ type: 'moveWidget', pageId: page.id, key: optionsEntry.key, by })
+            announceMove(page.id, optionsEntry.key)
+          }}
+          onRename={() => {
+            if (optionsEntry === null) return
+            setOptionsOpen(false)
+            setDialog({ kind: 'renameWidget', pageId: page.id, entry: optionsEntry })
+          }}
+          onRemove={() => {
+            if (optionsEntry === null) return
+            setOptionsOpen(false)
+            removeWidget(page.id, optionsEntry, optionsIndex, describeEntry(optionsEntry).name)
+          }}
+        />
+      )}
+
+      <div aria-live="polite" role="status" className="sr-only">
+        {announcement}
+      </div>
 
       <PagesDialog
         open={pagesOpen}

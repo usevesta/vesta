@@ -577,3 +577,46 @@ label:active > [data-slot="widget-icon"] {
     opacity: 0;
   }
 }
+
+/* ==========================================================================
+   arrange: tiles while the screen is being arranged
+   (owner: the screen editor, web/src/editor/ArrangeGrid.tsx)
+
+   Tiles jiggle, as on a phone's home screen. Only `transform` is animated,
+   on a wrapper of its own, so slow wall tablets run it on the compositor
+   without layout or paint. Angle, duration and delay come from the tile
+   (big tiles turn less, neighbours are out of step).
+   ========================================================================== */
+@keyframes arrange-jiggle {
+  from {
+    transform: rotate(calc(var(--jiggle-angle, 0.6deg) * -1));
+  }
+  to {
+    transform: rotate(var(--jiggle-angle, 0.6deg));
+  }
+}
+.arrange-tile {
+  -webkit-touch-callout: none;
+}
+.arrange-jiggle {
+  animation: arrange-jiggle var(--jiggle-duration, 240ms) ease-in-out var(--jiggle-delay, 0ms) infinite alternate;
+  backface-visibility: hidden;
+}
+/* A jiggling glass tile would blur what is behind it again on every frame: no blur while arranging. */
+.arrange-jiggle .glass-surface {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+/* The tile in the hand holds still. */
+.arrange-tile[data-dragging] .arrange-jiggle {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  /* No jiggle: a dashed outline says "these can be moved". */
+  .arrange-jiggle {
+    animation: none;
+    outline: 2px dashed var(--ring);
+    outline-offset: 3px;
+  }
+}
+/* ===== end of arrange ===================================================== */

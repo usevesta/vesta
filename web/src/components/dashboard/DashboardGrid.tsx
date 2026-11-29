@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
   type ReactNode,
   type RefObject,
@@ -83,23 +84,22 @@ export function DashboardGrid({
   )
 }
 
-export interface DashboardGridItemProps {
+export interface DashboardGridItemProps extends ComponentProps<'div'> {
   /** Columns this tile spans (the widget's `col_span`). Default 1. */
   colSpan?: number
   /** Rows this tile spans (the widget's `row_span`). Default 1. */
   rowSpan?: number
-  className?: string
-  children?: ReactNode
 }
 
-export function DashboardGridItem({ colSpan, rowSpan, className, children }: DashboardGridItemProps) {
+/** One tile's place on the grid. Other props (ref, pointer handlers) go to its element. */
+export function DashboardGridItem({ colSpan, rowSpan, className, style, children, ...props }: DashboardGridItemProps) {
   const columns = useContext(GridColumnsContext)
-  const style: CSSProperties = {
+  const placement: CSSProperties = {
     gridColumn: `span ${String(clampSpan(colSpan, columns))} / span ${String(clampSpan(colSpan, columns))}`,
     gridRow: `span ${String(clampSpan(rowSpan, Number.POSITIVE_INFINITY))}`,
   }
   return (
-    <div data-slot="dashboard-grid-item" className={cn('min-w-0', className)} style={style}>
+    <div data-slot="dashboard-grid-item" className={cn('min-w-0', className)} style={{ ...style, ...placement }} {...props}>
       {children}
     </div>
   )
