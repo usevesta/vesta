@@ -177,6 +177,10 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
 - `demo_account_providers()` (feature `sim`) is the made-up **"Demo app"** with simulated
   devices and no secrets, passed to `Hub::with_demo_accounts`: by `vesta-hubd` only with `--dev`,
   by the app only while no home is set up.
+- **Shelly needs nothing.** `account_providers()` includes it whenever the `shelly` feature is
+  on. There is no sign-in: it finds the devices on the home network (multicast DNS), asks for a
+  device's password only when one is set, and lists what it found
+  ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md)).
 - **Tuya needs a registration.** Its service identifies the calling project by a client ID and a
   "schema" that Tuya issues per integrator. VESTA must use its own, never another project's, and
   has none yet, so the repository holds none. `account_providers()` includes the Tuya app only
