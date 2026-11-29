@@ -57,9 +57,9 @@ pub trait Finder: Send + Sync + 'static {
 /// Multicast DNS on this machine's networks (`mdns-sd`). A daemon lives
 /// only while a search runs.
 ///
-/// On Android the app must hold a `WifiManager.MulticastLock` while it
-/// searches, or many Wi-Fi chips drop the answers (as for phones finding
-/// their home, `crates/vesta-link/src/lookup/mdns.rs`).
+/// On Android, Wi-Fi drops multicast without a `WifiManager.MulticastLock`;
+/// the wall tablet's app holds one for as long as the home runs
+/// (`docs/architecture/android-hub.md`), searches included.
 ///
 /// Each search runs its own daemon and stops it afterwards; VESTA's own
 /// announcement (the home, `vesta-link`) runs another one in the same

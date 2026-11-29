@@ -60,8 +60,9 @@ schedules, webhooks and the device's own settings are out of scope.
    `outlet` as the type of a plug's relay. Ids come from the names (`desk_lamp`, `desk_lamp_2`, …).
 
 The provider is registered in `vesta-drivers` behind `own_devices_only`, so it only ever sees the
-home's Shelly entries. The Hub offers it only where what is added is saved (`vesta-hubd --config`,
-the app once a home is set up), like every real app.
+home's Shelly entries. The Hub offers it only where what is added is saved (`vesta-hubd --home` or
+`--config`, and the app), like every real app; a new home offers it in the first run's "Bring in
+your things" step too (`docs/architecture/first-run.md`).
 
 ## Config
 
@@ -227,8 +228,9 @@ A first real device must confirm:
    and which `app` values plugs report (a relay is shown as a plug when `app` contains "Plug").
 6. **Brightness 0 and transitions**: `Light.Set` with `brightness: 0`, and `transition_duration`
    in fractions of a second (the documentation says "number", in seconds).
-7. **Android**: the app must hold a `WifiManager.MulticastLock` while it looks for devices; without
-   it many Wi-Fi chips drop the answers and nothing is found.
+7. **Android**: the wall tablet's app holds Wi-Fi's multicast lock for as long as the home runs
+   (`docs/architecture/android-hub.md`), so a search should hear the devices; it has not been
+   tried on a tablet.
 
 ## Tests
 
@@ -248,8 +250,14 @@ back, and change state by themselves.
   found).
 - `tests/password_never_logged.rs` (feature `mock`): the whole log, captured, never holds the
   password.
+- `tests/mdns.rs`: real multicast DNS (on a port of its own) in one process with a long-lived
+  daemon standing in for the home's own announcement: searches find the device (and leave out a
+  Gen1 one), two at once each run their own daemon, and the home's announcement outlives them.
+  Skipped where multicast is not available, unless `VESTA_REQUIRE_MULTICAST=1`.
 - `crates/vesta-drivers/tests/shelly_hub.rs`: a real Hub, a pretend plug found, added through the
-  session API, switched over the WebSocket, its power shown, its entry saved.
+  session API, switched over the WebSocket, its power shown, its entry saved; then kept in a scene,
+  renamed and moved to a room (still switched, settings kept), switched by the scene, and removed:
+  its push connection closes and the device is asked nothing more.
 
 ## Trying it without hardware
 

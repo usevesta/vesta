@@ -111,7 +111,7 @@ large type, controls at least 56 px tall, English and Spanish.
 | Welcome | Language (two large buttons); "Start"; "Look around with a sample home first" | — |
 | Name | "What do you call this home?", prefilled with "Our home" / "Nuestra casa" | No, but the suggestion is one tap |
 | Settings PIN | The existing pad, choose and repeat, with one sentence on what it protects. A home that already has one says so and goes on | **No** |
-| Things | One button per app the home offers ("Connect an app", the same sign-in as in the settings, ending back here). With none (the normal case today for a real home): "You can add your things later from the settings." | Yes ("Later") |
+| Things | One button per app the home offers ("Connect an app", the same sign-in as in the settings, ending back here; with the Shelly driver, "Shelly", which looks for devices on the home network). With none: "You can add your things later from the settings." | Yes ("Later") |
 | First screen | "Make my screen for me" or "I'll arrange it myself" (finishes and opens arranging). A screen saved already: "Keep my screen" or "Make it again for me" | — |
 | Done | The everyday screen, with one line: where the settings are | — |
 
@@ -195,7 +195,11 @@ is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 - **Renaming the home later** has a route but no screen in the settings yet.
 - **"Make my screen for me" does not set up the doorbell** (wake on ring, the doorbell overlay);
   only pages and tiles.
-- **The things step offers what the home offers.** A real home offers no app until VESTA has a
-  registration with one ([`accounts.md`](accounts.md)); until then it says things can be added
-  later, and `tuya-import` remains the way in.
+- **The things step offers what the home offers.** A build with the Shelly driver (`vesta-hubd`,
+  the app) offers finding Shelly devices on the home network, which needs no registration; its
+  button reads "Shelly" with the provider's one line, under "Lights, plugs, blinds and more, from
+  the app they came with", which does not fit a search of the home network. Apps that need a
+  registration are offered once VESTA has one ([`accounts.md`](accounts.md)); `tuya-import`
+  remains the way in for Tuya until then. With nothing to offer, it says things can be added
+  later.
 - **Two languages.** English and Spanish.
