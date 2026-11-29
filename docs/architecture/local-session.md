@@ -92,6 +92,18 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 - On Android, plain HTTP is allowed only to `127.0.0.1` and `localhost`, in debug and release
   builds (a network security config in `apps/tauri/plugins/panel`); every other host needs TLS.
   The remembered port lives in the app's private data folder (`/data/user/0/com.usevesta.app/`).
+- On Android the Hub outlives the panel's window: a foreground service keeps the process
+  running, and when Android destroys the window (the task swiped away from Recents, the panel
+  moving to the tablet's Home screen) the shell opens a new one when an activity comes back,
+  signed in with a **fresh** one-time code on the same origin
+  ([`android-hub.md`](android-hub.md)). Each reopened window has a new label (`main-1`,
+  `main-2`, ...): the WebView layer keys a window's IPC by its label and drops the old window's
+  handlers whenever Android gets round to destroying it, possibly after the new one exists. The
+  kiosk capability names `main` and, on Android only, `main-*`, still for the exact origin.
+  The old WebView stays in memory until the process ends (wry does not destroy it on Android),
+  which happens rarely on a wall panel. When Android rebuilds the activity for a configuration
+  change (navigation mode, font or display size), the window stays but its WebView reloads its
+  first, spent sign-in link: the shell then loads a fresh one into it.
 - The UI's `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self'
   'unsafe-inline'` (UI libraries insert `<style>` elements); `connect-src 'self'` plus, in the
   app, Tauri's IPC transport (`ipc:`, `http://ipc.localhost`); `object-src 'none'; base-uri

@@ -11,6 +11,10 @@ fn main() {
         "kiosk_restore_brightness",
         "kiosk_enter",
         "kiosk_exit",
+        "kiosk_keep_running",
+        "kiosk_allow_notice",
+        "kiosk_allow_battery",
+        "kiosk_set_open_on_start",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .unwrap_or_else(|error| panic!("tauri-build failed: {error:#}"));

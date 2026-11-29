@@ -7,6 +7,12 @@
 //!   is served by the in-process Hub (`http://127.0.0.1:<port>`, a remote
 //!   origin for Tauri), that grant is added at runtime for **exactly** that
 //!   origin, port included, never for a pattern such as `127.0.0.1:*`.
+//! - On Android the window can be opened again ([`reopen`]) after Android
+//!   destroyed it, on the same origin and with the same grant. Each new
+//!   window gets a new label (`main-1`, `main-2`, ...): the WebView layer
+//!   keys a window's IPC by its label and drops the old window's handlers
+//!   when Android gets round to destroying it, which can be after the new
+//!   window exists.
 
 use tauri::ipc::CapabilityBuilder;
 #[cfg(desktop)]
@@ -15,8 +21,11 @@ use tauri::{AppHandle, Manager, Runtime, Url, WebviewUrl, WebviewWindowBuilder};
 
 use crate::kiosk;
 
-/// Label of the one panel window.
+/// Label of the one panel window (of the first one, on Android).
 pub const MAIN_WINDOW: &str = "main";
+/// Labels of the panel windows opened again on Android ([`reopen`]).
+#[cfg(all(feature = "hub", target_os = "android"))]
+const REOPENED_WINDOW: &str = "main-";
 
 /// Where the panel page comes from.
 #[derive(Debug, Clone)]
@@ -35,7 +44,41 @@ pub enum Panel {
     Local(Url),
 }
 
+/// Grants the page its IPC and opens the panel window.
 pub fn open<R: Runtime>(app: &AppHandle<R>, panel: Panel) -> anyhow::Result<()> {
+    show(app, panel, true, MAIN_WINDOW)
+}
+
+/// Opens the panel window again after Android destroyed it while the app
+/// kept running: same origin as [`open`], so the grant it added applies.
+#[cfg(all(feature = "hub", target_os = "android"))]
+pub fn reopen<R: Runtime>(app: &AppHandle<R>, panel: Panel) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static REOPENED: AtomicU32 = AtomicU32::new(0);
+    let label = format!(
+        "{REOPENED_WINDOW}{}",
+        REOPENED.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    show(app, panel, false, &label)
+}
+
+/// Whether a panel window is open.
+#[cfg(all(feature = "hub", target_os = "android"))]
+pub fn is_open<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.webview_windows().keys().any(|label| is_panel(label))
+}
+
+#[cfg(all(feature = "hub", target_os = "android"))]
+fn is_panel(label: &str) -> bool {
+    label == MAIN_WINDOW || label.starts_with(REOPENED_WINDOW)
+}
+
+fn show<R: Runtime>(
+    app: &AppHandle<R>,
+    panel: Panel,
+    grant: bool,
+    label: &str,
+) -> anyhow::Result<()> {
     let (url, remote) = match panel {
         Panel::Bundled => (WebviewUrl::App("index.html".into()), false),
         Panel::DevServer(url) => (WebviewUrl::External(url), false),
@@ -48,19 +91,25 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, panel: Panel) -> anyhow::Result<()> 
         _ => app_url(app)?.origin(),
     };
 
-    let mut capability = CapabilityBuilder::new("panel-kiosk")
-        .window(MAIN_WINDOW)
-        .local(!remote);
-    if remote {
-        capability = capability.remote(origin.ascii_serialization());
+    if grant {
+        let mut capability = CapabilityBuilder::new("panel-kiosk")
+            .window(MAIN_WINDOW)
+            .local(!remote);
+        #[cfg(all(feature = "hub", target_os = "android"))]
+        {
+            capability = capability.window(format!("{REOPENED_WINDOW}*"));
+        }
+        if remote {
+            capability = capability.remote(origin.ascii_serialization());
+        }
+        for permission in kiosk::permissions() {
+            capability = capability.permission(permission);
+        }
+        app.add_capability(capability)?;
     }
-    for permission in kiosk::permissions() {
-        capability = capability.permission(permission);
-    }
-    app.add_capability(capability)?;
 
     let allowed = origin.clone();
-    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, url).on_navigation(move |target| {
+    let builder = WebviewWindowBuilder::new(app, label, url).on_navigation(move |target| {
         let allowed_here = target.origin() == allowed;
         if !allowed_here {
             tracing::warn!(target = %target.origin().ascii_serialization(), "blocked navigation away from the panel");
@@ -74,7 +123,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, panel: Panel) -> anyhow::Result<()> 
         .min_inner_size(480.0, 600.0)
         .on_new_window(|_, _| NewWindowResponse::Deny);
     builder.build()?;
-    tracing::info!(origin = %origin.ascii_serialization(), "panel window open");
+    tracing::info!(origin = %origin.ascii_serialization(), label, "panel window open");
     Ok(())
 }
 

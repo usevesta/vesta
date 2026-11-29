@@ -17,7 +17,10 @@
 //!   proxies `/api` (`VESTA_HUB_ORIGIN`, default `http://127.0.0.1:8181`)
 //!   and allows the dev server's exact origin.
 //! - Always with sessions: the panel window first opens a one-time login
-//!   URL, so no secret ever reaches JavaScript.
+//!   URL, so no secret ever reaches JavaScript. A window opened again later
+//!   (Android may destroy it while the hub keeps running) gets a fresh code.
+//! - On Android the hub outlives its window: a foreground service keeps the
+//!   process running while the hub runs (`crate::android_home`).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -31,7 +34,7 @@ use tauri::{AppHandle, AssetResolver, Manager, Runtime, Url};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use vesta_drivers::Registry;
-use vesta_hub::{ApiAuth, HomeFolder, HubOptions, UiAsset, UiAssets, bind_loopback};
+use vesta_hub::{ApiAuth, HomeFolder, HubOptions, LoginCodes, UiAsset, UiAssets, bind_loopback};
 
 use crate::panel::Panel;
 
@@ -43,15 +46,31 @@ const PORT_FILE: &str = "panel-port";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The running Hub, kept as app state until exit.
-pub struct InProcessHub(Mutex<Option<Running>>);
+pub struct InProcessHub {
+    running: Mutex<Option<Running>>,
+    codes: LoginCodes,
+    origin: PanelOrigin,
+}
 
 struct Running {
     stop: oneshot::Sender<()>,
     task: JoinHandle<anyhow::Result<()>>,
 }
 
-/// Starts the Hub and returns it with the page the panel opens first.
-pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Panel)> {
+/// Where the panel signs in.
+enum PanelOrigin {
+    /// The Hub's own origin (release): `http://127.0.0.1:<port>`.
+    Local(SocketAddr),
+    /// The app's dev server, which proxies `/api` to the Hub.
+    DevServer(Url),
+}
+
+/// Starts the Hub. `on_stopped` runs (on a blocking thread) once it has
+/// stopped, whether it was asked to or failed on its own.
+pub fn start<R: Runtime>(
+    app: &AppHandle<R>,
+    on_stopped: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<InProcessHub> {
     let data_dir = app.path().app_data_dir().context("no app data directory")?;
     let home = HomeFolder::load(&data_dir)?;
     let dev_url = tauri::is_dev()
@@ -99,32 +118,66 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         };
         anyhow::Ok((hub, listener))
     })?;
-    let local = listener.local_addr()?;
-
-    let code = hub
+    let codes = hub
         .login_codes()
-        .context("the in-process hub must use sessions")?
-        .issue()?;
-    let panel = match dev_url {
-        Some(dev_url) => Panel::DevServer(dev_url.join(&code.login_path())?),
-        None => Panel::Local(Url::parse(&format!("http://{local}{}", code.login_path()))?),
+        .context("the in-process hub must use sessions")?;
+    let origin = match dev_url {
+        Some(dev_url) => PanelOrigin::DevServer(dev_url),
+        None => PanelOrigin::Local(listener.local_addr()?),
     };
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let task = async_runtime::spawn(hub.serve(listener, async move {
-        // A dropped sender also stops the Hub.
-        let _ = stopped.await;
-    }));
-    Ok((
-        InProcessHub(Mutex::new(Some(Running { stop, task }))),
-        panel,
-    ))
+    let task = async_runtime::spawn(async move {
+        let served = hub
+            .serve(listener, async move {
+                // A dropped sender also stops the Hub.
+                let _ = stopped.await;
+            })
+            .await;
+        if let Err(error) = &served {
+            tracing::error!("the hub stopped: {error:#}");
+        }
+        // Without waiting for it: `on_stopped` may call into the platform.
+        drop(async_runtime::spawn_blocking(on_stopped));
+        served
+    });
+    Ok(InProcessHub {
+        running: Mutex::new(Some(Running { stop, task })),
+        codes,
+        origin,
+    })
 }
 
 impl InProcessHub {
+    /// The page a panel window opens to sign in, with a fresh single-use
+    /// code: for the first window and for any window opened again later.
+    pub fn panel(&self) -> anyhow::Result<Panel> {
+        let login = self.codes.issue()?.login_path();
+        Ok(match &self.origin {
+            PanelOrigin::DevServer(dev_url) => Panel::DevServer(dev_url.join(&login)?),
+            PanelOrigin::Local(local) => {
+                Panel::Local(Url::parse(&format!("http://{local}{login}"))?)
+            }
+        })
+    }
+
+    /// Whether the Hub is running (not stopped yet, and not failed).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|running| !running.task.inner().is_finished())
+    }
+
     /// Stops the Hub gracefully (open requests finish, devices stop).
     pub fn stop(&self) {
-        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let Some(Running { stop, task }) = running else {
             return;
         };

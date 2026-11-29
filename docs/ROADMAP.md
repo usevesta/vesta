@@ -6,7 +6,7 @@ Status: **pre-alpha, design phase.** Nothing here is a promise; it is the curren
 
 ### v1 — One home, local only
 Goal: a real home controlled from a wall tablet and phones on the same network.
-- Hub on an Android wall tablet (`hub` feature). `vesta-hubd` on macOS/Linux is the development loop from day one.
+- Hub on an Android wall tablet (`hub` feature). `vesta-hubd` on macOS/Linux is the development loop from day one. Status: the hub runs in the app, kept running by a foreground service with the screen off, in Doze and in the background, and comes back after a power cut or a crash when VESTA is the tablet's Home screen (opt-in, "Open VESTA when this tablet starts"); checked on an Android 15 emulator, not yet on a real tablet. Starting the hub from the service itself (without the panel) comes with wiring phones into the app (`docs/architecture/android-hub.md`).
 - Tuya local driver: lights, switches, blinds, garage door, fans.
 - Pairing with a QR code and per-home device keys (LAN only). Status: implemented for the home network in `crates/vesta-link`, with the panel's "Add a phone" screens and `vesta-hubd --data-dir`; not wired into the app, and no phone app scans the code yet (`docs/architecture/pairing.md`, "Implementation status").
 - Dashboard rendered from `dashboard.json`, basic in-app editor (now with an arrange mode: press and hold a tile, then drag), themes, kiosk basics.
@@ -36,7 +36,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 | Challenge | Why it is hard | Mitigation |
 |---|---|---|
 | Configuration from the UI (no JSON editing) | Largest chunk of work; decides whether VESTA is really out-of-the-box | Start with a simple editor; JSON is only the persistence format. A new installation now sets itself up from the screen (first run); what is left is mostly what no app offers yet (a real "connect an app" registration) and settings without a screen (renaming the home) |
-| Android specifics | Device Owner needed for real kiosk and silent OTA; `go2rtc` can't be a Tauri sidecar on Android and can't run from writable storage (ship as `lib*.so` in `jniLibs`); Hub must live in a Foreground Service | Early spike on real hardware |
+| Android specifics | Device Owner needed for real kiosk and silent OTA; `go2rtc` can't be a Tauri sidecar on Android and can't run from writable storage (ship as `lib*.so` in `jniLibs`); Hub must live in a Foreground Service (done for the in-process hub; Android still only starts it with the panel, see `docs/architecture/android-hub.md`) | Early spike on real hardware |
 | Pairing & secure tunnel | Must be right without inventing crypto; local proxy on every platform | iroh (QUIC/TLS 1.3), design review before implementation |
 | Device APIs without a password (e.g. EV chargers on the home Wi-Fi) | Anyone on the network can already control them; their safety settings must never be touched by mistake | VESTA adds no exposure; drivers write only a closed list of everyday settings, tested (AGENTS.md rule 7) |
 | Tuya onboarding | `local_key` requires a one-time Tuya cloud account; several protocol versions (3.3/3.4/3.5); data points need per-category mapping | Acceptable for v1; not the showcase driver for new users |
@@ -51,7 +51,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 ## Open Questions
 - **Doorbell recommendation** — mid-range, PoE, `go2rtc`-native two-way audio. Reolink doorbells are ruled out for now: talkback is not reliably available over RTSP/ONVIF.
 - **Inverters without a local API** — e.g. Huawei SUN2000 without an SDongle: Modbus TCP on the home LAN has been closed since late-2021 firmware.
-- **Tuya onboarding** without requiring a developer account: the plan is the Smart Life / Tuya Smart QR login (user code + QR, Tuya's device-sharing SDK — what Home Assistant has used since 2024.2) to fetch the local keys **once**, then local control only. Needs VESTA's own Tuya client registration (never reuse another project's). The sign-in is written and tested against a mocked service (`crates/drivers/vesta-driver-tuya/src/account`), but it has never run against Tuya's: the panel offers it only when a registration is set in the hub's environment (`VESTA_TUYA_CLIENT_ID`, `VESTA_TUYA_SCHEMA`), and VESTA has none yet. Until then: `tinytuya wizard` + `vesta-hubd tuya-import`.
+- **Tuya onboarding** without requiring a developer account: the plan is the Smart Life / Tuya Smart QR login (user code + QR, Tuya's device-sharing SDK — what Home Assistant has used since 2024.2) to fetch the local keys **once**, then local control only. Needs VESTA's own Tuya client registration (never reuse another project's). The sign-in is written and tested against a mocked service (`crates/drivers/vesta-driver-tuya/src/account`), but it has never run against Tuya's: the panel offers it only when a registration is set in the hub's environment (`VESTA_TUYA_CLIENT_ID`, `VESTA_TUYA_SCHEMA`), or in the build's for the Android app, and VESTA has none yet. Until then: `tinytuya wizard` + `vesta-hubd tuya-import`.
 
 ## Costs for Maintainers
 End users pay nothing. Maintainers should expect:

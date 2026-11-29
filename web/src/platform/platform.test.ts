@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useKioskStore } from '@/live/kiosk/kiosk'
 import { SCREENSAVER_BRIGHTNESS, startScreenControl } from '@/live/kiosk/screen'
-import { browserPlatform, NO_CAPABILITIES, platform, shellPlatform, type Platform } from '@/platform'
+import {
+  browserPlatform,
+  NO_CAPABILITIES,
+  NOTHING_TO_KEEP_RUNNING,
+  platform,
+  shellPlatform,
+  type Platform,
+} from '@/platform'
 import type { Invoke } from '@/platform/platform'
 
 describe('platform()', () => {
@@ -15,6 +22,10 @@ describe('platform()', () => {
     await expect(device.restoreBrightness()).resolves.toBe('unsupported')
     await expect(device.enterKiosk()).resolves.toBe('unsupported')
     await expect(device.exitKiosk()).resolves.toBe('unsupported')
+    await expect(device.keepRunning()).resolves.toEqual(NOTHING_TO_KEEP_RUNNING)
+    await expect(device.allowNotice()).resolves.toBe('unsupported')
+    await expect(device.allowBattery()).resolves.toBe('unsupported')
+    await expect(device.setOpenOnStart(true)).resolves.toBe('unsupported')
   })
 })
 
@@ -85,6 +96,52 @@ describe('shellPlatform', () => {
   })
 })
 
+describe('shellPlatform keep-running calls', () => {
+  const tablet = { notice: 'ask', battery: 'refused', open_on_start: false }
+
+  it('calls the commands with the payloads Rust expects and decodes the answer', async () => {
+    const { invoke, calls } = fakeInvoke(() => tablet)
+    const shell = shellPlatform(invoke)
+    await expect(shell.keepRunning()).resolves.toEqual(tablet)
+    await expect(shell.allowNotice()).resolves.toEqual(tablet)
+    await expect(shell.allowBattery()).resolves.toEqual(tablet)
+    await expect(shell.setOpenOnStart(true)).resolves.toEqual(tablet)
+    expect(calls).toEqual([
+      ['kiosk_keep_running', undefined],
+      ['kiosk_allow_notice', undefined],
+      ['kiosk_allow_battery', undefined],
+      ['kiosk_set_open_on_start', { request: { on: true } }],
+    ])
+  })
+
+  it('reads anything unexpected as nothing to allow', async () => {
+    const replies: unknown[] = [
+      { notice: 'maybe', battery: 'allowed', open_on_start: 'yes' },
+      'nonsense',
+    ]
+    const { invoke } = fakeInvoke(() => replies.shift())
+    const shell = shellPlatform(invoke)
+    await expect(shell.keepRunning()).resolves.toEqual({
+      notice: 'not_needed',
+      battery: 'allowed',
+      open_on_start: null,
+    })
+    await expect(shell.keepRunning()).resolves.toEqual(NOTHING_TO_KEEP_RUNNING)
+  })
+
+  it('reports refusals instead of throwing', async () => {
+    const reasons: unknown[] = ['unsupported', 'failed', new Error('not allowed by ACL'), 'failed']
+    const { invoke } = fakeInvoke(() => {
+      throw reasons.shift()
+    })
+    const shell = shellPlatform(invoke)
+    await expect(shell.allowNotice()).resolves.toBe('unsupported')
+    await expect(shell.allowBattery()).resolves.toBe('failed')
+    await expect(shell.setOpenOnStart(false)).resolves.toBe('failed')
+    await expect(shell.keepRunning()).resolves.toEqual(NOTHING_TO_KEEP_RUNNING)
+  })
+})
+
 class FakeDevice implements Platform {
   readonly calls: string[] = []
   readonly brightness: boolean
@@ -98,6 +155,10 @@ class FakeDevice implements Platform {
   restoreBrightness = () => this.#record('restore')
   enterKiosk = () => this.#record('enter')
   exitKiosk = () => this.#record('exit')
+  keepRunning = browserPlatform.keepRunning
+  allowNotice = browserPlatform.allowNotice
+  allowBattery = browserPlatform.allowBattery
+  setOpenOnStart = browserPlatform.setOpenOnStart
   #record(call: string) {
     this.calls.push(call)
     return Promise.resolve('ok' as const)
