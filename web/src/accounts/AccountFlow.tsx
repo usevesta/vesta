@@ -348,8 +348,25 @@ function ReviewStep({ found, busy, unsent }: { found: readonly FoundThing[]; bus
   )
 }
 
-function DoneStep({ added }: { added: number }) {
+function DoneStep({ added, placeOnScreen }: { added: number; placeOnScreen: boolean }) {
   const { t } = useTranslation()
+  if (!placeOnScreen) {
+    // The first run makes the screen itself, a step later.
+    return (
+      <>
+        <Body className="flex flex-col items-center justify-center gap-5 py-8 text-center">
+          <span className="flex size-20 items-center justify-center rounded-3xl bg-primary/10 text-primary">
+            <Icon name="success" className="size-10" />
+          </span>
+        </Body>
+        <Footer>
+          <Button className="h-auto min-h-16 w-full text-xl" onClick={closeFlow}>
+            {t('accounts.done.continue')}
+          </Button>
+        </Footer>
+      </>
+    )
+  }
   return (
     <>
       <Body className="flex flex-col items-center justify-center gap-5 py-8 text-center">
@@ -442,7 +459,7 @@ function useTitle(flow: AccountFlow, say: Say): string {
   }
 }
 
-function StepView({ flow, say }: { flow: AccountFlow; say: Say }) {
+function StepView({ flow, say, placeOnScreen }: { flow: AccountFlow; say: Say; placeOnScreen: boolean }) {
   const { t } = useTranslation()
   const { step, busy, unsent } = flow
   switch (step.step) {
@@ -466,7 +483,7 @@ function StepView({ flow, say }: { flow: AccountFlow; say: Say }) {
     case 'review':
       return <ReviewStep found={step.found} busy={busy} unsent={unsent} />
     case 'done':
-      return <DoneStep added={step.added} />
+      return <DoneStep added={step.added} placeOnScreen={placeOnScreen} />
     case 'failed':
       return <FailedStep reason={step.reason} />
   }
@@ -474,7 +491,7 @@ function StepView({ flow, say }: { flow: AccountFlow; say: Say }) {
 
 type FlowStyle = CSSProperties & Record<'--flow-height', string>
 
-function FlowDialog({ flow }: { flow: AccountFlow }) {
+function FlowDialog({ flow, placeOnScreen }: { flow: AccountFlow; placeOnScreen: boolean }) {
   const { t } = useTranslation()
   const say = useSay()
   const area = useVisibleArea()
@@ -519,7 +536,7 @@ function FlowDialog({ flow }: { flow: AccountFlow }) {
               <Icon name="close" className="size-7" />
             </Button>
           </div>
-          <StepView flow={flow} say={say} />
+          <StepView flow={flow} say={say} placeOnScreen={placeOnScreen} />
         </div>
       </DialogContent>
     </Dialog>
@@ -528,9 +545,11 @@ function FlowDialog({ flow }: { flow: AccountFlow }) {
 
 /**
  * The sign-in to an app, as one large dialog driven by what the home says
- * to show next. Renders nothing while no sign-in is open.
+ * to show next. Renders nothing while no sign-in is open. Once things were
+ * added it offers to put them on a screen, unless `placeOnScreen` is false
+ * (the first run, which makes the screen a step later).
  */
-export function AccountFlowDialog() {
+export function AccountFlowDialog({ placeOnScreen = true }: { placeOnScreen?: boolean } = {}) {
   const flow = useAccountsStore((state) => state.flow)
 
   // Only ask the home while someone can see the answer.
@@ -546,5 +565,5 @@ export function AccountFlowDialog() {
     }
   }, [])
 
-  return flow === null ? null : <FlowDialog flow={flow} />
+  return flow === null ? null : <FlowDialog flow={flow} placeOnScreen={placeOnScreen} />
 }

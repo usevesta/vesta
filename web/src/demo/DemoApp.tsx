@@ -6,6 +6,7 @@ import type { Widget } from '@/api/generated'
 import { DashboardScreen } from '@/app/DashboardScreen'
 import { Icon } from '@/components/Icon'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
   DEMO_ENTRY_BY_TARGET,
   demoDashboard,
@@ -45,10 +46,14 @@ import {
   useDemoSceneStore,
 } from '@/demo/demo-scenes'
 import { demoItemsNow, demoPartName, startDemoThings, useDemoThingsStore } from '@/demo/demo-things'
+import { startDemoSetup } from '@/demo/demo-setup'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
 import { widgetLabel } from '@/editor/model'
+import { usePhonesStore } from '@/phones/phones-store'
 import { showSceneFeedback } from '@/scenes/scene-toast'
 import { sceneIdOf, SCENE_WIDGET, type SceneEditing } from '@/scenes/scenes'
+import { FinishedHint, FirstRun } from '@/setup/FirstRun'
+import { useSetupStore } from '@/setup/setup-store'
 import { MissingThing } from '@/things/MissingThing'
 import { isWidgetType, type AnyWidgetSpec, type WidgetSpec } from '@/widgets/registry'
 import { UnknownWidget } from '@/widgets/UnknownWidget'
@@ -291,16 +296,38 @@ function DemoWidget({ widget }: { widget: Widget }) {
   return <WidgetView spec={spec} />
 }
 
+/** While the first run offers the sample home: it is not yours, and the way back. */
+function SampleBanner({ onLeave }: { onLeave: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div role="status" className="px-4 pb-3 md:px-6">
+      <div className="flex min-h-16 flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl border border-border bg-card px-4 py-3 text-card-foreground">
+        <span className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+          <Icon name="demo" className="size-6" />
+        </span>
+        <p className="min-w-48 flex-1 text-lg leading-snug font-medium text-balance">{t('sampleHome.notice')}</p>
+        <Button className="h-auto min-h-14 gap-2 px-6 text-lg" onClick={onLeave}>
+          <Icon name="home" className="size-6" />
+          {t('sampleHome.leave')}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 /**
  * Sample home rendered from local mock state, so the UI (and the screen
- * editor) can be tried without a running home. Opened with `?demo=1`.
- * Edits stay in this browser tab.
+ * editor) can be tried without a running home. Opened with `?demo=1`
+ * (`&first_run=1`: it starts with the first run, in memory), or from the
+ * first run of a real home ("Look around with a sample home first",
+ * `onLeave` goes back). Edits stay in this browser tab.
  */
-export function DemoApp() {
+export function DemoApp({ firstRun = false, onLeave }: { firstRun?: boolean; onLeave?: () => void }) {
   const { t } = useTranslation()
   const dashboard = useDemoDashboardStore((s) => s.dashboard)
   const revision = useDemoDashboardStore((s) => s.revision)
   const things = useDemoThingsStore((s) => s.things)
+  const home = useSetupStore((s) => s.home)
   const items = useMemo(() => demoItemsNow(demoItems(t), things), [t, things])
   const scenes = useDemoSceneStore((s) => s.scenes)
   const sceneEditing = useMemo<SceneEditing>(
@@ -314,14 +341,23 @@ export function DemoApp() {
   useEffect(() => startDemoPhones(), [])
   useEffect(() => startDemoAccounts(), [])
   useEffect(() => startDemoThings(t), [t])
+  // The first run asks the sample "Phones" whether a PIN was chosen.
+  useEffect(() => (firstRun ? startDemoSetup(() => usePhonesStore.getState().pinSet) : undefined), [firstRun])
 
   useEffect(() => {
     // Built once, in the language the screen starts in (like a real home).
+    // The first run starts from an empty screen, like a new home.
     if (useDemoDashboardStore.getState().dashboard === null) {
-      useDemoDashboardStore.setState({ dashboard: demoDashboard(t) })
-      useDemoSceneStore.setState({ scenes: [demoGoodNight(t('demo.scenes.goodNight'))] })
+      const sample = demoDashboard(t)
+      useDemoDashboardStore.setState({ dashboard: firstRun ? { ...sample, pages: [] } : sample })
+      // A home that is not set up yet has no scenes; the sample home has its one.
+      useDemoSceneStore.setState({ scenes: firstRun ? [] : [demoGoodNight(t('demo.scenes.goodNight'))] })
     }
-  }, [t])
+  }, [t, firstRun])
+
+  if (firstRun && home?.set_up !== true) {
+    return <FirstRun dashboard={home === null ? null : dashboard} revision={revision} items={items} save={saveDemoDashboard} />
+  }
 
   return (
     <DashboardScreen
@@ -333,6 +369,12 @@ export function DemoApp() {
       itemsReady
       save={saveDemoDashboard}
       scenes={sceneEditing}
+      banner={
+        <>
+          {onLeave !== undefined && <SampleBanner onLeave={onLeave} />}
+          <FinishedHint />
+        </>
+      }
       headerExtra={
         <Badge
           variant="secondary"
