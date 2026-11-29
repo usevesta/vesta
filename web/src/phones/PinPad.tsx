@@ -5,6 +5,7 @@ import { BusyIcon } from '@/components/BusyIcon'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { useNow } from '@/lib/use-now'
+import { cn } from '@/lib/utils'
 import { newPinEntry, PIN_MAX_DIGITS, pinComplete, pinStep, secondsUntil, type PinAction } from '@/phones/logic'
 import type { PinProblem } from '@/phones/phones-store'
 
@@ -21,10 +22,18 @@ function useWait(retryAt: string | null): string | null {
 }
 
 /**
+ * Size of a key. 64 px; on a short, wide screen (a wall tablet in
+ * landscape) 56 px, and 64 px again from 704 px of height up, so the
+ * whole pad fits beside its explanation without scrolling.
+ */
+export const KEY = 'h-16 short-wide:h-14 short-wide:[@media(min-height:44rem)]:h-16'
+
+/**
  * A large numeric pad for the settings PIN. `enter` asks once; `choose`
  * asks twice and only reports a PIN when both were the same. Typing works
  * too: the pad takes the focus when it appears, and digits, Backspace and
- * Enter do what its buttons do.
+ * Enter do what its buttons do. On a tall screen the keys are under the
+ * explanation; on a short, wide one (`short-wide`) they are beside it.
  */
 export function PinPad({
   mode,
@@ -92,7 +101,10 @@ export function PinPad({
       tabIndex={0}
       aria-labelledby={titleId}
       aria-describedby={bodyId}
-      className="mx-auto flex w-full max-w-sm flex-col items-center gap-5 rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      className={cn(
+        'mx-auto flex w-full max-w-sm flex-col items-center gap-5 rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring',
+        'short-wide:grid short-wide:max-w-4xl short-wide:grid-cols-[minmax(0,1fr)_minmax(15rem,20rem)] short-wide:gap-x-10 short-wide:gap-y-3',
+      )}
       onKeyDown={(event) => {
         if (event.altKey || event.ctrlKey || event.metaKey) return
         if (/^[0-9]$/.test(event.key)) act({ type: 'digit', digit: event.key })
@@ -103,7 +115,7 @@ export function PinPad({
         event.preventDefault()
       }}
     >
-      <div className="flex flex-col items-center gap-2 text-center">
+      <div className="flex flex-col items-center gap-2 text-center short-wide:col-start-1 short-wide:row-start-1 short-wide:items-start short-wide:self-end short-wide:text-left">
         <h3 id={titleId} className="text-2xl font-semibold">
           {t(`phones.pin.${title}`)}
         </h3>
@@ -112,7 +124,10 @@ export function PinPad({
         </p>
       </div>
 
-      <div role="status" className="flex h-8 items-center justify-center gap-3">
+      <div
+        role="status"
+        className="flex h-8 items-center justify-center gap-3 short-wide:col-start-1 short-wide:row-start-2 short-wide:justify-start"
+      >
         {/* What a screen reader announces as digits come and go. */}
         <span className="sr-only">{entered}</span>
         {Array.from({ length: Math.max(entry.digits.length, 4) }, (_, index) => (
@@ -128,16 +143,19 @@ export function PinPad({
         ))}
       </div>
 
-      <p role="alert" className="min-h-6 text-center text-base font-medium text-destructive">
+      <p
+        role="alert"
+        className="min-h-6 text-center text-base font-medium text-destructive short-wide:col-start-1 short-wide:row-start-3 short-wide:self-start short-wide:text-left"
+      >
         {message}
       </p>
 
-      <div className="grid w-full grid-cols-3 gap-3">
+      <div className="grid w-full grid-cols-3 gap-3 short-wide:col-start-2 short-wide:row-span-3 short-wide:row-start-1 short-wide:gap-2">
         {DIGITS.map((digit) => (
           <Button
             key={digit}
             variant="secondary"
-            className="h-auto min-h-16 text-3xl font-medium"
+            className={cn(KEY, 'text-3xl font-medium')}
             disabled={disabled || entry.digits.length >= PIN_MAX_DIGITS}
             onClick={(event) => {
               tap(event, { type: 'digit', digit })
@@ -148,7 +166,7 @@ export function PinPad({
         ))}
         <Button
           variant="ghost"
-          className="h-auto min-h-16"
+          className={KEY}
           aria-label={t('phones.pin.delete')}
           disabled={disabled || entry.digits === ''}
           onClick={(event) => {
@@ -159,7 +177,7 @@ export function PinPad({
         </Button>
         <Button
           variant="secondary"
-          className="h-auto min-h-16 text-3xl font-medium"
+          className={cn(KEY, 'text-3xl font-medium')}
           disabled={disabled || entry.digits.length >= PIN_MAX_DIGITS}
           onClick={(event) => {
             tap(event, { type: 'digit', digit: '0' })
@@ -168,7 +186,7 @@ export function PinPad({
           0
         </Button>
         <Button
-          className="h-auto min-h-16 gap-2 text-xl aria-busy:opacity-100"
+          className={cn(KEY, 'gap-2 text-xl aria-busy:opacity-100')}
           disabled={disabled || !pinComplete(entry)}
           aria-busy={busy || undefined}
           onClick={(event) => {

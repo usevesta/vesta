@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AccountFlowDialog } from '@/accounts/AccountFlow'
@@ -13,6 +13,7 @@ import { startEditing, type SaveDashboard } from '@/editor/editor-store'
 import type { HomeItem } from '@/editor/model'
 import { setLanguage } from '@/i18n'
 import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
+import { useStepFocus } from '@/lib/use-step-focus'
 import type { PinProblem } from '@/phones/phones-store'
 import { chooseFirstPin, loadPinStatus, usePhonesStore } from '@/phones/phones-store'
 import { PinPad } from '@/phones/PinPad'
@@ -60,10 +61,13 @@ function StepFrame({
 }) {
   const { t } = useTranslation()
   const banner = useContext(BannerContext)
+  const progressId = useId()
   const { number, of } = stepNumber(step)
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-foreground">
-      <header className="flex min-h-20 shrink-0 items-center gap-3 px-4 py-3 md:px-8">
+      {/* On a short, wide screen (a wall tablet in landscape) everything is a little tighter and the
+          buttons share one row, so a step fits without scrolling. */}
+      <header className="flex min-h-20 shrink-0 items-center gap-3 px-4 py-3 md:px-8 short-wide:min-h-16 short-wide:py-2">
         {step === 'welcome' ? (
           <span className="text-2xl font-semibold tracking-tight">{t('app.name')}</span>
         ) : (
@@ -73,7 +77,7 @@ function StepFrame({
               {t('firstRun.back')}
             </Button>
             <span className="flex-1" />
-            <span className="text-base font-medium text-muted-foreground tabular-nums">
+            <span id={progressId} className="text-base font-medium text-muted-foreground tabular-nums">
               {t('firstRun.progress', { number, of })}
             </span>
           </>
@@ -81,16 +85,26 @@ function StepFrame({
       </header>
       {banner}
       <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 md:px-8">
-        <div className="mx-auto flex w-full max-w-2xl animate-in flex-col gap-8 py-6 duration-500 fade-in md:py-10">
+        <div className="mx-auto flex w-full max-w-2xl animate-in flex-col gap-8 py-6 duration-500 fade-in md:py-10 short-wide:max-w-4xl short-wide:gap-4 short-wide:py-4">
           <div className="flex flex-col gap-3">
-            <h1 className="text-3xl leading-tight font-semibold tracking-tight text-balance md:text-4xl">{title}</h1>
-            {body !== undefined && <p className="text-xl text-pretty text-muted-foreground">{body}</p>}
+            {/* Where the focus goes on each step: a screen reader says the step and "Step 2 of 5". */}
+            <h1
+              data-step-heading
+              tabIndex={-1}
+              aria-describedby={step === 'welcome' ? undefined : progressId}
+              className="text-3xl leading-tight font-semibold tracking-tight text-balance outline-none md:text-4xl short-wide:text-3xl"
+            >
+              {title}
+            </h1>
+            {body !== undefined && <p className="text-xl text-pretty text-muted-foreground short-wide:text-lg">{body}</p>}
           </div>
           {children}
         </div>
       </main>
-      <footer className="shrink-0 border-t border-border px-4 py-4 md:px-8">
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-3">{footer}</div>
+      <footer className="shrink-0 border-t border-border px-4 py-4 md:px-8 short-wide:py-3">
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-3 short-wide:max-w-4xl short-wide:flex-row short-wide:items-center">
+          {footer}
+        </div>
       </footer>
     </div>
   )
@@ -276,7 +290,7 @@ function PinStep() {
           </PrimaryButton>
         ) : (
           // Not skippable: a home handed over without a PIN lets anyone at the panel add themselves later.
-          <p className="text-center text-base text-muted-foreground">{t('firstRun.pin.required')}</p>
+          <p className="w-full text-center text-base text-muted-foreground">{t('firstRun.pin.required')}</p>
         )
       }
     >
@@ -497,14 +511,28 @@ export function FirstRun({ dashboard, revision, items, save, onTrySample, banner
     resume({ named: home.name !== undefined, pinChosen: pinKnown ? pinSet || pinUnknown : null, pages })
   }, [resumed, home, pages, pinKnown, pinSet, pinUnknown])
 
+  // A new step (or a step that now says something else) takes the focus to its title.
+  const area = useRef<HTMLDivElement>(null)
+  const waiting = !resumed || dashboard === null
+  let focusKey: string | null = waiting ? null : step
+  if (!waiting && step === 'pin') focusKey = `pin:${String(pinSet || pinUnknown)}`
+  if (!waiting && step === 'screen') focusKey = `screen:${String(pages !== null && pages > 0)}`
+  useStepFocus(area, focusKey)
+
   let view: ReactNode
-  if (!resumed || dashboard === null) view = <Waiting />
+  if (waiting) view = <Waiting />
   else if (step === 'welcome') view = <WelcomeStep onTrySample={onTrySample} />
   else if (step === 'name') view = <NameStep />
   else if (step === 'pin') view = <PinStep />
   else if (step === 'things') view = <ThingsStep items={items} />
   else view = <ScreenStep dashboard={dashboard} revision={revision} items={items} save={save} />
-  return <BannerContext value={banner}>{view}</BannerContext>
+  return (
+    <BannerContext value={banner}>
+      <div ref={area} className="contents">
+        {view}
+      </div>
+    </BannerContext>
+  )
 }
 
 /** On the everyday screen, once: where the settings are. */

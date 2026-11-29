@@ -53,6 +53,22 @@ describe('decodeSession', () => {
     expect(decodeSession(session(ask))?.step).toMatchObject({ step: 'ask', error: 'other' })
   })
 
+  it('leaves out a thing it cannot show, and keeps the rest of the list', () => {
+    const lamp = { id: 'a', name: 'Lamp', kind: 'light', status: 'ready' }
+    const found = [
+      lamp,
+      { id: 'b', name: 'Portal', kind: 'teleporter', status: 'ready' },
+      { id: 'c', name: 'Plug', kind: 'outlet', status: 'maybe' },
+      { id: '', name: 'Nameless', kind: 'light', status: 'ready' },
+      'plain',
+    ]
+    expect(decodeSession(session({ step: 'review', found }))?.step).toEqual({
+      step: 'review',
+      // A state it does not know: shown, but not something to add from here.
+      found: [lamp, { id: 'c', name: 'Plug', kind: 'outlet', status: 'unsupported' }],
+    })
+  })
+
   it('refuses what it cannot draw or does not understand', () => {
     const bad = [
       { step: 'dance' },
@@ -61,8 +77,7 @@ describe('decodeSession', () => {
       { step: 'ask', title: TEXT, help: ['plain'], input: { kind: 'code', label: TEXT, max_chars: 6 } },
       { step: 'scan', title: TEXT, help: [], qr: { size: 2, modules: '10' } },
       { step: 'working', title: 'plain' },
-      { step: 'review', found: [{ id: 'a', name: 'Lamp', kind: 'teleporter', status: 'ready' }] },
-      { step: 'review', found: [{ id: 'a', name: 'Lamp', kind: 'light', status: 'maybe' }] },
+      { step: 'review', found: 'everything' },
       { step: 'done', added: -1 },
     ]
     for (const step of bad) {

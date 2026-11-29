@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { AccountStep, FoundThing, LocalizedText } from '@/api/generated'
@@ -11,8 +11,10 @@ import {
   useAccountsStore,
   type AccountFlow,
 } from '@/accounts/accounts-store'
+import type { RetryableProblem } from '@/accounts/api'
 import {
   allSelected,
+  canRetry,
   canSendAnswer,
   chosenThings,
   defaultSelection,
@@ -23,6 +25,7 @@ import {
   selectableIds,
   toggleSelected,
   type FlowProblem,
+  type FlowStep,
 } from '@/accounts/logic'
 import { BusyIcon } from '@/components/BusyIcon'
 import { Icon } from '@/components/Icon'
@@ -31,6 +34,7 @@ import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { requestAdd } from '@/editor/editor-store'
 import { useNow } from '@/lib/use-now'
+import { useStepFocus } from '@/lib/use-step-focus'
 import { cn } from '@/lib/utils'
 import { QrCode } from '@/phones/QrCode'
 
@@ -121,6 +125,12 @@ function Problem({ id, children }: { id?: string; children: ReactNode }) {
   )
 }
 
+/** Why what was sent did not get through; sending it again may work. */
+function useUnsentText(): (problem: RetryableProblem) => string {
+  const { t } = useTranslation()
+  return (problem) => (problem === 'busy' ? t('accounts.busy') : t('accounts.unsent'))
+}
+
 /** Something to type, with the app's instructions above it. */
 function AskStep({
   step,
@@ -130,17 +140,18 @@ function AskStep({
 }: {
   step: Extract<AccountStep, { step: 'ask' }>
   busy: boolean
-  unsent: boolean
+  unsent: RetryableProblem | null
   say: Say
 }) {
   const { t } = useTranslation()
+  const unsentText = useUnsentText()
   const inputId = useId()
   const problemId = useId()
   const [value, setValue] = useState('')
   const [shown, setShown] = useState(false)
   const { input, error } = step
   const canSend = canSendAnswer(value, input.max_chars) && !busy
-  const problem = unsent ? t('accounts.unsent') : error === undefined ? null : t(`accounts.failure.${error}`)
+  const problem = unsent !== null ? unsentText(unsent) : error === undefined ? null : t(`accounts.failure.${error}`)
 
   const submit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -168,7 +179,7 @@ function AskStep({
               autoCorrect="off"
               spellCheck={false}
               enterKeyHint="go"
-              aria-invalid={error !== undefined && !unsent}
+              aria-invalid={error !== undefined && unsent === null}
               aria-describedby={problem === null ? undefined : problemId}
               className={cn(
                 'h-16 px-4 text-2xl md:text-2xl',
@@ -247,8 +258,17 @@ function WaitingStep({ hint }: { hint?: string }) {
 }
 
 /** What the app knows about: the person chooses what to add. */
-function ReviewStep({ found, busy, unsent }: { found: readonly FoundThing[]; busy: boolean; unsent: boolean }) {
+function ReviewStep({
+  found,
+  busy,
+  unsent,
+}: {
+  found: readonly FoundThing[]
+  busy: boolean
+  unsent: RetryableProblem | null
+}) {
   const { t } = useTranslation()
+  const unsentText = useUnsentText()
   const [selection, setSelection] = useState(() => defaultSelection(found))
   const chosen = chosenThings(found, selection)
   const everything = allSelected(found, selection)
@@ -303,7 +323,7 @@ function ReviewStep({ found, busy, unsent }: { found: readonly FoundThing[]; bus
                     aria-checked={checked}
                     disabled={busy}
                     className={cn(
-                      'flex min-h-16 w-full items-center gap-4 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60',
+                      'flex min-h-16 w-full items-center gap-4 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring disabled:opacity-60',
                       checked ? 'border-primary bg-primary/10' : 'border-border',
                     )}
                     onClick={() => {
@@ -332,7 +352,7 @@ function ReviewStep({ found, busy, unsent }: { found: readonly FoundThing[]; bus
         </ul>
       </Body>
       <Footer>
-        {unsent && <Problem>{t('accounts.unsent')}</Problem>}
+        {unsent !== null && <Problem>{unsentText(unsent)}</Problem>}
         <Button
           className="h-auto min-h-16 w-full gap-2 text-xl"
           disabled={chosen.length === 0 || busy}
@@ -407,8 +427,8 @@ function DoneStep({ added, placeOnScreen }: { added: number; placeOnScreen: bool
 
 function FailedStep({ reason }: { reason: FlowProblem }) {
   const { t } = useTranslation()
-  // Asking again cannot help someone who may not do this at all.
-  const canRetry = reason !== 'not_allowed'
+  // A fresh sign-in cannot help someone who may not do this, nor an app that is not offered.
+  const retry = canRetry(reason)
   return (
     <>
       <Body className="flex flex-col items-center justify-center gap-5 py-8 text-center">
@@ -423,7 +443,7 @@ function FailedStep({ reason }: { reason: FlowProblem }) {
         <Button variant="secondary" className="h-auto min-h-16 flex-1 text-xl" onClick={closeFlow}>
           {t('common.close')}
         </Button>
-        {canRetry && (
+        {retry && (
           <Button
             className="h-auto min-h-16 flex-1 gap-2 text-xl"
             onClick={() => {
@@ -469,7 +489,7 @@ function StepView({ flow, say, placeOnScreen }: { flow: AccountFlow; say: Say; p
       // A different question starts with an empty box; a refused answer keeps what was typed.
       return (
         <AskStep
-          key={`${step.input.kind}:${step.title.en}:${step.input.label.en}`}
+          key={questionKey(step)}
           step={step}
           busy={busy}
           unsent={unsent}
@@ -489,6 +509,16 @@ function StepView({ flow, say, placeOnScreen }: { flow: AccountFlow; say: Say; p
   }
 }
 
+/** Which question is asked: a refused answer comes back as the same one. */
+function questionKey(step: Extract<AccountStep, { step: 'ask' }>): string {
+  return `${step.input.kind}:${step.title.en}:${step.input.label.en}`
+}
+
+/** Changes when the step on screen does, to move the focus to its title. */
+function focusKey(step: FlowStep): string {
+  return step.step === 'ask' ? `ask:${questionKey(step)}` : step.step
+}
+
 type FlowStyle = CSSProperties & Record<'--flow-height', string>
 
 function FlowDialog({ flow, placeOnScreen }: { flow: AccountFlow; placeOnScreen: boolean }) {
@@ -496,6 +526,9 @@ function FlowDialog({ flow, placeOnScreen }: { flow: AccountFlow; placeOnScreen:
   const say = useSay()
   const area = useVisibleArea()
   const title = useTitle(flow, say)
+  const panel = useRef<HTMLDivElement>(null)
+  // Each step says what it is: its title is where the focus goes.
+  useStepFocus(panel, focusKey(flow.step))
   // Centred in what can be seen, and never taller than it.
   const style: FlowStyle = {
     '--flow-height': `${String(area.height)}px`,
@@ -521,11 +554,21 @@ function FlowDialog({ flow, placeOnScreen }: { flow: AccountFlow; placeOnScreen:
           event.preventDefault()
         }}
       >
-        <div className="flex min-h-0 flex-1 flex-col bg-popover">
+        {/* Full screen on a phone: clear of the notch, the rounded corners and the home bar. */}
+        <div
+          ref={panel}
+          className="flex min-h-0 flex-1 flex-col bg-popover max-sm:pt-[env(safe-area-inset-top)] max-sm:pr-[env(safe-area-inset-right)] max-sm:pb-[env(safe-area-inset-bottom)] max-sm:pl-[env(safe-area-inset-left)]"
+        >
           <div className="flex shrink-0 items-start gap-4 p-5 sm:p-6">
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <p className="text-base font-medium text-muted-foreground">{flow.provider.name}</p>
-              <DialogTitle className="text-2xl leading-tight text-balance sm:text-3xl">{title}</DialogTitle>
+              <DialogTitle
+                data-step-heading
+                tabIndex={-1}
+                className="text-2xl leading-tight text-balance outline-none sm:text-3xl"
+              >
+                {title}
+              </DialogTitle>
             </div>
             <Button
               variant="ghost"

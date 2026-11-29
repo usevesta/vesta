@@ -11,7 +11,10 @@
  *   data-theme="default"     light + dark (`.dark` class, resolved by src/theme)
  *   data-theme="glass-dark"  always dark, translucent surfaces
  *   class="no-glass"         turns translucency off (low-end tablets)
- * Colors are defined only in this file.
+ *   data-asleep              the screensaver covers everything ("asleep" below)
+ * Colors are defined only in this file. Contrast is checked by
+ * src/theme/tokens.test.ts, which reads this file: keep tokens as
+ * `oklch(L C H)` or `oklch(L C H / A%)`.
  *
  * Identity ("hearth"): warm-neutral surfaces, one ember accent (`primary`)
  * for what is active or the main thing to press, and one accent per kind
@@ -24,6 +27,13 @@
  */
 
 @custom-variant dark (&:is(.dark *));
+/*
+ * A short, wide screen: a wall tablet in landscape (1280 x 720 once the
+ * system bars are taken, 960 x 540 on smaller ones), an iPad on its side,
+ * a phone turned sideways. Tall screens stack things; these put them side
+ * by side, so a step fits without scrolling (src/lib/short-wide.test.ts).
+ */
+@custom-variant short-wide (@media (orientation: landscape) and (max-height: 56rem));
 
 @theme inline {
   --font-heading: var(--font-sans);
@@ -129,20 +139,23 @@
   --code-light: oklch(1 0 0);
   --code-dark: oklch(0 0 0);
 
-  /* Kinds of things: bright enough to read as "on", always under dark ink. */
-  --kind-light: oklch(0.8 0.15 82);
-  --kind-climate: oklch(0.76 0.1 228);
-  --kind-power: oklch(0.76 0.14 152);
-  --kind-cover: oklch(0.76 0.1 300);
-  --kind-clean: oklch(0.77 0.1 192);
-  --kind-foreground: oklch(0.21 0.02 60);
+  /* Kinds of things. On a light card a bright accent would vanish: deep
+     enough to stand out from the card, the lit tile and a slider's track
+     (3:1), under light ink. Dark presets turn them bright, under dark ink. */
+  --kind-light: oklch(0.56 0.12 70);
+  --kind-climate: oklch(0.55 0.13 245);
+  --kind-power: oklch(0.54 0.13 150);
+  --kind-cover: oklch(0.55 0.15 305);
+  --kind-clean: oklch(0.54 0.095 200);
+  --kind-foreground: oklch(0.99 0.01 85);
 
   /* VESTA extensions */
   --shell-backdrop:
     radial-gradient(90% 55% at 50% -10%, oklch(0.99 0.02 75 / 90%), transparent 70%), var(--background);
   --glass-blur: 0px;
-  /* Screensaver: always dim, whatever the preset, so the panel is dark at night. */
-  --scrim: oklch(0.08 0 0 / 94%);
+  /* Screensaver: always dark, whatever the preset, so the panel is dark at
+     night. Opaque: nothing underneath shows through as a still ghost. */
+  --scrim: oklch(0.08 0 0);
   --scrim-foreground: oklch(0.72 0 0);
 
   /* Energy: readable on white (text and thin lines), distinct in hue. */
@@ -253,7 +266,7 @@
   --warning-strong: oklch(0.75 0.17 34);
 
   --glass-blur: 18px;
-  --scrim: oklch(0.1 0.02 282 / 95%);
+  --scrim: oklch(0.1 0.02 282);
   --scrim-foreground: oklch(0.74 0.02 282);
   --shell-backdrop:
     radial-gradient(120% 90% at 0% 0%, oklch(0.37 0.1 285 / 70%), transparent 60%),
@@ -281,7 +294,7 @@
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
   }
   html {
     @apply font-sans;
@@ -352,25 +365,38 @@
   --primary-foreground: var(--kind-foreground);
 }
 [data-slot="widget"] {
-  /* Tracks and quiet buttons stay visible on a tinted tile, in any preset. */
-  --muted: color-mix(in oklch, var(--foreground) 10%, transparent);
-  --secondary: color-mix(in oklch, var(--foreground) 11%, transparent);
   transition:
     background-color 280ms ease-out,
     box-shadow 280ms ease-out,
     opacity 280ms ease-out;
 }
-[data-slot="widget"][data-active] {
-  background-color: color-mix(in oklch, var(--card), var(--primary) 12%);
-  background-image: radial-gradient(
-    130% 100% at 0% 0%,
-    color-mix(in oklch, var(--primary) 15%, transparent),
-    transparent 62%
-  );
-  --tw-ring-color: color-mix(in oklch, var(--primary) 34%, transparent);
-}
 [data-slot="widget"][data-pending] {
-  --tw-ring-color: color-mix(in oklch, var(--primary) 70%, transparent);
+  --tw-ring-color: var(--primary);
+}
+/*
+ * The tints need `color-mix()`. An engine without it would read these
+ * custom properties as invalid and paint tracks and quiet buttons with no
+ * color at all, so they only apply where it works; elsewhere a tile keeps
+ * the preset's own (opaque) colors and a lit tile only lights its icon.
+ */
+@supports (color: color-mix(in oklch, red, red)) {
+  [data-slot="widget"] {
+    /* Tracks and quiet buttons stay visible on a tinted tile, in any preset. */
+    --muted: color-mix(in oklch, var(--foreground) 10%, transparent);
+    --secondary: color-mix(in oklch, var(--foreground) 11%, transparent);
+  }
+  [data-slot="widget"][data-active] {
+    background-color: color-mix(in oklch, var(--card), var(--primary) 12%);
+    background-image: radial-gradient(
+      130% 100% at 0% 0%,
+      color-mix(in oklch, var(--primary) 15%, transparent),
+      transparent 62%
+    );
+    --tw-ring-color: color-mix(in oklch, var(--primary) 34%, transparent);
+  }
+  [data-slot="widget"][data-pending] {
+    --tw-ring-color: color-mix(in oklch, var(--primary) 70%, transparent);
+  }
 }
 [data-slot="widget-icon"] {
   background-color: var(--muted);
@@ -395,8 +421,10 @@ label:active > [data-slot="widget-icon"] {
 [data-slot="widget"]:not([data-active]) [data-slot="slider-range"] {
   opacity: 0.4;
 }
+/* The icon pops when the thing turns on while the tile is shown (`data-turned-on`),
+   not every time a page with lit tiles appears. */
 @media (prefers-reduced-motion: no-preference) {
-  [data-slot="widget"][data-active] [data-slot="widget-icon"] {
+  [data-slot="widget"][data-active][data-turned-on] [data-slot="widget-icon"] {
     animation: tile-lit 380ms cubic-bezier(0.3, 1.5, 0.6, 1);
   }
 }
@@ -623,3 +651,41 @@ label:active > [data-slot="widget-icon"] {
   }
 }
 /* ===== end of arrange ===================================================== */
+
+/* ==========================================================================
+   asleep: nothing is drawn under the screensaver
+   (owner: web/src/live/kiosk/Screensaver.tsx)
+
+   Once the screensaver has faded in it covers the whole screen and marks
+   <html> with `data-asleep`. Until it is taken off again (before the
+   screensaver fades out, so waking is instant) the screen underneath and
+   any dialog left open stop drawing and animating: no flowing charger, no
+   turning fan, no blur recomputed all night. Hidden, nothing is painted;
+   paused, no animation asks for frames. `visibility` keeps every box where
+   it is, so waking is one repaint, not a new layout. (Not
+   `content-visibility`: it skips the style that pauses the animations, so
+   whether they stop is up to the engine.)
+   ========================================================================== */
+:root[data-asleep]
+  :is(
+    [data-slot="shell"],
+    [data-slot="dialog-overlay"],
+    [data-slot="dialog-content"],
+    [data-slot="sheet-overlay"],
+    [data-slot="sheet-content"],
+    [data-slot="alert-dialog-overlay"],
+    [data-slot="alert-dialog-content"]
+  ) {
+  visibility: hidden;
+}
+:root[data-asleep]
+  :is(
+    [data-slot="shell"],
+    [data-slot="dialog-content"],
+    [data-slot="sheet-content"],
+    [data-slot="alert-dialog-content"]
+  )
+  * {
+  animation-play-state: paused !important;
+}
+/* ===== end of asleep ====================================================== */
