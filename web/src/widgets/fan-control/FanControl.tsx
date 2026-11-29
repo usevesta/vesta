@@ -6,11 +6,15 @@ import { Switch } from '@/components/ui/switch'
 import type { CommandHandler } from '@/lib/command-gate'
 import type { IconName } from '@/lib/icons'
 import { useCommand } from '@/lib/use-command'
+import { cn } from '@/lib/utils'
 import { LabeledSlider } from '@/widgets/parts/LabeledSlider'
 import type { WidgetStatusProps } from '@/widgets/types'
 import { WidgetFrame } from '@/widgets/WidgetFrame'
 
 export type FanDirection = 'forward' | 'reverse'
+
+/** How fast the icon turns: low, medium and high speeds. */
+const SPIN_PACE = ['[--spin:3.6s]', '[--spin:2.2s]', '[--spin:1.3s]'] as const
 
 /** Up to this many steps are shown as buttons; more use a slider. */
 const MAX_SPEED_BUTTONS = 6
@@ -59,6 +63,9 @@ export function FanControl({
       title={label}
       subtitle={on ? t('fan.speedStep', { speed }) : t('common.off')}
       active={on}
+      tone="climate"
+      // The blades turn while it runs, faster at higher speeds.
+      iconClassName={cn('tile-spin', SPIN_PACE[Math.min(2, Math.floor(((speed - 1) / steps) * 3))])}
       pending={pending}
       unavailable={unavailable}
       headerControlId={switchId}

@@ -17,18 +17,22 @@ export interface PageNavProps {
   className?: string
 }
 
-/** Bottom bar on phones, side rail on tablets and larger screens. */
+/**
+ * Bottom bar on phones, side rail on tablets and larger screens. The page
+ * you are on is marked three ways: `aria-current`, a tinted pill and an
+ * accent bar on the edge of the bar, so it is clear from across the room.
+ */
 export function PageNav({ pages, activePageId, onSelectPage, className }: PageNavProps) {
   const { t } = useTranslation()
   return (
     <nav
       aria-label={t('nav.label')}
       className={cn(
-        'glass-surface shrink-0 border-t bg-card/80 pb-[env(safe-area-inset-bottom)] md:border-t-0 md:border-r md:pb-0 md:pl-[env(safe-area-inset-left)]',
+        'glass-surface shrink-0 border-t border-sidebar-border bg-sidebar pb-[env(safe-area-inset-bottom)] text-sidebar-foreground md:border-t-0 md:border-r md:pb-0 md:pl-[env(safe-area-inset-left)]',
         className,
       )}
     >
-      <ul className="flex gap-1 overflow-x-auto p-2 md:h-full md:w-28 md:flex-col md:overflow-x-visible md:overflow-y-auto md:py-4">
+      <ul className="flex gap-1 overflow-x-auto p-2 md:h-full md:w-28 md:flex-col md:gap-1.5 md:overflow-x-visible md:overflow-y-auto md:px-2.5 md:py-4">
         {pages.map((page) => {
           const active = page.id === activePageId
           return (
@@ -40,14 +44,22 @@ export function PageNav({ pages, activePageId, onSelectPage, className }: PageNa
                   onSelectPage(page.id)
                 }}
                 className={cn(
-                  'flex min-h-16 w-full min-w-16 flex-col items-center justify-center gap-1 rounded-xl px-2 py-2 text-sm font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 md:min-h-20',
+                  'press relative flex min-h-16 w-full min-w-16 flex-col items-center justify-center gap-1 rounded-2xl px-1 py-2 text-xs outline-none sm:px-2 sm:text-sm focus-visible:ring-3 focus-visible:ring-sidebar-ring md:min-h-20',
                   active
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
+                    ? 'bg-sidebar-primary/15 font-semibold text-sidebar-foreground'
+                    : 'font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
                 )}
               >
-                <Icon name={page.icon} className="size-7" />
-                <span className="w-full truncate text-center">{page.title}</span>
+                <span
+                  aria-hidden
+                  className={cn(
+                    'absolute -top-2 left-1/2 h-1 w-10 -translate-x-1/2 rounded-b-full bg-sidebar-primary transition-opacity duration-200 md:top-1/2 md:-left-2.5 md:h-10 md:w-1 md:translate-x-0 md:-translate-y-1/2 md:rounded-l-none md:rounded-r-full',
+                    active ? 'opacity-100' : 'opacity-0',
+                  )}
+                />
+                <Icon name={page.icon} className={cn('size-7', active && 'text-sidebar-primary')} />
+                {/* Two lines rather than a name cut short ("Enchuf…"), on the bar as on the rail. */}
+                <span className="line-clamp-2 w-full text-center leading-tight break-words">{page.title}</span>
               </button>
             </li>
           )

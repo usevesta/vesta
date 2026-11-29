@@ -12,6 +12,15 @@
  *   data-theme="glass-dark"  always dark, translucent surfaces
  *   class="no-glass"         turns translucency off (low-end tablets)
  * Colors are defined only in this file.
+ *
+ * Identity ("hearth"): warm-neutral surfaces, one ember accent (`primary`)
+ * for what is active or the main thing to press, and one accent per kind
+ * of thing (`--kind-*`) so a tile that is on can be read from across the
+ * room: warm for lights, cool for fans, and so on. A tile picks its kind
+ * with `data-tone`; inside it `primary` *is* that accent, so switches,
+ * sliders and selected buttons follow without knowing about kinds.
+ * Depth in dark mode comes from surface steps (background < sidebar <
+ * card < popover), not from borders.
  */
 
 @custom-variant dark (&:is(.dark *));
@@ -61,6 +70,13 @@
   /* Close to a limit (warning) and above it (stronger, still not an error). */
   --color-warning: var(--warning);
   --color-warning-strong: var(--warning-strong);
+  /* One accent per kind of thing; text and icons on top use kind-foreground. */
+  --color-kind-light: var(--kind-light);
+  --color-kind-climate: var(--kind-climate);
+  --color-kind-power: var(--kind-power);
+  --color-kind-cover: var(--kind-cover);
+  --color-kind-clean: var(--kind-clean);
+  --color-kind-foreground: var(--kind-foreground);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -72,41 +88,55 @@
 
 /* ---------- Preset: default (light) ---------- */
 :root {
-  --background: oklch(0.985 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.955 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.955 0 0);
-  --muted-foreground: oklch(0.48 0 0);
-  --accent: oklch(0.955 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.9 0 0);
-  --input: oklch(0.9 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --radius: 0.75rem;
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
+  --background: oklch(0.966 0.008 80);
+  --foreground: oklch(0.22 0.015 55);
+  --card: oklch(0.995 0.004 85);
+  --card-foreground: oklch(0.22 0.015 55);
+  --popover: oklch(0.995 0.004 85);
+  --popover-foreground: oklch(0.22 0.015 55);
+  --primary: oklch(0.58 0.185 40);
+  --primary-foreground: oklch(0.99 0.01 85);
+  --secondary: oklch(0.932 0.012 78);
+  --secondary-foreground: oklch(0.26 0.02 55);
+  --muted: oklch(0.932 0.012 78);
+  --muted-foreground: oklch(0.45 0.02 60);
+  --accent: oklch(0.915 0.018 75);
+  --accent-foreground: oklch(0.26 0.02 55);
+  --destructive: oklch(0.54 0.21 20);
+  --border: oklch(0.89 0.012 75);
+  --input: oklch(0.85 0.016 75);
+  --ring: oklch(0.62 0.15 48);
+  --chart-1: oklch(0.82 0.09 60);
+  --chart-2: oklch(0.7 0.14 52);
+  --chart-3: oklch(0.58 0.185 40);
+  --chart-4: oklch(0.45 0.12 42);
+  --chart-5: oklch(0.34 0.07 45);
+  --radius: 0.875rem;
+  --sidebar: oklch(0.985 0.006 82);
+  --sidebar-foreground: oklch(0.22 0.015 55);
+  --sidebar-primary: oklch(0.58 0.185 40);
+  --sidebar-primary-foreground: oklch(0.99 0.01 85);
+  --sidebar-accent: oklch(0.932 0.012 78);
+  --sidebar-accent-foreground: oklch(0.26 0.02 55);
+  --sidebar-border: oklch(0.9 0.012 75);
+  --sidebar-ring: oklch(0.62 0.15 48);
+
+  /* The code to scan: phone cameras need black on white, whatever the
+     preset. No preset overrides these two. */
+  --code-light: oklch(1 0 0);
+  --code-dark: oklch(0 0 0);
+
+  /* Kinds of things: bright enough to read as "on", always under dark ink. */
+  --kind-light: oklch(0.8 0.15 82);
+  --kind-climate: oklch(0.76 0.1 228);
+  --kind-power: oklch(0.76 0.14 152);
+  --kind-cover: oklch(0.76 0.1 300);
+  --kind-clean: oklch(0.77 0.1 192);
+  --kind-foreground: oklch(0.21 0.02 60);
 
   /* VESTA extensions */
-  --shell-backdrop: var(--background);
+  --shell-backdrop:
+    radial-gradient(90% 55% at 50% -10%, oklch(0.99 0.02 75 / 90%), transparent 70%), var(--background);
   --glass-blur: 0px;
   /* Screensaver: always dim, whatever the preset, so the panel is dark at night. */
   --scrim: oklch(0.08 0 0 / 94%);
@@ -119,43 +149,53 @@
   --energy-car: oklch(0.58 0.14 158);
   --energy-battery: oklch(0.58 0.11 205);
 
-  --warning: oklch(0.57 0.14 62);
-  --warning-strong: oklch(0.54 0.18 38);
+  --warning: oklch(0.57 0.14 66);
+  --warning-strong: oklch(0.54 0.19 32);
 }
 
 /* ---------- Preset: default (dark) ---------- */
 .dark {
-  --background: oklch(0.13 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.2 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.2 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.76 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 18%);
-  --ring: oklch(0.6 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --background: oklch(0.15 0.006 60);
+  --foreground: oklch(0.96 0.008 80);
+  --card: oklch(0.212 0.008 60);
+  --card-foreground: oklch(0.96 0.008 80);
+  --popover: oklch(0.245 0.01 60);
+  --popover-foreground: oklch(0.96 0.008 80);
+  --primary: oklch(0.73 0.165 48);
+  --primary-foreground: oklch(0.2 0.03 50);
+  --secondary: oklch(0.29 0.011 60);
+  --secondary-foreground: oklch(0.96 0.008 80);
+  --muted: oklch(0.272 0.01 60);
+  --muted-foreground: oklch(0.77 0.015 70);
+  --accent: oklch(0.315 0.013 60);
+  --accent-foreground: oklch(0.96 0.008 80);
+  --destructive: oklch(0.7 0.19 20);
+  --border: oklch(1 0 0 / 9%);
+  --input: oklch(1 0 0 / 17%);
+  --ring: oklch(0.73 0.165 48 / 85%);
+  --chart-1: oklch(0.88 0.08 70);
+  --chart-2: oklch(0.73 0.165 48);
+  --chart-3: oklch(0.62 0.15 45);
+  --chart-4: oklch(0.48 0.11 42);
+  --chart-5: oklch(0.36 0.06 45);
+  --sidebar: oklch(0.182 0.007 60);
+  --sidebar-foreground: oklch(0.96 0.008 80);
+  --sidebar-primary: oklch(0.73 0.165 48);
+  --sidebar-primary-foreground: oklch(0.2 0.03 50);
+  --sidebar-accent: oklch(0.272 0.01 60);
+  --sidebar-accent-foreground: oklch(0.96 0.008 80);
+  --sidebar-border: oklch(1 0 0 / 7%);
+  --sidebar-ring: oklch(0.73 0.165 48 / 85%);
+
+  --kind-light: oklch(0.85 0.15 82);
+  --kind-climate: oklch(0.82 0.1 226);
+  --kind-power: oklch(0.83 0.14 152);
+  --kind-cover: oklch(0.82 0.1 300);
+  --kind-clean: oklch(0.83 0.1 190);
+  --kind-foreground: oklch(0.2 0.02 60);
+
+  --shell-backdrop:
+    radial-gradient(90% 55% at 50% -12%, oklch(0.25 0.035 52 / 70%), transparent 70%), var(--background);
 
   --energy-grid: oklch(0.72 0.13 250);
   --energy-solar: oklch(0.84 0.15 85);
@@ -163,39 +203,42 @@
   --energy-car: oklch(0.79 0.15 158);
   --energy-battery: oklch(0.78 0.11 200);
 
-  --warning: oklch(0.8 0.14 70);
-  --warning-strong: oklch(0.72 0.17 42);
+  --warning: oklch(0.82 0.14 74);
+  --warning-strong: oklch(0.72 0.18 34);
 }
 
 /* ---------- Preset: glass-dark ---------- */
 :root[data-theme="glass-dark"] {
-  --background: oklch(0.16 0.02 262);
-  --foreground: oklch(0.97 0.005 262);
-  --card: oklch(0.27 0.02 262 / 55%);
-  --card-foreground: oklch(0.97 0.005 262);
-  --popover: oklch(0.23 0.02 262 / 94%);
-  --popover-foreground: oklch(0.97 0.005 262);
-  --primary: oklch(0.84 0.1 225);
-  --primary-foreground: oklch(0.2 0.04 250);
+  /* Dusk: an indigo night with the glow of the hearth in one corner. */
+  --background: oklch(0.17 0.025 282);
+  --foreground: oklch(0.97 0.006 80);
+  --card: oklch(0.3 0.025 282 / 52%);
+  --card-foreground: oklch(0.97 0.006 80);
+  /* Opaque: dialogs stack (settings under "Add a phone"), and a see-through
+     one lets the text of the one below show. */
+  --popover: oklch(0.24 0.025 282);
+  --popover-foreground: oklch(0.97 0.006 80);
+  --primary: oklch(0.8 0.13 56);
+  --primary-foreground: oklch(0.2 0.03 50);
   --secondary: oklch(1 0 0 / 10%);
-  --secondary-foreground: oklch(0.97 0.005 262);
+  --secondary-foreground: oklch(0.97 0.006 80);
   --muted: oklch(1 0 0 / 9%);
-  --muted-foreground: oklch(0.8 0.01 262);
+  --muted-foreground: oklch(0.83 0.015 282);
   --accent: oklch(1 0 0 / 13%);
-  --accent-foreground: oklch(0.97 0.005 262);
-  --destructive: oklch(0.72 0.18 22);
-  --border: oklch(1 0 0 / 14%);
+  --accent-foreground: oklch(0.97 0.006 80);
+  --destructive: oklch(0.72 0.18 20);
+  --border: oklch(1 0 0 / 13%);
   --input: oklch(1 0 0 / 20%);
-  --ring: oklch(0.84 0.1 225 / 70%);
+  --ring: oklch(0.8 0.13 56 / 75%);
   --radius: 1rem;
-  --sidebar: oklch(0.2 0.02 262);
-  --sidebar-foreground: oklch(0.97 0.005 262);
-  --sidebar-primary: oklch(0.84 0.1 225);
-  --sidebar-primary-foreground: oklch(0.2 0.04 250);
+  --sidebar: oklch(0.26 0.025 282 / 50%);
+  --sidebar-foreground: oklch(0.97 0.006 80);
+  --sidebar-primary: oklch(0.8 0.13 56);
+  --sidebar-primary-foreground: oklch(0.2 0.03 50);
   --sidebar-accent: oklch(1 0 0 / 13%);
-  --sidebar-accent-foreground: oklch(0.97 0.005 262);
-  --sidebar-border: oklch(1 0 0 / 12%);
-  --sidebar-ring: oklch(0.84 0.1 225 / 70%);
+  --sidebar-accent-foreground: oklch(0.97 0.006 80);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.8 0.13 56 / 75%);
 
   --energy-grid: oklch(0.76 0.12 248);
   --energy-solar: oklch(0.86 0.14 88);
@@ -203,30 +246,32 @@
   --energy-car: oklch(0.82 0.14 162);
   --energy-battery: oklch(0.8 0.1 198);
 
-  --warning: oklch(0.83 0.13 72);
-  --warning-strong: oklch(0.75 0.16 44);
+  --warning: oklch(0.84 0.13 76);
+  --warning-strong: oklch(0.75 0.17 34);
 
   --glass-blur: 18px;
-  --scrim: oklch(0.1 0.02 262 / 95%);
-  --scrim-foreground: oklch(0.74 0.02 262);
+  --scrim: oklch(0.1 0.02 282 / 95%);
+  --scrim-foreground: oklch(0.74 0.02 282);
   --shell-backdrop:
-    radial-gradient(120% 90% at 0% 0%, oklch(0.34 0.08 262 / 65%), transparent 60%),
-    radial-gradient(110% 80% at 100% 100%, oklch(0.32 0.07 205 / 50%), transparent 60%),
+    radial-gradient(120% 90% at 0% 0%, oklch(0.37 0.1 285 / 70%), transparent 60%),
+    radial-gradient(100% 85% at 100% 100%, oklch(0.44 0.12 45 / 50%), transparent 62%),
     var(--background);
 }
 
 /* Opaque fallbacks: user preference, or `no-glass` for low-end tablets. */
 @media (prefers-reduced-transparency: reduce) {
   :root[data-theme="glass-dark"] {
-    --card: oklch(0.25 0.02 262);
-    --popover: oklch(0.23 0.02 262);
+    --card: oklch(0.26 0.025 282);
+    --popover: oklch(0.24 0.025 282);
+    --sidebar: oklch(0.215 0.025 282);
     --glass-blur: 0px;
     --shell-backdrop: var(--background);
   }
 }
 :root[data-theme="glass-dark"].no-glass {
-  --card: oklch(0.25 0.02 262);
-  --popover: oklch(0.23 0.02 262);
+  --card: oklch(0.26 0.025 282);
+  --popover: oklch(0.24 0.025 282);
+  --sidebar: oklch(0.215 0.025 282);
   --glass-blur: 0px;
   --shell-backdrop: var(--background);
 }
@@ -271,7 +316,121 @@
       backdrop-filter: none;
     }
   }
+}
 
+/*
+ * Tiles. `data-tone` picks the accent of that kind of thing: inside the
+ * tile `primary` is that accent, so its switch, sliders and selected
+ * buttons follow. `data-active` (on, running, open) tints the surface
+ * and lights the icon; the state line always says it in words too.
+ * Colors change once per command (a short repaint); what moves is
+ * transform and opacity only.
+ * Not in a layer on purpose: these rules have to win over the utilities
+ * on the card (`bg-card`, its ring).
+ */
+[data-slot="widget"][data-tone="light"] {
+  --primary: var(--kind-light);
+  --primary-foreground: var(--kind-foreground);
+}
+[data-slot="widget"][data-tone="climate"] {
+  --primary: var(--kind-climate);
+  --primary-foreground: var(--kind-foreground);
+}
+[data-slot="widget"][data-tone="power"] {
+  --primary: var(--kind-power);
+  --primary-foreground: var(--kind-foreground);
+}
+[data-slot="widget"][data-tone="cover"] {
+  --primary: var(--kind-cover);
+  --primary-foreground: var(--kind-foreground);
+}
+[data-slot="widget"][data-tone="clean"] {
+  --primary: var(--kind-clean);
+  --primary-foreground: var(--kind-foreground);
+}
+[data-slot="widget"] {
+  /* Tracks and quiet buttons stay visible on a tinted tile, in any preset. */
+  --muted: color-mix(in oklch, var(--foreground) 10%, transparent);
+  --secondary: color-mix(in oklch, var(--foreground) 11%, transparent);
+  transition:
+    background-color 280ms ease-out,
+    box-shadow 280ms ease-out,
+    opacity 280ms ease-out;
+}
+[data-slot="widget"][data-active] {
+  background-color: color-mix(in oklch, var(--card), var(--primary) 12%);
+  background-image: radial-gradient(
+    130% 100% at 0% 0%,
+    color-mix(in oklch, var(--primary) 15%, transparent),
+    transparent 62%
+  );
+  --tw-ring-color: color-mix(in oklch, var(--primary) 34%, transparent);
+}
+[data-slot="widget"][data-pending] {
+  --tw-ring-color: color-mix(in oklch, var(--primary) 70%, transparent);
+}
+[data-slot="widget-icon"] {
+  background-color: var(--muted);
+  color: var(--muted-foreground);
+  transition:
+    background-color 220ms ease-out,
+    color 220ms ease-out,
+    transform 160ms cubic-bezier(0.3, 1.4, 0.6, 1);
+}
+[data-slot="widget"][data-active] [data-slot="widget-icon"] {
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.dark [data-slot="widget"][data-active] [data-slot="widget-icon"] {
+  box-shadow: 0 0 22px -6px var(--primary);
+}
+/* The header row is the touch target of the switch: it gives under the finger. */
+label:active > [data-slot="widget-icon"] {
+  transform: scale(0.9);
+}
+/* An off tile's sliders recede with it. */
+[data-slot="widget"]:not([data-active]) [data-slot="slider-range"] {
+  opacity: 0.4;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-slot="widget"][data-active] [data-slot="widget-icon"] {
+    animation: tile-lit 380ms cubic-bezier(0.3, 1.5, 0.6, 1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="widget"],
+  [data-slot="widget-icon"] {
+    transition: none;
+  }
+}
+
+/* A fan that is running turns (transform only); `--spin` sets the pace. */
+.tile-spin {
+  animation: energy-spin var(--spin, 2.4s) linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tile-spin {
+    animation: none;
+  }
+}
+
+/* Things you press give a little, then spring back (transform only). */
+.press {
+  transition-property: transform, background-color, color, box-shadow, opacity;
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(0.3, 1.4, 0.6, 1);
+}
+.press:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: 60ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  .press:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@layer components {
   /*
    * Energy flow. Only compositor-friendly or tiny repaints: beads moving
    * along a line (stroke-dashoffset on a few short paths), halos that
@@ -357,6 +516,14 @@
   }
 }
 
+@keyframes tile-lit {
+  from {
+    transform: scale(0.82);
+  }
+  to {
+    transform: scale(1);
+  }
+}
 @keyframes energy-beads {
   to {
     stroke-dashoffset: -16px;

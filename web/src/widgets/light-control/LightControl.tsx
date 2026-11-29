@@ -62,6 +62,7 @@ export function LightControl({
       title={label}
       subtitle={subtitle}
       active={on}
+      tone="light"
       pending={pending}
       unavailable={unavailable}
       headerControlId={switchId}
@@ -95,6 +96,7 @@ export function LightControl({
           min={colorTemperature.minKelvin}
           max={colorTemperature.maxKelvin}
           step={50}
+          scale="warm-cool"
           disabled={unavailable}
           onCommit={onColorTemperatureChange}
           startLabel={
