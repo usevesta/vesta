@@ -27,6 +27,13 @@
  */
 
 @custom-variant dark (&:is(.dark *));
+/*
+ * A short, wide screen: a wall tablet in landscape (1280 x 720 once the
+ * system bars are taken, 960 x 540 on smaller ones), an iPad on its side,
+ * a phone turned sideways. Tall screens stack things; these put them side
+ * by side, so a step fits without scrolling (src/lib/short-wide.test.ts).
+ */
+@custom-variant short-wide (@media (orientation: landscape) and (max-height: 56rem));
 
 @theme inline {
   --font-heading: var(--font-sans);
