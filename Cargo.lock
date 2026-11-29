@@ -6508,6 +6508,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesta-driver-shelly"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "getrandom 0.3.4",
+ "mdns-sd",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "vesta-core",
+]
+
+[[package]]
 name = "vesta-driver-sim"
 version = "0.1.0"
 dependencies = [
@@ -6563,14 +6584,20 @@ dependencies = [
 name = "vesta-drivers"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "futures-util",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
+ "tower",
  "tracing",
  "vesta-core",
+ "vesta-driver-shelly",
  "vesta-driver-sim",
  "vesta-driver-tuya",
  "vesta-driver-v2c",
+ "vesta-hub",
 ]
 
 [[package]]

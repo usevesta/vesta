@@ -8,6 +8,7 @@
 //! | `sim` | `sim` (default) | `vesta-driver-sim` |
 //! | `v2c` | `v2c` | `vesta-driver-v2c` (V2C Trydan EV chargers) |
 //! | `tuya` | `tuya` | `vesta-driver-tuya` (Tuya devices, local protocol 3.3–3.5) |
+//! | `shelly` | `shelly` | `vesta-driver-shelly` (Shelly devices, Gen2 and later: relays, plugs, dimmers, covers, energy meters; local RPC API) |
 //!
 //! The Hub asks a [`Registry`] to build one driver per configured device and
 //! never learns which crate it came from. Each factory gets the device's
@@ -44,9 +45,16 @@ pub mod tuya {
 /// | App | Feature | Offered when |
 /// |---|---|---|
 /// | Smart Life / Tuya Smart | `tuya` | there is a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when it runs, or else when it was built ([`tuya_registration`]) |
+/// | Shelly (found on the home network, no sign-in) | `shelly` | always (`vesta_driver_shelly::ShellyDevices`) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
     let mut providers: Vec<Arc<dyn AccountProvider>> = Vec::new();
+    // Nothing to register with: the devices are found on the home network.
+    #[cfg(feature = "shelly")]
+    providers.push(own_devices_only(
+        vesta_driver_shelly::DRIVER,
+        Arc::new(vesta_driver_shelly::ShellyDevices::on_the_home_network()),
+    ));
     // `None` without a registration: the app is then simply not offered.
     #[cfg(feature = "tuya")]
     providers.extend(
@@ -136,7 +144,10 @@ fn tuya_provider(
 /// flow can tell what is already added), and every entry carries its
 /// driver's secrets: one driver has no business reading another's. This
 /// crate is the only place that knows which driver an app belongs to.
-#[cfg_attr(not(any(feature = "sim", feature = "tuya")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "sim", feature = "tuya", feature = "shelly")),
+    allow(dead_code)
+)]
 fn own_devices_only(
     driver: &'static str,
     app: Arc<dyn AccountProvider>,
@@ -237,6 +248,12 @@ impl Registry {
                 Arc::new(vesta_driver_tuya::TuyaDriver::from_config(config)?)
                     as Arc<dyn DeviceDriver>,
             )
+        });
+        #[cfg(feature = "shelly")]
+        registry.register(vesta_driver_shelly::DRIVER, |config, context| {
+            Ok(Arc::new(vesta_driver_shelly::ShellyDriver::from_config(
+                config, context,
+            )?) as Arc<dyn DeviceDriver>)
         });
         registry
     }
@@ -343,7 +360,9 @@ mod tests {
     fn builds_the_simulator() {
         let registry = Registry::builtin();
         assert!(registry.contains("sim"));
-        assert_eq!(registry.drivers().next(), Some("sim"));
+        let drivers: Vec<&str> = registry.drivers().collect();
+        assert!(drivers.contains(&"sim"));
+        assert!(drivers.is_sorted(), "{drivers:?}");
 
         let driver = registry
             .build(&device("sim", json!({ "model": "ceiling_fan" })), &ctx())
@@ -421,6 +440,62 @@ mod tests {
         assert!(!message.contains("short"), "{message}");
     }
 
+    #[cfg(feature = "shelly")]
+    #[test]
+    fn builds_a_shelly_device() {
+        let registry = Registry::builtin();
+        assert!(registry.contains("shelly"));
+        let driver = registry
+            .build(
+                &device(
+                    "shelly",
+                    json!({
+                        "host": "192.0.2.21",
+                        "device_id": "shellypro4pm-000000000001",
+                        "components": [
+                            { "type": "switch", "id": 0, "power": true },
+                            { "type": "switch", "id": 1, "power": true }
+                        ]
+                    }),
+                ),
+                &ctx(),
+            )
+            .unwrap();
+        let endpoints = driver.describe().endpoints;
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[1].id, "switch_1");
+        let Err(BuildError::Driver {
+            source: DriverError::InvalidConfig(message),
+            ..
+        }) = registry.build(
+            &device(
+                "shelly",
+                json!({ "host": "192.0.2.21", "password": "SECRET",
+                        "components": [{ "type": "lamp", "id": 0 }] }),
+            ),
+            &ctx(),
+        )
+        else {
+            panic!("an unknown part must be refused");
+        };
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+
+    /// Finding Shelly devices needs no registration: offered whenever the
+    /// driver is built in (and the Hub saves what is added).
+    #[cfg(feature = "shelly")]
+    #[test]
+    fn the_shelly_devices_are_offered() {
+        let offered: Vec<String> = account_providers()
+            .iter()
+            .map(|provider| provider.info().id)
+            .collect();
+        assert!(
+            offered.contains(&"shelly_devices".to_owned()),
+            "{offered:?}"
+        );
+    }
+
     /// An app that only records which devices a sign-in was shown.
     struct Recorder(std::sync::Mutex<Vec<String>>);
 
@@ -487,7 +562,13 @@ mod tests {
             .any(|provider| provider.info().id == "smart_life");
         assert_eq!(offered, tuya_registration().is_some());
         if !offered {
-            assert!(account_providers().is_empty());
+            // Only what needs no registration is left (finding Shelly
+            // devices on the home network).
+            assert!(
+                account_providers()
+                    .iter()
+                    .all(|provider| provider.info().id == "shelly_devices")
+            );
         }
     }
 

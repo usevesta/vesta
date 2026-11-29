@@ -8,6 +8,7 @@ members = [
     "crates/drivers/vesta-driver-sim",
     "crates/drivers/vesta-driver-v2c",
     "crates/drivers/vesta-driver-tuya",
+    "crates/drivers/vesta-driver-shelly",
     "apps/hubd",
     "apps/tauri/src-tauri",
     "apps/tauri/plugins/panel",
@@ -30,6 +31,7 @@ vesta-drivers = { path = "crates/vesta-drivers", default-features = false }
 vesta-driver-sim = { path = "crates/drivers/vesta-driver-sim" }
 vesta-driver-v2c = { path = "crates/drivers/vesta-driver-v2c" }
 vesta-driver-tuya = { path = "crates/drivers/vesta-driver-tuya" }
+vesta-driver-shelly = { path = "crates/drivers/vesta-driver-shelly" }
 # The app's own Tauri plugin: native Android/iOS code for the panel window.
 tauri-plugin-vesta-panel = { path = "apps/tauri/plugins/panel" }
 
@@ -83,6 +85,8 @@ jiff = { version = "0.2", default-features = false, features = ["std", "serde"] 
 # sends only the records it is given, so every name on the network is the
 # one VESTA derives. Not iroh's own mDNS lookup, which announces the home's
 # key in the clear. Without `logging`: nothing here collects `log` records.
+# Also how the Shelly driver finds devices to add (they announce
+# `_shelly._tcp`; `vesta-driver-shelly`, browsing only).
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 percent-encoding = "2.3"
 # QR encoder for the "Add a phone" code on the Hub's screen. The most used
@@ -118,7 +122,9 @@ tauri-plugin = { version = "2.7", features = [] }
 keepawake = "0.6"
 thiserror = "2.0"
 tokio = { version = "1.52", default-features = false }
-# Test-only WebSocket client; keep in step with the version axum uses.
+# WebSocket client: in tests, and for Shelly devices' push channel
+# (`ws://<device>/rpc`, plain on the home network: no TLS features). Keep in
+# step with the version axum uses (already in the build through its `ws`).
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 tower = { version = "0.5", default-features = false }
 tracing = "0.1"

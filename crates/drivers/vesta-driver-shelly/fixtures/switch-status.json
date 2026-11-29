@@ -1,0 +1,18 @@
+{
+  "id": 0,
+  "source": "WS_in",
+  "tag": null,
+  "output": false,
+  "apower": 0,
+  "voltage": 225.9,
+  "current": 0,
+  "freq": 50,
+  "aenergy": { "total": 11.679, "by_minute": [0, 0, 0], "minute_ts": 1654511972 },
+  "ret_aenergy": { "total": 5.817, "by_minute": [0, 0, 0], "minute_ts": 1654511615 },
+  "counts": {
+    "on_time": 2100, "on_time_rst_ts": 1654512115,
+    "switch_on": 10, "switch_on_rst_ts": 1654513510,
+    "on_above_thr": 1500, "on_above_thr_rst_ts": 1654514611
+  },
+  "temperature": { "tC": 53.3, "tF": 127.9 }
+}

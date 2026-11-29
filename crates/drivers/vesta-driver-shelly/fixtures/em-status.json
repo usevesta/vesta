@@ -1,0 +1,15 @@
+{
+  "id": 0,
+  "a_current": 4.029, "a_voltage": 236.1, "a_act_power": 951.2, "a_aprt_power": 951.9,
+  "a_pf": 1, "a_freq": 50, "a_errors": [], "a_flags": [],
+  "b_current": 4.027, "b_voltage": 236.201, "b_act_power": -951.1, "b_aprt_power": 951.8,
+  "b_pf": 1, "b_freq": 50, "b_errors": [], "b_flags": [],
+  "c_current": 3.03, "c_voltage": 236.402, "c_act_power": 715.4, "c_aprt_power": 716.2,
+  "c_pf": 1, "c_freq": 50, "c_errors": [], "c_flags": [],
+  "n_current": 11.029,
+  "total_current": 11.083,
+  "total_act_power": 2484.782,
+  "total_aprt_power": 2486.7,
+  "user_calibrated_phase": [],
+  "errors": ["phase_sequence"]
+}

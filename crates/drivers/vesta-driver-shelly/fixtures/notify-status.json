@@ -1,0 +1,9 @@
+{
+  "src": "shellypro4pm-000000000001",
+  "dst": "user_1",
+  "method": "NotifyStatus",
+  "params": {
+    "ts": 1631186545.04,
+    "switch:0": { "id": 0, "output": true, "source": "button" }
+  }
+}
