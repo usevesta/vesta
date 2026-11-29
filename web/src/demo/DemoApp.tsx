@@ -37,9 +37,18 @@ import {
 } from '@/demo/demo-charger'
 import { startDemoAccounts } from '@/demo/demo-accounts'
 import { startDemoPhones } from '@/demo/demo-phones'
+import {
+  captureDemoScene,
+  demoGoodNight,
+  removeDemoScene,
+  runDemoScene,
+  useDemoSceneStore,
+} from '@/demo/demo-scenes'
 import { demoItemsNow, demoPartName, startDemoThings, useDemoThingsStore } from '@/demo/demo-things'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
 import { widgetLabel } from '@/editor/model'
+import { showSceneFeedback } from '@/scenes/scene-toast'
+import { sceneIdOf, SCENE_WIDGET, type SceneEditing } from '@/scenes/scenes'
 import { MissingThing } from '@/things/MissingThing'
 import { isWidgetType, type AnyWidgetSpec, type WidgetSpec } from '@/widgets/registry'
 import { UnknownWidget } from '@/widgets/UnknownWidget'
@@ -226,6 +235,7 @@ function DemoWidget({ widget }: { widget: Widget }) {
   const appliances = useDemoAppliances()
   // Renamed or removed from the settings ("Things in your home").
   const partName = demoPartName(useDemoThingsStore((s) => s.things), widget.target)
+  const scenes = useDemoSceneStore((s) => s.scenes)
 
   if (!isWidgetType(widget.type)) {
     const unknown: AnyWidgetSpec = { type: widget.type, props: widget.props }
@@ -233,6 +243,29 @@ function DemoWidget({ widget }: { widget: Widget }) {
   }
   if (widget.type === 'clock-weather') {
     return <WidgetView spec={{ type: 'clock-weather', props: { label: widgetLabel(widget) } }} />
+  }
+  if (widget.type === SCENE_WIDGET) {
+    const id = sceneIdOf(widget)
+    const scene = scenes.find((known) => known.id === id)
+    const name = widgetLabel(widget) ?? scene?.name ?? t('editor.scene.tile')
+    return (
+      <WidgetView
+        spec={{
+          type: 'scene-button',
+          props: {
+            label: name,
+            missing: scene === undefined,
+            onActivate: () =>
+              scene === undefined
+                ? undefined
+                : runDemoScene(scene.id).then((outcome) => {
+                    showSceneFeedback(scene.id, name, outcome)
+                    return outcome
+                  }),
+          },
+        }}
+      />
+    )
   }
   const entry = widget.target === undefined ? undefined : DEMO_ENTRY_BY_TARGET.get(widget.target)
   if (entry === undefined) return <UnknownWidget type={widget.type} />
@@ -269,6 +302,11 @@ export function DemoApp() {
   const revision = useDemoDashboardStore((s) => s.revision)
   const things = useDemoThingsStore((s) => s.things)
   const items = useMemo(() => demoItemsNow(demoItems(t), things), [t, things])
+  const scenes = useDemoSceneStore((s) => s.scenes)
+  const sceneEditing = useMemo<SceneEditing>(
+    () => ({ scenes, capture: captureDemoScene, remove: removeDemoScene }),
+    [scenes],
+  )
 
   // The sample charger, plugs and robot run while the demo is on screen.
   useEffect(() => startDemoCharger(), [])
@@ -281,6 +319,7 @@ export function DemoApp() {
     // Built once, in the language the screen starts in (like a real home).
     if (useDemoDashboardStore.getState().dashboard === null) {
       useDemoDashboardStore.setState({ dashboard: demoDashboard(t) })
+      useDemoSceneStore.setState({ scenes: [demoGoodNight(t('demo.scenes.goodNight'))] })
     }
   }, [t])
 
@@ -293,6 +332,7 @@ export function DemoApp() {
       items={items}
       itemsReady
       save={saveDemoDashboard}
+      scenes={sceneEditing}
       headerExtra={
         <Badge
           variant="secondary"

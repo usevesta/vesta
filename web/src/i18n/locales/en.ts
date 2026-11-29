@@ -397,6 +397,32 @@ export const en = {
       emptyBody:
         'Lights, plugs, blinds, doors, cameras, car chargers and robot vacuums show up here once they are set up in your home.',
       waiting: 'Waiting for your home…',
+      scenes: 'Scenes',
+      newScene: 'Add a scene',
+      newSceneHint: 'One button for several things at once',
+    },
+    scene: {
+      tile: 'Scene',
+      title: 'New scene',
+      description:
+        'First leave the lights, blinds and fans the way you want them. Then tick what this button should set.',
+      name: 'Name',
+      namePlaceholder: 'Good night',
+      empty: 'There are no lights, plugs, fans or blinds to choose from yet.',
+      save: 'Save how they are now',
+      saving: 'Saving…',
+      nothing: 'None of these could be saved right now. Check that they respond and try again.',
+      limit: 'Your home already has as many scenes as it can keep.',
+      failed: 'Could not save. Try again.',
+      saved: '{{name}} saved',
+      savedOneSkipped: '{{name}} saved. 1 thing was left out because it cannot be set right now.',
+      savedSomeSkipped: '{{name}} saved. {{n}} things were left out because they cannot be set right now.',
+      remove: 'Remove the scene {{name}}',
+      removeTitle: 'Remove the scene “{{name}}”?',
+      removeBody:
+        'Its buttons stay on the screen but stop working until you remove them too. The lights and blinds are not touched.',
+      removeConfirm: 'Remove',
+      removeFailed: 'Could not remove it. Try again.',
     },
     pageList: {
       title: 'Pages',
@@ -435,6 +461,15 @@ export const en = {
       fan: 'Fan',
       ev_charger: 'Car charger',
     },
+  },
+  scene: {
+    running: 'Setting everything…',
+    missing: 'This scene no longer exists',
+    done: '{{name}}: done',
+    oneFailed: '{{name}}: 1 thing did not respond',
+    someFailed: '{{name}}: {{n}} things did not respond',
+    noneResponded: '{{name}}: nothing responded',
+    failed: '{{name}} could not be started. Try again.',
   },
   doorbell: {
     title: 'Someone is at the door',
@@ -675,6 +710,9 @@ export const en = {
   demo: {
     badge: 'Sample home',
     notice: 'Changes here are not real.',
+    scenes: {
+      goodNight: 'Good night',
+    },
     pages: {
       home: 'Home',
       livingRoom: 'Living room',

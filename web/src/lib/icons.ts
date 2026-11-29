@@ -48,6 +48,7 @@ import {
   HouseWifi,
   Info,
   Languages,
+  Layers,
   LayoutList,
   Lightbulb,
   LoaderCircle,
@@ -138,6 +139,7 @@ export const ICONS = {
   plugged_in: PlugZap,
   weather: CloudSun,
   clock: Clock,
+  scene: Layers,
 
   // App chrome
   settings: Settings,
