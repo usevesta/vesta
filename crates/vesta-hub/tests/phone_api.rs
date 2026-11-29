@@ -1,0 +1,799 @@
+//! The API as paired phones reach it: on the streams their link hands to
+//! the Hub (here [`MemoryLink::open_stream`], in-memory), with every route
+//! and every command checked against the phone's role **now**.
+//!
+//! The Hub here uses sessions, like a real home: a phone needs no cookie,
+//! and the loopback listener still does.
+
+// Integration-test crate: helpers outside #[test] fns may panic too.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{Method, Request, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tower::ServiceExt;
+use vesta_core::{Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp};
+use vesta_hub::{Hub, HubOptions, MemoryLink, Registry};
+
+const HOME: &str = r#"{
+  "schema_version": 1,
+  "home_name": "Test Home",
+  "devices": [
+    { "id": "living_room_light", "name": "Living Room Light", "room": "living_room",
+      "driver": "sim", "config": { "model": "light", "latency_ms": 10 } },
+    { "id": "garage", "name": "Garage", "driver": "sim",
+      "config": { "model": "garage_door", "latency_ms": 10 } },
+    { "id": "front_door", "name": "Front Door", "driver": "sim",
+      "config": { "model": "door_strike", "latency_ms": 10 } }
+  ]
+}"#;
+
+const DASHBOARD: &str = r#"{
+  "schema_version": 1,
+  "theme": { "preset": "default", "auto_dark_mode": true, "touch_scale": "large" },
+  "kiosk": { "screensaver_timeout_sec": 120, "wake_on": [] },
+  "pages": [{ "id": "home", "title": "Home", "grid_columns": 4, "widgets": [] }]
+}"#;
+
+const LIGHT: &str = "living_room_light/main";
+const GARAGE: &str = "garage/main";
+const DOOR: &str = "front_door/main";
+
+const ADMIN: &str = "phone-admin";
+const MEMBER: &str = "phone-member";
+const GUEST: &str = "phone-guest";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn phone(id: &str, role: PhoneRole, expires_at: Option<Timestamp>) -> Phone {
+    Phone {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        role,
+        added_at: Timestamp::now(),
+        expires_at,
+        last_seen_at: None,
+        connected: false,
+    }
+}
+
+fn in_secs(secs: u64) -> Timestamp {
+    Timestamp::now()
+        .checked_add(Duration::from_secs(secs))
+        .unwrap()
+}
+
+/// A home with one phone of each role (the guest stays for an hour), served
+/// with sessions on (the default).
+async fn home() -> (Hub, MemoryLink) {
+    home_with(vec![
+        phone(ADMIN, PhoneRole::Admin, None),
+        phone(MEMBER, PhoneRole::Member, None),
+        phone(GUEST, PhoneRole::Guest, Some(in_secs(3600))),
+    ])
+    .await
+}
+
+async fn home_with(phones: Vec<Phone>) -> (Hub, MemoryLink) {
+    let link = MemoryLink::with_phones(phones);
+    let options = HubOptions {
+        phone_link: Some(std::sync::Arc::new(link.clone())),
+        ..HubOptions::default()
+    };
+    let hub = Hub::start(
+        &HubConfig::from_json(HOME).unwrap(),
+        Dashboard::from_json(DASHBOARD).unwrap(),
+        &Registry::builtin(),
+        options,
+    )
+    .await
+    .unwrap();
+    (hub, link)
+}
+
+/// One HTTP connection from a phone, through its link.
+async fn http(link: &MemoryLink, id: &str) -> SendRequest<Body> {
+    let io = link.open_stream(id).expect("the link refused the stream");
+    let (sender, connection) = http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    sender
+}
+
+struct Reply {
+    status: StatusCode,
+    json: Value,
+}
+
+impl Reply {
+    fn error(&self) -> Option<&str> {
+        self.json.get("error").and_then(Value::as_str)
+    }
+
+    fn refused(&self) -> bool {
+        self.status == StatusCode::FORBIDDEN && self.error() == Some("not_allowed")
+    }
+}
+
+/// One request on `sender`; `Err` when the stream is gone.
+async fn try_call(
+    sender: &mut SendRequest<Body>,
+    method: &Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Reply, String> {
+    timeout(Duration::from_secs(5), sender.ready())
+        .await
+        .map_err(|_| "not ready in 5 s".to_owned())?
+        .map_err(|error| error.to_string())?;
+    // Headers a loopback listener would refuse: on a phone's stream they
+    // do not matter, the link authenticated the connection.
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "phone.invalid")
+        .header(ORIGIN, "https://somewhere.invalid");
+    let body = match body {
+        Some(value) => {
+            request = request.header(CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = timeout(
+        Duration::from_secs(5),
+        sender.send_request(request.body(body).unwrap()),
+    )
+    .await
+    .map_err(|_| "no answer in 5 s".to_owned())?
+    .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(Body::new(response.into_body()), 1 << 20)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Reply {
+        status,
+        json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    })
+}
+
+async fn call(sender: &mut SendRequest<Body>, method: Method, path: &str) -> Reply {
+    try_call(sender, &method, path, None).await.unwrap()
+}
+
+/// A WebSocket from a phone, through its link, with the snapshot read and
+/// every device online.
+struct Socket {
+    ws: WebSocketStream<DuplexStream>,
+    /// `phones_changed` and `pairing_alert` messages seen so far.
+    phone_news: Vec<Value>,
+    next_id: u32,
+}
+
+impl Socket {
+    async fn open(link: &MemoryLink, id: &str) -> Self {
+        let io = link.open_stream(id).expect("the link refused the stream");
+        let (ws, response) = tokio_tungstenite::client_async("ws://phone.invalid/api/v1/ws", io)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut socket = Self {
+            ws,
+            phone_news: Vec::new(),
+            next_id: 0,
+        };
+        let snapshot = socket.next().await.unwrap();
+        assert_eq!(snapshot["type"], "snapshot");
+        let mut offline: BTreeSet<String> = snapshot["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|device| device["online"] == false)
+            .map(|device| device["id"].as_str().unwrap().to_owned())
+            .collect();
+        while !offline.is_empty() {
+            let message = socket.next().await.unwrap();
+            if message["type"] == "availability" && message["online"] == true {
+                offline.remove(message["device_id"].as_str().unwrap());
+            }
+        }
+        socket
+    }
+
+    /// The next message; `None` once the socket is closed. Phone news is
+    /// also kept in `phone_news`.
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            let frame = timeout(Duration::from_secs(5), self.ws.next())
+                .await
+                .expect("nothing within 5 s");
+            match frame {
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["type"] == "phones_changed" || value["type"] == "pairing_alert" {
+                        self.phone_news.push(value.clone());
+                    }
+                    return Some(value);
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    if let Some(frame) = frame {
+                        assert_eq!(frame.code, CloseCode::Policy, "{frame:?}");
+                    }
+                    return None;
+                }
+                Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+                Some(Err(_)) | None => return None,
+            }
+        }
+    }
+
+    /// Sends a command and returns its `command_result`.
+    async fn command(&mut self, target: &str, command: Value, confirmed: bool) -> Value {
+        self.next_id += 1;
+        let request_id = format!("c-{}", self.next_id);
+        let message = json!({
+            "type": "command",
+            "request_id": request_id,
+            "target": target,
+            "command": command,
+            "confirmed": confirmed,
+        });
+        self.ws
+            .send(Message::text(message.to_string()))
+            .await
+            .unwrap();
+        loop {
+            let message = self.next().await.expect("closed before the result");
+            if message["type"] == "command_result" && message["request_id"] == request_id {
+                return message;
+            }
+        }
+    }
+
+    /// Whether the Hub closes this socket within `within`, reading (and
+    /// keeping) whatever comes before.
+    async fn closes_within(&mut self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let Ok(frame) = tokio::time::timeout_at(deadline, self.ws.next()).await else {
+                return false;
+            };
+            match frame {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Phone news that arrives within `within`.
+    async fn news_within(&mut self, within: Duration) -> Vec<Value> {
+        let before = self.phone_news.len();
+        let deadline = tokio::time::Instant::now() + within;
+        while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, self.ws.next()).await {
+            if let Message::Text(text) = frame {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "phones_changed" || value["type"] == "pairing_alert" {
+                    self.phone_news.push(value);
+                }
+            }
+        }
+        self.phone_news[before..].to_vec()
+    }
+}
+
+fn on() -> Value {
+    json!({ "capability": "on_off", "action": "on" })
+}
+
+fn open_cover() -> Value {
+    json!({ "capability": "cover", "action": "open" })
+}
+
+fn fire() -> Value {
+    json!({ "capability": "trigger", "action": "fire" })
+}
+
+fn ok(result: &Value) -> bool {
+    result["ok"] == true
+}
+
+fn rejected(result: &Value, reason: &str) -> bool {
+    result["ok"] == false
+        && result["error"]["code"] == "rejected"
+        && result["error"]["reason"] == reason
+}
+
+/// The routes that change how the home is set up, with bodies that would
+/// change nothing even for an admin.
+fn settings_routes() -> Vec<(Method, &'static str, Option<Value>)> {
+    vec![
+        (Method::PUT, "/api/v1/dashboard", Some(json!({}))),
+        (Method::GET, "/api/v1/phones", None),
+        (
+            Method::PATCH,
+            "/api/v1/phones/nobody",
+            Some(json!({ "name": "x" })),
+        ),
+        (Method::DELETE, "/api/v1/phones/nobody", None),
+        (Method::GET, "/api/v1/pairing", None),
+        (
+            Method::POST,
+            "/api/v1/pairing",
+            Some(json!({ "role": "guest" })),
+        ),
+        (Method::DELETE, "/api/v1/pairing", None),
+        (
+            Method::PUT,
+            "/api/v1/settings-pin",
+            Some(json!({ "new": "x" })),
+        ),
+        (Method::GET, "/api/v1/accounts", None),
+        (Method::POST, "/api/v1/accounts/nothing/sessions", None),
+        (Method::GET, "/api/v1/account-sessions/nothing", None),
+        (
+            Method::POST,
+            "/api/v1/account-sessions/nothing/answer",
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/account-sessions/nothing/add",
+            Some(json!({})),
+        ),
+        (Method::DELETE, "/api/v1/account-sessions/nothing", None),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn every_role_reads_the_home_and_only_admins_change_settings() {
+    let (hub, link) = home().await;
+    for (id, admin) in [(ADMIN, true), (MEMBER, false), (GUEST, false)] {
+        let mut phone = http(&link, id).await;
+
+        // Everyone of the home sees it, without a cookie.
+        let health = call(&mut phone, Method::GET, "/api/v1/health").await;
+        assert_eq!(health.status, StatusCode::OK, "{id}");
+        let devices = call(&mut phone, Method::GET, "/api/v1/devices").await;
+        assert_eq!(devices.status, StatusCode::OK, "{id}");
+        let ids: Vec<&str> = devices.json["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|device| device["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"living_room_light"), "{id}: {ids:?}");
+        let dashboard = call(&mut phone, Method::GET, "/api/v1/dashboard").await;
+        assert_eq!(dashboard.status, StatusCode::OK, "{id}");
+        assert_eq!(dashboard.json["pages"][0]["id"], "home", "{id}");
+
+        // Settings are for admins. For an admin each call reaches its
+        // handler (which may still say no for its own reasons).
+        for (method, path, body) in settings_routes() {
+            let reply = try_call(&mut phone, &method, path, body.as_ref())
+                .await
+                .unwrap();
+            if admin {
+                assert!(
+                    !reply.refused() && reply.status != StatusCode::UNAUTHORIZED,
+                    "{id} {method} {path}: {} {}",
+                    reply.status,
+                    reply.json
+                );
+            } else {
+                assert!(
+                    reply.refused(),
+                    "{id} {method} {path}: {} {}",
+                    reply.status,
+                    reply.json
+                );
+            }
+        }
+
+        // What only exists for the panel on this device is not there.
+        for path in [
+            "/api/v1/session?code=AAAAAAAAAAAAAAAAAAAAAA",
+            "/",
+            "/index.html",
+        ] {
+            let reply = call(&mut phone, Method::GET, path).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{id} {path}");
+        }
+    }
+
+    // The loopback listener still wants a session: nothing above came
+    // through a cookie.
+    let loopback = hub
+        .router()
+        .oneshot(
+            Request::get("/api/v1/devices")
+                .header(HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(loopback.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_stream_for_no_phone_of_this_home_is_refused() {
+    let (_hub, link) = home().await;
+    assert!(link.open_stream("stranger").is_none());
+}
+
+#[tokio::test]
+async fn a_phone_cannot_borrow_the_panels_session() {
+    let (hub, link) = home().await;
+    // The panel signs in on the loopback listener...
+    let code = hub.login_codes().unwrap().issue().unwrap();
+    let signed_in = hub
+        .router()
+        .oneshot(
+            Request::get(code.login_path())
+                .header(HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    let cookie = signed_in.headers()[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // ...and a guest sending that cookie through its link is still a guest:
+    // on a phone's stream the link says who is calling, nothing else.
+    let mut phone = http(&link, GUEST).await;
+    timeout(Duration::from_secs(5), phone.ready())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = Request::get("/api/v1/phones")
+        .header(HOST, "127.0.0.1:8080")
+        .header(COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = phone.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn everyone_switches_a_light_and_only_guests_cannot_open_doors() {
+    let (_hub, link) = home().await;
+    for id in [ADMIN, MEMBER, GUEST] {
+        let mut socket = Socket::open(&link, id).await;
+        let result = socket.command(LIGHT, on(), false).await;
+        assert!(ok(&result), "{id}: {result}");
+    }
+
+    for id in [ADMIN, MEMBER] {
+        let mut socket = Socket::open(&link, id).await;
+        // Sensitive commands still need the person's confirmation...
+        let result = socket.command(GARAGE, open_cover(), false).await;
+        assert!(rejected(&result, "confirmation_required"), "{id}: {result}");
+        // ...and with it they go through.
+        let result = socket.command(GARAGE, open_cover(), true).await;
+        assert!(ok(&result), "{id}: {result}");
+        let result = socket.command(DOOR, fire(), true).await;
+        assert!(ok(&result), "{id}: {result}");
+    }
+
+    // A guest never opens a door, a gate or the garage, confirmed or not.
+    let mut guest = Socket::open(&link, GUEST).await;
+    for confirmed in [false, true] {
+        let result = guest.command(GARAGE, open_cover(), confirmed).await;
+        assert!(rejected(&result, "not_allowed"), "{result}");
+        let result = guest.command(DOOR, fire(), confirmed).await;
+        assert!(rejected(&result, "not_allowed"), "{result}");
+    }
+    // Closing the garage is not sensitive.
+    let close = json!({ "capability": "cover", "action": "close" });
+    assert!(ok(&guest.command(GARAGE, close, false).await));
+}
+
+#[tokio::test]
+async fn only_admins_hear_about_phones() {
+    let (_hub, link) = home().await;
+    let mut admin = Socket::open(&link, ADMIN).await;
+    let mut member = Socket::open(&link, MEMBER).await;
+    let mut guest = Socket::open(&link, GUEST).await;
+
+    link.rename_phone(GUEST, "Visitor").await.unwrap();
+    assert_eq!(
+        admin.news_within(Duration::from_millis(500)).await,
+        [json!({ "type": "phones_changed" })]
+    );
+    assert!(
+        member
+            .news_within(Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+    assert!(
+        guest
+            .news_within(Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A role is looked up for every request
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_new_role_counts_from_the_next_request_on_the_same_stream() {
+    let (_hub, link) = home().await;
+    // One kept-alive connection the whole time: the link does not close
+    // it (`MemoryLink::set_role`), so only a fresh lookup can explain the
+    // answers changing.
+    let mut phone = http(&link, MEMBER).await;
+    assert!(
+        call(&mut phone, Method::GET, "/api/v1/phones")
+            .await
+            .refused()
+    );
+
+    link.set_role(MEMBER, PhoneRole::Admin, None).unwrap();
+    let reply = call(&mut phone, Method::GET, "/api/v1/phones").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json["phones"].as_array().unwrap().len(), 3);
+
+    link.set_role(MEMBER, PhoneRole::Guest, Some(in_secs(3600)))
+        .unwrap();
+    assert!(
+        call(&mut phone, Method::GET, "/api/v1/phones")
+            .await
+            .refused()
+    );
+    assert_eq!(
+        call(&mut phone, Method::GET, "/api/v1/devices")
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_new_role_counts_on_an_open_websocket() {
+    let (_hub, link) = home().await;
+    let mut socket = Socket::open(&link, MEMBER).await;
+    assert!(ok(&socket.command(GARAGE, open_cover(), true).await));
+
+    // Demoted to guest while the socket is open: no more doors.
+    link.set_role(MEMBER, PhoneRole::Guest, Some(in_secs(3600)))
+        .unwrap();
+    let result = socket.command(GARAGE, open_cover(), true).await;
+    assert!(rejected(&result, "not_allowed"), "{result}");
+    assert!(ok(&socket.command(LIGHT, on(), false).await));
+    assert!(socket.phone_news.is_empty(), "{:?}", socket.phone_news);
+
+    // Made an admin: hears about phones from now on, on the same socket.
+    link.set_role(MEMBER, PhoneRole::Admin, None).unwrap();
+    let news = socket.news_within(Duration::from_millis(500)).await;
+    assert_eq!(news, [json!({ "type": "phones_changed" })]);
+    assert!(ok(&socket.command(DOOR, fire(), true).await));
+
+    // And back to someone who lives here: no more news about phones.
+    link.set_role(MEMBER, PhoneRole::Member, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    link.rename_phone(GUEST, "Visitor").await.unwrap();
+    assert!(
+        socket
+            .news_within(Duration::from_millis(500))
+            .await
+            .is_empty()
+    );
+    assert!(ok(&socket.command(DOOR, fire(), true).await));
+}
+
+// ---------------------------------------------------------------------------
+// Removal and the end of a guest's time
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn removing_a_phone_ends_its_access_at_once() {
+    let (_hub, link) = home().await;
+    let mut phone = http(&link, MEMBER).await;
+    assert_eq!(
+        call(&mut phone, Method::GET, "/api/v1/devices")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let mut socket = Socket::open(&link, MEMBER).await;
+    let mut other = Socket::open(&link, ADMIN).await;
+
+    // The in-memory link closes nothing itself: what follows is the Hub.
+    link.remove_phone(MEMBER).await.unwrap();
+    assert!(
+        socket.closes_within(Duration::from_secs(1)).await,
+        "the socket must close at once"
+    );
+    match try_call(&mut phone, &Method::GET, "/api/v1/devices", None).await {
+        Err(_) => {}
+        Ok(reply) => assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.json),
+    }
+    assert!(link.open_stream(MEMBER).is_none());
+
+    // Everyone else carries on.
+    assert!(ok(&other.command(LIGHT, on(), false).await));
+}
+
+#[tokio::test]
+async fn a_request_from_a_phone_that_is_gone_is_refused() {
+    let (_hub, link) = home().await;
+    let io = link.open_stream(MEMBER).unwrap();
+    link.remove_phone(MEMBER).await.unwrap();
+    // Whatever gets there first: the request is refused (`401`), or the
+    // stream is cut. It is never served.
+    let (mut phone, connection) = http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    match try_call(&mut phone, &Method::GET, "/api/v1/devices", None).await {
+        Err(_) => {}
+        Ok(reply) => {
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(reply.error(), Some("not_paired"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guest_is_cut_off_when_its_time_ends() {
+    let until = in_secs(2);
+    let (_hub, link) = home_with(vec![
+        phone(GUEST, PhoneRole::Guest, Some(until)),
+        phone(ADMIN, PhoneRole::Admin, None),
+    ])
+    .await;
+    let mut phone = http(&link, GUEST).await;
+    assert_eq!(
+        call(&mut phone, Method::GET, "/api/v1/devices")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let mut socket = Socket::open(&link, GUEST).await;
+
+    // Nobody announces the end of a guest's time on this link: the Hub's
+    // own check (at least once a second) finds it.
+    assert!(
+        socket.closes_within(Duration::from_secs(5)).await,
+        "the guest's socket must close when its time ends"
+    );
+    assert!(Timestamp::now() >= until);
+    match try_call(&mut phone, &Method::GET, "/api/v1/devices", None).await {
+        Err(_) => {}
+        Ok(reply) => assert_eq!(reply.status, StatusCode::UNAUTHORIZED),
+    }
+    assert!(link.open_stream(GUEST).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// The streams one phone may have served at once (`tunnel.rs`).
+const MAX_STREAMS_PER_PHONE: usize = 16;
+
+#[tokio::test]
+async fn one_phone_cannot_hold_every_stream() {
+    let (_hub, link) = home().await;
+    // Streams that never say anything keep their place until the header
+    // timeout.
+    let mut held: Vec<DuplexStream> = (0..MAX_STREAMS_PER_PHONE)
+        .map(|_| link.open_stream(MEMBER).unwrap())
+        .collect();
+
+    // One more is answered "busy" and closed.
+    let mut extra = link.open_stream(MEMBER).unwrap();
+    let mut answer = String::new();
+    timeout(Duration::from_secs(5), extra.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{answer}"
+    );
+    assert!(answer.ends_with(r#"{"error":"busy"}"#), "{answer}");
+
+    // Other phones are served meanwhile.
+    let mut admin = http(&link, ADMIN).await;
+    assert_eq!(
+        call(&mut admin, Method::GET, "/api/v1/devices")
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // A stream that ends gives its place back.
+    drop(held.pop());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut phone = http(&link, MEMBER).await;
+        if let Ok(reply) = try_call(&mut phone, &Method::GET, "/api/v1/devices", None).await
+            && reply.status == StatusCode::OK
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no place came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn oversized_headers_and_bodies_are_refused() {
+    let (_hub, link) = home().await;
+    let mut io = link.open_stream(ADMIN).unwrap();
+    let big = "x".repeat(20 * 1024);
+    let request = format!("GET /api/v1/devices HTTP/1.1\r\nhost: home\r\nx-big: {big}\r\n\r\n");
+    io.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = timeout(Duration::from_secs(5), io.read_to_end(&mut answer)).await;
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(
+        answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+        "{answer}"
+    );
+
+    // A body larger than the route takes.
+    let mut phone = http(&link, ADMIN).await;
+    let huge = json!({ "pages": "x".repeat(300 * 1024) });
+    let reply = try_call(&mut phone, &Method::PUT, "/api/v1/dashboard", Some(&huge))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_stream_is_closed() {
+    let (_hub, link) = home().await;
+    // A phone that opens a stream and never sends a request...
+    let mut silent = link.open_stream(MEMBER).unwrap();
+    // ...and one that sends a request, then keeps the connection idle.
+    let mut idle = link.open_stream(MEMBER).unwrap();
+    idle.write_all(b"GET /api/v1/health HTTP/1.1\r\nhost: home\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 15];
+    idle.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200 OK");
+
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    let mut rest = Vec::new();
+    let read = timeout(Duration::from_secs(1), silent.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the silent stream is still open");
+    let read = timeout(Duration::from_secs(1), idle.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the idle stream is still open");
+}

@@ -32,8 +32,10 @@
 //! With `--data-dir DIR` phones are added for real (`vesta-link`): the hub
 //! keeps its own key, the phones of the home and the hashed settings PIN
 //! in DIR (owner-only) and listens for phones on the home network over an
-//! encrypted, authenticated connection. Together with `--dev` it replaces
-//! the simulated phones (and their two routes):
+//! encrypted, authenticated connection, on which it serves its API to them
+//! with each phone's role (admin, member or guest; never a session, so
+//! `--dev` does not open it up). Together with `--dev` it replaces the
+//! simulated phones (and their two routes):
 //!
 //! ```sh
 //! vesta-hubd --config config.json --dashboard dashboard.json --data-dir /var/lib/vesta
@@ -273,7 +275,10 @@ async fn start_link(dir: &Path, home_name: &str) -> anyhow::Result<Arc<LinkHost>
     let host = LinkHost::start(LinkOptions::new(dir, home_name))
         .await
         .context("could not start the link for phones")?;
-    tracing::info!(dir = %dir.display(), "phones can be added to this home");
+    tracing::info!(
+        dir = %dir.display(),
+        "phones can be added to this home, and use it through the link"
+    );
     Ok(Arc::new(host))
 }
 

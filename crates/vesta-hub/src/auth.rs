@@ -20,9 +20,11 @@
 //!    configured explicitly ([`crate::HubOptions::allowed_origins`], e.g.
 //!    the Vite dev server). Another server on another local port is not.
 //!
-//! This module is the single place that decides who a request comes from:
+//! This module decides who a request on the loopback listener comes from:
 //! it inserts an [`Identity`] request extension, and handlers never look at
-//! cookies themselves. `vesta-link` will add identities for paired phones.
+//! cookies themselves. Requests from paired phones arrive through the link
+//! instead and get their identity in `tunnel.rs`; what each identity may
+//! do is decided in one place, `access.rs`.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -43,6 +45,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use subtle::ConstantTimeEq;
+use vesta_core::PhoneRole;
 
 use crate::api::{host_of, is_local_host};
 
@@ -73,7 +76,7 @@ pub enum ApiAuth {
     Sessions,
 }
 
-/// What a caller may do.
+/// What a caller may do (see `access.rs` for what each one means).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Admin,
@@ -81,19 +84,35 @@ pub enum Role {
     Guest,
 }
 
+impl From<PhoneRole> for Role {
+    fn from(role: PhoneRole) -> Self {
+        match role {
+            PhoneRole::Admin => Self::Admin,
+            PhoneRole::Member => Self::Member,
+            PhoneRole::Guest => Self::Guest,
+        }
+    }
+}
+
 /// Where a caller comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityKind {
     /// Authentication is disabled (development only).
     Dev,
     /// The panel on this device, signed in with a login code from its shell.
     LocalPanel,
+    /// A paired phone, through the link. `id` is its opaque
+    /// [`vesta_core::Phone::id`]; its role can change while it is
+    /// connected, so it is looked up again for every request and every
+    /// WebSocket command.
+    Phone { id: String },
 }
 
 /// Who a request comes from. Inserted as a request extension on every
-/// `/api/v1/*` route that needs a session; extract it with
-/// `Extension<Identity>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `/api/v1/*` route that needs an identity; extract it with
+/// `Extension<Identity>`. For a phone, `role` is the role it had when
+/// this request arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub kind: IdentityKind,
     pub role: Role,
@@ -437,7 +456,7 @@ impl SessionStore {
         let mut identity = None;
         for session in &inner.sessions {
             if bool::from(session.id.ct_eq(&id)) {
-                identity = Some(session.identity);
+                identity = Some(session.identity.clone());
             }
         }
         identity

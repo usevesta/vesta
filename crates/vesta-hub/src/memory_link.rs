@@ -6,7 +6,9 @@
 //! changes every [`PAIRING_SECRET_ROTATION_SECS`], a link shaped like a
 //! real pairing link, and a time limit. No phone can actually join: the
 //! link points nowhere. [`MemoryLink::join`] and [`MemoryLink::reuse_code`]
-//! play the phone's part instead.
+//! play the phone's part instead, and [`MemoryLink::open_stream`] plays a
+//! paired phone opening a stream to the home: the Hub serves its API on it
+//! exactly as on a real link's streams.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -14,12 +16,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use tokio::sync::broadcast;
+use tokio::io::DuplexStream;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use vesta_core::{
     LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS,
     PAIRING_SECRET_ROTATION_SECS, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole,
-    Timestamp, async_trait,
+    PhoneStream, Timestamp, async_trait,
 };
 
 /// Reserved for exactly this (RFC 2606): it never resolves, so a camera
@@ -29,6 +32,10 @@ const WINDOW: Duration = Duration::from_secs(MAX_PAIRING_WINDOW_SECS);
 const ROTATION: Duration = Duration::from_secs(PAIRING_SECRET_ROTATION_SECS);
 const SECRET_BYTES: usize = 16;
 const EVENTS_BUFFERED: usize = 32;
+/// Streams waiting for the Hub, like the real link's backlog.
+const STREAMS_BUFFERED: usize = 64;
+/// Bytes in flight each way on one in-memory stream.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 fn random<const N: usize>() -> Result<[u8; N], LinkError> {
     let mut bytes = [0; N];
@@ -86,6 +93,9 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     events: broadcast::Sender<LinkEvent>,
+    streams: mpsc::Sender<PhoneStream>,
+    /// Until the Hub takes it.
+    streams_rx: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
 }
 
 impl Shared {
@@ -147,6 +157,7 @@ impl MemoryLink {
     /// A home that already has `phones`.
     pub fn with_phones(phones: Vec<Phone>) -> Self {
         let (events, _) = broadcast::channel(EVENTS_BUFFERED);
+        let (streams, streams_rx) = mpsc::channel(STREAMS_BUFFERED);
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -154,8 +165,56 @@ impl MemoryLink {
                     ..State::default()
                 }),
                 events,
+                streams,
+                streams_rx: Mutex::new(Some(streams_rx)),
             }),
         }
+    }
+
+    /// Plays the paired phone `phone_id` opening one stream to the home
+    /// (one HTTP connection through its app's proxy): the phone's end comes
+    /// back, the Hub serves the other. `None` when that phone may not use
+    /// the home now (not paired, removed, or a guest whose time is up), or
+    /// when the Hub has too many streams waiting.
+    pub fn open_stream(&self, phone_id: &str) -> Option<DuplexStream> {
+        let now = Timestamp::now();
+        let paired = self
+            .shared
+            .state()
+            .phones
+            .iter()
+            .any(|phone| phone.id == phone_id && listed(phone, now));
+        if !paired {
+            return None;
+        }
+        let (phone_end, home_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+        self.shared
+            .streams
+            .try_send(PhoneStream::new(phone_id, home_end))
+            .ok()?;
+        Some(phone_end)
+    }
+
+    /// Gives a phone another role (and, for a guest, another end time).
+    /// There is no API for this yet. Unlike the real link, which closes a
+    /// phone's connections when its role changes, this one leaves them
+    /// open: tests use it to show that the Hub looks the role up for every
+    /// request and every WebSocket message. `None` for an unknown phone.
+    pub fn set_role(
+        &self,
+        id: &str,
+        role: PhoneRole,
+        guest_until: Option<Timestamp>,
+    ) -> Option<Phone> {
+        let changed = {
+            let mut state = self.shared.state();
+            let phone = state.phones.iter_mut().find(|phone| phone.id == id)?;
+            phone.role = role;
+            phone.expires_at = guest_until.filter(|_| role == PhoneRole::Guest);
+            phone.clone()
+        };
+        self.shared.tell(LinkEvent::PhonesChanged);
+        Some(changed)
     }
 
     /// Plays a phone scanning the code now: the window stays open with a
@@ -325,6 +384,14 @@ impl PhoneLink for MemoryLink {
 
     fn subscribe(&self) -> broadcast::Receiver<LinkEvent> {
         self.shared.events.subscribe()
+    }
+
+    fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
+        self.shared
+            .streams_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 

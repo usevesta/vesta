@@ -26,8 +26,8 @@ doors, so "the request came from this machine" proves nothing.
    `Set-Cookie: vesta_session=…; HttpOnly; SameSite=Strict; Path=/` (no `Secure`: plain
    loopback HTTP), `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Failures are a
    bare `401`.
-4. **Every API route needs the session**, the WebSocket included, except `/api/v1/health` and
-   the redeem route. Without a valid cookie: `401`, no details.
+4. **Every API route needs the session** on the loopback listener, the WebSocket included,
+   except `/api/v1/health` and the redeem route. Without a valid cookie: `401`, no details.
 5. **Exact origins.** Cookies ignore ports (RFC 6265 §8.5) and `SameSite` treats
    `127.0.0.1:3000` and `127.0.0.1:8080` as the same site, so a cookie alone would let a page
    served by *another* local server use the session. A session is therefore only honoured when
@@ -35,9 +35,37 @@ doors, so "the request came from this machine" proves nothing.
    (`http://127.0.0.1:<port>`, `http://localhost:<port>`) plus origins configured explicitly
    (`HubOptions::allowed_origins`, e.g. the Vite dev server). Anything else is `403`.
    Browsers always send `Origin` on cross-origin requests and on WebSocket handshakes.
-6. **Identity.** The auth layer is the single place that decides who is calling: it inserts an
-   `Identity { kind, role }` request extension (`LocalPanel`/`Admin` today). Handlers never
-   read cookies. `vesta-link` will add identities for paired phones (Admin, Member, Guest).
+6. **Identity.** An identity layer decides who is calling and inserts an
+   `Identity { kind, role }` request extension; handlers never read cookies. On the loopback
+   listener that is the session layer (`LocalPanel`, always `Admin`; `Dev` with
+   `ApiAuth::Disabled`). Paired phones get theirs from the link instead (below).
+7. **Authorization.** What an identity may do is decided in one place, `crates/vesta-hub/src/access.rs`,
+   from its role: admins everything; members everything except settings; guests everything except
+   settings and sensitive commands. Settings are every route except reading the devices, the
+   dashboard and the WebSocket (an allow-list: a new route is for admins until listed). WebSocket
+   commands are checked one by one.
+
+## Paired phones
+
+A phone's app reaches the Hub through the link (`docs/architecture/pairing.md`), not through
+loopback. Each stream it opens is served the same API routes by `crates/vesta-hub/src/tunnel.rs`,
+with none of the loopback parts above:
+
+- **No session, no cookie.** The link has authenticated the connection with the phone's key; a
+  cookie sent on a stream is ignored, and the login route is not there.
+- **No `Host`/`Origin` checks.** They protect the loopback listener from other programs and web
+  pages on the same device; on a stream they say nothing about who is calling, so authorization
+  never relies on them. (The phone's own proxy checks them against its WebView.)
+- **No UI.** The app serves its own, byte for byte the same as the panel's.
+- **Identity:** `IdentityKind::Phone { id }` (the phone's opaque id, set by the Hub for the stream,
+  never read from a header) with the phone's role **looked up for every request**. A phone that is
+  no longer part of the home gets `401 not_paired` and the stream is closed.
+
+| Route | Admin | Member | Guest |
+|---|---|---|---|
+| `GET /api/v1/health`, `/devices`, `/dashboard`, `/ws` | yes | yes | yes |
+| WebSocket commands | all | all (sensitive ones with `confirmed: true`) | everyday ones only |
+| Every other route (dashboard edits, phones, pairing, PIN, "connect an app") | yes | `403 not_allowed` | `403 not_allowed` |
 
 Sessions live in memory (at most 32; the oldest is dropped). A restart signs everyone out and
 the shell signs the panel in again on launch. No secret ever reaches JavaScript: the cookie is
@@ -51,6 +79,7 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 | The app, `pnpm tauri dev` | The Hub listens where Vite proxies `/api` (`127.0.0.1:8181`, or `VESTA_HUB_ORIGIN`) and allows exactly the dev server's origin (`http://localhost:1420`); the window opens `http://localhost:1420/api/v1/session?code=…` through the proxy, with hot reload. |
 | `vesta-hubd` | Logs a one-time sign-in URL at start-up (like Jupyter). `--ui web/dist` serves the UI on the hub's own origin; `--allow-origin http://localhost:5173` lets the Vite dev UI use a session. |
 | `vesta-hubd --dev` | `ApiAuth::Disabled` (below). |
+| A paired phone (`vesta-hubd --data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
 
 ## The app shell
 
@@ -72,8 +101,8 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 
 ## `ApiAuth::Disabled`
 
-No authentication: every request that passes the local-only guard (local `Host`, local
-`Origin`) acts as an admin. It exists only for the development loop (`vesta-hubd --dev`, the
+No authentication: every request to the loopback listener that passes the local-only guard
+(local `Host`, local `Origin`) acts as an admin. Paired phones keep their own roles. It exists only for the development loop (`vesta-hubd --dev`, the
 end-to-end tests) and is never the default; the Hub logs a warning when it is on. On a machine
 running a `--dev` hub, any program and any local web page can control the simulated home.
 

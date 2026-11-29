@@ -78,7 +78,7 @@ pub use message::{
 pub use pairing::{
     LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS, OpenPairing,
     PAIRING_SECRET_ROTATION_SECS, PairingAlert, PairingAlertKind, PairingGrant, PairingStatus,
-    PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneUpdate,
-    PhonesChanged, QrMatrix, SetPin,
+    PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneStream, PhoneUpdate,
+    PhonesChanged, QrMatrix, SetPin, StreamIo,
 };
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};

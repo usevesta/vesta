@@ -1,8 +1,9 @@
 //! The VESTA Hub: device runtime plus the local HTTP/WebSocket API.
 //!
 //! The frontend always talks to a **local** endpoint. On the Hub device that
-//! is this server, bound to loopback only; other devices will reach it
-//! through `vesta-link`'s encrypted tunnel, never over plain HTTP on the LAN.
+//! is this server, bound to loopback only; paired phones reach the same API
+//! through the link ([`HubOptions::phone_link`]), never over plain HTTP on
+//! the LAN.
 //!
 //! | Route | Response |
 //! |---|---|
@@ -38,6 +39,16 @@
 //! Every other `/api/v1/*` route needs a session (see [`ApiAuth`] and
 //! `docs/architecture/local-session.md`). With [`HubOptions::ui`] set, the
 //! same origin also serves the wall-panel UI.
+//!
+//! **Paired phones** get the same routes on the streams their link hands
+//! over ([`vesta_core::PhoneLink::take_streams`], served from
+//! [`Hub::start`] on): no session, no login route, no UI, and an
+//! [`Identity`] with the phone's role looked up for every request (see
+//! `tunnel.rs`). **Who may call what** is decided in one place,
+//! `access.rs`: "Admins" above means admins only; members and guests may
+//! read the devices, the dashboard and the WebSocket and send commands,
+//! guests no sensitive ones. A route added without a decision there is for
+//! admins only.
 
 use std::fmt;
 use std::future::Future;
@@ -54,6 +65,7 @@ use vesta_core::AccountProvider;
 use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink};
 pub use vesta_drivers::Registry;
 
+mod access;
 mod accounts;
 mod api;
 mod assets;
@@ -66,6 +78,7 @@ mod pin;
 mod qr;
 mod runtime;
 mod state;
+mod tunnel;
 mod ws;
 
 pub use assets::{UiAsset, UiAssets, UiFiles, mime_for};
@@ -110,7 +123,9 @@ pub struct HubOptions {
     pub driver_state: StateStorage,
     /// The secure link to this home's phones ("Add a phone"), from
     /// `vesta-link`. Without one no phone can be added and
-    /// `GET /api/v1/pairing` says `available: false`.
+    /// `GET /api/v1/pairing` says `available: false`. The streams its
+    /// paired phones open ([`PhoneLink::take_streams`]) are served the API
+    /// from [`Hub::start`] until the Hub stops.
     pub phone_link: Option<Arc<dyn PhoneLink>>,
     /// Development only: adds `POST /api/v1/dev/phone-joined` and
     /// `POST /api/v1/dev/code-reused`, which play a phone's part on this
@@ -174,6 +189,7 @@ pub struct Hub {
     dashboards: Arc<Dashboards>,
     phones: Arc<Phones>,
     accounts: Arc<accounts::Accounts>,
+    roles: access::Roles,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
     shutdown: watch::Sender<bool>,
@@ -213,16 +229,27 @@ impl Hub {
         let dashboards = Arc::new(Dashboards::new(dashboard)?);
         let accounts = Arc::new(accounts::Accounts::new(Arc::clone(&runtime)));
         let (shutdown, _) = watch::channel(false);
-        Ok(Self {
+        let mut hub = Self {
             runtime,
             dashboards,
             phones,
             accounts,
+            roles: access::Roles::new(options.phone_link.clone()),
             auth,
             ui,
             shutdown,
             tasks,
-        })
+        };
+        // Paired phones can use the home from now on, whether or not the
+        // loopback listener is served.
+        if let Some(link) = options.phone_link
+            && let Some(streams) = link.take_streams()
+        {
+            let app = tunnel::app(hub.api(), hub.roles.clone());
+            let shutdown = hub.shutdown.subscribe();
+            hub.tasks.spawn(tunnel::serve(streams, app, link, shutdown));
+        }
+        Ok(hub)
     }
 
     /// Saves dashboard edits to `store` (e.g. a [`JsonFileStore`] for the
@@ -293,14 +320,19 @@ impl Hub {
     }
 
     fn app(&self, local: Option<SocketAddr>) -> Router {
-        let api = api::router(api::AppState {
+        http::app(self.api(), self.auth.policy(local), self.ui.clone())
+    }
+
+    /// The API routes, before the layers that say who is calling.
+    fn api(&self) -> Router {
+        api::router(api::AppState {
             runtime: Arc::clone(&self.runtime),
             dashboards: Arc::clone(&self.dashboards),
             phones: Arc::clone(&self.phones),
             accounts: Arc::clone(&self.accounts),
+            roles: self.roles.clone(),
             shutdown: self.shutdown.subscribe(),
-        });
-        http::app(api, self.auth.policy(local), self.ui.clone())
+        })
     }
 
     /// Serves the API on `listener` until `shutdown` resolves, then closes
@@ -331,9 +363,9 @@ impl Hub {
     }
 }
 
-/// Binds the API listener. Only loopback addresses are accepted in this
-/// version: phones and tablets will reach the Hub through the paired,
-/// encrypted link (`vesta-link`), never over plain HTTP on the LAN.
+/// Binds the API listener. Only loopback addresses are accepted: phones and
+/// tablets reach the Hub through the paired, encrypted link (`vesta-link`),
+/// never over plain HTTP on the LAN.
 pub async fn bind_loopback(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     ensure_loopback(addr)?;
     TcpListener::bind(addr)
@@ -347,7 +379,7 @@ fn ensure_loopback(addr: SocketAddr) -> anyhow::Result<()> {
     } else {
         bail!(
             "refusing to listen on {addr}: the hub only accepts connections from this machine \
-             (127.0.0.1 or ::1); other devices will connect through the paired, encrypted link"
+             (127.0.0.1 or ::1); other devices connect through the paired, encrypted link"
         )
     }
 }
