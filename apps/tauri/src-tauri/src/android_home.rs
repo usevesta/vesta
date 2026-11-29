@@ -17,6 +17,10 @@
 //!   screen while it is also open as an app (or the other way round), the
 //!   plugin closes the older activity and the window moves to the new one
 //!   ([`PanelEvent::Moved`]).
+//! - When Android recreates the activity for a configuration change the
+//!   app does not handle itself (navigation mode, font or display size),
+//!   the window stays but its WebView reloads the spent one-time sign-in
+//!   link; [`PanelEvent::Recreated`] signs it in again with a fresh one.
 //! - If Android stops the service ([`PanelEvent::HomeStopped`]) the hub
 //!   stops and the app closes.
 //!
@@ -88,6 +92,10 @@ fn on_event<R: Runtime>(app: &AppHandle<R>, event: PanelEvent) {
                 reopen(&app);
             })
         }
+        PanelEvent::Recreated => {
+            let app = app.clone();
+            Box::new(move || sign_in_again(&app))
+        }
         PanelEvent::HomeStopped => {
             let app = app.clone();
             Box::new(move || home_stopped(&app))
@@ -136,6 +144,30 @@ fn reopen<R: Runtime>(app: &AppHandle<R>) {
         Ok(true) => tracing::info!("panel window open again"),
         Ok(false) => {}
         Err(error) => tracing::error!("could not open the panel again: {error:#}"),
+    }
+}
+
+/// Android rebuilt the panel's WebView on its first, spent sign-in link:
+/// load a fresh one, straight into the WebView now on screen (the window
+/// itself still points at the old one until the WebView layer catches up).
+fn sign_in_again<R: Runtime>(app: &AppHandle<R>) {
+    let signed_in = (|| {
+        let hub = app
+            .try_state::<InProcessHub>()
+            .context("no hub in this app")?;
+        let native = app
+            .try_state::<Panel<R>>()
+            .context("the panel plugin is not registered")?;
+        let url = match hub.panel()? {
+            panel::Panel::Local(url) | panel::Panel::DevServer(url) => url,
+            panel::Panel::Bundled => return anyhow::Ok(false),
+        };
+        anyhow::Ok(native.load_panel(url.as_str())?)
+    })();
+    match signed_in {
+        Ok(true) => tracing::info!("panel signed in again after Android recreated it"),
+        Ok(false) => {}
+        Err(error) => tracing::error!("could not sign the panel in again: {error:#}"),
     }
 }
 

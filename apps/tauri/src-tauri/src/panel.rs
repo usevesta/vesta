@@ -65,9 +65,12 @@ pub fn reopen<R: Runtime>(app: &AppHandle<R>, panel: Panel) -> anyhow::Result<()
 /// Whether a panel window is open.
 #[cfg(all(feature = "hub", target_os = "android"))]
 pub fn is_open<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.webview_windows()
-        .keys()
-        .any(|label| label == MAIN_WINDOW || label.starts_with(REOPENED_WINDOW))
+    app.webview_windows().keys().any(|label| is_panel(label))
+}
+
+#[cfg(all(feature = "hub", target_os = "android"))]
+fn is_panel(label: &str) -> bool {
+    label == MAIN_WINDOW || label.starts_with(REOPENED_WINDOW)
 }
 
 fn show<R: Runtime>(

@@ -111,7 +111,10 @@ VESTA still holds nothing; the session then lapses at the service by itself.
 **It is not offered today.** The service identifies each calling project by a client ID and a
 "schema" that Tuya issues per integrator. VESTA has not registered yet and must never use another
 project's, so the repository holds none. The hub offers the sign-in only when both environment
-variables `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` are set (`account::provider_from_env`).
+variables `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` are set when it runs
+(`account::provider_from_env`), or, for an app without an environment such as the Android one,
+were set when it was compiled (`vesta_drivers::tuya_registration`; the main README, "Offering
+Smart Life / Tuya Smart").
 
 How it talks to the service (Tuya publishes no prose spec; read from the sources below and
 written anew, no code copied):

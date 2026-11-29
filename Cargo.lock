@@ -6591,6 +6591,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower",
+ "tracing",
  "vesta-core",
  "vesta-driver-shelly",
  "vesta-driver-sim",

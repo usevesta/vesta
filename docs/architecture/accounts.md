@@ -186,9 +186,12 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
 - **Tuya needs a registration.** Its service identifies the calling project by a client ID and a
   "schema" that Tuya issues per integrator. VESTA must use its own, never another project's, and
   has none yet, so the repository holds none. `account_providers()` includes the Tuya app only
-  when the Hub's environment has both `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA`. A
-  registration belongs to whoever builds and distributes VESTA, not to a household, which is why
-  it is not in `config.json`.
+  when the Hub's environment has both `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA`, or else
+  when they were set while it was compiled (`tuya_registration()`: the Android app has no
+  environment, so a distributor builds it in; it is then readable in the APK, which the README
+  explains is acceptable for an identifier that is not a secret). A registration belongs to
+  whoever builds and distributes VESTA, not to a household, which is why it is not in
+  `config.json`.
 
 ## Threat model
 | Who | Can | Cannot |
