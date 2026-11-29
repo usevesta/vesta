@@ -37,7 +37,9 @@
 //! in DIR (owner-only) and listens for phones on the home network over an
 //! encrypted, authenticated connection, on which it serves its API to them
 //! with each phone's role (admin, member or guest; never a session, so
-//! `--dev` does not open it up). Together with `--dev` it replaces the
+//! `--dev` does not open it up). It also announces itself there with
+//! multicast DNS, under a name only its phones can work out, so they find
+//! it when its address changes. Together with `--dev` it replaces the
 //! simulated phones (and their two routes):
 //!
 //! ```sh
@@ -75,6 +77,7 @@ use vesta_hub::{
     bind_loopback,
 };
 use vesta_hub::{JsonPinFile, MemoryPinStore, PinRecord, PinStore};
+use vesta_link::lookup::Mdns;
 use vesta_link::{LinkHost, LinkOptions};
 
 /// The simulated home used by `--dev`. No secrets: every device uses the
@@ -368,7 +371,11 @@ fn clear_settings_pin(dir: &Path) -> anyhow::Result<()> {
 /// of phones live in `dir`.
 async fn start_link(dir: &Path, home_name: &str, dev: bool) -> anyhow::Result<Arc<LinkHost>> {
     prepare_data_dir(dir, dev)?;
-    let host = LinkHost::start(LinkOptions::new(dir, home_name))
+    let mut options = LinkOptions::new(dir, home_name);
+    // Phones find the home by name when its address changes (a new lease
+    // after a power cut). Without multicast the link runs anyway.
+    options.announcer = Some(Arc::new(Mdns::new()));
+    let host = LinkHost::start(options)
         .await
         .context("could not start the link for phones")?;
     tracing::info!(
