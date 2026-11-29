@@ -130,8 +130,9 @@ refused, to show the error), wait a few seconds at the code to scan (nothing has
 then choose from a list with one thing of every status. What it adds are simulated devices, kept
 in memory like the rest of `--dev`; put them on a page with **Edit**, then **Add**. The first real
 app (Smart Life / Tuya Smart) is written but not offered: it needs VESTA's own registration with
-Tuya (`VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the hub's environment, and a hub started
-with `--config`), VESTA has none yet, and it has never run against the real service. See
+Tuya (`VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the hub's environment, or in the build's
+for the Android app, "Offering Smart Life / Tuya Smart" below), VESTA has none yet, and it has
+never run against the real service. See
 [`docs/architecture/accounts.md`](docs/architecture/accounts.md).
 
 **Things in your home** lists every thing by room: rename it, move it to a room (or type a new
@@ -287,6 +288,37 @@ The app keeps the screen on from the moment its window exists (the first run and
 needs an update" included), and keeps the panel clear of the status bar, the navigation bar or
 taskbar and the keyboard: Android's WebView does not report them to the page by itself
 ([`docs/architecture/android-hub.md`](docs/architecture/android-hub.md), "Safe areas").
+
+#### Offering Smart Life / Tuya Smart (whoever distributes the app)
+
+"Connect an app" can offer the Smart Life / Tuya Smart sign-in only with a **registration** of
+the project with Tuya (a client ID and a "schema"), which belongs to whoever builds and
+distributes the app, never to a household. `vesta-hubd` reads it from its environment when it
+runs; the app has no environment of its own, so it takes the same two names **when it is
+compiled**:
+
+```sh
+cd apps/tauri
+VESTA_TUYA_CLIENT_ID=<your client id> VESTA_TUYA_SCHEMA=<your schema> \
+  pnpm tauri android build --target aarch64 --apk --features hub
+```
+
+- Without them the app is built exactly as before and does not offer it. If they are set when a
+  hub runs, those win over the ones it was built with (`vesta_drivers::tuya_registration`).
+  Cargo rebuilds when they change.
+- **They end up inside the APK in plain text**: `strings` on `lib/arm64-v8a/libvesta_app_lib.so`
+  shows them, so anyone who has the APK can read them. That is acceptable: a registration
+  identifies the project to Tuya's sign-in, it is not a password (there is no secret in it), and
+  Tuya's QR sign-in is made for apps installed on people's own devices, where it cannot be
+  hidden. With it, someone could make another app present itself to that sign-in as this
+  project, or use up its allowance, and Tuya could then withdraw the registration, which would
+  stop the sign-in in every copy of the app. It gives no access to anyone's account or devices:
+  each sign-in still needs that household to scan the code in its own Smart Life app and agree.
+- **Never commit one**, of any project: not in code, tests, docs, CI or build scripts. CI and
+  this repository build without one.
+- **Not tried against the real service**: VESTA has no registration yet. What was checked is that
+  an APK built with made-up values offers "Connect Smart Life" (not tapped) and one built without
+  offers nothing.
 
 ## Devices
 
