@@ -22,6 +22,10 @@ fn main() {
         "phone_show",
         "phone_remove",
         "phone_dismiss",
+        "phone_camera",
+        "phone_camera_settings",
+        "phone_scan",
+        "phone_scan_cancel",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .unwrap_or_else(|error| panic!("tauri-build failed: {error:#}"));

@@ -16,10 +16,19 @@
 //!   homes, which Android leaves out of its backups.
 //! - A Wi-Fi multicast lock while the app is on screen, so the phone can
 //!   find its home on the Wi-Fi by name after the home's address changed.
+//! - The app's own scanner for the code on the wall panel (CameraX and
+//!   ZXing, nothing of Google's services): the camera permission, a scan
+//!   (`Phone::scan`, whose text comes back here only) and its cancel, the
+//!   app's page in the phone's settings; and whether Google's scanner could
+//!   read right now instead (`Phone::system_reader`), asked without
+//!   downloading anything.
 //!
 //! The page never calls this plugin: it declares no commands, so no
 //! capability can grant them. Other platforms get an empty plugin.
 
+use std::fmt;
+
+use serde::Deserialize;
 use tauri::Runtime;
 use tauri::plugin::{Builder, TauriPlugin};
 
@@ -64,6 +73,59 @@ impl SealError {
     }
 }
 
+/// What the app's own scanner answered (`CodeScanner.kt`). Its `Debug`
+/// never shows what was read.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Scanned {
+    /// A code was read: its text (the pairing link, a secret).
+    Read { text: String },
+    /// Cancelled, or ended by a newer scan.
+    Cancelled,
+    /// The camera may not be used.
+    Refused,
+    /// The camera did not start (in use elsewhere, broken, none).
+    Failed,
+}
+
+impl fmt::Debug for Scanned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { .. } => f.write_str("Read(…)"),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Refused => f.write_str("Refused"),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
+}
+
+/// The camera permission, in the words of Tauri's Kotlin plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraPermission {
+    Granted,
+    /// Refused for good: only the phone's settings can change it.
+    Denied,
+    /// Not asked yet.
+    Prompt,
+    /// Refused once: the question can be asked again.
+    PromptWithRationale,
+}
+
+/// What the phone says about Google's scanner (`SystemReader.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemReader {
+    /// No Play services on this phone.
+    Absent,
+    /// Play services is there but disabled, out of date or not answering.
+    Unavailable,
+    /// Its code-reading part is not on the phone (it would be downloaded).
+    NotDownloaded,
+    /// It can read a code right now.
+    Ready,
+}
+
 #[cfg(target_os = "android")]
 pub use android::Phone;
 
@@ -77,7 +139,7 @@ mod android {
     use tauri::plugin::PluginHandle;
     use tauri::plugin::mobile::PluginInvokeError;
 
-    use super::SealError;
+    use super::{CameraPermission, Scanned, SealError, SystemReader};
 
     /// `android/src/main/java/PhonePlugin.kt`.
     pub(super) const PACKAGE: &str = "com.usevesta.phone";
@@ -132,6 +194,28 @@ mod android {
     #[derive(Deserialize)]
     struct Opened {
         key: String,
+    }
+
+    /// Tauri's built-in `checkPermissions` / `requestPermissions` answer.
+    #[derive(Deserialize)]
+    struct Permissions {
+        camera: CameraPermission,
+    }
+
+    /// Tauri's built-in `requestPermissions` arguments.
+    #[derive(Serialize)]
+    struct RequestPermissions {
+        permissions: [&'static str; 1],
+    }
+
+    #[derive(Serialize)]
+    struct ScanArgs {
+        ticket: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct SystemReaderState {
+        state: SystemReader,
     }
 
     fn seal_error(error: PluginInvokeError) -> SealError {
@@ -193,6 +277,51 @@ mod android {
                 .map_err(seal_error)
         }
 
+        /// Whether the app may use the camera, as it is now.
+        pub fn camera(&self) -> Result<CameraPermission, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<Permissions>("checkPermissions", ())
+                .map(|answer| answer.camera)
+        }
+
+        /// Asks for the camera (Android's own question), unless refused for
+        /// good; answers what it is afterwards.
+        pub fn ask_camera(&self) -> Result<CameraPermission, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<Permissions>(
+                    "requestPermissions",
+                    RequestPermissions {
+                        permissions: ["camera"],
+                    },
+                )
+                .map(|answer| answer.camera)
+        }
+
+        /// This app's page in the phone's settings (answers at once).
+        pub fn open_app_settings(&self) -> Result<(), PluginInvokeError> {
+            self.0.run_mobile_plugin("openAppSettings", ())
+        }
+
+        /// Whether Google's scanner could read a code right now. Waits for
+        /// Play services, up to a second.
+        pub fn system_reader(&self) -> Result<SystemReader, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<SystemReaderState>("systemReader", ())
+                .map(|answer| answer.state)
+        }
+
+        /// Reads one code with the app's own scanner: waits until a code is
+        /// read, the scan is cancelled ([`Phone::cancel_scan`] with this
+        /// `ticket` or a later one) or the camera fails.
+        pub fn scan(&self, ticket: u64) -> Result<Scanned, PluginInvokeError> {
+            self.0.run_mobile_plugin("scan", ScanArgs { ticket })
+        }
+
+        /// Ends scan `ticket` and any before it, even one not started yet.
+        pub fn cancel_scan(&self, ticket: u64) -> Result<(), PluginInvokeError> {
+            self.0.run_mobile_plugin("cancelScan", ScanArgs { ticket })
+        }
+
         /// Opens what [`Phone::seal`] made (base64 in, base64 out).
         pub fn open(&self, sealed: &str) -> Result<String, SealError> {
             self.0
@@ -205,7 +334,7 @@ mod android {
 
 #[cfg(test)]
 mod tests {
-    use super::SealError;
+    use super::{CameraPermission, Scanned, SealError, SystemReader};
 
     /// What `PhonePlugin.kt` rejects with.
     #[test]
@@ -213,5 +342,56 @@ mod tests {
         assert_eq!(SealError::from_rejection(Some("gone")), SealError::Gone);
         assert_eq!(SealError::from_rejection(Some("failed")), SealError::Failed);
         assert_eq!(SealError::from_rejection(None), SealError::Failed);
+    }
+
+    /// What `CodeScanner.kt` answers.
+    #[test]
+    fn scanner_answers() {
+        let read: Scanned =
+            serde_json::from_str(r#"{"result":"read","text":"https://pair.vesta.invalid/p#AAAA"}"#)
+                .unwrap();
+        assert_eq!(
+            read,
+            Scanned::Read {
+                text: "https://pair.vesta.invalid/p#AAAA".to_owned()
+            }
+        );
+        // What was read never shows in a log line.
+        assert_eq!(format!("{read:?}"), "Read(…)");
+        for (json, answer) in [
+            (r#"{"result":"cancelled"}"#, Scanned::Cancelled),
+            (r#"{"result":"refused"}"#, Scanned::Refused),
+            (r#"{"result":"failed"}"#, Scanned::Failed),
+        ] {
+            assert_eq!(serde_json::from_str::<Scanned>(json).unwrap(), answer);
+        }
+        assert!(serde_json::from_str::<Scanned>(r#"{"result":"read"}"#).is_err());
+    }
+
+    /// Tauri's permission states and `SystemReader.kt`'s.
+    #[test]
+    fn camera_and_system_reader_states() {
+        for (json, state) in [
+            (r#""granted""#, CameraPermission::Granted),
+            (r#""denied""#, CameraPermission::Denied),
+            (r#""prompt""#, CameraPermission::Prompt),
+            (
+                r#""prompt-with-rationale""#,
+                CameraPermission::PromptWithRationale,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<CameraPermission>(json).unwrap(),
+                state
+            );
+        }
+        for (json, state) in [
+            (r#""absent""#, SystemReader::Absent),
+            (r#""unavailable""#, SystemReader::Unavailable),
+            (r#""not_downloaded""#, SystemReader::NotDownloaded),
+            (r#""ready""#, SystemReader::Ready),
+        ] {
+            assert_eq!(serde_json::from_str::<SystemReader>(json).unwrap(), state);
+        }
     }
 }

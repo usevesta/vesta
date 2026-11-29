@@ -13,14 +13,16 @@
 //!   after the proxy switched homes (which ends every session) it is sent to
 //!   a fresh one. The code never reaches the page.
 //! - The page gets IPC only for the exact origin of the proxy and only for
-//!   the phone commands below (plus, on mobile, the scanner's own: camera
-//!   permission, scan, cancel); navigation anywhere else is blocked
-//!   (`panel.rs`).
+//!   the phone commands below (plus, on mobile, the system scanner's own:
+//!   on iOS its camera permission, scan and cancel; on Android only its
+//!   scan and cancel); navigation anywhere else is blocked (`panel.rs`).
 //! - Cryptography and the link stay in Rust. The link in the code reaches
-//!   Rust from the app's scanner (through the page, which hands it over at
-//!   once and keeps nothing), from Android when the phone's camera app
-//!   opens it (never through the page), or, in a development build on a
-//!   computer, from the terminal. It is never logged.
+//!   Rust from the app's own scanner on Android (straight from Kotlin,
+//!   never through the page: `scan.rs`), from the system's scanner (through
+//!   the page, which hands it over at once and keeps nothing), from Android
+//!   when the phone's camera app opens it (never through the page), or, in
+//!   a development build on a computer, from the terminal. It is never
+//!   logged.
 //! - The page learns how things are going from [`PhoneState`] (the homes,
 //!   the home on screen, the link's typed outcome, a join under way), which
 //!   it waits on with `phone_state`.
@@ -35,6 +37,7 @@ mod dev;
 #[cfg(any(all(target_os = "ios", debug_assertions), test))]
 mod dev_ios;
 mod keys;
+mod scan;
 pub mod state;
 mod ui;
 
@@ -54,22 +57,41 @@ use vesta_link::homes::{Homes, HomesError};
 use vesta_link::proxy::{LinkState, PhoneProxy, ProxyError, ProxyOptions};
 
 use crate::panel::{self, Panel};
-use state::{Handles, JoinOutcome, JoinStatus, PhoneState};
+use scan::CodeReader;
+use state::{Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 5] = [
+pub const COMMANDS: [&str; 9] = [
     "phone_state",
     "phone_join",
     "phone_show",
     "phone_remove",
     "phone_dismiss",
+    "phone_camera",
+    "phone_camera_settings",
+    "phone_scan",
+    "phone_scan_cancel",
 ];
 
-/// The scanner's commands the page may call on a phone: the camera
+/// The app's own scanner's commands (`scan.rs`): granted only where it
+/// exists (Android).
+const OWN_SCANNER: [&str; 4] = [
+    "phone_camera",
+    "phone_camera_settings",
+    "phone_scan",
+    "phone_scan_cancel",
+];
+
+/// The system scanner's commands the page may call on Android: one scan at
+/// a time and its cancel, when Google's can read right now. The camera
+/// permission goes through the app's own commands.
+const ANDROID_SYSTEM_SCANNER: [&str; 2] =
+    ["barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"];
+
+/// On iOS the system's scanner (Apple's) is the only one: its camera
 /// permission (ask, check, the app's settings after a "no") and one scan at
 /// a time. Not `vibrate`.
-#[cfg(mobile)]
-const SCANNER: [&str; 5] = [
+const IOS_SYSTEM_SCANNER: [&str; 5] = [
     "barcode-scanner:allow-check-permissions",
     "barcode-scanner:allow-request-permissions",
     "barcode-scanner:allow-open-app-settings",
@@ -77,18 +99,32 @@ const SCANNER: [&str; 5] = [
     "barcode-scanner:allow-cancel",
 ];
 
-/// What the page on a phone may call: the phone commands, and on mobile the
-/// scanner's. Never the kiosk commands (a phone is not a wall panel) and
-/// nothing of Tauri's own.
+/// What the page on a phone may call: the phone commands (the app's own
+/// scanner's only on Android), and on mobile the system scanner's. Never
+/// the kiosk commands (a phone is not a wall panel) and nothing of Tauri's
+/// own.
 pub fn permissions() -> Vec<String> {
-    #[allow(unused_mut)]
-    let mut permissions: Vec<String> = COMMANDS
+    let system: &[&str] = if cfg!(target_os = "android") {
+        &ANDROID_SYSTEM_SCANNER
+    } else if cfg!(target_os = "ios") {
+        &IOS_SYSTEM_SCANNER
+    } else {
+        &[]
+    };
+    permissions_with(cfg!(target_os = "android"), system)
+}
+
+fn permissions_with(own_scanner: bool, system_scanner: &[&str]) -> Vec<String> {
+    COMMANDS
         .iter()
+        .filter(|command| own_scanner || !OWN_SCANNER.contains(command))
         .map(|command| format!("allow-{}", command.replace('_', "-")))
-        .collect();
-    #[cfg(mobile)]
-    permissions.extend(SCANNER.iter().map(|permission| (*permission).to_owned()));
-    permissions
+        .chain(
+            system_scanner
+                .iter()
+                .map(|permission| (*permission).to_owned()),
+        )
+        .collect()
 }
 
 /// How long `phone_state` waits for a change before answering anyway.
@@ -120,8 +156,8 @@ pub struct Settings {
     /// name anyway).
     pub name: String,
     pub client: ClientOptions,
-    /// This device can scan the code itself.
-    pub camera: bool,
+    /// How this device reads the code itself, if it can.
+    pub camera: Camera,
     /// A development build that also takes links from its terminal.
     pub dev_join: bool,
 }
@@ -135,6 +171,8 @@ pub struct Phone {
     /// One join at a time.
     joining: tokio::sync::Mutex<()>,
     view: watch::Sender<PhoneState>,
+    /// The app's own scanner (`scan.rs`).
+    scans: scan::Scans,
 }
 
 impl Phone {
@@ -156,6 +194,7 @@ impl Phone {
             join: Mutex::new(JoinStatus::Idle),
             joining: tokio::sync::Mutex::new(()),
             view: watch::channel(initial).0,
+            scans: scan::Scans::default(),
         });
         phone.refresh();
         phone
@@ -483,9 +522,17 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
     let settings = Settings {
         name: suggested_name(app),
         client: ClientOptions::default(),
-        // Not the iOS simulator, which has no camera: the scan screen says
-        // so instead of offering a scanner that cannot start.
-        camera: cfg!(all(mobile, not(target_abi = "sim"))),
+        // Android: the app's own commands, which pick who reads. iOS: the
+        // system's scanner, but not on the simulator, which has no camera
+        // (the scan screen says so instead of offering a scanner that
+        // cannot start).
+        camera: if cfg!(target_os = "android") {
+            Camera::App
+        } else if cfg!(all(target_os = "ios", not(target_abi = "sim"))) {
+            Camera::System
+        } else {
+            Camera::None
+        },
         dev_join: cfg!(all(desktop, debug_assertions)),
     };
     let (phone, sign_in) = async_runtime::block_on(async {
@@ -604,6 +651,63 @@ pub async fn phone_join(
     link: String,
 ) -> Result<JoinOutcome, PhoneError> {
     Ok(shell.phone.join(link).await)
+}
+
+/// The app's own scanner, where there is one (Android).
+fn code_reader<R: Runtime>(_app: &AppHandle<R>) -> Option<Arc<dyn CodeReader>> {
+    #[cfg(target_os = "android")]
+    return android::code_reader(_app);
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// `phone_camera`: whether the camera may be used to read the code; with
+/// `ask`, the phone's own question first.
+#[tauri::command]
+pub async fn phone_camera<R: Runtime>(
+    app: AppHandle<R>,
+    ask: bool,
+) -> Result<CameraAccess, PhoneError> {
+    let reader = code_reader(&app).ok_or(PhoneError::Failed)?;
+    tokio::task::spawn_blocking(move || reader.camera(ask))
+        .await
+        .map_err(|_| PhoneError::Failed)
+}
+
+/// `phone_camera_settings`: this app's page in the phone's settings, after
+/// a "no" for good (answers at once; the page looks again when the person
+/// is back).
+#[tauri::command]
+pub async fn phone_camera_settings<R: Runtime>(app: AppHandle<R>) -> Result<(), PhoneError> {
+    let reader = code_reader(&app).ok_or(PhoneError::Failed)?;
+    match tokio::task::spawn_blocking(move || reader.open_settings()).await {
+        Ok(true) => Ok(()),
+        _ => Err(PhoneError::Failed),
+    }
+}
+
+/// `phone_scan`: reads the code with the app's own scanner and joins its
+/// home, or says that the system's scanner can read right now. The link
+/// never reaches the page.
+#[tauri::command]
+pub async fn phone_scan<R: Runtime>(
+    app: AppHandle<R>,
+    shell: State<'_, PhoneShell>,
+    system_failed: bool,
+) -> Result<Scan, PhoneError> {
+    let reader = code_reader(&app).ok_or(PhoneError::Failed)?;
+    Ok(shell.phone.scan(reader, system_failed).await)
+}
+
+/// `phone_scan_cancel`: the person cancelled the scan.
+#[tauri::command]
+pub async fn phone_scan_cancel<R: Runtime>(
+    app: AppHandle<R>,
+    shell: State<'_, PhoneShell>,
+) -> Result<(), PhoneError> {
+    let reader = code_reader(&app).ok_or(PhoneError::Failed)?;
+    shell.phone.cancel_scan(reader).await;
+    Ok(())
 }
 
 /// `phone_show`: put a home on screen; the window signs in again.

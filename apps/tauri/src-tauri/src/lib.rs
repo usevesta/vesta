@@ -94,6 +94,10 @@ fn try_run() -> anyhow::Result<()> {
         phone::phone_show,
         phone::phone_remove,
         phone::phone_dismiss,
+        phone::phone_camera,
+        phone::phone_camera_settings,
+        phone::phone_scan,
+        phone::phone_scan_cancel,
     ]);
     let app = builder
         .setup(|app| setup(app).map_err(Into::into))

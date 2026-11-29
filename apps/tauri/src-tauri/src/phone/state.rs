@@ -34,11 +34,62 @@ pub struct PhoneState {
     /// Joining a home: under way, or how it went until it is shown or
     /// dismissed.
     pub join: JoinStatus,
-    /// This phone can read the code on the wall panel with its own camera
-    /// (the app's scanner). Desktops cannot.
-    pub camera: bool,
+    /// How this phone reads the code on the wall panel with its camera.
+    pub camera: Camera,
     /// A development build that also takes the link from its terminal.
     pub dev_join: bool,
+}
+
+/// How the page reads the code on the wall panel with the camera
+/// (`scan.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+#[serde(rename_all = "snake_case")]
+pub enum Camera {
+    /// It cannot (a computer, the iOS simulator): it joins from a link.
+    None,
+    /// The system's scanner asks for the camera and reads, through its
+    /// own commands (iOS).
+    System,
+    /// The app's commands ask for the camera and pick who reads
+    /// (`phone_camera`, `phone_scan`; Android).
+    App,
+}
+
+/// Whether the page may use the camera to read the code (Android: only
+/// the phone plugin says it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[serde(rename_all = "snake_case")]
+pub enum CameraAccess {
+    Granted,
+    /// Not asked yet, or refused once: the phone's own question can be
+    /// shown.
+    Ask,
+    /// Refused for good: only the phone's settings can change it.
+    Refused,
+}
+
+/// How `phone_scan` went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Scan {
+    /// The system's scanner can read right now: the page starts it and
+    /// hands what it reads to `phone_join`, as on iOS. If it does not
+    /// start, the page asks again with `system_failed`.
+    UseSystem,
+    /// The app's own scanner read a code, and the phone tried to join its
+    /// home: how it went (also in the view until shown or dismissed).
+    Read {
+        outcome: JoinOutcome,
+    },
+    Cancelled,
+    /// The camera may not be used.
+    Refused,
+    /// The camera did not start.
+    Failed,
 }
 
 /// One home as the phone shows it.
@@ -192,7 +243,7 @@ pub fn view(
     showing: Option<&EndpointId>,
     link: LinkState,
     join: &JoinStatus,
-    camera: bool,
+    camera: Camera,
     dev_join: bool,
 ) -> PhoneState {
     let homes: Vec<PhoneHome> = homes
@@ -299,6 +350,37 @@ mod tests {
         );
     }
 
+    /// What `phone_scan` and `phone_camera` answer.
+    #[test]
+    fn scans_and_camera_access() {
+        assert_eq!(
+            serde_json::to_value(Scan::Read {
+                outcome: JoinOutcome::CodeUsed
+            })
+            .unwrap(),
+            serde_json::json!({ "result": "read", "outcome": { "outcome": "code_used" } })
+        );
+        for (scan, result) in [
+            (Scan::UseSystem, "use_system"),
+            (Scan::Cancelled, "cancelled"),
+            (Scan::Refused, "refused"),
+            (Scan::Failed, "failed"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(scan).unwrap(),
+                serde_json::json!({ "result": result })
+            );
+        }
+        for (access, word) in [
+            (CameraAccess::Granted, "granted"),
+            (CameraAccess::Ask, "ask"),
+            (CameraAccess::Refused, "refused"),
+        ] {
+            assert_eq!(serde_json::to_value(access).unwrap(), word);
+        }
+        assert_eq!(serde_json::to_value(Camera::System).unwrap(), "system");
+    }
+
     #[test]
     fn handles_are_opaque_stable_and_unambiguous() {
         let handles = Handles::default();
@@ -337,7 +419,7 @@ mod tests {
             Some(&homes[1].home.hub),
             LinkState::Unreachable { attempts: 3 },
             &JoinStatus::Idle,
-            true,
+            Camera::App,
             false,
         );
         assert_eq!(state.homes.len(), 2);
@@ -355,6 +437,7 @@ mod tests {
             serde_json::json!({ "state": "unreachable", "attempts": 3 })
         );
         assert_eq!(json["homes"][1]["role"], "guest");
+        assert_eq!(json["camera"], "app");
         assert!(json["homes"][0].get("guest_until").is_none());
 
         let none = view(
@@ -363,10 +446,11 @@ mod tests {
             None,
             LinkState::NoHome,
             &JoinStatus::Joining,
-            false,
+            Camera::None,
             true,
         );
         let json = serde_json::to_value(&none).unwrap();
+        assert_eq!(json["camera"], "none");
         assert!(json.get("showing").is_none());
         assert_eq!(json["link"], serde_json::json!({ "state": "no_home" }));
         assert_eq!(json["join"], serde_json::json!({ "status": "joining" }));
@@ -405,6 +489,9 @@ mod tests {
         // Not `export_all`: `PhoneRole` is vesta-core's, exported there.
         PhoneState::export(&cfg)?;
         PhoneHome::export(&cfg)?;
+        Camera::export(&cfg)?;
+        CameraAccess::export(&cfg)?;
+        Scan::export(&cfg)?;
         HomeLink::export(&cfg)?;
         JoinStatus::export(&cfg)?;
         JoinOutcome::export(&cfg)?;
@@ -424,11 +511,14 @@ mod tests {
         assert_eq!(
             modules,
             [
+                "Camera",
+                "CameraAccess",
                 "HomeLink",
                 "JoinOutcome",
                 "JoinStatus",
                 "PhoneHome",
-                "PhoneState"
+                "PhoneState",
+                "Scan"
             ]
         );
         let mut index = String::from(

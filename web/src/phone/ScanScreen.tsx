@@ -15,9 +15,9 @@ import {
 
 /**
  * While the camera reads the code: the camera shows behind the page (the
- * scanner's "windowed" mode), so the page turns see-through and only keeps
- * a frame to aim with, a hint and "Cancel" (`html[data-scanning]` in
- * `index.css`).
+ * app's own scanner, or the system's in its "windowed" mode: the same
+ * either way), so the page turns see-through and only keeps a frame to aim
+ * with, a hint and "Cancel" (`html[data-scanning]` in `index.css`).
  */
 export function Viewfinder() {
   const { t } = useTranslation()
@@ -64,7 +64,7 @@ export function ScanScreen() {
   const adding = usePhoneStore((s) => s.adding)
   const camera = usePhoneStore((s) => s.camera)
   const problem = usePhoneStore((s) => s.problem)
-  const hasCamera = state?.camera === true
+  const hasCamera = state !== null && state.camera !== 'none'
   const hasHomes = (state?.homes.length ?? 0) > 0
 
   // Once the store follows the shell (its effect runs after this screen's),

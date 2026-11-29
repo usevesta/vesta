@@ -3,14 +3,14 @@
  * at a time), plus what only the page knows (the camera's permission, a scan
  * in progress, "adding another home").
  *
- * The link the scanner reads is handed to the shell at once and never kept
- * here.
+ * The link the app's own scanner reads never reaches the page; the one the
+ * system's scanner reads is handed to the shell at once and never kept here.
  */
 import { create } from 'zustand'
 
 import type { PhoneState } from '@/api/generated/phone-shell'
 import { useConnectionStore } from '@/lib/ws/connection-store'
-import type { CameraAccess, PhonePlatform } from '@/platform/phone'
+import type { Camera, CameraAccess, PhonePlatform } from '@/platform/phone'
 import { notAnsweringSince } from '@/phone/logic'
 
 export interface PhoneStore {
@@ -81,36 +81,47 @@ export function startPhone(platform: PhonePlatform, initial: PhoneState): () => 
   }
 }
 
+/** This phone's camera as the shell says it is reached; null when it has none (a computer). */
+function cameraOf(platform: PhonePlatform | null, state: PhoneState | null): Camera | null {
+  if (platform === null || state === null || state.camera === 'none') return null
+  return platform.cameras[state.camera]
+}
+
 /** Whether the camera may be used, as it is now (shown before asking). */
 export async function checkCamera(): Promise<void> {
-  const { platform, state } = get()
-  if (platform === null || state?.camera !== true) return
-  const camera = await platform.camera.access()
-  set({ camera })
+  const camera = cameraOf(get().platform, get().state)
+  if (camera === null) return
+  set({ camera: await camera.access() })
 }
 
 /**
  * "Scan the code": asks for the camera first if needed (the screen has said
- * why in plain words already), then reads one code and hands its link to
- * the shell at once.
+ * why in plain words already), then reads one code; its home is joined in
+ * the shell (the app's own scanner) or its link handed to the shell at once
+ * (the system's).
  */
 export async function scanCode(): Promise<void> {
   const { platform, state, scanning } = get()
-  if (platform === null || state?.camera !== true || scanning) return
+  const camera = cameraOf(platform, state)
+  if (platform === null || camera === null || scanning) return
   set({ problem: null })
-  let camera = await platform.camera.access()
-  if (camera === 'ask') camera = await platform.camera.ask()
-  set({ camera })
-  if (camera !== 'granted') return
+  let access = await camera.access()
+  if (access === 'ask') access = await camera.ask()
+  set({ camera: access })
+  if (access !== 'granted') return
   set({ scanning: true })
-  const result = await platform.camera.scan()
+  const result = await camera.scan()
   set({ scanning: false })
   switch (result.kind) {
     case 'read':
       // The shell's view says how it went; nothing of the link stays here.
       await platform.join(result.text)
       return
+    case 'handed':
     case 'cancelled':
+      return
+    case 'refused':
+      set({ camera: 'refused' })
       return
     case 'failed':
       set({ problem: 'scan_failed' })
@@ -118,8 +129,7 @@ export async function scanCode(): Promise<void> {
 }
 
 export async function cancelScan(): Promise<void> {
-  const { platform } = get()
-  await platform?.camera.cancel()
+  await cameraOf(get().platform, get().state)?.cancel()
   set({ scanning: false })
 }
 
@@ -129,10 +139,10 @@ export async function cancelScan(): Promise<void> {
  * screen also looks again when the person comes back.)
  */
 export async function openCameraSettings(): Promise<void> {
-  const { platform } = get()
-  if (platform === null) return
-  await platform.camera.openSettings()
-  set({ camera: await platform.camera.access() })
+  const camera = cameraOf(get().platform, get().state)
+  if (camera === null) return
+  await camera.openSettings()
+  set({ camera: await camera.access() })
 }
 
 /** Shows a home; the shell then signs the page in again, which reloads it. */

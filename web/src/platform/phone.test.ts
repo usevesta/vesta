@@ -10,7 +10,7 @@ const STATE: PhoneState = {
   showing: 'h1',
   link: { state: 'connected' },
   join: { status: 'idle' },
-  camera: true,
+  camera: 'app',
   dev_join: false,
 }
 
@@ -79,7 +79,7 @@ describe('the phone shell', () => {
     expect(shell.calls).toEqual(expected)
   })
 
-  it('reads the camera permission and one code through the scanner', async () => {
+  it("reads the camera permission and one code through the system's scanner", async () => {
     let permission: unknown = { camera: 'prompt' }
     let scan: () => unknown = () => ({ content: 'https://pair.usevesta.com/p#y', format: 'QR_CODE' })
     const shell = fakeInvoke((command) => {
@@ -87,7 +87,7 @@ describe('the phone shell', () => {
       if (command.endsWith('|scan')) return scan()
       return null
     })
-    const { camera } = shellPhone(shell.invoke)
+    const camera = shellPhone(shell.invoke).cameras.system
     expect(await camera.access()).toBe('ask')
     permission = { camera: 'prompt-with-rationale' }
     expect(await camera.ask()).toBe('ask')
@@ -108,6 +108,86 @@ describe('the phone shell', () => {
     expect(await camera.scan()).toEqual({ kind: 'failed' })
     scan = () => ({ format: 'QR_CODE' })
     expect(await camera.scan()).toEqual({ kind: 'failed' })
+  })
+
+  it("on Android, asks the app for the camera, and its own scanner reads into the join", async () => {
+    let access: unknown = 'ask'
+    let scans: unknown[] = []
+    const shell = fakeInvoke((command) => {
+      if (command === 'phone_camera') return access
+      if (command === 'phone_scan') return scans.shift()
+      if (command === 'plugin:barcode-scanner|scan') return { content: 'https://pair.usevesta.com/p#z' }
+      return null
+    })
+    const camera = shellPhone(shell.invoke).cameras.app
+    expect(await camera.access()).toBe('ask')
+    access = 'granted'
+    expect(await camera.ask()).toBe('granted')
+    access = 'something new'
+    expect(await camera.access()).toBe('refused')
+    await camera.openSettings()
+
+    // The app's own scanner read a code and the shell joined: the page gets no link.
+    scans = [{ result: 'read', outcome: { outcome: 'code_used' } }]
+    expect(await camera.scan()).toEqual({ kind: 'handed' })
+    scans = [{ result: 'cancelled' }]
+    expect(await camera.scan()).toEqual({ kind: 'cancelled' })
+    scans = [{ result: 'refused' }]
+    expect(await camera.scan()).toEqual({ kind: 'refused' })
+    scans = [{ result: 'failed' }]
+    expect(await camera.scan()).toEqual({ kind: 'failed' })
+    expect(shell.calls.filter(([command]) => command.startsWith('plugin:'))).toEqual([])
+    expect(shell.calls.slice(0, 4)).toEqual([
+      ['phone_camera', { ask: false }],
+      ['phone_camera', { ask: true }],
+      ['phone_camera', { ask: false }],
+      ['phone_camera_settings', undefined],
+    ])
+    await camera.cancel()
+    expect(shell.calls.at(-1)).toEqual(['phone_scan_cancel', undefined])
+  })
+
+  it("on Android, Google's scanner reads only when the app says so, and the app's reads if it fails", async () => {
+    let plugin: () => unknown = () => ({ content: 'https://pair.usevesta.com/p#z' })
+    let scans: unknown[] = [{ result: 'use_system' }]
+    const shell = fakeInvoke((command) => {
+      if (command === 'phone_scan') return scans.shift()
+      if (command === 'plugin:barcode-scanner|scan') return plugin()
+      return null
+    })
+    const camera = shellPhone(shell.invoke).cameras.app
+    expect(await camera.scan()).toEqual({ kind: 'read', text: 'https://pair.usevesta.com/p#z' })
+    expect(shell.calls.map(([command]) => command)).toEqual(['phone_scan', 'plugin:barcode-scanner|scan'])
+    expect(shell.calls[0]).toEqual(['phone_scan', { systemFailed: false }])
+
+    // Google's did not start: the app's own reads at once.
+    shell.calls.length = 0
+    plugin = () => refuse('the camera is not available')
+    scans = [{ result: 'use_system' }, { result: 'read', outcome: { outcome: 'joined', home: 'h', name: 'Casa' } }]
+    expect(await camera.scan()).toEqual({ kind: 'handed' })
+    expect(shell.calls).toEqual([
+      ['phone_scan', { systemFailed: false }],
+      ['plugin:barcode-scanner|scan', { windowed: true, formats: ['QR_CODE'] }],
+      ['phone_scan', { systemFailed: true }],
+    ])
+
+    // A cancel goes to whichever scanner is reading.
+    shell.calls.length = 0
+    const gate: { release?: () => void } = {}
+    const pending = new Promise<unknown>((resolve) => {
+      gate.release = () => {
+        resolve({ content: 'x' })
+      }
+    })
+    plugin = () => pending
+    scans = [{ result: 'use_system' }]
+    const scanning = camera.scan()
+    await Promise.resolve()
+    await Promise.resolve()
+    await camera.cancel()
+    expect(shell.calls.at(-1)).toEqual(['plugin:barcode-scanner|cancel', undefined])
+    gate.release?.()
+    await scanning
   })
 
   it('a failed join is "that did not work", never a hang', async () => {

@@ -50,7 +50,7 @@ export function JoinedScreen({ home, name }: { home: string; name: string }) {
 /** Joining did not work: what happened and what to do, in plain words. */
 export function JoinFailedScreen({ outcome }: { outcome: FailedJoin }) {
   const { t } = useTranslation()
-  const camera = usePhoneStore((s) => s.state?.camera === true)
+  const camera = usePhoneStore((s) => s.state !== null && s.state.camera !== 'none')
   const hasHomes = usePhoneStore((s) => (s.state?.homes.length ?? 0) > 0)
   return (
     <PhoneFrame
@@ -97,7 +97,7 @@ export function GoneScreen({ reason, home }: { reason: GoneReason; home: PhoneHo
   const { t } = useTranslation()
   const busy = usePhoneStore((s) => s.busy)
   const problem = usePhoneStore((s) => s.problem)
-  const camera = usePhoneStore((s) => s.state?.camera === true)
+  const camera = usePhoneStore((s) => s.state !== null && s.state.camera !== 'none')
   const homes = usePhoneStore((s) => s.state?.homes)
   const [removing, setRemoving] = useState(false)
   const name = homeName(home, t('phone.yourHome'))

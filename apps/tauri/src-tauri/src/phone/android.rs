@@ -12,13 +12,28 @@
 //!   does not handle itself (navigation mode, font or display size), the
 //!   WebView reloads its first, spent sign-in link: a fresh one is loaded
 //!   into it, as on the tablet.
+//! - The app's own scanner for the code on the wall panel, through the
+//!   phone plugin ([`code_reader`]; `scan.rs` decides when it reads).
+
+use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, Runtime, async_runtime};
 use tauri_plugin_vesta_panel::{Panel as NativePanel, PanelEvent};
-use tauri_plugin_vesta_phone::Phone as NativePhone;
+use tauri_plugin_vesta_phone::{
+    CameraPermission, Phone as NativePhone, Scanned, SystemReader as NativeSystemReader,
+};
 
 use super::PhoneShell;
+use super::scan::{CodeReader, Read, SystemReader};
+use super::state::CameraAccess;
 use crate::panel::Panel;
+
+/// The debug-only switch that makes the app's own scanner read on any
+/// phone: `adb shell setprop debug.vesta.scanner own` (README). Android
+/// lets the shell set `debug.*` properties without root, and every app
+/// read them; a reboot clears it.
+#[cfg(debug_assertions)]
+const FORCE_OWN_SCANNER: &str = "debug.vesta.scanner";
 
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     if let Some(native) = app.try_state::<NativePanel<R>>() {
@@ -111,4 +126,116 @@ fn sign_in_rebuilt<R: Runtime>(app: &AppHandle<R>) {
             None => {}
         }
     }));
+}
+
+/// The app's own scanner through the phone plugin, if it is registered.
+pub fn code_reader<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<dyn CodeReader>> {
+    app.try_state::<NativePhone<R>>()?;
+    Some(Arc::new(PluginReader(app.clone())))
+}
+
+struct PluginReader<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> PluginReader<R> {
+    fn native(&self) -> Option<tauri::State<'_, NativePhone<R>>> {
+        self.0.try_state::<NativePhone<R>>()
+    }
+}
+
+impl<R: Runtime> CodeReader for PluginReader<R> {
+    fn camera(&self, ask: bool) -> CameraAccess {
+        let Some(native) = self.native() else {
+            return CameraAccess::Refused;
+        };
+        let answer = if ask {
+            native.ask_camera()
+        } else {
+            native.camera()
+        };
+        match answer {
+            Ok(CameraPermission::Granted) => CameraAccess::Granted,
+            Ok(CameraPermission::Prompt | CameraPermission::PromptWithRationale) => {
+                CameraAccess::Ask
+            }
+            Ok(CameraPermission::Denied) => CameraAccess::Refused,
+            Err(error) => {
+                tracing::warn!(%error, "could not tell whether the camera may be used");
+                CameraAccess::Refused
+            }
+        }
+    }
+
+    fn open_settings(&self) -> bool {
+        let Some(native) = self.native() else {
+            return false;
+        };
+        match native.open_app_settings() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not open the app's settings");
+                false
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn forced_own(&self) -> bool {
+        let forced = std::process::Command::new("getprop")
+            .arg(FORCE_OWN_SCANNER)
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "own");
+        if forced {
+            tracing::info!("{FORCE_OWN_SCANNER} = own: the app's own scanner reads");
+        }
+        forced
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn forced_own(&self) -> bool {
+        false
+    }
+
+    fn system_reader(&self) -> SystemReader {
+        let Some(native) = self.native() else {
+            return SystemReader::Unavailable;
+        };
+        let state = match native.system_reader() {
+            Ok(NativeSystemReader::Absent) => SystemReader::Absent,
+            Ok(NativeSystemReader::Unavailable) => SystemReader::Unavailable,
+            Ok(NativeSystemReader::NotDownloaded) => SystemReader::NotDownloaded,
+            Ok(NativeSystemReader::Ready) => SystemReader::Ready,
+            Err(error) => {
+                tracing::warn!(%error, "could not ask about the system's scanner");
+                SystemReader::Unavailable
+            }
+        };
+        tracing::info!(?state, "the system's scanner");
+        state
+    }
+
+    fn read(&self, ticket: u64) -> Read {
+        let Some(native) = self.native() else {
+            return Read::Failed;
+        };
+        match native.scan(ticket) {
+            Ok(Scanned::Read { text }) => Read::Text(text),
+            Ok(Scanned::Cancelled) => Read::Cancelled,
+            Ok(Scanned::Refused) => Read::Refused,
+            Ok(Scanned::Failed) => Read::Failed,
+            // Not the error itself: an answer that did not parse could
+            // quote what was read.
+            Err(_) => {
+                tracing::warn!("the app's scanner gave an answer it cannot read");
+                Read::Failed
+            }
+        }
+    }
+
+    fn cancel(&self, ticket: u64) {
+        if let Some(native) = self.native()
+            && let Err(error) = native.cancel_scan(ticket)
+        {
+            tracing::warn!(%error, "could not cancel the scan");
+        }
+    }
 }
