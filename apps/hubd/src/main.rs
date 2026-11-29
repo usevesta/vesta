@@ -819,7 +819,7 @@ mod tests {
         let dir = temp_dir("new-home");
         let args = Args::try_parse_from(["vesta-hubd", "--home", "unused"]).unwrap();
         let network = Arc::new(vesta_link::lookup::MemoryNetwork::new());
-        let (hub, addr, link) = start_home(&args, &dir, network).await.unwrap();
+        let (hub, addr, link) = start_home(&args, &dir, network.clone()).await.unwrap();
         assert!(addr.ip().is_loopback());
         assert!(hub.login_codes().is_some(), "sign-in is on: a real home");
         let folder = HomeFolder::load(&dir).unwrap();
@@ -844,8 +844,7 @@ mod tests {
             link.shutdown().await;
         }
         // Started again on that folder: the link's files are not a home.
-        let restart = Arc::new(vesta_link::lookup::MemoryNetwork::new());
-        let (hub, _, link) = start_home(&args, &dir, restart).await.unwrap();
+        let (hub, _, link) = start_home(&args, &dir, network).await.unwrap();
         assert!(HomeFolder::load(&dir).unwrap().is_new());
         drop(hub);
         if let Some(link) = link {
