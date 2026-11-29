@@ -330,6 +330,9 @@ Notes:
 - On mobile they require biometric confirmation (Face ID / fingerprint) before sending, and the request carries `"confirmed": true`.
 - The Hub enforces this (role check, and `rejected` / `confirmation_required` without `confirmed`); the frontend only provides the confirmation UX.
 
+### Scenes
+A scene is a saved list of commands with a name ("Good night"). Activating it sends each command **once**, through the same path as any other command (with the caller's role) and never confirmed, so nothing sensitive can be part of one; the Hub keeps no "expected state" and never re-sends anything. Scenes are built by the Hub from the endpoints' current state (`Capabilities::restore_commands`), never written by hand. Rules, routes and storage: [`scenes.md`](scenes.md).
+
 ## Events
 - Events are instantaneous facts, not state: `doorbell.pressed`, `occupancy.detected`.
 - Shape:
