@@ -87,11 +87,8 @@ async fn a_phone_whose_cached_address_is_wrong_finds_the_home_by_name() {
     connected(&proxy).await;
     home_sees_the_phone(&home).await;
     assert_eq!(network.lookups(), 1, "one lookup was enough");
-    assert_eq!(
-        phone.cached(&entry).first(),
-        Some(&home.bound()),
-        "where it answered is cached, first"
-    );
+    // Where it answered is cached, first.
+    phone.tries_the_home_first(&entry, &home);
     home.stop().await;
 }
 
@@ -120,14 +117,16 @@ async fn the_lookup_does_not_run_while_the_cached_addresses_work() {
     home.stop().await;
 }
 
-#[tokio::test]
-async fn a_home_that_comes_back_on_another_address_is_found_while_the_phone_runs() {
+/// A home that comes back at `then` after starting at `first`, while the
+/// phone's proxy runs: found by name, still paired, and the address it
+/// answers at now is the one the phone tries first.
+async fn comes_back_elsewhere(first: SocketAddr, then: SocketAddr) {
     let network = MemoryNetwork::new();
     let clock = TestClock::new();
     let home = HomeDouble::announced_in(
         temp_dir("vesta-home"),
         "Test home",
-        Some(loopback()),
+        Some(first),
         clock.clone(),
         Arc::new(network.clone()),
     )
@@ -136,44 +135,92 @@ async fn a_home_that_comes_back_on_another_address_is_found_while_the_phone_runs
     let entry = phone.join(&home).await;
     let proxy = phone.proxy(options(&network)).await;
     connected(&proxy).await;
-    let old = home.bound();
+    phone.tries_the_home_first(&entry, &home);
+    let old = home.host.local_addrs();
 
-    // A power cut, and the router hands out another address: IPv6 here if
-    // this machine has it, else another port.
+    // A power cut, and the router hands out another address.
     let dir = home.dir.clone();
     home.stop().await;
     drop(home);
     wait_for(&proxy, |s| s.state != LinkState::Connected).await;
-    let elsewhere = if UdpSocket::bind("[::1]:0").is_ok() {
-        "[::1]:0".parse().unwrap()
-    } else {
-        loopback()
-    };
+    // Held while the home starts again, so it cannot get the same port back.
+    let _held = hold(&old).await;
     let home = HomeDouble::announced_in(
         dir,
         "Test home",
-        Some(elsewhere),
+        Some(then),
         clock,
         Arc::new(network.clone()),
     )
     .await;
-    let new = home.host.local_addrs()[0];
-    assert_ne!(new, old);
+    assert!(
+        !home
+            .host
+            .local_addrs()
+            .iter()
+            .any(|addr| old.contains(addr)),
+        "somewhere else"
+    );
+    phone.knows_none_of(&entry, &home);
 
     connected(&proxy).await;
     home_sees_the_phone(&home).await;
     assert!(network.lookups() >= 1);
-    assert_eq!(
-        phone.cached(&entry).first(),
-        Some(&new),
-        "the new address first"
-    );
+    phone.tries_the_home_first(&entry, &home);
     assert_eq!(
         home.host.phones().await.len(),
         1,
         "still paired, never added again"
     );
     home.stop().await;
+}
+
+/// Takes the addresses a stopped home listened on, once the system has
+/// let go of them.
+async fn hold(addrs: &[SocketAddr]) -> Vec<UdpSocket> {
+    let mut held = Vec::new();
+    for addr in addrs {
+        for attempt in 0.. {
+            match UdpSocket::bind(addr) {
+                Ok(socket) => {
+                    held.push(socket);
+                    break;
+                }
+                Err(_) if attempt < 200 => tokio::time::sleep(Duration::from_millis(25)).await,
+                Err(err) => panic!("{addr} was not let go: {err}"),
+            }
+        }
+    }
+    held
+}
+
+/// IPv6 loopback, when this machine has it (otherwise the test says so).
+fn ipv6_loopback() -> Option<SocketAddr> {
+    if UdpSocket::bind("[::1]:0").is_ok() {
+        Some("[::1]:0".parse().unwrap())
+    } else {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_home_that_comes_back_on_another_port_is_found_while_the_phone_runs() {
+    comes_back_elsewhere(loopback(), loopback()).await;
+}
+
+#[tokio::test]
+async fn a_home_that_moves_from_ipv4_to_ipv6_is_found_while_the_phone_runs() {
+    if let Some(v6) = ipv6_loopback() {
+        comes_back_elsewhere(loopback(), v6).await;
+    }
+}
+
+#[tokio::test]
+async fn a_home_that_moves_from_ipv6_to_ipv4_is_found_while_the_phone_runs() {
+    if let Some(v6) = ipv6_loopback() {
+        comes_back_elsewhere(v6, loopback()).await;
+    }
 }
 
 #[tokio::test]
@@ -322,8 +369,8 @@ async fn a_forged_answer_never_lets_the_phone_talk_to_another_endpoint() {
     connected(&proxy).await;
     home_sees_the_phone(&home).await;
     assert_eq!(impostor.completed.load(Ordering::SeqCst), 0);
+    phone.tries_the_home_first(&entry, &home);
     let cached = phone.cached(&entry);
-    assert_eq!(cached.first(), Some(&home.bound()));
     assert!(!cached.contains(&impostor.addr()), "{cached:?}");
     home.stop().await;
 }

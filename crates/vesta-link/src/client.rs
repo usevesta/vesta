@@ -238,10 +238,14 @@ impl HomeConnection {
     }
 
     /// Where the home answers on this connection: worth remembering for
-    /// the next one. Home-network addresses only, as everywhere else.
+    /// the next one. The path in use first (the cache is tried in this
+    /// order), home-network addresses only, as everywhere else.
     pub fn remote_addrs(&self) -> Vec<SocketAddr> {
         let mut addrs = Vec::new();
-        for path in self.conn.paths().iter() {
+        let paths = self.conn.paths();
+        let mut paths: Vec<_> = paths.iter().collect();
+        paths.sort_by_key(|path| !path.is_selected());
+        for path in paths {
             if let TransportAddr::Ip(addr) = path.remote_addr()
                 && is_home_network(addr.ip())
                 && !addrs.contains(addr)

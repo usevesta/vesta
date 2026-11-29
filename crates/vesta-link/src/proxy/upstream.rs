@@ -260,7 +260,11 @@ impl Upstream {
                 Ok(conn) => {
                     failures = 0;
                     let conn = Arc::new(conn);
-                    remember_addrs(&homes, home.hub, conn.remote_addrs());
+                    // Where the home answered is saved before anyone hears
+                    // "connected": the next attempt, and whoever reads the
+                    // homes, finds it first, and two connections in a row
+                    // can never save their addresses out of order.
+                    remember_addrs(&homes, home.hub, conn.remote_addrs()).await;
                     // The connection first, then the status: whoever sees
                     // "connected" finds it.
                     *self.conn() = Some(conn.clone());
@@ -422,18 +426,22 @@ fn refused(home: &Home, now: &Now) -> LinkState {
     }
 }
 
-/// Where the home answered, for the next time. Off the async threads; a
-/// failure only costs a slower start next time.
-fn remember_addrs(homes: &Arc<Homes>, hub: EndpointId, addrs: Vec<std::net::SocketAddr>) {
+/// Where the home answered, for the next time, first in the cache. Off
+/// the async threads, but awaited: a save that is still pending would let
+/// the next attempt start from the old addresses. A failure only costs a
+/// slower start next time. Nothing is written when nothing changed (the
+/// usual case).
+async fn remember_addrs(homes: &Arc<Homes>, hub: EndpointId, addrs: Vec<std::net::SocketAddr>) {
     if addrs.is_empty() {
         return;
     }
     let homes = homes.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(err) = homes.remember_addrs(&hub, &addrs) {
-            tracing::debug!("could not remember where the home answered: {err}");
-        }
-    });
+    let saved = tokio::task::spawn_blocking(move || homes.remember_addrs(&hub, &addrs)).await;
+    match saved {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!("could not remember where the home answered: {err}"),
+        Err(err) => tracing::debug!("could not remember where the home answered: {err}"),
+    }
 }
 
 #[cfg(test)]

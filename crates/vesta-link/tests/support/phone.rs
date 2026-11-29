@@ -116,6 +116,29 @@ impl Phone {
     pub fn cached(&self, entry: &HomeEntry) -> Vec<SocketAddr> {
         self.homes.get(&entry.home.hub).unwrap().home.addrs
     }
+
+    /// Right after the phone is connected again: the first address it
+    /// will try next time is one where `home` answers now, so nothing
+    /// stale is tried before it. Whatever the address family, the port, or
+    /// the order the home lists its addresses in.
+    pub fn tries_the_home_first(&self, entry: &HomeEntry, home: &HomeDouble) {
+        let cached = self.cached(entry);
+        let current = home.host.local_addrs();
+        assert!(
+            cached.first().is_some_and(|first| current.contains(first)),
+            "the phone would try {cached:?} in that order; the home answers at {current:?}"
+        );
+    }
+
+    /// The phone knows none of the addresses where `home` answers now.
+    pub fn knows_none_of(&self, entry: &HomeEntry, home: &HomeDouble) {
+        let cached = self.cached(entry);
+        let current = home.host.local_addrs();
+        assert!(
+            !cached.iter().any(|addr| current.contains(addr)),
+            "the phone already knows {cached:?}; the home answers at {current:?}"
+        );
+    }
 }
 
 pub fn name_of(entry: &HomeEntry) -> LookupName {

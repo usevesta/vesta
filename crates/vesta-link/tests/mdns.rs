@@ -34,6 +34,13 @@ fn mdns() -> Mdns {
     Mdns::with_port(PORT)
 }
 
+/// The port the home's link listens on, as it remembers it.
+fn link_port(home: &HomeDouble) -> u16 {
+    vesta_link::store::load_link_port(&home.dir)
+        .unwrap()
+        .expect("the port is remembered")
+}
+
 /// A home announced with multicast DNS that picks its own address (every
 /// interface, as a real one), and a phone added to it.
 async fn announced_home() -> (HomeDouble, Phone, HomeEntry) {
@@ -86,11 +93,8 @@ async fn a_phone_whose_cached_address_is_wrong_finds_the_home_with_multicast_dns
     let proxy = phone.proxy(options).await;
     connected(&proxy).await;
     home_sees_the_phone(&home).await;
-    let first = phone.cached(&entry)[0];
-    assert!(
-        home.host.local_addrs().contains(&first),
-        "the address it was found at is cached first: {first}"
-    );
+    // The address it was found at is cached, first.
+    phone.tries_the_home_first(&entry, &home);
     home.stop().await;
 }
 
@@ -101,7 +105,7 @@ async fn a_home_that_had_to_take_another_port_is_found_with_multicast_dns() {
         home.stop().await;
         return;
     }
-    let old = home.host.local_addrs()[0].port();
+    let old = link_port(&home);
     let dir = home.dir.clone();
     let clock = home.clock.clone();
     home.stop().await;
@@ -117,19 +121,16 @@ async fn a_home_that_had_to_take_another_port_is_found_with_multicast_dns() {
     }
     let _squatter = squatter.expect("the old port is let go");
     let home = HomeDouble::announced_in(dir, "Test home", None, clock, Arc::new(mdns())).await;
-    let new = home.host.local_addrs()[0].port();
-    assert_ne!(new, old);
-    assert!(
-        phone.cached(&entry).iter().all(|addr| addr.port() == old),
-        "the phone only knows the old port"
-    );
+    assert_ne!(link_port(&home), old);
+    phone.knows_none_of(&entry, &home);
 
     let mut options = options(Arc::new(mdns()));
     options.lookup_timeout = Duration::from_secs(3);
     let proxy = phone.proxy(options).await;
     connected(&proxy).await;
     home_sees_the_phone(&home).await;
-    assert_eq!(phone.cached(&entry)[0].port(), new, "the new port, cached");
+    // The new port is cached, first.
+    phone.tries_the_home_first(&entry, &home);
     home.stop().await;
 }
 
