@@ -24,8 +24,12 @@ use crate::RandomError;
 use crate::payload::{PairingPayload, PayloadError, is_home_network};
 use crate::wire::{ALPN_API, ALPN_PAIR, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close};
 
-/// How long the phone waits for the home at each step.
-const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest home name this phone shows; a longer one from the home is cut.
+pub const MAX_HOME_NAME_CHARS: usize = 40;
+
+/// How long the phone waits for the home at each step (see
+/// [`connect_within`] for a different wait).
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the app stores about a home after joining it. No secret in here:
 /// the key goes to the [`KeyStore`].
@@ -116,14 +120,17 @@ pub async fn pair(
     let endpoint = endpoint(key.clone(), options)
         .await
         .map_err(|_| PairError::Unreachable)?;
-    let result = pair_on(&endpoint, &payload, suggested_name).await;
+    let result = pair_on(&endpoint, &payload, suggested_name, STEP_TIMEOUT).await;
     endpoint.close().await;
     let (home_id, home_name, role, expires_at) = result?;
     Ok(Joined {
         home: Home {
             hub: payload.hub,
             home_id,
-            home_name,
+            // Shown on this phone ("This phone was removed from (name)"):
+            // whatever the other side sent, nothing invisible or endless.
+            // Empty when nothing is left; the app shows its own word then.
+            home_name: vesta_core::clean_name(&home_name, MAX_HOME_NAME_CHARS).unwrap_or_default(),
             role,
             expires_at,
             addrs: payload.addrs,
@@ -136,10 +143,11 @@ async fn pair_on(
     endpoint: &Endpoint,
     payload: &PairingPayload,
     suggested_name: &str,
+    timeout: Duration,
 ) -> Result<(String, String, PhoneRole, Option<Timestamp>), PairError> {
     // Only the key from the QR code: iroh's TLS refuses any other.
     let addr = hub_addr(payload.hub, &payload.addrs);
-    let conn = step(endpoint.connect(addr, ALPN_PAIR))
+    let conn = step(timeout, endpoint.connect(addr, ALPN_PAIR))
         .await?
         .map_err(|_| PairError::Unreachable)?;
 
@@ -154,9 +162,9 @@ async fn pair_on(
         send.finish().ok()?;
         recv.read_to_end(MAX_RESPONSE_BYTES).await.ok()
     };
-    let Some(bytes) = step(exchange).await? else {
+    let Some(bytes) = step(timeout, exchange).await? else {
         // The home hung up: its close code says why.
-        let reason = step(conn.closed()).await?;
+        let reason = step(timeout, conn.closed()).await?;
         return Err(match close_code(&reason) {
             Some(close::WINDOW_CLOSED) => PairError::WindowClosed,
             Some(close::NOT_DIRECT) => PairError::NotDirect,
@@ -213,7 +221,22 @@ impl HomeConnection {
         connect_error(&self.conn.closed().await)
     }
 
-    pub async fn close(self) {
+    /// Where the home answers on this connection: worth remembering for
+    /// the next one. Home-network addresses only, as everywhere else.
+    pub fn remote_addrs(&self) -> Vec<SocketAddr> {
+        let mut addrs = Vec::new();
+        for path in self.conn.paths().iter() {
+            if let TransportAddr::Ip(addr) = path.remote_addr()
+                && is_home_network(addr.ip())
+                && !addrs.contains(addr)
+            {
+                addrs.push(*addr);
+            }
+        }
+        addrs
+    }
+
+    pub async fn close(&self) {
         self.conn.close(VarInt::from_u32(close::DONE), b"");
         self.endpoint.close().await;
     }
@@ -224,6 +247,17 @@ pub async fn connect(
     home: &Home,
     key: SecretKey,
     options: &ClientOptions,
+) -> Result<HomeConnection, ConnectError> {
+    connect_within(home, key, options, STEP_TIMEOUT).await
+}
+
+/// [`connect`], giving up on reaching the home after `timeout` instead of
+/// [`STEP_TIMEOUT`] (a proxy retrying in the background may want less).
+pub async fn connect_within(
+    home: &Home,
+    key: SecretKey,
+    options: &ClientOptions,
+    timeout: Duration,
 ) -> Result<HomeConnection, ConnectError> {
     let endpoint = endpoint(key, options)
         .await
@@ -240,11 +274,14 @@ pub async fn connect(
         return Err(ConnectError::Unreachable);
     }
     let addr = hub_addr(home.hub, &addrs);
-    let connecting = tokio::time::timeout(STEP_TIMEOUT, endpoint.connect(addr, ALPN_API)).await;
+    let connecting = tokio::time::timeout(timeout, endpoint.connect(addr, ALPN_API)).await;
     let conn = match connecting {
         Ok(Ok(conn)) => conn,
         _ => {
-            endpoint.close().await;
+            // Nobody answered, so nobody waits for a goodbye: iroh's close
+            // would take seconds here (it waits for unanswered handshakes
+            // to time out), and the caller wants to try again sooner.
+            tokio::spawn(async move { endpoint.close().await });
             return Err(ConnectError::Unreachable);
         }
     };
@@ -293,8 +330,8 @@ async fn endpoint(key: SecretKey, options: &ClientOptions) -> Result<Endpoint, S
     builder.bind().await.map_err(|err| err.to_string())
 }
 
-async fn step<T>(future: impl Future<Output = T>) -> Result<T, PairError> {
-    tokio::time::timeout(STEP_TIMEOUT, future)
+async fn step<T>(timeout: Duration, future: impl Future<Output = T>) -> Result<T, PairError> {
+    tokio::time::timeout(timeout, future)
         .await
         .map_err(|_| PairError::Unreachable)
 }
@@ -337,7 +374,7 @@ impl FileKeyStore {
 
 impl KeyStore for FileKeyStore {
     fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
-        std::fs::create_dir_all(&self.dir)?;
+        crate::create_private_dir(&self.dir)?;
         let mut bytes = key.to_bytes();
         let result = crate::write_private(&self.path(hub), &bytes);
         bytes.fill(0);

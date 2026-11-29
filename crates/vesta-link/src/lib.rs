@@ -9,7 +9,8 @@
 //!   pairing window and the accepting endpoint ([`LinkHost`], which
 //!   implements [`vesta_core::PhoneLink`]).
 //! - `client`: joining a home from a pairing link ([`client::pair`]) and
-//!   connecting to it afterwards.
+//!   connecting to it afterwards; the homes this phone was added to
+//!   ([`homes::Homes`]).
 //!
 //! Transport and authentication are iroh's (QUIC + TLS 1.3 with raw public
 //! keys). Nothing here invents cryptography: secrets come from the OS
@@ -22,6 +23,8 @@ mod wire;
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
+pub mod homes;
 #[cfg(feature = "hub")]
 mod host;
 #[cfg(feature = "hub")]
@@ -55,6 +58,21 @@ pub(crate) fn new_secret_key() -> Result<SecretKey, RandomError> {
     let key = SecretKey::from_bytes(&bytes);
     bytes.fill(0);
     Ok(key)
+}
+
+/// Creates `dir` (and its parents) if missing; on unix the folders it
+/// creates are for the owner only (mode 0700). Existing folders are left
+/// as they are.
+#[cfg(feature = "client")]
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 /// Writes `bytes` to `path` so that a crash never leaves half a file and,
