@@ -23,6 +23,7 @@ export const en = {
   connection: {
     connecting: 'Connecting to your home…',
     lost: "Can't reach your home right now.",
+    homeStillWorks: 'Your home keeps working as usual. Only this screen is waiting.',
     retrying: 'Trying again…',
     retryingIn: 'Trying again in {{seconds}} s',
     retryNow: 'Try now',
@@ -189,6 +190,11 @@ export const en = {
   screensaver: {
     label: 'Screen saver',
     hint: 'Touch the screen to wake it up',
+    open: 'Open: {{names}}',
+    more: '{{count}} more',
+    charging: 'The car is charging',
+    lightOn: '1 light on',
+    lightsOn: '{{count}} lights on',
   },
   light: {
     brightness: 'Brightness',
