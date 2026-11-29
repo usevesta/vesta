@@ -54,7 +54,7 @@ export const en = {
   settings: {
     open: 'Settings',
     title: 'Settings',
-    description: 'The things in your home, the phones that can use it, and how this screen looks.',
+    description: 'The things in your home and the apps they come from, the phones that can use your home, and how this screen looks.',
     display: 'This screen',
   },
   phones: {
@@ -206,6 +206,7 @@ export const en = {
     hideTyped: 'Hide what I type',
     steps: 'What to do',
     unsent: 'Your home did not answer. Try again.',
+    busy: 'Your home is busy with this right now. Try again in a moment.',
     scan: {
       code: 'Code to scan with the app',
       broken: 'This code cannot be shown. Close and try again.',
@@ -254,6 +255,9 @@ export const en = {
       other: 'Something went wrong. Try again.',
       unreachable: 'Your home did not answer. Try again in a moment.',
       not_allowed: 'Only someone who can change settings can do this.',
+      busy: 'Your home is busy right now. Try again in a moment.',
+      refused: 'Your home could not do this. Start again.',
+      not_offered: 'This app can no longer be connected from here.',
     },
   },
   things: {
