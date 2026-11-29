@@ -44,8 +44,11 @@
 //! [`demo`] holds a whole simulated home (config and dashboard) for
 //! `vesta-hubd --dev` and for the app when no home is set up yet.
 
+mod account;
 mod appliance;
 mod ev;
+
+pub use account::DemoApp;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

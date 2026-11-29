@@ -19,6 +19,14 @@
 //! | `POST /api/v1/pairing` | Admins: `OpenPairing` → shows a code; the settings PIN for anyone but a short-stay guest |
 //! | `DELETE /api/v1/pairing` | Admins: stops showing the code |
 //! | `PUT /api/v1/settings-pin` | Admins: `SetPin`, chooses or changes the settings PIN |
+//! | `GET /api/v1/accounts` | Admins: `AccountProviders`, the apps things can be brought in from |
+//! | `POST /api/v1/accounts/{provider}/sessions` | Admins: starts a sign-in → `AccountSession` |
+//! | `GET /api/v1/account-sessions/{id}` | Admins: `AccountSession`, what the sign-in shows now |
+//! | `POST /api/v1/account-sessions/{id}/answer` | Admins: `AccountAnswer` (what was typed) → `AccountSession` |
+//! | `POST /api/v1/account-sessions/{id}/add` | Admins: `AccountChoice` → adds and saves the chosen things; every WebSocket session gets a fresh `snapshot` |
+//! | `DELETE /api/v1/account-sessions/{id}` | Admins: drops a sign-in |
+//!
+//! Codes and details of the sign-in routes: `accounts.rs`.
 //!
 //! Codes and details of the phone routes: `phones.rs`. With
 //! [`HubOptions::simulated_phones`] (development only) there are also
@@ -42,9 +50,11 @@ use axum::Router;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use vesta_core::AccountProvider;
 use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink};
 pub use vesta_drivers::Registry;
 
+mod accounts;
 mod api;
 mod assets;
 mod auth;
@@ -72,6 +82,7 @@ pub use pin::{JsonPinFile, MAX_PIN_DIGITS, MIN_PIN_DIGITS, MemoryPinStore, PinRe
 pub use state::{FileState, STATE_SCHEMA_VERSION, StateStorage};
 
 use runtime::Runtime;
+pub use runtime::{ConfigStore, JsonConfigStore, MemoryConfigStore};
 
 /// Tunables. `Default` matches the documented behaviour.
 #[derive(Clone)]
@@ -162,6 +173,7 @@ pub struct Hub {
     runtime: Arc<Runtime>,
     dashboards: Arc<Dashboards>,
     phones: Arc<Phones>,
+    accounts: Arc<accounts::Accounts>,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
     shutdown: watch::Sender<bool>,
@@ -199,11 +211,13 @@ impl Hub {
         let runtime = Runtime::start(config, registry, &options, &mut tasks);
         dashboard::warn_unknown_targets(&dashboard, &runtime);
         let dashboards = Arc::new(Dashboards::new(dashboard)?);
+        let accounts = Arc::new(accounts::Accounts::new(Arc::clone(&runtime)));
         let (shutdown, _) = watch::channel(false);
         Ok(Self {
             runtime,
             dashboards,
             phones,
+            accounts,
             auth,
             ui,
             shutdown,
@@ -217,6 +231,38 @@ impl Hub {
     #[must_use]
     pub fn with_dashboard_store(self, store: impl DashboardStore) -> Self {
         self.dashboards.set_store(Arc::new(store));
+        self
+    }
+
+    /// Saves devices added while the Hub runs to `store` (e.g. a
+    /// [`JsonConfigStore`] for the file the config was loaded from).
+    /// Without this they live in memory and a restart forgets them.
+    #[must_use]
+    pub fn with_config_store(self, store: impl ConfigStore) -> Self {
+        self.runtime.set_store(Arc::new(store));
+        self
+    }
+
+    /// The apps the household can bring things in from ("connect an app"),
+    /// from the composition root (`vesta_drivers::account_providers()`).
+    /// Without this there is nothing to offer.
+    ///
+    /// They bring in real devices, so they are only offered while those are
+    /// saved for good: with a durable [`ConfigStore`]
+    /// ([`Hub::with_config_store`], in either order). A Hub that keeps
+    /// added devices in memory offers none of them.
+    #[must_use]
+    pub fn with_accounts(self, providers: Vec<Arc<dyn AccountProvider>>) -> Self {
+        self.accounts.set_providers(providers);
+        self
+    }
+
+    /// Made-up apps with made-up devices, for the development loop and
+    /// tests (`vesta_drivers::demo_account_providers()`). Always offered,
+    /// also when added devices only live in memory. Never for a real home.
+    #[must_use]
+    pub fn with_demo_accounts(self, providers: Vec<Arc<dyn AccountProvider>>) -> Self {
+        self.accounts.set_demo_providers(providers);
         self
     }
 
@@ -251,6 +297,7 @@ impl Hub {
             runtime: Arc::clone(&self.runtime),
             dashboards: Arc::clone(&self.dashboards),
             phones: Arc::clone(&self.phones),
+            accounts: Arc::clone(&self.accounts),
             shutdown: self.shutdown.subscribe(),
         });
         http::app(api, self.auth.policy(local), self.ui.clone())
@@ -278,6 +325,7 @@ impl Hub {
             .await
             .context("server error")?;
         self.tasks.shutdown().await;
+        self.runtime.stop().await;
         tracing::info!("hub stopped");
         Ok(())
     }

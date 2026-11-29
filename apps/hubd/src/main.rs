@@ -52,6 +52,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
+use vesta_hub::JsonConfigStore;
 use vesta_hub::JsonPinFile;
 use vesta_hub::{
     ApiAuth, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage, UiFiles,
@@ -276,6 +277,16 @@ async fn start_link(dir: &Path, home_name: &str) -> anyhow::Result<Arc<LinkHost>
     Ok(Arc::new(host))
 }
 
+/// `--dev` offers a made-up app, so "connect an app" can be tried without
+/// an account; a real hub never does.
+fn demo_accounts(dev: bool) -> Vec<Arc<dyn vesta_core::AccountProvider>> {
+    if dev {
+        vesta_drivers::demo_account_providers()
+    } else {
+        Vec::new()
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
@@ -361,6 +372,16 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = &args.dashboard {
         hub = hub.with_dashboard_store(JsonFileStore::new(path));
     }
+    // Devices added from the panel ("connect an app") are saved to the
+    // config they belong to; `--dev` keeps them in memory too.
+    if let Some(path) = &args.config {
+        hub = hub.with_config_store(JsonConfigStore::new(path));
+    }
+    // Real apps are offered only where what they add is saved (`--config`):
+    // the hub hides them while devices live in memory, as with `--dev`.
+    hub = hub
+        .with_accounts(vesta_drivers::account_providers())
+        .with_demo_accounts(demo_accounts(args.dev));
     let listener = bind_loopback(addr).await?;
     if let Some(codes) = hub.login_codes() {
         let local = listener.local_addr()?;
@@ -448,6 +469,18 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn only_dev_offers_the_made_up_app() {
+        let demo = vesta_drivers::DemoApp::ID;
+        let offers = |dev| {
+            demo_accounts(dev)
+                .iter()
+                .any(|provider| provider.info().id == demo)
+        };
+        assert!(offers(true));
+        assert!(demo_accounts(false).is_empty());
     }
 
     #[test]

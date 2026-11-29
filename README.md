@@ -11,6 +11,10 @@ platform: install it, scan a QR code, hang it on the wall.
   ...) modeled after Matter; each protocol lives in its own driver crate.
 - **The UI is data**: pages and widgets come from a dashboard the home serves, rendered through
   a widget registry and themed with CSS variables only.
+- **Set up from the screen, never from files**: "Connect an app" brings in the things a household
+  already uses with another app, "Add a phone" pairs a phone by scanning a code, and holding a
+  tile rearranges the screen. The first two are early: see
+  [Setting up from the screen](#setting-up-from-the-screen).
 - **If VESTA fails, the home keeps working** like a normal home.
 
 Architecture notes and the roadmap live in [`docs/`](docs/); contributor rules are in
@@ -58,7 +62,47 @@ one color per kind of thing (warm for lights, cool for fans, and so on) so a til
 reads from across the room. Components only use those variables.
 
 To look at the UI without a hub, open `http://localhost:5173/?demo=1` (a sample home with mock
-state). Add `&lang=es` to force Spanish.
+state, mock phones and a mock app to connect). Add `&lang=es` to force Spanish.
+
+### Setting up from the screen
+
+Both live under the gear button (**Settings**) and are for admins; with `--dev` the panel is one.
+
+**Connect an app** adds the things a household already uses with another app: sign in once on the
+panel, choose what to add, and the hub adds it to the running home and saves it. `--dev` offers a
+made-up **Demo app** that walks through every step: type any six characters or more (`000000` is
+refused, to show the error), wait a few seconds at the code to scan (nothing has to scan it),
+then choose from a list with one thing of every status. What it adds are simulated devices, kept
+in memory like the rest of `--dev`; put them on a page with **Edit**, then **Add**. The first real
+app (Smart Life / Tuya Smart) is written but not offered: it needs VESTA's own registration with
+Tuya (`VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the hub's environment, and a hub started
+with `--config`), VESTA has none yet, and it has never run against the real service. See
+[`docs/architecture/accounts.md`](docs/architecture/accounts.md).
+
+**Add a phone** shows a code for a phone to scan. With `--dev` alone the phones are simulated (a
+restart forgets them, and the settings PIN): the code leads nowhere, so two routes that only
+exist then play the phone's part while a code is on screen (`409 no_window` otherwise):
+
+```sh
+curl -X POST localhost:8080/api/v1/dev/phone-joined                       # "New phone" joins
+curl -X POST localhost:8080/api/v1/dev/phone-joined -d '{"name":"Sam"}'   # with a name
+curl -X POST localhost:8080/api/v1/dev/code-reused                        # "Someone else used this code"
+```
+
+With `--data-dir DIR` phones are added for real through `crates/vesta-link`, on the home network
+only: the hub keeps its key, its phones and the hashed settings PIN in DIR (readable by its owner
+only), and those two routes are gone. No app scans the code yet, so a small example joins in a
+phone's place. It reads the link the code holds from standard input (read the code with any QR
+reader; the link carries a secret, so keep it out of the shell history):
+
+```sh
+cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
+cargo run -p vesta-link --features client --example join -- /tmp/vesta-phone
+```
+
+`--home-name NAME` sets what phones call the home (default "Home"). What is built, what is not
+and where the code differs from the design:
+[`docs/architecture/pairing.md`](docs/architecture/pairing.md).
 
 Without `--dev` the hub needs a sign-in: it logs a one-time URL at start-up (single use, valid
 for 60 s) to open in a browser on the same machine. Add `--ui web/dist` (after `pnpm build`) to
@@ -170,7 +214,7 @@ cargo test --workspace --all-features
 
 cd web
 pnpm typecheck && pnpm lint && pnpm test && pnpm build
-pnpm test:e2e   # end-to-end tests (live control, the car charger, editing the screen) against a real vesta-hubd --dev
+pnpm test:e2e   # end-to-end tests (live control, the car charger, editing the screen, adding a phone) against a real vesta-hubd --dev
 
 cd ../apps/tauri
 pnpm tauri build --features hub --debug --bundles app   # the app still builds
