@@ -60,8 +60,36 @@ pub trait Finder: Send + Sync + 'static {
 /// On Android the app must hold a `WifiManager.MulticastLock` while it
 /// searches, or many Wi-Fi chips drop the answers (as for phones finding
 /// their home, `crates/vesta-link/src/lookup/mdns.rs`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Mdns;
+///
+/// Each search runs its own daemon and stops it afterwards; VESTA's own
+/// announcement (the home, `vesta-link`) runs another one in the same
+/// process. They share the port (`mdns-sd` binds it for sharing) and stop
+/// independently: a test runs both.
+#[derive(Debug, Clone, Copy)]
+pub struct Mdns {
+    port: u16,
+}
+
+impl Default for Mdns {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mdns {
+    /// On the multicast DNS port (5353), as every real device.
+    pub const fn new() -> Self {
+        Self {
+            port: mdns_sd::MDNS_PORT,
+        }
+    }
+
+    /// On another port, for tests (out of the way of the system's own
+    /// responder).
+    pub const fn with_port(port: u16) -> Self {
+        Self { port }
+    }
+}
 
 /// Stops its daemon when dropped (also when a search is given up).
 struct Stopping(ServiceDaemon);
@@ -75,7 +103,7 @@ impl Drop for Stopping {
 #[async_trait]
 impl Finder for Mdns {
     async fn find(&self, within: Duration) -> Vec<Heard> {
-        let daemon = match ServiceDaemon::new() {
+        let daemon = match ServiceDaemon::new_with_port(self.port) {
             Ok(daemon) => Stopping(daemon),
             Err(error) => {
                 tracing::warn!(%error, "cannot look for devices on the home network");

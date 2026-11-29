@@ -51,5 +51,8 @@ required-features = ["mock"]
 name = "password_never_logged"
 required-features = ["mock"]
 
+[[test]]
+name = "mdns"
+
 [lints]
 workspace = true

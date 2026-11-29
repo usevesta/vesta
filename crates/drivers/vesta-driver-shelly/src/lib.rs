@@ -202,7 +202,7 @@ impl ShellyDriver {
     pub fn new(config: ShellyConfig) -> Result<Self, DriverError> {
         config.validate()?;
         let timing = Timing::new(&config);
-        Self::build(config, timing, Arc::new(Mdns))
+        Self::build(config, timing, Arc::new(Mdns::new()))
     }
 
     fn build(

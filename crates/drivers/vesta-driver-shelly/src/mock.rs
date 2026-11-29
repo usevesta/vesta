@@ -279,6 +279,24 @@ struct Shared {
     /// Bumped when the device goes away: its WebSockets close.
     generation: watch::Sender<u64>,
     nonces: AtomicU64,
+    /// WebSockets open right now.
+    open_channels: AtomicU64,
+}
+
+/// Counts a WebSocket as open while it lives.
+struct Open<'a>(&'a AtomicU64);
+
+impl<'a> Open<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -330,6 +348,7 @@ impl MockShelly {
             notify,
             generation,
             nonces: AtomicU64::new(1),
+            open_channels: AtomicU64::new(0),
         });
         let app = Router::new()
             .route("/rpc", get(websocket).post(http_rpc))
@@ -363,6 +382,12 @@ impl MockShelly {
     /// The methods received so far, in order.
     pub fn methods(&self) -> Vec<String> {
         self.calls().into_iter().map(|call| call.method).collect()
+    }
+
+    /// Push channels (WebSockets) open right now: a client that stopped
+    /// has closed its own.
+    pub fn open_channels(&self) -> u64 {
+        self.shared.open_channels.load(Ordering::SeqCst)
     }
 
     /// Proofs refused (wrong password).
@@ -780,6 +805,7 @@ fn ws_verdict(inner: &mut Inner, frame: &Value) -> Result<(), bool> {
 }
 
 async fn channel(socket: WebSocket, shared: Arc<Shared>) {
+    let _open = Open::new(&shared.open_channels);
     let (mut tx, mut rx) = socket.split();
     let mut notifications = shared.notify.subscribe();
     let mut generation = shared.generation.subscribe();

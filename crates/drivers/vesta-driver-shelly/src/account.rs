@@ -79,7 +79,7 @@ impl std::fmt::Debug for ShellyDevices {
 impl ShellyDevices {
     /// Looking with multicast DNS, as a hub does.
     pub fn on_the_home_network() -> Self {
-        Self::with_finder(Arc::new(Mdns))
+        Self::with_finder(Arc::new(Mdns::new()))
     }
 
     /// Looking with `finder` (tests, tools).

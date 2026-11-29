@@ -315,14 +315,131 @@ async fn a_shelly_plug_is_found_added_and_switched() {
     );
     assert_eq!(entry["endpoints"]["main"]["type"], "outlet");
 
+    // A scene keeps it "as it is now" (on), and runs it again later.
+    let (status, captured) = panel
+        .call(
+            Method::POST,
+            "/api/v1/scenes/capture",
+            Some(json!({ "name": "Evening", "targets": ["desk_lamp/main"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{captured}");
+    assert_eq!(captured["skipped"], json!([]), "{captured}");
+    let scene = captured["scene"]["id"].as_str().unwrap().to_owned();
+
+    // Renamed and given a room from the screen: the same device, still
+    // switched by the same driver.
+    let (status, renamed) = panel
+        .call(
+            Method::PATCH,
+            "/api/v1/devices/desk_lamp",
+            Some(json!({ "name": "Reading lamp", "room": { "kind": "new", "name": "Study" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let ServerMessage::Snapshot(snapshot) =
+        until(&mut ws, |m| matches!(m, ServerMessage::Snapshot(_))).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(snapshot.devices[0].name, "Reading lamp");
+    assert_eq!(snapshot.devices[0].endpoints[0].name, "Reading lamp");
+    switch(&mut ws, "c-2", OnOffCommand::Off).await;
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["devices"][0]["name"], "Reading lamp");
+    assert_eq!(saved["devices"][0]["room"], "study");
+    assert_eq!(
+        saved["devices"][0]["config"], entry["config"],
+        "its settings are kept"
+    );
+
+    // The scene switches it back on.
+    let (status, ran) = panel
+        .call(
+            Method::POST,
+            &format!("/api/v1/scenes/{scene}/activate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["failed"], json!([]), "{ran}");
+    assert_eq!(ran["missing"], json!([]), "{ran}");
+    assert_eq!(plug.part("switch:0")["output"], true);
+    let sets: Vec<Value> = plug
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "Switch.Set")
+        .map(|call| call.params)
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            json!({ "id": 0, "on": true }),
+            json!({ "id": 0, "on": false }),
+            json!({ "id": 0, "on": true })
+        ]
+    );
+
     // Nothing a client received says how the device is reached.
-    let seen = panel.seen.lock().unwrap();
-    for hidden in [
-        plug.host(),
-        plug.id(),
-        "\"driver\"".to_owned(),
-        "\"config\"".to_owned(),
-    ] {
-        assert!(!seen.contains(&hidden), "{hidden} reached a client");
+    {
+        let seen = panel.seen.lock().unwrap();
+        for hidden in [
+            plug.host(),
+            plug.id(),
+            "\"driver\"".to_owned(),
+            "\"config\"".to_owned(),
+        ] {
+            assert!(!seen.contains(&hidden), "{hidden} reached a client");
+        }
     }
+
+    // Removed from the screen: its loop stops and its push connection
+    // closes; nothing is sent to the device any more.
+    assert_eq!(plug.open_channels(), 1, "it listens to the device");
+    let (status, _) = panel
+        .call(Method::DELETE, "/api/v1/devices/desk_lamp", None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while plug.open_channels() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the push connection stayed open"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    let after = plug.calls().len();
+    sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(plug.calls().len(), after, "the device is still asked");
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["devices"], json!([]));
+    // The scene keeps its step; the thing is reported missing.
+    let (_, ran) = panel
+        .call(
+            Method::POST,
+            &format!("/api/v1/scenes/{scene}/activate"),
+            None,
+        )
+        .await;
+    assert_eq!(ran["missing"], json!(["desk_lamp/main"]), "{ran}");
+    assert_eq!(plug.calls().len(), after);
+}
+
+/// Sends one on/off command over the WebSocket and waits for its result.
+async fn switch(ws: &mut Ws, request_id: &str, action: OnOffCommand) {
+    let command = ClientMessage::Command(CommandRequest {
+        request_id: request_id.to_owned(),
+        target: "desk_lamp/main".parse().unwrap(),
+        command: Command::OnOff(action),
+        confirmed: false,
+    });
+    ws.send(Message::text(serde_json::to_string(&command).unwrap()))
+        .await
+        .unwrap();
+    let ServerMessage::CommandResult(result) =
+        until(ws, |m| matches!(m, ServerMessage::CommandResult(_))).await
+    else {
+        unreachable!();
+    };
+    assert!(result.ok, "{result:?}");
 }
