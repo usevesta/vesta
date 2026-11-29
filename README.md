@@ -518,6 +518,15 @@ committing anything. Run `pnpm tauri ios init` without `APPLE_DEVELOPMENT_TEAM` 
 reason. `cargo test` fails if a team reaches the Tauri config or any file of the iOS project
 (`apps/tauri/src-tauri/tests/no_signing_team.rs`).
 
+The app asks for no capability of its own: its signature needs only what every development build
+has, the application identifier `<prefix>.com.usevesta.app`, the team, the app's own Keychain group
+(`<prefix>.com.usevesta.app`, which holds the phone's keys) and `get-task-allow`; an existing wildcard
+development profile that lists the phone covers it. No multicast entitlement and no associated
+domains yet (both need Apple's approval for the app first, see below). A debug build with the UI
+embedded (`tauri/custom-protocol`), signed that way by hand and installed with
+`xcrun devicectl device install app --device <the iPhone> VESTA.app`, installs on an iPhone with
+iOS 27.3 (about 150 MB with debug information); its first launch there is still to be seen.
+
 Without the Xcode project, Cargo alone builds the app's library and VESTA's Swift code for iOS, which
 is what the checks below do. The phone's side of the link (`vesta-link`, feature `client`) can also be
 tried inside a simulator on its own, which shares this Mac's network: `phone_check` joins a home with
