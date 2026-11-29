@@ -862,7 +862,8 @@ async fn a_taken_port_means_another_one_which_is_remembered() {
     let new = link_port(&home);
     assert_ne!(new, old);
 
-    // What still does not survive: the phone only knows the old address.
+    // Without a lookup the phone only knows the old address (with one it
+    // finds the new port by name: `tests/lookup.rs`, `tests/mdns.rs`).
     let mut options = options();
     options.connect_timeout = Duration::from_millis(300);
     let proxy = phone.proxy(options).await;

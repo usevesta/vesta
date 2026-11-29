@@ -85,5 +85,13 @@ required-features = ["hub", "client"]
 name = "proxy"
 required-features = ["hub", "client"]
 
+[[test]]
+name = "lookup"
+required-features = ["hub", "client"]
+
+[[test]]
+name = "mdns"
+required-features = ["hub", "client", "mdns"]
+
 [lints]
 workspace = true

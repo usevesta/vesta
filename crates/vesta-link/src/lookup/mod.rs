@@ -254,6 +254,27 @@ pub trait Finder: Send + Sync + 'static {
     ) -> Result<Vec<SocketAddr>, LookupError>;
 }
 
+/// What a phone may dial from a lookup: home-network addresses only (the
+/// rule for every address it dials), no IPv6 link-local (it needs a zone the
+/// cache cannot carry), no port 0, each once, at most [`MAX_FOUND`].
+#[cfg(any(test, feature = "client"))]
+pub(crate) fn usable(found: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    use crate::payload::is_home_network;
+
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in found {
+        let link_local_v6 = matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local());
+        if is_home_network(addr.ip()) && !link_local_v6 && addr.port() != 0 && !out.contains(&addr)
+        {
+            out.push(addr);
+        }
+        if out.len() == MAX_FOUND {
+            break;
+        }
+    }
+    out
+}
+
 /// The home network, in memory: what [`Announcer`]s announce and what
 /// [`Finder`]s find, for tests and examples in one process. Anyone with a
 /// clone can also answer for a name ([`MemoryNetwork::answer`]), the way
@@ -457,6 +478,27 @@ mod tests {
         for bad in ["\"\"", "\"AAEC\"", "\"not base64!\"", "17", "null"] {
             assert!(serde_json::from_str::<LookupSecret>(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_home_network_addresses_are_dialled() {
+        let found = usable([
+            "192.168.1.20:4000".parse().unwrap(),
+            "192.168.1.20:4000".parse().unwrap(),
+            "203.0.113.7:4000".parse().unwrap(),
+            "[fe80::1]:4000".parse().unwrap(),
+            "[fd00::7]:4000".parse().unwrap(),
+            "10.0.0.2:0".parse().unwrap(),
+        ]);
+        assert_eq!(
+            found,
+            [
+                "192.168.1.20:4000".parse::<SocketAddr>().unwrap(),
+                "[fd00::7]:4000".parse().unwrap(),
+            ]
+        );
+        let many = usable((1..40).map(|i| format!("10.0.0.{i}:4000").parse().unwrap()));
+        assert_eq!(many.len(), MAX_FOUND);
     }
 
     #[tokio::test]

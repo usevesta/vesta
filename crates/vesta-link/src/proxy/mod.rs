@@ -76,6 +76,7 @@ use crate::RandomError;
 use crate::SecretKey;
 use crate::client::{ClientOptions, STEP_TIMEOUT};
 use crate::homes::{HomeEntry, Homes, HomesError};
+use crate::lookup::Finder;
 
 pub use session::{LOGIN_CODE_TTL, LOGIN_PATH, SESSION_COOKIE};
 pub use ui::{UiFile, UiFiles, UiSource, mime_for};
@@ -162,6 +163,19 @@ pub struct ProxyOptions {
     pub retry: Retry,
     /// The phone's clock (tells a guest's end from a removal).
     pub now: Now,
+    /// Looks the active home up on the home network when nobody answers at
+    /// its cached addresses (its address or port changed): `lookup::Mdns`
+    /// on desktops and Android, the app's own [`Finder`] on iOS (Bonjour).
+    /// `None`: never looked up; the home is only tried where it was.
+    pub finder: Option<Arc<dyn Finder>>,
+    /// How long one lookup may take.
+    pub lookup_timeout: Duration,
+    /// How often to look up again while lookups find nothing that answers:
+    /// the first at once, then from `first` doubling to `max`; a request
+    /// waiting for the home brings the next one forward, but never closer
+    /// than `min_gap`. A phone away from home asks for its home's name
+    /// this often (see `pairing.md`).
+    pub lookup_retry: Retry,
 }
 
 impl ProxyOptions {
@@ -175,6 +189,13 @@ impl ProxyOptions {
             limits: Limits::default(),
             retry: Retry::default(),
             now: Arc::new(Timestamp::now),
+            finder: None,
+            lookup_timeout: Duration::from_secs(3),
+            lookup_retry: Retry {
+                first: Duration::from_secs(5),
+                max: Duration::from_secs(60),
+                min_gap: Duration::from_secs(5),
+            },
         }
     }
 }
@@ -185,6 +206,7 @@ impl std::fmt::Debug for ProxyOptions {
             .field("port", &self.port)
             .field("extra_origins", &self.extra_origins)
             .field("limits", &self.limits)
+            .field("finder", &self.finder.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -256,6 +278,9 @@ struct Inner {
     limits: Limits,
     retry: Retry,
     now: Now,
+    finder: Option<Arc<dyn Finder>>,
+    lookup_timeout: Duration,
+    lookup_retry: Retry,
     status: Arc<watch::Sender<LinkStatus>>,
     target: Mutex<Target>,
     connections: Arc<Semaphore>,
@@ -275,6 +300,9 @@ impl PhoneProxy {
             limits,
             retry,
             now,
+            finder,
+            lookup_timeout,
+            lookup_retry,
         } = options;
         let extra_origins = extra_origins
             .iter()
@@ -323,6 +351,9 @@ impl PhoneProxy {
             limits,
             retry,
             now,
+            finder,
+            lookup_timeout,
+            lookup_retry,
             status: Arc::new(status),
             target: Mutex::new(Target {
                 epoch: 0,
@@ -473,6 +504,9 @@ impl Inner {
                         connect_timeout: self.connect_timeout,
                         retry: self.retry,
                         now: self.now.clone(),
+                        finder: self.finder.clone(),
+                        lookup_timeout: self.lookup_timeout,
+                        lookup_retry: self.lookup_retry,
                     },
                 );
                 target.upstream = Some(upstream);

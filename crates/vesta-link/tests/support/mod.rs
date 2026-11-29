@@ -6,6 +6,9 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(feature = "client")]
+pub mod phone;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
