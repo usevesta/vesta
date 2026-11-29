@@ -19,8 +19,9 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Run the Hub in-process (wall tablet, desktop panel). Never on iOS.
-hub = ["dep:vesta-core", "dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c"]
+# Run the Hub in-process (wall tablet, desktop panel), with the home's link
+# to its phones, announced on the home network. Never on iOS.
+hub = ["dep:vesta-core", "dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c", "dep:vesta-link", "vesta-link/hub", "vesta-link/mdns"]
 
 [build-dependencies]
 tauri-build.workspace = true
@@ -36,9 +37,14 @@ tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt"
 vesta-core = { workspace = true, optional = true }
 vesta-drivers = { workspace = true, optional = true }
 vesta-hub = { workspace = true, optional = true }
+# The home's side of the link to phones ("Add a phone", the API for paired
+# phones), as `vesta-hubd --home` runs it (feature `hub`).
+vesta-link = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 keepawake.workspace = true
+# `kill` and Ctrl-C stop the desktop app cleanly, the Hub and its link with it.
+tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Loopback-only cleartext and the screen controls (Kotlin).

@@ -6492,6 +6492,7 @@ dependencies = [
  "vesta-core",
  "vesta-drivers",
  "vesta-hub",
+ "vesta-link",
 ]
 
 [[package]]

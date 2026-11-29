@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged by Tauri into the app's Info.plist (macOS). macOS 15 and later ask
+  once before the app reaches the home network ("Local Network"): phones
+  reach the home on this computer through it, and the home announces itself
+  there so they find it again. This is the sentence shown in that question;
+  the Spanish one is in macos/es.lproj/InfoPlist.strings (bundle.macOS.files).
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>es</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>VESTA uses your home network so your home and the phones added to it can reach each other.</string>
+</dict>
+</plist>
