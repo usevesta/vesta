@@ -15,6 +15,11 @@
 //! | `GET /api/v1/dashboard` | `Dashboard`, with an `ETag` |
 //! | `PUT /api/v1/dashboard` | Saves a `Dashboard` (`If-Match` required; see `dashboard.rs`) |
 //! | `GET /api/v1/ws` | WebSocket: `ServerMessage` / `ClientMessage` |
+//! | `GET /api/v1/scenes` | `Scenes`: the home's scenes |
+//! | `POST /api/v1/scenes/{id}/activate` | Admins and members: sends a scene's commands once → `SceneResult` |
+//! | `POST /api/v1/scenes/capture` | Admins: `CaptureScene` → saves how some endpoints are right now as a scene (`CapturedScene`) |
+//! | `PATCH /api/v1/scenes/{id}` | Admins: renames a scene (`SceneUpdate` → `Scene`) |
+//! | `DELETE /api/v1/scenes/{id}` | Admins: deletes a scene |
 //! | `GET /api/v1/phones` | Admins: `PhoneList`, the phones added to this home |
 //! | `PATCH /api/v1/phones/{id}` | Admins: renames a phone (`PhoneUpdate` → `Phone`; the settings PIN for anyone but a guest) |
 //! | `DELETE /api/v1/phones/{id}` | Admins: removes a phone (`RemovePhone`: the settings PIN for anyone but a guest) |
@@ -28,9 +33,13 @@
 //! | `POST /api/v1/account-sessions/{id}/answer` | Admins: `AccountAnswer` (what was typed) → `AccountSession` |
 //! | `POST /api/v1/account-sessions/{id}/add` | Admins: `AccountChoice` → adds and saves the chosen things; every WebSocket session gets a fresh `snapshot` |
 //! | `DELETE /api/v1/account-sessions/{id}` | Admins: drops a sign-in |
+//! | `GET /api/v1/home` | `HomeInfo`: the home's name, and whether it is set up (the first run) |
+//! | `PATCH /api/v1/home` | Admins: `HomeUpdate` → `HomeInfo`: names the home, finishes the first run (needs a settings PIN); every WebSocket session gets a fresh `snapshot` |
 //!
 //! Codes and details of the sign-in routes: `accounts.rs`; of the routes
-//! that change the home's things: `devices.rs`.
+//! that change the home's things: `devices.rs`; of the scene routes:
+//! `scenes.rs` and `docs/architecture/scenes.md`; of the home itself:
+//! `home.rs`. A home kept in one folder (a new one included): [`HomeFolder`].
 //!
 //! Codes and details of the phone routes: `phones.rs`. With
 //! [`HubOptions::simulated_phones`] (development only) there are also
@@ -49,13 +58,14 @@
 //! [`Identity`] with the phone's role looked up for every request (see
 //! `tunnel.rs`). **Who may call what** is decided in one place,
 //! `access.rs`: "Admins" above means admins only; members and guests may
-//! read the devices, the dashboard and the WebSocket and send commands,
-//! guests no sensitive ones. A route added without a decision there is for
-//! admins only.
+//! read the devices, the dashboard, the scenes and the WebSocket and send
+//! commands, guests no sensitive ones; admins and members activate scenes.
+//! A route added without a decision there is for admins only.
 
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,7 +75,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use vesta_core::AccountProvider;
-use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink};
+use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink, Scenes};
 pub use vesta_drivers::Registry;
 
 mod access;
@@ -75,6 +85,8 @@ mod assets;
 mod auth;
 mod dashboard;
 mod devices;
+mod folder;
+mod home;
 mod http;
 mod json_text;
 mod memory_link;
@@ -82,6 +94,7 @@ mod phones;
 mod pin;
 mod qr;
 mod runtime;
+mod scenes;
 mod state;
 mod tunnel;
 mod ws;
@@ -93,6 +106,7 @@ pub use auth::{
 };
 use dashboard::Dashboards;
 pub use dashboard::{DashboardStore, JsonFileStore, MemoryStore};
+pub use folder::HomeFolder;
 pub use memory_link::MemoryLink;
 pub use phones::MAX_GUEST_STAY_WITHOUT_PIN;
 use phones::Phones;
@@ -101,6 +115,8 @@ pub use state::{FileState, STATE_SCHEMA_VERSION, StateStorage};
 
 use runtime::Runtime;
 pub use runtime::{ConfigStore, JsonConfigStore, MemoryConfigStore};
+use scenes::SceneBook;
+pub use scenes::{SceneStore, load_scenes};
 
 /// Tunables. `Default` matches the documented behaviour.
 #[derive(Clone)]
@@ -194,6 +210,7 @@ pub struct Hub {
     dashboards: Arc<Dashboards>,
     phones: Arc<Phones>,
     accounts: Arc<accounts::Accounts>,
+    scenes: Arc<SceneBook>,
     roles: access::Roles,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
@@ -239,6 +256,7 @@ impl Hub {
             dashboards,
             phones,
             accounts,
+            scenes: Arc::new(SceneBook::new()),
             roles: access::Roles::new(options.phone_link.clone()),
             auth,
             ui,
@@ -311,6 +329,42 @@ impl Hub {
         self
     }
 
+    /// Starts with `scenes` (e.g. from [`load_scenes`]) and saves changes
+    /// to `store` (e.g. a [`JsonFileStore`] for `scenes.json`). Without
+    /// this call (or [`Hub::with_scenes_file`]) the home has no scenes and
+    /// new ones are kept in memory. Applies to routers created before and
+    /// after this call, the phones' included.
+    pub fn with_scenes(self, scenes: Scenes, store: impl SceneStore) -> anyhow::Result<Self> {
+        scenes.validate().context("invalid scenes")?;
+        scenes::warn_unusable_steps(&scenes, &self.runtime);
+        self.scenes.load(scenes, Arc::new(store));
+        Ok(self)
+    }
+
+    /// Keeps the home's scenes in the file at `path` (`scenes.json`, next
+    /// to the dashboard). The file appears with the first scene someone
+    /// saves.
+    ///
+    /// A file that cannot be read or is not valid never stops the Hub
+    /// (AGENTS.md rule 7): the home then runs without scenes, new ones are
+    /// kept in memory only, and the file is left untouched for someone to
+    /// look at. The error is logged.
+    #[must_use]
+    pub fn with_scenes_file(self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        match load_scenes(&path) {
+            Ok(scenes) => {
+                scenes::warn_unusable_steps(&scenes, &self.runtime);
+                self.scenes.load(scenes, Arc::new(JsonFileStore::new(path)));
+            }
+            Err(error) => tracing::error!(
+                error = %format!("{error:#}"),
+                "could not load the scenes; running without them and leaving the file untouched"
+            ),
+        }
+        self
+    }
+
     /// Issues one-time login codes for the panel; `None` when
     /// authentication is disabled.
     pub fn login_codes(&self) -> Option<LoginCodes> {
@@ -335,6 +389,7 @@ impl Hub {
             dashboards: Arc::clone(&self.dashboards),
             phones: Arc::clone(&self.phones),
             accounts: Arc::clone(&self.accounts),
+            scenes: Arc::clone(&self.scenes),
             roles: self.roles.clone(),
             shutdown: self.shutdown.subscribe(),
         })

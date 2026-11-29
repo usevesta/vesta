@@ -20,6 +20,7 @@ apps/tauri/node_modules/
 # Real configs and secrets (NEVER commit)
 config.json
 dashboard.json
+scenes.json
 .vesta/
 # Devices' kept state (`vesta-hubd --state-dir`, default `state/` next to config.json): a home's own data.
 /state/

@@ -65,6 +65,16 @@ export type RemoveResult = { readonly ok: true } | Refused<ChangePhoneProblem>
 export type PhonesEvent =
   | { readonly type: 'phones_changed'; readonly added?: Phone }
   | { readonly type: 'pairing_alert'; readonly kind: PairingAlertKind; readonly phone?: Phone }
+  /**
+   * The panel is connected again (or caught up after falling behind): what
+   * the home said meanwhile was missed, so what is on screen is read again.
+   */
+  | { readonly type: 'resync' }
+
+export interface ClosePairingOptions {
+  /** The page is going away (reload, the app closing): the request must outlive it. */
+  readonly keepalive?: boolean
+}
 
 export interface PhonesApi {
   /** Every phone of this home; null when the home could not be asked. */
@@ -78,7 +88,7 @@ export interface PhonesApi {
   /** Start showing a code for one kind of phone. */
   openPairing: (request: OpenPairing) => Promise<OpenPairingResult>
   /** Stop showing the code (leaving the screen). */
-  closePairing: () => Promise<void>
+  closePairing: (options?: ClosePairingOptions) => Promise<void>
   setPin: (request: SetPin) => Promise<SetPinResult>
   /** Returns an unsubscribe function. */
   subscribe: (listener: (event: PhonesEvent) => void) => () => void

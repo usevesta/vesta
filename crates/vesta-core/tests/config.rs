@@ -64,6 +64,38 @@ fn minimal_config_uses_local_defaults() {
 }
 
 #[test]
+fn a_config_without_setup_is_a_home_that_is_set_up() {
+    // Every config.json written before the first run existed.
+    let config = HubConfig::from_json(r#"{ "schema_version": 1, "home_name": "Home" }"#).unwrap();
+    assert_eq!(config.setup, SetupState::Done);
+    assert_eq!(config.name(), Some("Home"));
+    let written = serde_json::to_value(&config).unwrap();
+    assert!(written.get("setup").is_none(), "{written}");
+}
+
+#[test]
+fn a_new_home_is_pending_until_set_up() {
+    let new = HubConfig::new_home();
+    new.validate().unwrap();
+    assert_eq!(new.setup, SetupState::Pending);
+    assert_eq!(new.name(), None);
+    assert!(new.devices.is_empty());
+    // Saved and read back, it is still a new home.
+    let text = serde_json::to_string_pretty(&new).unwrap();
+    assert!(text.contains(r#""setup": "pending""#), "{text}");
+    assert_eq!(HubConfig::from_json(&text).unwrap(), new);
+
+    let blank = HubConfig::from_json(r#"{ "schema_version": 1, "home_name": "  " }"#).unwrap();
+    assert_eq!(blank.name(), None, "spaces are no name");
+
+    let dashboard = vesta_core::Dashboard::new_home();
+    dashboard.validate().unwrap();
+    assert!(dashboard.pages.is_empty());
+    let text = serde_json::to_string(&dashboard).unwrap();
+    assert_eq!(vesta_core::Dashboard::from_json(&text).unwrap(), dashboard);
+}
+
+#[test]
 fn config_validation() {
     let base = json!({
         "schema_version": 1,

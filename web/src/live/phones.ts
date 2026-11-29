@@ -18,7 +18,7 @@ import {
   type SetPinProblem,
   type SetPinResult,
 } from '@/phones/api'
-import { connectPhones } from '@/phones/phones-store'
+import { connectPhones, leavePhonesForGood } from '@/phones/phones-store'
 
 /** Where the home's messages come from: the app's one connection. */
 export interface PhonesEventSource {
@@ -80,7 +80,7 @@ const REQUEST_TIMEOUT_MS = 15_000
 
 export function createLivePhonesApi(source: PhonesEventSource, options: Options & { now?: () => number } = {}): PhonesApi {
   const now = options.now ?? Date.now
-  const request = async (method: string, path: string, body?: unknown): Promise<Response | null> => {
+  const request = async (method: string, path: string, body?: unknown, keepalive = false): Promise<Response | null> => {
     const fetchImpl = options.fetch ?? fetch
     try {
       return await fetchImpl(`${options.baseUrl ?? ''}${API_BASE_PATH}${path}`, {
@@ -90,6 +90,7 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(keepalive ? { keepalive: true } : {}),
       })
     } catch {
       return null
@@ -141,8 +142,8 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return refused(response, isOpenProblem, now)
     },
 
-    async closePairing() {
-      await request('DELETE', '/pairing')
+    async closePairing({ keepalive = false } = {}) {
+      await request('DELETE', '/pairing', undefined, keepalive)
     },
 
     async setPin(pin: SetPin): Promise<SetPinResult> {
@@ -156,6 +157,10 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return source.onMessage((message) => {
         if (message.type === 'phones_changed') {
           listener({ type: 'phones_changed', ...(message.added === undefined ? {} : { added: message.added }) })
+        } else if (message.type === 'snapshot') {
+          // Sent first on every connection: anything said while the panel
+          // was away from the home was missed.
+          listener({ type: 'resync' })
         } else if (message.type === 'pairing_alert') {
           listener({
             type: 'pairing_alert',
@@ -168,7 +173,16 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
   }
 }
 
-/** Use the real home for the "Phones" settings. Returns a stop function. */
-export function startLivePhones(): () => void {
-  return connectPhones(createLivePhonesApi(liveClient()))
+/**
+ * Use the real home for the "Phones" settings. Returns a stop function.
+ * When the page goes away (a reload, the app's view closing), the code on
+ * screen is closed at the home too, by a request that outlives the page.
+ */
+export function startLivePhones(page: EventTarget = window): () => void {
+  const stop = connectPhones(createLivePhonesApi(liveClient()))
+  page.addEventListener('pagehide', leavePhonesForGood)
+  return () => {
+    page.removeEventListener('pagehide', leavePhonesForGood)
+    stop()
+  }
 }

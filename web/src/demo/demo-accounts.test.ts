@@ -112,7 +112,11 @@ describe('the sample app', () => {
     expect(await api.read(first.id)).toEqual({ ok: false, problem: 'gone' })
     await api.cancel(second.id)
     expect(await api.read(second.id)).toEqual({ ok: false, problem: 'gone' })
-    expect(await api.start('another_app')).toEqual({ ok: false, problem: 'gone' })
+  })
+
+  it('says an app it does not offer is not offered', async () => {
+    const { api } = setup()
+    expect(await api.start('another_app')).toEqual({ ok: false, problem: 'not_offered' })
   })
 
   it('names its things in the language of the screen', async () => {

@@ -1,6 +1,24 @@
 //! `vesta-hubd`: the headless Hub, for Linux boxes without a screen and for
 //! the development loop.
 //!
+//! **The simple way to run a home** is one folder for everything:
+//!
+//! ```sh
+//! vesta-hubd --home /var/lib/vesta --ui web/dist         # then open the sign-in link it prints
+//! ```
+//!
+//! An empty (or new) folder is a real home that is not set up yet: no
+//! things, an empty screen, and the panel walks whoever opens it through
+//! naming it, choosing the settings PIN, bringing things in and making the
+//! screen (`docs/architecture/first-run.md`). Everything is saved in the
+//! folder as it is first needed: `config.json`, `dashboard.json`,
+//! `scenes.json`, `state/`, the settings PIN and the link's files (the hub's key, the phones), the
+//! folder readable by its owner only. `--demo-app` also offers the made-up
+//! "Demo app" in "Connect an app", to try that step where no real app is
+//! offered; what it adds are simulated things, saved like any other.
+//!
+//! Hand-written files, for development and tests:
+//!
 //! ```sh
 //! cargo run -p vesta-hubd -- --dev                      # simulated home, no sign-in, edits in memory
 //! vesta-hubd --config config.json --dashboard dashboard.json --ui web/dist
@@ -71,8 +89,8 @@ use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
 use vesta_hub::{
-    ApiAuth, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage, UiFiles,
-    bind_loopback,
+    ApiAuth, HomeFolder, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage,
+    UiFiles, bind_loopback,
 };
 use vesta_hub::{JsonPinFile, MemoryPinStore, PinRecord, PinStore};
 use vesta_link::{LinkHost, LinkOptions};
@@ -83,12 +101,19 @@ const DEV_CONFIG: &str = vesta_drivers::demo::CONFIG;
 const DEV_DASHBOARD: &str = vesta_drivers::demo::DASHBOARD;
 /// The devices' state, next to the config file unless `--state-dir` says.
 const DEFAULT_STATE_DIR: &str = "state";
+/// What phones are told the home is called while it has no name yet (a
+/// new `--home`). They hear the name chosen on the panel once the hub is
+/// started again.
+const UNNAMED_HOME: &str = "Home";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "vesta-hubd",
     version,
-    about = "Headless VESTA hub",
+    about = "Headless VESTA hub. The simple way to run a home: --home DIR",
+    long_about = "Headless VESTA hub.\n\nThe simple way to run a home: `vesta-hubd --home DIR --ui \
+                  web/dist`, then open the sign-in link it prints and follow the screen. Everything \
+                  is kept in DIR. --config and --dashboard run hand-written files instead (development).",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -96,11 +121,23 @@ struct Args {
     #[command(subcommand)]
     tool: Option<Tool>,
 
-    /// Hub config (`config.json`).
+    /// The simple way: run the home kept in DIR, with everything in it
+    /// (its things, its screen, its scenes, the devices' state, the hub's
+    /// key, the phones and the settings PIN). A new or empty folder is a new home:
+    /// the panel walks you through setting it up. Created if missing,
+    /// readable by its owner only.
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with_all = ["config", "dashboard", "dev", "state_dir", "data_dir", "home_name"]
+    )]
+    home: Option<PathBuf>,
+
+    /// Hub config (`config.json`), written by hand (or `--home` instead).
     #[arg(
         long,
         value_name = "PATH",
-        required_unless_present = "dev",
+        required_unless_present_any = ["dev", "home"],
         conflicts_with = "dev"
     )]
     config: Option<PathBuf>,
@@ -110,7 +147,7 @@ struct Args {
     #[arg(
         long,
         value_name = "PATH",
-        required_unless_present = "dev",
+        required_unless_present_any = ["dev", "home"],
         conflicts_with = "dev"
     )]
     dashboard: Option<PathBuf>,
@@ -151,9 +188,17 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
-    /// What phones call this home when they are added.
-    #[arg(long, value_name = "NAME", default_value = "Home")]
+    /// What phones call this home when they are added. (With `--home`, the
+    /// name chosen on the panel.)
+    #[arg(long, value_name = "NAME", default_value = UNNAMED_HOME)]
     home_name: String,
+
+    /// Also offer the made-up "Demo app" in "Connect an app" (simulated
+    /// things, no account), to try bringing things in where no real app is
+    /// offered. What it adds is saved in the home like anything else: for
+    /// trying VESTA out, not for a real home. Always on with `--dev`.
+    #[arg(long)]
+    demo_app: bool,
 }
 
 /// One-off tools; without one, the hub runs.
@@ -198,6 +243,11 @@ fn load(args: &Args) -> anyhow::Result<(HubConfig, Dashboard)> {
     let dashboard =
         Dashboard::from_json(&dashboard).with_context(|| format!("invalid {dashboard_source}"))?;
     Ok((config, dashboard))
+}
+
+/// `scenes.json`, in the same folder as the dashboard file.
+fn scenes_path(dashboard: &Path) -> PathBuf {
+    dashboard.with_file_name("scenes.json")
 }
 
 /// Where drivers keep their per-device state: `--state-dir`, else `state/`
@@ -378,10 +428,10 @@ async fn start_link(dir: &Path, home_name: &str, dev: bool) -> anyhow::Result<Ar
     Ok(Arc::new(host))
 }
 
-/// `--dev` offers a made-up app, so "connect an app" can be tried without
-/// an account; a real hub never does.
-fn demo_accounts(dev: bool) -> Vec<Arc<dyn vesta_core::AccountProvider>> {
-    if dev {
+/// `--dev` and `--demo-app` offer a made-up app, so "connect an app" can
+/// be tried without an account; a real hub never does unless told.
+fn demo_accounts(args: &Args) -> Vec<Arc<dyn vesta_core::AccountProvider>> {
+    if args.dev || args.demo_app {
         vesta_drivers::demo_account_providers()
     } else {
         Vec::new()
@@ -433,14 +483,76 @@ async fn main() -> anyhow::Result<()> {
         None => {}
     }
 
-    let (mut config, dashboard) = load(&args)?;
+    let (hub, addr, link) = match &args.home {
+        Some(dir) => start_home(&args, dir).await?,
+        None => start_from_files(&args).await?,
+    };
+    // Real apps are offered only where what they add is saved: the hub
+    // hides them while devices live in memory, as with `--dev`.
+    let hub = hub
+        .with_accounts(vesta_drivers::account_providers())
+        .with_demo_accounts(demo_accounts(&args));
+    if args.demo_app && !args.dev {
+        tracing::warn!(
+            "--demo-app: \"Connect an app\" also offers the made-up Demo app; what it adds is \
+             saved in this home. For trying VESTA out only"
+        );
+    }
+    let listener = bind_loopback(addr).await?;
+    if let Some(codes) = hub.login_codes() {
+        let local = listener.local_addr()?;
+        let path = codes.issue()?.login_path();
+        tracing::info!(
+            "to open the panel in a browser on this machine, go to http://{local}{path} \
+             (works once, within {} s; restart the hub for a new one)",
+            LOGIN_CODE_TTL.as_secs()
+        );
+        if args.ui.is_none() {
+            tracing::info!(
+                "no --ui: with the Vite dev UI, start the hub with \
+                 --allow-origin http://localhost:5173 and open the same path there"
+            );
+        }
+    }
+    let served = hub.serve(listener, shutdown_signal()).await;
+    if let Some(link) = link {
+        link.shutdown().await;
+    }
+    served
+}
+
+/// `--home DIR`: the home kept in one folder, new or not, with phones.
+async fn start_home(
+    args: &Args,
+    dir: &Path,
+) -> anyhow::Result<(Hub, SocketAddr, Option<Arc<LinkHost>>)> {
+    // Owner-only, and never a folder used with sign-in off.
+    prepare_data_dir(dir, false)?;
+    let folder = HomeFolder::load(dir)?;
+    let hub_settings = &folder.config().hub;
+    let addr = SocketAddr::new(
+        hub_settings.bind_address,
+        args.port.unwrap_or(hub_settings.port),
+    );
+    let name = folder.config().name().unwrap_or(UNNAMED_HOME).to_owned();
+    let link = start_link(dir, &name, false).await?;
+    let mut options = options(args)?;
+    options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
+    tracing::info!(dir = %dir.display(), "the home's files and the devices' state are kept here");
+    let hub = folder.start(&Registry::builtin(), options).await?;
+    Ok((hub, addr, Some(link)))
+}
+
+/// `--dev`, or `--config` and `--dashboard`: as before `--home` existed.
+async fn start_from_files(args: &Args) -> anyhow::Result<(Hub, SocketAddr, Option<Arc<LinkHost>>)> {
+    let (mut config, dashboard) = load(args)?;
     if let Some(port) = args.port {
         config.hub.port = port;
     }
     if args.dev {
         tracing::info!("running the simulated home (--dev)");
     }
-    let mut options = options(&args)?;
+    let mut options = options(args)?;
     match &options.driver_state {
         StateStorage::Dir(dir) => {
             tracing::info!(dir = %dir.display(), "devices keep their state here")
@@ -478,38 +590,16 @@ async fn main() -> anyhow::Result<()> {
     // `--dev` keeps edits in memory: a restart resets the simulated home.
     if let Some(path) = &args.dashboard {
         hub = hub.with_dashboard_store(JsonFileStore::new(path));
+        // Scenes live next to the dashboard; the file appears with the
+        // first scene someone saves. A broken one never stops the hub.
+        hub = hub.with_scenes_file(scenes_path(path));
     }
     // Devices added from the panel ("connect an app") are saved to the
     // config they belong to; `--dev` keeps them in memory too.
     if let Some(path) = &args.config {
         hub = hub.with_config_store(JsonConfigStore::new(path));
     }
-    // Real apps are offered only where what they add is saved (`--config`):
-    // the hub hides them while devices live in memory, as with `--dev`.
-    hub = hub
-        .with_accounts(vesta_drivers::account_providers())
-        .with_demo_accounts(demo_accounts(args.dev));
-    let listener = bind_loopback(addr).await?;
-    if let Some(codes) = hub.login_codes() {
-        let local = listener.local_addr()?;
-        let path = codes.issue()?.login_path();
-        tracing::info!(
-            "to open the panel in a browser on this machine, go to http://{local}{path} \
-             (works once, within {} s; restart the hub for a new one)",
-            LOGIN_CODE_TTL.as_secs()
-        );
-        if args.ui.is_none() {
-            tracing::info!(
-                "no --ui: with the Vite dev UI, start the hub with \
-                 --allow-origin http://localhost:5173 and open the same path there"
-            );
-        }
-    }
-    let served = hub.serve(listener, shutdown_signal()).await;
-    if let Some(link) = link {
-        link.shutdown().await;
-    }
-    served
+    Ok((hub, addr, link))
 }
 
 #[cfg(test)]
@@ -531,6 +621,46 @@ mod tests {
         );
         assert!(Args::try_parse_from(["vesta-hubd"]).is_err());
         assert!(Args::try_parse_from(["vesta-hubd", "--config", "c.json"]).is_err());
+        // The simple way: one folder, with the options that do not say
+        // where the home's files are.
+        let home = Args::try_parse_from([
+            "vesta-hubd",
+            "--home",
+            "/var/lib/vesta",
+            "--ui",
+            "web/dist",
+            "--port",
+            "9000",
+            "--demo-app",
+        ])
+        .unwrap();
+        assert_eq!(home.home.as_deref(), Some(Path::new("/var/lib/vesta")));
+        assert!(home.demo_app);
+        for other in [
+            &["--config", "c.json"][..],
+            &["--dashboard", "d.json"],
+            &["--dev"],
+            &["--state-dir", "s"],
+            &["--data-dir", "d"],
+            &["--home-name", "Casa"],
+        ] {
+            let mut argv = vec!["vesta-hubd", "--home", "h"];
+            argv.extend_from_slice(other);
+            assert!(
+                Args::try_parse_from(&argv).is_err(),
+                "--home with {other:?}"
+            );
+        }
+        assert!(
+            Args::try_parse_from([
+                "vesta-hubd",
+                "--home",
+                "h",
+                "--allow-origin",
+                "http://localhost:5173"
+            ])
+            .is_ok()
+        );
         assert!(Args::try_parse_from(["vesta-hubd", "--dev", "--config", "c.json"]).is_err());
         assert!(
             Args::try_parse_from([
@@ -645,15 +775,52 @@ mod tests {
     }
 
     #[test]
-    fn only_dev_offers_the_made_up_app() {
+    fn only_dev_or_demo_app_offers_the_made_up_app() {
         let demo = vesta_drivers::DemoApp::ID;
-        let offers = |dev| {
-            demo_accounts(dev)
+        let offers = |argv: &[&str]| {
+            demo_accounts(&Args::try_parse_from(argv).unwrap())
                 .iter()
                 .any(|provider| provider.info().id == demo)
         };
-        assert!(offers(true));
-        assert!(demo_accounts(false).is_empty());
+        assert!(offers(&["vesta-hubd", "--dev"]));
+        assert!(offers(&["vesta-hubd", "--home", "h", "--demo-app"]));
+        let real = Args::try_parse_from(["vesta-hubd", "--home", "h"]).unwrap();
+        assert!(demo_accounts(&real).is_empty());
+        let files =
+            Args::try_parse_from(["vesta-hubd", "--config", "c", "--dashboard", "d"]).unwrap();
+        assert!(demo_accounts(&files).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_home_folder_is_a_real_empty_home_that_is_not_set_up() {
+        let dir = temp_dir("new-home");
+        let args = Args::try_parse_from(["vesta-hubd", "--home", "unused"]).unwrap();
+        let (hub, addr, link) = start_home(&args, &dir).await.unwrap();
+        assert!(addr.ip().is_loopback());
+        assert!(hub.login_codes().is_some(), "sign-in is on: a real home");
+        let folder = HomeFolder::load(&dir).unwrap();
+        assert!(folder.is_new());
+        assert_eq!(folder.config().setup, vesta_core::SetupState::Pending);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "it will hold the hub's key");
+        }
+        // Only the link's own files: the home's come with the first saves.
+        for name in [
+            HomeFolder::CONFIG_FILE,
+            HomeFolder::DASHBOARD_FILE,
+            HomeFolder::SCENES_FILE,
+            SETTINGS_PIN_FILE,
+        ] {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        drop(hub);
+        if let Some(link) = link {
+            link.shutdown().await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -725,6 +892,18 @@ mod tests {
         let dev = parse(&["vesta-hubd", "--dev"]);
         assert_eq!(options(&dev).unwrap().driver_state, StateStorage::Memory);
         assert!(Args::try_parse_from(["vesta-hubd", "--dev", "--state-dir", "/tmp/x"]).is_err());
+    }
+
+    #[test]
+    fn scenes_are_kept_next_to_the_dashboard() {
+        assert_eq!(
+            scenes_path(Path::new("/home/vesta/dashboard.json")),
+            PathBuf::from("/home/vesta/scenes.json")
+        );
+        assert_eq!(
+            scenes_path(Path::new("dashboard.json")),
+            PathBuf::from("scenes.json")
+        );
     }
 
     #[test]

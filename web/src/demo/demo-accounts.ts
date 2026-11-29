@@ -207,7 +207,7 @@ export function createDemoAccountsApi(options: DemoAccountsOptions = {}): Accoun
     },
 
     start(providerId) {
-      if (providerId !== DEMO_PROVIDER.id) return Promise.resolve({ ok: false, problem: 'gone' })
+      if (providerId !== DEMO_PROVIDER.id) return Promise.resolve({ ok: false, problem: 'not_offered' })
       counter += 1
       const spoken = language()
       current = {

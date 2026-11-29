@@ -23,8 +23,10 @@ use crate::access::Roles;
 use crate::accounts::{self, Accounts};
 use crate::dashboard::{self, Dashboards};
 use crate::devices;
+use crate::home::{self, HomeState};
 use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
+use crate::scenes::{self, SceneBook};
 use crate::ws;
 
 #[derive(Clone)]
@@ -35,6 +37,8 @@ pub(crate) struct AppState {
     pub(crate) accounts: Arc<Accounts>,
     /// Paired phones, the pairing window and the settings PIN.
     pub(crate) phones: Arc<Phones>,
+    /// The home's scenes.
+    pub(crate) scenes: Arc<SceneBook>,
     /// A caller's role now (a phone's can change while it is connected).
     pub(crate) roles: Roles,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
@@ -56,6 +60,14 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
         .merge(devices::routes(Arc::clone(&state.runtime)))
+        .merge(scenes::routes(
+            Arc::clone(&state.scenes),
+            Arc::clone(&state.runtime),
+        ))
+        .merge(home::routes(HomeState {
+            runtime: Arc::clone(&state.runtime),
+            phones: Arc::clone(&state.phones),
+        }))
         .with_state(state)
 }
 

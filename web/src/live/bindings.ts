@@ -11,6 +11,7 @@ import { isIconName, type IconName } from '@/lib/icons'
 import type { EndpointView } from '@/live/device-store'
 import type { CommandOutcome, SendCommandOptions } from '@/live/live-client'
 import { guardsAccess, openCommand } from '@/live/sensitive'
+import { sceneIdOf, type SceneSummary } from '@/scenes/scenes'
 import { chargerCurrentRange, type EnergyReadings } from '@/widgets/ev-charger/energy'
 import { isWidgetType, type AnyWidgetSpec, type WidgetSpec, type WidgetType } from '@/widgets/registry'
 
@@ -20,6 +21,14 @@ export interface BindingContext {
   fallbackLabel: string
   /** A door, gate or lock was opened (the app shows a short confirmation). */
   onOpened?: (label: string) => void
+  /** The home's scenes, for scene buttons; null while they are not loaded yet. */
+  scenes?: readonly SceneSummary[] | null
+  /**
+   * Press a scene's button: everything it holds is set once. The promise
+   * settles when the home answered (whoever provides this tells the person
+   * what did not respond).
+   */
+  runScene?: (id: string, label: string) => Promise<unknown>
 }
 
 function stringProp(widget: Widget, key: string): string | undefined {
@@ -340,6 +349,24 @@ function bindKnown(
       }
     }
 
+    case 'scene-button': {
+      const id = sceneIdOf(widget)
+      const scene = id === undefined ? undefined : ctx.scenes?.find((known) => known.id === id)
+      const name = stringProp(widget, 'label') ?? scene?.name ?? ctx.fallbackLabel
+      const sceneIcon = scene?.icon
+      return {
+        type,
+        props: {
+          pending: false,
+          unavailable: scene === undefined || ctx.runScene === undefined,
+          // The list arrived and the scene is not in it: it was removed.
+          missing: ctx.scenes != null && scene === undefined,
+          label: name,
+          icon: iconFor(widget, undefined, sceneIcon !== undefined && isIconName(sceneIcon) ? sceneIcon : 'scene'),
+          onActivate: () => (id === undefined ? undefined : ctx.runScene?.(id, name)),
+        },
+      }
+    }
     case 'clock-weather':
       // Shows no place name unless the dashboard gives one.
       return { type, props: { label: stringProp(widget, 'label') } }

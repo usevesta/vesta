@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Icon } from '@/components/Icon'
 import { useDeviceStore } from '@/live/device-store'
-import { driftOffset, homeGlance, isNight, type GlanceItem } from '@/live/kiosk/ambient'
+import { driftOffset, homeGlance, isNight, NIGHT_DIM, type GlanceItem } from '@/live/kiosk/ambient'
 import { selectScreensaverVisible, useKioskStore, wakeScreen } from '@/live/kiosk/kiosk'
 import type { IconName } from '@/lib/icons'
 import { useNow } from '@/lib/use-now'
 import { cn } from '@/lib/utils'
 import { clockFormats, clockParts } from '@/widgets/clock-weather/clock-format'
 
+/** How long the screensaver takes to cover the screen (`duration-1000` below). */
+const FADE_IN_MS = 1_000
 /** How long the screensaver takes to fade away once woken. */
 const FADE_OUT_MS = 300
 
@@ -80,8 +82,31 @@ function HomeGlance({ language }: { language: string }) {
 }
 
 /**
+ * Once the screensaver covers the whole screen, mark the document
+ * (`data-asleep`): the screen underneath stops drawing and animating
+ * ("asleep" in index.css). The mark goes before the screensaver starts to
+ * fade away (a layout effect runs before the browser paints), so the
+ * screen is already back under it and waking stays instant.
+ */
+function useAsleepMark(covering: boolean): void {
+  useLayoutEffect(() => {
+    if (!covering) return undefined
+    const root = document.documentElement
+    const timer = setTimeout(() => {
+      root.dataset.asleep = ''
+    }, FADE_IN_MS)
+    return () => {
+      clearTimeout(timer)
+      delete root.dataset.asleep
+    }
+  }, [covering])
+}
+
+/**
  * Clock, date and the home at a glance. The whole block wanders a few
  * pixels every minute (transform only), so nothing burns into the screen.
+ * At night all of it dims together, once: words dimmed twice would be too
+ * faint to read (`NIGHT_DIM`).
  */
 function ScreensaverFace() {
   const { t, i18n } = useTranslation()
@@ -93,11 +118,11 @@ function ScreensaverFace() {
 
   return (
     <span
-      className={cn(
-        'absolute inset-0 flex flex-col items-center justify-center gap-[1.5vmin] px-6 transition-[transform,opacity] duration-[20s] ease-in-out will-change-transform motion-reduce:transition-none',
-        isNight(now) && 'opacity-60',
-      )}
-      style={{ transform: `translate3d(${String(drift.x)}px, ${String(drift.y)}px, 0)` }}
+      className="absolute inset-0 flex flex-col items-center justify-center gap-[1.5vmin] px-6 transition-[transform,opacity] duration-[20s] ease-in-out will-change-transform motion-reduce:transition-none"
+      style={{
+        transform: `translate3d(${String(drift.x)}px, ${String(drift.y)}px, 0)`,
+        opacity: isNight(now) ? NIGHT_DIM : 1,
+      }}
     >
       <span className="text-[clamp(1.25rem,3.6vmin,2.25rem)] font-medium tracking-wide first-letter:uppercase">
         {formats.weekday.format(now)}, {formats.day.format(now)}
@@ -110,7 +135,9 @@ function ScreensaverFace() {
         {period !== undefined && <span className="text-[0.2em] font-normal tracking-normal">{period}</span>}
       </time>
       <HomeGlance language={language} />
-      <span className="absolute inset-x-6 bottom-[7vh] text-center text-base opacity-70">{t('screensaver.hint')}</span>
+      <span className="absolute inset-x-6 bottom-[max(7vh,env(safe-area-inset-bottom))] text-center text-base">
+        {t('screensaver.hint')}
+      </span>
     </span>
   )
 }
@@ -125,10 +152,12 @@ export function Screensaver() {
   const { t } = useTranslation()
   const visible = useKioskStore(selectScreensaverVisible)
   const mounted = useLingering(visible, FADE_OUT_MS)
+  useAsleepMark(visible)
   if (!mounted) return null
   return (
     <button
       type="button"
+      data-slot="screensaver"
       aria-label={t('screensaver.hint')}
       tabIndex={visible ? 0 : -1}
       className={cn(
@@ -143,8 +172,6 @@ export function Screensaver() {
       )}
       onClick={wakeScreen}
     >
-      {/* A second veil: the screen underneath must not show through as a still ghost. */}
-      <span aria-hidden className="absolute inset-0 bg-scrim" />
       <ScreensaverFace />
     </button>
   )

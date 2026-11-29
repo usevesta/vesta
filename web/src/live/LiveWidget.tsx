@@ -6,6 +6,8 @@ import { widgetLabel } from '@/editor/model'
 import { bindWidget, type BindingContext } from '@/live/bindings'
 import { useDeviceStore, useEndpointView, useRelatedEndpointViews } from '@/live/device-store'
 import { liveClient } from '@/live/live'
+import { runLiveScene, useSceneStore } from '@/live/scene-store'
+import { showSceneFeedback } from '@/scenes/scene-toast'
 import { MissingThing } from '@/things/MissingThing'
 import { isWidgetType } from '@/widgets/registry'
 import { WidgetView } from '@/widgets/WidgetView'
@@ -16,6 +18,7 @@ export function LiveWidget({ widget }: { widget: Widget }) {
   const view = useEndpointView(widget.target)
   // Only a charger tile shows other parts of its device (its meters).
   const related = useRelatedEndpointViews(widget.type === 'ev-charger' ? widget.target : undefined)
+  const scenes = useSceneStore((s) => s.scenes)
   const synced = useDeviceStore((s) => s.synced)
   // The home answered and the thing is not in it (e.g. it was removed): say
   // so plainly, with nothing to tap.
@@ -27,6 +30,12 @@ export function LiveWidget({ widget }: { widget: Widget }) {
     fallbackLabel: t('widget.unknownDevice'),
     onOpened: (label) => {
       toast.success(t('door.opened', { name: label }))
+    },
+    scenes,
+    runScene: async (id, label) => {
+      const outcome = await runLiveScene(id)
+      showSceneFeedback(id, label, outcome)
+      return outcome
     },
   }
   return <WidgetView spec={bindWidget(widget, view, context, related)} />

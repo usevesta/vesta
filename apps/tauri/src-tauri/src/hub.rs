@@ -1,10 +1,14 @@
 //! The Hub, in-process (`--features hub`): the wall tablet, or a desktop
 //! acting as the panel.
 //!
-//! - Loads `config.json` + `dashboard.json` from the app data directory;
-//!   without them it runs the built-in simulated home (onboarding comes
-//!   later). Devices keep their state in `state/` there (one JSON file per
-//!   device, never secrets).
+//! - Runs the home kept in the app data directory
+//!   ([`vesta_hub::HomeFolder`]: `config.json`, `dashboard.json`,
+//!   `scenes.json`, `state/`, `settings-pin.json`). A fresh installation has none of them: it is a
+//!   real, empty home that is not set up, and the panel shows the first run
+//!   (`docs/architecture/first-run.md`). Each file is written when first
+//!   saved. The sample home is not the hub's: the first run offers it
+//!   ("Look around with a sample home first") and the panel shows it from
+//!   memory, so nothing done there reaches the real home.
 //! - Release: listens on `127.0.0.1` (the port of the last run when it is
 //!   free, so the page origin and its per-screen settings survive a
 //!   restart; any free port otherwise) and serves the bundled UI and the
@@ -13,25 +17,24 @@
 //!   proxies `/api` (`VESTA_HUB_ORIGIN`, default `http://127.0.0.1:8181`)
 //!   and allows the dev server's exact origin.
 //! - Always with sessions: the panel window first opens a one-time login
-//!   URL, so no secret ever reaches JavaScript.
+//!   URL, so no secret ever reaches JavaScript. A window opened again later
+//!   (Android may destroy it while the hub keeps running) gets a fresh code.
+//! - On Android the hub outlives its window: a foreground service keeps the
+//!   process running while the hub runs (`crate::android_home`).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::{AppHandle, AssetResolver, Manager, Runtime, Url};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use vesta_core::{Dashboard, HubConfig};
 use vesta_drivers::Registry;
-use vesta_hub::{
-    ApiAuth, Hub, HubOptions, JsonConfigStore, JsonFileStore, JsonPinFile, StateStorage, UiAsset,
-    UiAssets, bind_loopback,
-};
+use vesta_hub::{ApiAuth, HomeFolder, HubOptions, LoginCodes, UiAsset, UiAssets, bind_loopback};
 
 use crate::panel::Panel;
 
@@ -40,27 +43,36 @@ use crate::panel::Panel;
 const DEV_HUB_ORIGIN: &str = "http://127.0.0.1:8181";
 /// Remembers the release port between runs (see the module docs).
 const PORT_FILE: &str = "panel-port";
-/// The devices' state, in the app data directory.
-const STATE_DIR: &str = "state";
-/// The hashed settings PIN (`vesta_hub::JsonPinFile`), next to the home's
-/// other files.
-const SETTINGS_PIN_FILE: &str = "settings-pin.json";
-/// The home's devices, in the app data directory.
-const CONFIG_FILE: &str = "config.json";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The running Hub, kept as app state until exit.
-pub struct InProcessHub(Mutex<Option<Running>>);
+pub struct InProcessHub {
+    running: Mutex<Option<Running>>,
+    codes: LoginCodes,
+    origin: PanelOrigin,
+}
 
 struct Running {
     stop: oneshot::Sender<()>,
     task: JoinHandle<anyhow::Result<()>>,
 }
 
-/// Starts the Hub and returns it with the page the panel opens first.
-pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Panel)> {
+/// Where the panel signs in.
+enum PanelOrigin {
+    /// The Hub's own origin (release): `http://127.0.0.1:<port>`.
+    Local(SocketAddr),
+    /// The app's dev server, which proxies `/api` to the Hub.
+    DevServer(Url),
+}
+
+/// Starts the Hub. `on_stopped` runs (on a blocking thread) once it has
+/// stopped, whether it was asked to or failed on its own.
+pub fn start<R: Runtime>(
+    app: &AppHandle<R>,
+    on_stopped: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<InProcessHub> {
     let data_dir = app.path().app_data_dir().context("no app data directory")?;
-    let (config, dashboard, dashboard_file) = load_home(&data_dir)?;
+    let home = HomeFolder::load(&data_dir)?;
     let dev_url = tauri::is_dev()
         .then(|| app.config().build.dev_url.clone())
         .flatten();
@@ -70,7 +82,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
     // device. Fail loudly instead of showing a blank panel.
     #[cfg(target_os = "android")]
     if dev_url.is_some() {
-        bail!(
+        anyhow::bail!(
             "`tauri android dev` does not work with the in-process hub: build and install a debug \
              APK instead (README, \"Android\")"
         );
@@ -78,7 +90,6 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
 
     let mut options = HubOptions {
         auth: ApiAuth::Sessions,
-        driver_state: driver_state(&data_dir, dashboard_file.is_some()),
         ..HubOptions::default()
     };
     match &dev_url {
@@ -87,30 +98,17 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
     }
 
     let (hub, listener) = async_runtime::block_on(async {
-        let mut hub = Hub::start(&config, dashboard, &Registry::builtin(), options).await?;
-        // Edits to a real home are saved next to its config; the simulated
-        // home keeps them in memory, like `vesta-hubd --dev`.
-        match dashboard_file {
-            Some(path) => {
-                hub = hub.with_dashboard_store(JsonFileStore::new(path));
-                // Devices added from the panel ("connect an app") are saved
-                // to the home's config, so they survive a restart.
-                hub = hub.with_config_store(JsonConfigStore::new(data_dir.join(CONFIG_FILE)));
-            }
-            // The simulated home offers a made-up app, so the flow can be
-            // tried before a home is set up (like `vesta-hubd --dev`).
-            None => hub = hub.with_demo_accounts(vesta_drivers::demo_account_providers()),
-        }
-        // The apps this build can bring things in from. The hub only offers
-        // them once what they add can be saved (a real home), and none
-        // exists unless one is registered (`vesta_drivers::account_providers`).
-        hub = hub.with_accounts(vesta_drivers::account_providers());
-        // The settings PIN survives restarts as a hash in the app's private
-        // data folder, with its count of wrong guesses. A file the app
-        // cannot read does not stop the panel: only the PIN stays locked.
-        // (Phones themselves need the link, which is not wired into the
-        // app yet: `HubOptions::phone_link`.)
-        let hub = hub.with_pin_store(JsonPinFile::new(data_dir.join(SETTINGS_PIN_FILE)));
+        // Everything the panel changes (the screen, the scenes, the things,
+        // the home's name, the settings PIN with its count of wrong guesses)
+        // is saved in the app's private data folder. A PIN file the app cannot read
+        // does not stop the panel: only the PIN stays locked. (Phones
+        // themselves need the link, which is not wired into the app yet:
+        // `HubOptions::phone_link`.)
+        let hub = home.start(&Registry::builtin(), options).await?;
+        // The apps this build can bring things in from: none unless one is
+        // registered (`vesta_drivers::account_providers`). Never the
+        // made-up one: the sample home is the panel's own.
+        let hub = hub.with_accounts(vesta_drivers::account_providers());
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \
@@ -120,32 +118,66 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         };
         anyhow::Ok((hub, listener))
     })?;
-    let local = listener.local_addr()?;
-
-    let code = hub
+    let codes = hub
         .login_codes()
-        .context("the in-process hub must use sessions")?
-        .issue()?;
-    let panel = match dev_url {
-        Some(dev_url) => Panel::DevServer(dev_url.join(&code.login_path())?),
-        None => Panel::Local(Url::parse(&format!("http://{local}{}", code.login_path()))?),
+        .context("the in-process hub must use sessions")?;
+    let origin = match dev_url {
+        Some(dev_url) => PanelOrigin::DevServer(dev_url),
+        None => PanelOrigin::Local(listener.local_addr()?),
     };
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let task = async_runtime::spawn(hub.serve(listener, async move {
-        // A dropped sender also stops the Hub.
-        let _ = stopped.await;
-    }));
-    Ok((
-        InProcessHub(Mutex::new(Some(Running { stop, task }))),
-        panel,
-    ))
+    let task = async_runtime::spawn(async move {
+        let served = hub
+            .serve(listener, async move {
+                // A dropped sender also stops the Hub.
+                let _ = stopped.await;
+            })
+            .await;
+        if let Err(error) = &served {
+            tracing::error!("the hub stopped: {error:#}");
+        }
+        // Without waiting for it: `on_stopped` may call into the platform.
+        drop(async_runtime::spawn_blocking(on_stopped));
+        served
+    });
+    Ok(InProcessHub {
+        running: Mutex::new(Some(Running { stop, task })),
+        codes,
+        origin,
+    })
 }
 
 impl InProcessHub {
+    /// The page a panel window opens to sign in, with a fresh single-use
+    /// code: for the first window and for any window opened again later.
+    pub fn panel(&self) -> anyhow::Result<Panel> {
+        let login = self.codes.issue()?.login_path();
+        Ok(match &self.origin {
+            PanelOrigin::DevServer(dev_url) => Panel::DevServer(dev_url.join(&login)?),
+            PanelOrigin::Local(local) => {
+                Panel::Local(Url::parse(&format!("http://{local}{login}"))?)
+            }
+        })
+    }
+
+    /// Whether the Hub is running (not stopped yet, and not failed).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|running| !running.task.inner().is_finished())
+    }
+
     /// Stops the Hub gracefully (open requests finish, devices stop).
     pub fn stop(&self) {
-        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let Some(Running { stop, task }) = running else {
             return;
         };
@@ -159,55 +191,6 @@ impl InProcessHub {
             Ok(Err(error)) => tracing::error!(%error, "hub task failed"),
             Err(_) => tracing::warn!("hub did not stop within {STOP_TIMEOUT:?}"),
         }
-    }
-}
-
-/// The home to run and, for a real home, the file dashboard edits are saved to.
-fn load_home(data_dir: &Path) -> anyhow::Result<(HubConfig, Dashboard, Option<PathBuf>)> {
-    let config_path = data_dir.join(CONFIG_FILE);
-    let dashboard_path = data_dir.join("dashboard.json");
-    let (config, dashboard, saved_to) = match (config_path.exists(), dashboard_path.exists()) {
-        (false, false) => {
-            tracing::info!(
-                dir = %data_dir.display(),
-                "no home set up yet: running the built-in simulated home"
-            );
-            (
-                vesta_drivers::demo::CONFIG.to_owned(),
-                vesta_drivers::demo::DASHBOARD.to_owned(),
-                None,
-            )
-        }
-        (true, true) => {
-            tracing::info!(dir = %data_dir.display(), "loading the home");
-            let read = |path: &Path| {
-                std::fs::read_to_string(path)
-                    .with_context(|| format!("could not read {}", path.display()))
-            };
-            (
-                read(&config_path)?,
-                read(&dashboard_path)?,
-                Some(dashboard_path.clone()),
-            )
-        }
-        _ => bail!(
-            "{} needs both config.json and dashboard.json (or neither, for the simulated home)",
-            data_dir.display()
-        ),
-    };
-    let config = HubConfig::from_json(&config).context("invalid config.json")?;
-    let dashboard = Dashboard::from_json(&dashboard).context("invalid dashboard.json")?;
-    Ok((config, dashboard, saved_to))
-}
-
-/// Where devices keep what they must remember across restarts (e.g. a
-/// charger's last known hours): `state/` in the app data directory for a
-/// real home; in memory for the simulated home, like `vesta-hubd --dev`.
-fn driver_state(data_dir: &Path, real_home: bool) -> StateStorage {
-    if real_home {
-        StateStorage::Dir(data_dir.join(STATE_DIR))
-    } else {
-        StateStorage::Memory
     }
 }
 
@@ -332,28 +315,61 @@ mod tests {
     }
 
     #[test]
-    fn runs_the_simulated_home_until_one_is_set_up() {
+    fn a_fresh_installation_is_a_real_empty_home() {
+        // Nothing in the data folder: a real home, not set up, that saves
+        // there. The sample home is no longer what it silently gets.
         let dir = temp_dir("home");
-        let (config, _, saved_to) = load_home(&dir).unwrap();
-        assert!(config.devices.iter().all(|device| device.driver == "sim"));
-        assert_eq!(saved_to, None, "the simulated home keeps edits in memory");
+        let home = HomeFolder::load(&dir).unwrap();
+        assert!(home.is_new());
+        assert_eq!(home.config().setup, vesta_core::SetupState::Pending);
+        assert!(home.config().devices.is_empty());
+        assert!(home.dashboard().pages.is_empty());
+        assert_eq!(
+            home.driver_state(),
+            vesta_hub::StateStorage::Dir(dir.join("state"))
+        );
+        assert_eq!(
+            home.dashboard_store().path(),
+            dir.join("dashboard.json").as_path()
+        );
+        assert_eq!(
+            home.config_store().unwrap().path(),
+            dir.join("config.json").as_path()
+        );
+        assert_eq!(
+            home.pin_store().path(),
+            dir.join("settings-pin.json").as_path()
+        );
+        // Scenes are kept with the home's other files, as before next to
+        // the dashboard; a new home has none (no file).
+        assert_eq!(home.scenes_path(), dir.join("scenes.json"));
+        assert!(!home.scenes_path().exists());
+        // What an earlier version left there (the port, a PIN chosen while
+        // it showed the simulated home) does not make it a home.
+        std::fs::write(dir.join(PORT_FILE), "4242").unwrap();
+        assert!(HomeFolder::load(&dir).unwrap().is_new());
 
+        // Half way through the first run: named, no screen yet.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{ "schema_version": 1, "home_name": "Casa", "setup": "pending" }"#,
+        )
+        .unwrap();
+        let home = HomeFolder::load(&dir).unwrap();
+        assert!(!home.is_new());
+        assert_eq!(home.config().name(), Some("Casa"));
+        assert!(home.dashboard().pages.is_empty());
+
+        // A home set up before the first run existed comes up set up.
         std::fs::write(dir.join("config.json"), vesta_drivers::demo::CONFIG).unwrap();
-        assert!(load_home(&dir).is_err(), "half a home is an error");
-        std::fs::write(dir.join("dashboard.json"), "{}").unwrap();
-        assert!(load_home(&dir).is_err(), "an invalid home is an error");
         std::fs::write(dir.join("dashboard.json"), vesta_drivers::demo::DASHBOARD).unwrap();
-        let (_, _, saved_to) = load_home(&dir).unwrap();
-        assert_eq!(
-            saved_to,
-            Some(dir.join("dashboard.json")),
-            "a real home saves edits"
-        );
-        assert_eq!(
-            driver_state(&dir, saved_to.is_some()),
-            StateStorage::Dir(dir.join("state"))
-        );
-        assert_eq!(driver_state(&dir, false), StateStorage::Memory);
+        let home = HomeFolder::load(&dir).unwrap();
+        assert!(home.config().setup.is_done());
+        assert!(!home.dashboard().pages.is_empty());
+
+        // A broken file is an error, never replaced by a new home.
+        std::fs::write(dir.join("dashboard.json"), "{}").unwrap();
+        assert!(HomeFolder::load(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -92,7 +92,7 @@ export function PinPad({
       tabIndex={0}
       aria-labelledby={titleId}
       aria-describedby={bodyId}
-      className="mx-auto flex w-full max-w-sm flex-col items-center gap-5 rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      className="mx-auto flex w-full max-w-sm flex-col items-center gap-5 rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring"
       onKeyDown={(event) => {
         if (event.altKey || event.ctrlKey || event.metaKey) return
         if (/^[0-9]$/.test(event.key)) act({ type: 'digit', digit: event.key })
