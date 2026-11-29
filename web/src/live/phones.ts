@@ -3,11 +3,21 @@
  * and the two WebSocket messages the home sends to the people at the panel
  * (`phones_changed`, `pairing_alert`).
  */
-import type { OpenPairing, ServerMessage, SetPin } from '@/api/generated'
+import type { OpenPairing, RemovePhone, ServerMessage, SetPin } from '@/api/generated'
 import { API_BASE_PATH, type RequestOptions } from '@/api/http'
 import { decodePairingStatus, decodePhone, decodePhoneList } from '@/api/protocol'
 import { liveClient } from '@/live/live'
-import type { OpenPairingProblem, OpenPairingResult, PhonesApi, SetPinProblem, SetPinResult } from '@/phones/api'
+import {
+  isPinRefusal,
+  type ChangePhoneProblem,
+  type OpenPairingProblem,
+  type OpenPairingResult,
+  type PhonesApi,
+  type RemoveResult,
+  type RenameResult,
+  type SetPinProblem,
+  type SetPinResult,
+} from '@/phones/api'
 import { connectPhones } from '@/phones/phones-store'
 
 /** Where the home's messages come from: the app's one connection. */
@@ -17,19 +27,7 @@ export interface PhonesEventSource {
 
 type Options = Omit<RequestOptions, 'signal'>
 
-const OPEN_PROBLEMS: Readonly<Record<string, OpenPairingProblem>> = {
-  pin_not_set: 'pin_not_set',
-  pin_required: 'pin_required',
-  pin_wrong: 'pin_wrong',
-  pin_locked: 'pin_locked',
-  unavailable: 'unavailable',
-}
-
-const SET_PIN_PROBLEMS: Readonly<Record<string, SetPinProblem>> = {
-  pin_wrong: 'pin_wrong',
-  pin_invalid: 'pin_invalid',
-  pin_locked: 'pin_locked',
-}
+const SET_PIN_PROBLEMS: readonly SetPinProblem[] = ['pin_wrong', 'pin_invalid', 'pin_locked', 'pin_unknown']
 
 /** The home's error shape: `{ "error": "<code>" }`. */
 async function errorCode(response: Response): Promise<string | null> {
@@ -50,10 +48,38 @@ async function json(response: Response): Promise<unknown> {
   }
 }
 
+/**
+ * When to try again after `429 pin_locked`, from the home's `Retry-After`
+ * (seconds), on this screen's own clock: the two clocks never have to
+ * agree. Undefined when the home did not say.
+ */
+function retryAt(response: Response, now: () => number): string | undefined {
+  const header = response.headers.get('Retry-After')
+  if (header === null || !/^\d{1,6}$/.test(header.trim())) return undefined
+  return new Date(now() + Number(header.trim()) * 1_000).toISOString()
+}
+
+/** A refusal, with when to try again if the PIN is locked. */
+async function refused<Problem extends string>(
+  response: Response,
+  known: (code: string) => code is Problem,
+  now: () => number,
+): Promise<{ ok: false; problem: Problem | 'failed'; retryAt?: string }> {
+  const code = await errorCode(response)
+  const problem = code !== null && known(code) ? code : 'failed'
+  const at = problem === 'pin_locked' ? retryAt(response, now) : undefined
+  return { ok: false, problem, ...(at === undefined ? {} : { retryAt: at }) }
+}
+
+const isOpenProblem = (code: string): code is OpenPairingProblem => code === 'unavailable' || isPinRefusal(code)
+const isSetPinProblem = (code: string): code is SetPinProblem => (SET_PIN_PROBLEMS as readonly string[]).includes(code)
+const isChangeProblem = (code: string): code is ChangePhoneProblem => code === 'invalid_name' || isPinRefusal(code)
+
 /** How long the home gets to answer one request. */
 const REQUEST_TIMEOUT_MS = 15_000
 
-export function createLivePhonesApi(source: PhonesEventSource, options: Options = {}): PhonesApi {
+export function createLivePhonesApi(source: PhonesEventSource, options: Options & { now?: () => number } = {}): PhonesApi {
+  const now = options.now ?? Date.now
   const request = async (method: string, path: string, body?: unknown): Promise<Response | null> => {
     const fetchImpl = options.fetch ?? fetch
     try {
@@ -70,13 +96,6 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
     }
   }
 
-  /** `pin_locked` says when to try again only through `GET /pairing`. */
-  const retryAt = async (): Promise<string | undefined> => {
-    const response = await request('GET', '/pairing')
-    if (response?.ok !== true) return undefined
-    return decodePairingStatus(await json(response))?.pin_retry_at
-  }
-
   return {
     async list() {
       const response = await request('GET', '/phones')
@@ -84,23 +103,29 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return decodePhoneList(await json(response))?.phones ?? null
     },
 
-    async rename(id, name) {
-      const response = await request('PATCH', `/phones/${encodeURIComponent(id)}`, { name })
-      if (response?.ok !== true) return null
-      return decodePhone(await json(response))
+    async rename(id, name, pin): Promise<RenameResult> {
+      // The PIN travels in the body, never in the address.
+      const response = await request('PATCH', `/phones/${encodeURIComponent(id)}`, { name, ...(pin === undefined ? {} : { pin }) })
+      if (response === null) return { ok: false, problem: 'failed' }
+      if (!response.ok) return refused(response, isChangeProblem, now)
+      const phone = decodePhone(await json(response))
+      return phone === null ? { ok: false, problem: 'failed' } : { ok: true, phone }
     },
 
-    async remove(id) {
-      const response = await request('DELETE', `/phones/${encodeURIComponent(id)}`)
+    async remove(id, pin): Promise<RemoveResult> {
+      const body: RemovePhone | undefined = pin === undefined ? undefined : { pin }
+      const response = await request('DELETE', `/phones/${encodeURIComponent(id)}`, body)
+      if (response === null) return { ok: false, problem: 'failed' }
       // Already gone is as good as removed.
-      return response !== null && (response.ok || response.status === 404)
+      if (response.ok || response.status === 404) return { ok: true }
+      return refused(response, isChangeProblem, now)
     },
 
     async pairingStatus() {
       const response = await request('GET', '/pairing')
       if (response === null) return null
       // A home that cannot add phones (older, or started without the link).
-      if (response.status === 404 || response.status === 503) return { available: false, pin_set: false }
+      if (response.status === 404 || response.status === 503) return { available: false, pin_set: false, pin_unknown: false }
       if (!response.ok) return null
       return decodePairingStatus(await json(response))
     },
@@ -113,11 +138,7 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
         return status === null ? { ok: false, problem: 'failed' } : { ok: true, status }
       }
       if (response.status === 404) return { ok: false, problem: 'unavailable' }
-      const code = await errorCode(response)
-      const problem = (code !== null && Object.hasOwn(OPEN_PROBLEMS, code) ? OPEN_PROBLEMS[code] : undefined) ?? 'failed'
-      if (problem !== 'pin_locked') return { ok: false, problem }
-      const at = await retryAt()
-      return { ok: false, problem, ...(at === undefined ? {} : { retryAt: at }) }
+      return refused(response, isOpenProblem, now)
     },
 
     async closePairing() {
@@ -128,9 +149,7 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       const response = await request('PUT', '/settings-pin', pin)
       if (response === null) return { ok: false, problem: 'failed' }
       if (response.ok) return { ok: true }
-      const code = await errorCode(response)
-      const problem = (code !== null && Object.hasOwn(SET_PIN_PROBLEMS, code) ? SET_PIN_PROBLEMS[code] : undefined) ?? 'failed'
-      return { ok: false, problem }
+      return refused(response, isSetPinProblem, now)
     },
 
     subscribe(listener) {

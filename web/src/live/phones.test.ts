@@ -12,6 +12,8 @@ interface Call {
 
 type Reply = Response | Error
 
+const NOW = Date.parse('2026-01-10T12:00:00Z')
+
 /** Answers requests in order with `replies` (the last one repeats). */
 function home(...replies: Reply[]) {
   const calls: Call[] = []
@@ -35,7 +37,7 @@ function home(...replies: Reply[]) {
         }
       },
     },
-    { fetch },
+    { fetch, now: () => NOW },
   )
   return { api, calls, send: (message: ServerMessage) => listener?.(message), listening: () => listener !== null }
 }
@@ -57,6 +59,7 @@ const PHONE: Phone = {
 const OPEN: PairingStatus = {
   available: true,
   pin_set: true,
+  pin_unknown: false,
   window: {
     role: 'member',
     qr: { size: 2, modules: '1001' },
@@ -69,8 +72,8 @@ describe('phones of the real home', () => {
   it('lists, renames and removes phones', async () => {
     const { api, calls } = home(json({ phones: [PHONE, { id: 7 }] }), json({ ...PHONE, name: 'Hall tablet' }), empty(204))
     expect(await api.list()).toEqual([PHONE])
-    expect(await api.rename('p/1', 'Hall tablet')).toEqual({ ...PHONE, name: 'Hall tablet' })
-    expect(await api.remove('p1')).toBe(true)
+    expect(await api.rename('p/1', 'Hall tablet')).toEqual({ ok: true, phone: { ...PHONE, name: 'Hall tablet' } })
+    expect(await api.remove('p1')).toEqual({ ok: true })
     expect(calls).toEqual([
       { method: 'GET', url: '/api/v1/phones', body: undefined },
       { method: 'PATCH', url: '/api/v1/phones/p%2F1', body: { name: 'Hall tablet' } },
@@ -78,25 +81,54 @@ describe('phones of the real home', () => {
     ])
   })
 
+  it('sends the settings PIN in the body, never in the address', async () => {
+    const { api, calls } = home(json(PHONE), empty(204))
+    expect(await api.rename('p1', 'Kitchen tablet', '2468')).toEqual({ ok: true, phone: PHONE })
+    expect(await api.remove('p1', '2468')).toEqual({ ok: true })
+    expect(calls).toEqual([
+      { method: 'PATCH', url: '/api/v1/phones/p1', body: { name: 'Kitchen tablet', pin: '2468' } },
+      { method: 'DELETE', url: '/api/v1/phones/p1', body: { pin: '2468' } },
+    ])
+    for (const call of calls) expect(call.url).not.toContain('2468')
+  })
+
+  it('says why a phone of someone who lives here was not changed', async () => {
+    for (const [code, status] of [
+      ['pin_required', 403],
+      ['pin_wrong', 403],
+      ['pin_not_set', 403],
+      ['pin_unknown', 403],
+      ['pin_invalid', 422],
+    ] as const) {
+      expect(await home(json({ error: code }, status)).api.remove('p1')).toEqual({ ok: false, problem: code })
+      expect(await home(json({ error: code }, status)).api.rename('p1', 'x')).toEqual({ ok: false, problem: code })
+    }
+    expect(await home(json({ error: 'invalid_name' }, 422)).api.rename('p1', 'x')).toEqual({
+      ok: false,
+      problem: 'invalid_name',
+    })
+  })
+
   it('reports what did not work as values, never as exceptions', async () => {
     const down = home(new TypeError('network'))
     expect(await down.api.list()).toBeNull()
-    expect(await down.api.rename('p1', 'x')).toBeNull()
-    expect(await down.api.remove('p1')).toBe(false)
+    expect(await down.api.rename('p1', 'x')).toEqual({ ok: false, problem: 'failed' })
+    expect(await down.api.remove('p1')).toEqual({ ok: false, problem: 'failed' })
     expect(await down.api.pairingStatus()).toBeNull()
     expect(await down.api.openPairing({ role: 'guest' })).toEqual({ ok: false, problem: 'failed' })
     expect(await down.api.setPin({ new: '2468' })).toEqual({ ok: false, problem: 'failed' })
     await expect(down.api.closePairing()).resolves.toBeUndefined()
 
-    expect(await home(json({ error: 'invalid_name' }, 422)).api.rename('p1', '')).toBeNull()
     expect(await home(json({ error: 'not_allowed' }, 403)).api.list()).toBeNull()
+    expect(await home(json({ error: 'not_allowed' }, 403)).api.remove('p1')).toEqual({ ok: false, problem: 'failed' })
     // Already removed counts as removed.
-    expect(await home(json({ error: 'unknown_phone' }, 404)).api.remove('p1')).toBe(true)
+    expect(await home(json({ error: 'unknown_phone' }, 404)).api.remove('p1')).toEqual({ ok: true })
   })
 
   it('treats a home without these routes as "cannot add phones right now"', async () => {
-    expect(await home(empty(404)).api.pairingStatus()).toEqual({ available: false, pin_set: false })
-    expect(await home(json({ error: 'unavailable' }, 503)).api.pairingStatus()).toEqual({ available: false, pin_set: false })
+    const none = { available: false, pin_set: false, pin_unknown: false }
+    expect(await home(empty(404)).api.pairingStatus()).toEqual(none)
+    expect(await home(json({ error: 'unavailable' }, 503)).api.pairingStatus()).toEqual(none)
     expect(await home(empty(404)).api.openPairing({ role: 'guest' })).toEqual({ ok: false, problem: 'unavailable' })
     expect(await home(json({ error: 'unavailable' }, 503)).api.openPairing({ role: 'guest' })).toEqual({
       ok: false,
@@ -105,6 +137,7 @@ describe('phones of the real home', () => {
     expect(await home(json({ available: false, pin_set: true })).api.pairingStatus()).toEqual({
       available: false,
       pin_set: true,
+      pin_unknown: false,
     })
   })
 
@@ -119,9 +152,13 @@ describe('phones of the real home', () => {
   })
 
   it('names every PIN problem', async () => {
-    for (const problem of ['pin_not_set', 'pin_required', 'pin_wrong'] as const) {
+    for (const problem of ['pin_not_set', 'pin_required', 'pin_wrong', 'pin_unknown'] as const) {
       expect(await home(json({ error: problem }, 403)).api.openPairing({ role: 'member' })).toEqual({ ok: false, problem })
     }
+    expect(await home(json({ error: 'pin_invalid' }, 422)).api.openPairing({ role: 'member', pin: ' 12' })).toEqual({
+      ok: false,
+      problem: 'pin_invalid',
+    })
     expect(await home(json({ error: 'invalid_grant' }, 422)).api.openPairing({ role: 'guest' })).toEqual({
       ok: false,
       problem: 'failed',
@@ -132,32 +169,44 @@ describe('phones of the real home', () => {
     })
   })
 
-  it('asks when to try again once the PIN is locked', async () => {
-    const locked = home(
-      json({ error: 'pin_locked' }, 429),
-      json({ available: true, pin_set: true, pin_retry_at: '2026-01-10T12:05:00Z' }),
-    )
-    expect(await locked.api.openPairing({ role: 'admin', pin: '0000' })).toEqual({
+  it('counts down from the home\'s Retry-After, on this screen\'s own clock', async () => {
+    const locked = (seconds: string | null) =>
+      new Response(JSON.stringify({ error: 'pin_locked' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', ...(seconds === null ? {} : { 'Retry-After': seconds }) },
+      })
+    const opened = home(locked('90'))
+    expect(await opened.api.openPairing({ role: 'admin', pin: '0000' })).toEqual({
       ok: false,
       problem: 'pin_locked',
-      retryAt: '2026-01-10T12:05:00Z',
+      retryAt: '2026-01-10T12:01:30.000Z',
     })
-    expect(locked.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
-      'POST /api/v1/pairing',
-      'GET /api/v1/pairing',
-    ])
-    // Without a time, the screen just says "in a moment".
-    expect(await home(json({ error: 'pin_locked' }, 429), empty(500)).api.openPairing({ role: 'admin', pin: '0' })).toEqual({
+    // One request: nothing compares the home's clock with this one.
+    expect(opened.calls.map((call) => `${call.method} ${call.url}`)).toEqual(['POST /api/v1/pairing'])
+    expect(await home(locked('30')).api.setPin({ current: '0000', new: '1111' })).toEqual({
       ok: false,
       problem: 'pin_locked',
+      retryAt: '2026-01-10T12:00:30.000Z',
     })
+    expect(await home(locked('5')).api.remove('p1', '0000')).toEqual({
+      ok: false,
+      problem: 'pin_locked',
+      retryAt: '2026-01-10T12:00:05.000Z',
+    })
+    // Without a usable time, the screen just says "in a moment".
+    for (const header of [null, 'soon', '-3', 'Wed, 21 Oct 2026 07:28:00 GMT']) {
+      expect(await home(locked(header)).api.openPairing({ role: 'admin', pin: '0' })).toEqual({
+        ok: false,
+        problem: 'pin_locked',
+      })
+    }
   })
 
   it('chooses the settings PIN', async () => {
     const { api, calls } = home(empty(204))
     expect(await api.setPin({ new: '2468' })).toEqual({ ok: true })
     expect(calls).toEqual([{ method: 'PUT', url: '/api/v1/settings-pin', body: { new: '2468' } }])
-    for (const [code, status] of [['pin_wrong', 403], ['pin_invalid', 422], ['pin_locked', 429]] as const) {
+    for (const [code, status] of [['pin_wrong', 403], ['pin_invalid', 422], ['pin_locked', 429], ['pin_unknown', 403]] as const) {
       expect(await home(json({ error: code }, status)).api.setPin({ new: '1' })).toEqual({ ok: false, problem: code })
     }
   })
@@ -171,11 +220,13 @@ describe('phones of the real home', () => {
     send({ type: 'phones_changed', added: PHONE })
     send({ type: 'pairing_alert', kind: 'code_reused', phone: PHONE })
     send({ type: 'pairing_alert', kind: 'window_closed' })
+    send({ type: 'pairing_alert', kind: 'pin_changed' })
     expect(events).toEqual([
       { type: 'phones_changed' },
       { type: 'phones_changed', added: PHONE },
       { type: 'pairing_alert', kind: 'code_reused', phone: PHONE },
       { type: 'pairing_alert', kind: 'window_closed' },
+      { type: 'pairing_alert', kind: 'pin_changed' },
     ])
     unsubscribe()
     expect(listening()).toBe(false)

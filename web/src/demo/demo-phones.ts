@@ -6,7 +6,7 @@
 import i18n from 'i18next'
 
 import type { OpenPairing, PairingStatus, PairingWindow, Phone, QrMatrix, SetPin } from '@/api/generated'
-import type { OpenPairingResult, PhonesApi, PhonesEvent, SetPinResult } from '@/phones/api'
+import type { OpenPairingResult, PhonesApi, PhonesEvent, PinRefusal, RemoveResult, RenameResult, SetPinResult } from '@/phones/api'
 import { PIN_MAX_DIGITS, PIN_MIN_DIGITS } from '@/phones/logic'
 import { connectPhones } from '@/phones/phones-store'
 
@@ -184,6 +184,7 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
     return {
       available: true,
       pin_set: pin !== null,
+      pin_unknown: false,
       ...(window === undefined ? {} : { window }),
       ...(lockedUntil > now() ? { pin_retry_at: new Date(lockedUntil).toISOString() } : {}),
     }
@@ -201,6 +202,18 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
     wrongPins = 0
     lockedUntil = now() + lockMs
     return 'pin_locked'
+  }
+
+  const lockedUntilIso = () => new Date(lockedUntil).toISOString()
+
+  /** null: anyone may change `phone` with `given` (a guest, or the right PIN). */
+  const pinFor = (phone: Phone, given: string | undefined): { problem: PinRefusal; retryAt?: string } | null => {
+    if (phone.role === 'guest') return null
+    if (pin === null) return { problem: 'pin_not_set' }
+    if (given === undefined) return { problem: 'pin_required' }
+    const problem = checkPin(given)
+    if (problem === 'pin_locked') return { problem, retryAt: lockedUntilIso() }
+    return problem === null ? null : { problem }
   }
 
   const join = () => {
@@ -225,17 +238,24 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
   return {
     list: () => Promise.resolve([...phones]),
 
-    rename(id, name) {
+    rename(id, name, given): Promise<RenameResult> {
       const phone = phones.find((other) => other.id === id)
-      if (phone === undefined || name.trim() === '') return Promise.resolve(null)
+      if (phone === undefined) return Promise.resolve({ ok: false, problem: 'failed' })
+      if (name.trim() === '') return Promise.resolve({ ok: false, problem: 'invalid_name' })
+      const refused = pinFor(phone, given)
+      if (refused !== null) return Promise.resolve({ ok: false, ...refused })
       const renamed = { ...phone, name: name.trim() }
       phones = phones.map((other) => (other.id === id ? renamed : other))
-      return Promise.resolve(renamed)
+      return Promise.resolve({ ok: true, phone: renamed })
     },
 
-    remove(id) {
-      phones = phones.filter((phone) => phone.id !== id)
-      return Promise.resolve(true)
+    remove(id, given): Promise<RemoveResult> {
+      const phone = phones.find((other) => other.id === id)
+      if (phone === undefined) return Promise.resolve({ ok: true })
+      const refused = pinFor(phone, given)
+      if (refused !== null) return Promise.resolve({ ok: false, ...refused })
+      phones = phones.filter((other) => other.id !== id)
+      return Promise.resolve({ ok: true })
     },
 
     pairingStatus: () => Promise.resolve(status()),
@@ -248,9 +268,7 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
         if (pin === null) return Promise.resolve({ ok: false, problem: 'pin_not_set' })
         if (request.pin === undefined) return Promise.resolve({ ok: false, problem: 'pin_required' })
         const problem = checkPin(request.pin)
-        if (problem === 'pin_locked') {
-          return Promise.resolve({ ok: false, problem, retryAt: new Date(lockedUntil).toISOString() })
-        }
+        if (problem === 'pin_locked') return Promise.resolve({ ok: false, problem, retryAt: lockedUntilIso() })
         if (problem !== null) return Promise.resolve({ ok: false, problem })
       }
       close()
@@ -272,11 +290,15 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
     setPin(request: SetPin): Promise<SetPinResult> {
       const digits = new RegExp(`^[0-9]{${String(PIN_MIN_DIGITS)},${String(PIN_MAX_DIGITS)}}$`)
       if (!digits.test(request.new)) return Promise.resolve({ ok: false, problem: 'pin_invalid' })
-      if (pin !== null) {
+      const first = pin === null
+      if (!first) {
         const problem = checkPin(request.current)
+        if (problem === 'pin_locked') return Promise.resolve({ ok: false, problem, retryAt: lockedUntilIso() })
         if (problem !== null) return Promise.resolve({ ok: false, problem })
       }
       pin = request.new
+      // Like the real home: every admin hears about it.
+      emit({ type: 'pairing_alert', kind: first ? 'pin_chosen' : 'pin_changed' })
       return Promise.resolve({ ok: true })
     },
 

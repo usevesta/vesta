@@ -3,6 +3,7 @@
  * own layers (the REST calls of `src/live/phones.ts`, the two WebSocket
  * messages, and the store behind the screen). The simulated home has no
  * real phones: its development routes play the phone that scans the code.
+ * Its settings PIN starts cleared, so the panel chooses it here.
  *
  *   pnpm test:e2e                                        # starts a hub with cargo
  *   VESTA_HUB_URL=http://127.0.0.1:8080 pnpm test:e2e    # uses a running hub
@@ -15,7 +16,7 @@ import { createDeviceStore } from '@/live/device-store'
 import { createLiveClient, requestIdGenerator, type LiveClient } from '@/live/live-client'
 import { createLivePhonesApi } from '@/live/phones'
 import { WS_PATH } from '@/lib/ws/url'
-import type { PhonesApi } from '@/phones/api'
+import type { PhonesApi, PhonesEvent } from '@/phones/api'
 import { qrDrawing } from '@/phones/logic'
 import {
   chooseGrant,
@@ -25,13 +26,17 @@ import {
   openAddFlow,
   removePhone,
   renamePhone,
+  restartAddFlow,
   submitPin,
+  submitPromptPin,
   usePhonesStore,
   type AddFlow,
 } from '@/phones/phones-store'
 
 const NO_WAKE_SIGNALS = { subscribe: () => () => undefined }
 const PIN = '2468'
+/** A hub this run started: fresh, so nothing below may be skipped. */
+const OWN_HUB = (process.env.VESTA_HUB_URL ?? '') === ''
 
 function waitUntil(check: () => boolean, timeoutMs = 10_000): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -49,6 +54,8 @@ let hub: RunningHub | undefined
 let client: LiveClient | undefined
 let api: PhonesApi | undefined
 let disconnect: () => void = () => undefined
+/** What the home said on the WebSocket, as the store hears it. */
+const heard: PhonesEvent[] = []
 
 const flow = (): AddFlow | null => usePhonesStore.getState().flow
 const step = () => flow()?.step
@@ -84,6 +91,7 @@ beforeAll(async () => {
   await waitUntil(() => store.getState().synced)
   api = createLivePhonesApi(client, { baseUrl: hub.baseUrl })
   disconnect = connectPhones(api)
+  api.subscribe((event) => heard.push(event))
 }, 600_000)
 
 afterAll(async () => {
@@ -127,7 +135,7 @@ describe('adding a phone to the simulated home, end to end', () => {
     await waitUntil(() => usePhonesStore.getState().phones.some((phone) => phone.id === added.phone.id))
 
     // "Whose phone is this?"
-    expect(await renamePhone(added.phone.id, "Robin's phone")).toBe(true)
+    expect(await renamePhone(added.phone, "Robin's phone")).toBe('done')
     expect(flow()).toMatchObject({ step: 'added', phone: { name: "Robin's phone" } })
 
     // A second phone tries the same code.
@@ -137,8 +145,8 @@ describe('adding a phone to the simulated home, end to end', () => {
       expect(flow()).toMatchObject({ step: 'reused', phone: { id: added.phone.id } })
     }
 
-    // "Remove": gone at once.
-    expect(await removePhone(added.phone.id)).toBe(true)
+    // "Remove": gone at once, and a guest's phone takes no PIN.
+    expect(await removePhone(added.phone)).toBe('done')
     expect((await home().list())?.some((phone) => phone.id === added.phone.id)).toBe(false)
 
     // Leaving the screen stops the code.
@@ -154,26 +162,61 @@ describe('adding a phone to the simulated home, end to end', () => {
     await chooseGrant({ role: 'member' })
     const asked = flow()
     if (asked?.step !== 'pin') throw new Error(`expected the PIN pad, got ${String(asked?.step)}`)
-
-    if (asked.mode === 'choose') {
-      // A fresh home: choose the PIN, which then shows the code.
-      await submitPin(PIN)
-      expect(step()).toBe('code')
-      closeAddFlow()
-
-      // Now it is asked for, and a wrong one is refused in plain terms.
-      await openAddFlow()
-      expect(usePhonesStore.getState().pinSet).toBe(true)
-      await chooseGrant({ role: 'admin' })
-      expect(flow()).toMatchObject({ step: 'pin', mode: 'enter' })
-      await submitPin('0000')
-      expect(flow()).toMatchObject({ step: 'pin', mode: 'enter', problem: 'wrong' })
-      await submitPin(PIN)
-      expect(flow()).toMatchObject({ step: 'code', window: { role: 'admin' } })
-    } else {
+    if (asked.mode !== 'choose') {
       // A shared hub that already has a PIN this test does not know.
+      expect(OWN_HUB).toBe(false)
       expect(asked.mode).toBe('enter')
+      closeAddFlow()
+      return
     }
+
+    // A fresh simulated home: choose the PIN, which then shows the code,
+    // and every admin hears that it was chosen.
+    await submitPin(PIN)
+    expect(step()).toBe('code')
+    await waitUntil(() => heard.some((event) => event.type === 'pairing_alert' && event.kind === 'pin_chosen'))
     closeAddFlow()
+
+    // Now it is asked for, and a wrong one is refused in plain terms.
+    await openAddFlow()
+    expect(usePhonesStore.getState().pinSet).toBe(true)
+    await chooseGrant({ role: 'admin' })
+    expect(flow()).toMatchObject({ step: 'pin', mode: 'enter' })
+    await submitPin('0000')
+    expect(flow()).toMatchObject({ step: 'pin', mode: 'enter', problem: 'wrong' })
+    await submitPin(PIN)
+    expect(flow()).toMatchObject({ step: 'code', window: { role: 'admin' } })
+
+    // The phone that joins, named and undone in the same flow: no PIN again.
+    expect((await dev('phone-joined', { name: 'iPad' })).ok).toBe(true)
+    await waitUntil(() => step() === 'added')
+    const added = flow()
+    if (added?.step !== 'added') throw new Error('expected the added step')
+    expect(added.phone.role).toBe('admin')
+    expect(await renamePhone(added.phone, 'Hall iPad')).toBe('done')
+    expect(await removePhone(added.phone)).toBe('done')
+    expect(usePhonesStore.getState().pinPrompt).toBeNull()
+    restartAddFlow()
+    closeAddFlow()
+  })
+
+  it('takes the PIN to remove someone who lives here from the list', async () => {
+    await loadPhones()
+    const member = usePhonesStore.getState().phones.find((phone) => phone.role !== 'guest')
+    if (member === undefined || !usePhonesStore.getState().pinSet) {
+      // Only a shared hub may lack them; the simulated home has both by now.
+      expect(OWN_HUB).toBe(false)
+      return
+    }
+    expect(await removePhone(member)).toBe('asking')
+    expect(usePhonesStore.getState().pinPrompt).toMatchObject({ mode: 'enter', problem: null })
+    // Still there until the PIN is given.
+    expect((await home().list())?.some((phone) => phone.id === member.id)).toBe(true)
+
+    await submitPromptPin('9999')
+    expect(usePhonesStore.getState().pinPrompt).toMatchObject({ problem: 'wrong' })
+    await submitPromptPin(PIN)
+    expect(usePhonesStore.getState().pinPrompt).toBeNull()
+    expect((await home().list())?.some((phone) => phone.id === member.id)).toBe(false)
   })
 })

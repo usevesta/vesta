@@ -6,8 +6,8 @@
  */
 import type { OpenPairing, PairingAlertKind, PairingStatus, Phone, SetPin } from '@/api/generated'
 
-/** Why a code could not be shown. */
-export type OpenPairingProblem =
+/** Why the home did not do something that takes the settings PIN. */
+export type PinRefusal =
   /** No settings PIN has been chosen yet. */
   | 'pin_not_set'
   /** A PIN exists and none was sent. */
@@ -15,18 +15,51 @@ export type OpenPairingProblem =
   | 'pin_wrong'
   /** Too many wrong PINs: see `retryAt`. */
   | 'pin_locked'
+  /** Not 4 to 8 digits. */
+  | 'pin_invalid'
+  /** The home cannot check its PIN right now: nothing that needs it can be done. */
+  | 'pin_unknown'
+
+export const PIN_REFUSALS: readonly PinRefusal[] = [
+  'pin_not_set',
+  'pin_required',
+  'pin_wrong',
+  'pin_locked',
+  'pin_invalid',
+  'pin_unknown',
+]
+
+export function isPinRefusal(problem: string): problem is PinRefusal {
+  return (PIN_REFUSALS as readonly string[]).includes(problem)
+}
+
+/** A refusal, and when to try again (this screen's clock) once the PIN is locked. */
+interface Refused<Problem> {
+  readonly ok: false
+  readonly problem: Problem
+  readonly retryAt?: string
+}
+
+/** Why a code could not be shown. */
+export type OpenPairingProblem =
+  | PinRefusal
   /** This home cannot add phones right now. */
   | 'unavailable'
   /** Anything else (the home did not answer, or said something odd). */
   | 'failed'
 
-export type OpenPairingResult =
-  | { readonly ok: true; readonly status: PairingStatus }
-  | { readonly ok: false; readonly problem: OpenPairingProblem; readonly retryAt?: string }
+export type OpenPairingResult = { readonly ok: true; readonly status: PairingStatus } | Refused<OpenPairingProblem>
 
-export type SetPinProblem = 'pin_wrong' | 'pin_invalid' | 'pin_locked' | 'failed'
+export type SetPinProblem = 'pin_wrong' | 'pin_invalid' | 'pin_locked' | 'pin_unknown' | 'failed'
 
-export type SetPinResult = { readonly ok: true } | { readonly ok: false; readonly problem: SetPinProblem }
+export type SetPinResult = { readonly ok: true } | Refused<SetPinProblem>
+
+/** Why a phone could not be renamed or removed. */
+export type ChangePhoneProblem = PinRefusal | 'invalid_name' | 'failed'
+
+export type RenameResult = { readonly ok: true; readonly phone: Phone } | Refused<ChangePhoneProblem>
+
+export type RemoveResult = { readonly ok: true } | Refused<ChangePhoneProblem>
 
 /** What the home tells the people at the panel while they add a phone. */
 export type PhonesEvent =
@@ -36,10 +69,10 @@ export type PhonesEvent =
 export interface PhonesApi {
   /** Every phone of this home; null when the home could not be asked. */
   list: () => Promise<Phone[] | null>
-  /** The phone with its new name; null when it could not be renamed. */
-  rename: (id: string, name: string) => Promise<Phone | null>
-  /** True once the phone is gone (also when it already was). */
-  remove: (id: string) => Promise<boolean>
+  /** Anyone who is not a guest takes the settings PIN. */
+  rename: (id: string, name: string, pin?: string) => Promise<RenameResult>
+  /** Done once the phone is gone (also when it already was). Anyone who is not a guest takes the settings PIN. */
+  remove: (id: string, pin?: string) => Promise<RemoveResult>
   /** Whether a code is being shown; null when the home could not be asked. */
   pairingStatus: () => Promise<PairingStatus | null>
   /** Start showing a code for one kind of phone. */

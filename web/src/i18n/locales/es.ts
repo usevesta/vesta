@@ -135,9 +135,22 @@ export const es: Translation = {
       failed: 'No ha funcionado. Inténtalo de nuevo.',
       ok: 'Aceptar',
       delete: 'Borrar la última cifra',
+      enteredOne: '1 cifra escrita',
       entered: '{{value}} cifras escritas',
+      removeBody: 'Hace falta para quitar {{name}}.',
+      renameBody: 'Hace falta para cambiar el nombre de {{name}}.',
       seconds: '{{value}} s',
       minutes: '{{value}} min',
+    },
+    pinUnknown: {
+      title: 'No se puede comprobar el PIN de ajustes',
+      body: 'Se pueden seguir añadiendo invitados. Para añadir o quitar a alguien de casa, quien instaló la pantalla tiene que arreglar el PIN de ajustes.',
+      back: 'Atrás',
+      ok: 'Entendido',
+    },
+    pinAlert: {
+      chosen: 'Se ha elegido un PIN de ajustes',
+      changed: 'Se ha cambiado el PIN de ajustes',
     },
     code: {
       title: 'Escanea este código con el móvil',
