@@ -44,6 +44,10 @@ keepawake.workspace = true
 # Loopback-only cleartext and the screen controls (Kotlin).
 tauri-plugin-vesta-panel.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+# The safe area and the idle timer (Swift).
+tauri-plugin-vesta-panel.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

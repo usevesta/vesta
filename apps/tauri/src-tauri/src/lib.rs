@@ -49,8 +49,8 @@ pub fn run() {
 
 fn try_run() -> anyhow::Result<()> {
     let builder = tauri::Builder::default();
-    // Native side of the panel window (see `kiosk/android.rs`).
-    #[cfg(target_os = "android")]
+    // Native side of the panel window (see `kiosk/android.rs`, `kiosk/ios.rs`).
+    #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_vesta_panel::init());
     let app = builder
         .invoke_handler(tauri::generate_handler![
