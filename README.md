@@ -57,6 +57,9 @@ says what to update.
 On Android the app draws with the system's WebView, which is updated through the **Play Store**
 ("Android System WebView", and "Google Chrome" on Android 7 to 9), not with the tablet's system
 updates. A wall tablet that has not been updated in years usually only needs those two updated.
+A tablet without the Play Store can only get a newer WebView from its maker (its own app store or
+a system update); if there is none, it cannot be the wall panel, and the page says so. In the app
+the screen stays on while that page shows.
 On an iPad or iPhone the engine comes with the system (Settings › General › Software Update).
 
 ## Development loop
