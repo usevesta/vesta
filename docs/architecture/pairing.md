@@ -1,6 +1,6 @@
 # Pairing & the Secure Link
 
-Status: **design, revised after an adversarial review.** Implemented in `crates/vesta-link` (v1: on the home network; v1.1: away from home).
+Status: **design, revised after an adversarial review; partly implemented.** `crates/vesta-link` implements pairing with the QR code, the list of phones and the authenticated connection on the home network (v1). What exists, what does not, and where the code differs from this design is listed under [Implementation status](#implementation-status). Away from home is v1.1.
 
 This document specifies how a phone or tablet becomes a trusted client of a home ("Add a phone"), how it reaches the Hub afterwards, and what an attacker can and cannot do. How the UI and API are served on each device (one-time login code + `HttpOnly` cookie) is covered in [`local-session.md`](local-session.md); this document covers everything between devices.
 
@@ -15,7 +15,7 @@ This document specifies how a phone or tablet becomes a trusted client of a home
 ## Identities
 | Key | Where it lives | Notes |
 |---|---|---|
-| **Hub key** (Ed25519, iroh `SecretKey`) | Hub data dir, file mode `0600`. On Android: app-private storage encrypted with an Android Keystore key, excluded from Auto Backup (`dataExtractionRules`). | Its public key (iroh `EndpointId`) **is the home's address**. Generated on first start. Treated as **semi-secret**: only paired devices should know it (see threat model). |
+| **Hub key** (Ed25519, iroh `SecretKey`) | Hub data dir, file mode `0600`. On Android: app-private storage encrypted with an Android Keystore key, excluded from Auto Backup (`dataExtractionRules`). | Its public key (iroh `EndpointId`) **is the home's address**. Generated on first start. Treated as **semi-secret**: only paired devices should know it (see threat model). On the home network it is not secret at all: any device there can learn it from the hub with one connection attempt (see [Implementation status](#implementation-status)). |
 | **Client key**, one **per home** (Ed25519) | Encrypted at rest with a key held by the OS keystore: iOS Keychain (`…ThisDeviceOnly`); macOS data-protection keychain (needs a signed app + entitlement); Android Keystore (excluded from backup); Windows DPAPI; Linux Secret Service, falling back to a `0600` file when there is none (headless). | Separate keys per home, so two homes cannot tell they share a phone. Never transmitted. |
 
 Honest limits:
@@ -69,10 +69,10 @@ Honest limits:
 
 ### Window rules
 - `vesta/pair/1` is accepted **only while a window is open**. At other times the connection is closed right after the handshake.
-- **Direct path only:** a pairing over a relay is refused, so a photo of the QR is useless away from the home network. In v1 relays are disabled anyway; in v1.1 the hub checks the connection's selected path.
-- **No failure counter for the QR.** S cannot be guessed, and a counter would let anyone who knows the hub's address block "Add a phone" by sending junk. Instead there is one global rate limit on unknown keys.
+- **Direct path only:** a pairing over a relay is refused, so a photo of the QR is useless away from the home network. In v1 relays are disabled anyway; in v1.1 the hub checks the connection's selected path. (As built, v1 also requires a home-network address at the other end: a direct path alone can come from the internet.)
+- **No failure counter for the QR.** S cannot be guessed, and a counter would let anyone who knows the hub's address block "Add a phone" by sending junk. Instead there is one global rate limit on unknown keys. (As built there is no shared limit at all, for the same reason: see [Implementation status](#implementation-status).)
 - **A used S answers loudly.** If a second phone presents an S that was already used, the panel and that phone both say "Someone else used this code", and the panel offers to remove the phone that used it. A photographed QR cannot win silently.
-- **0-RTT is never used.** `PairRequest` and commands are never accepted as QUIC early data: the hub never calls `into_0rtt`, and a test asserts it.
+- **0-RTT is never used.** `PairRequest` and commands are never accepted as QUIC early data: the hub never calls `into_0rtt`, and a test asserts it. (iroh always allows early data at the TLS layer; see [Implementation status](#implementation-status) for what the guarantee rests on.)
 
 ### Device name
 The phone suggests a name. Since iOS 16 that is usually just "iPhone", so the panel asks for a friendly name right after adding ("Whose phone is this?"). The name is a label, never a security check.
@@ -85,6 +85,8 @@ https://<pairing domain>/p#<base64url(payload)>
 ```
 
 - `payload` = `version (1 byte) ‖ hub EndpointId (32 bytes) ‖ secret (16 bytes) ‖ LAN address hints`. Binary keeps the QR small and easy to scan from a wall-mounted screen.
+  - `version` is `1`. A hint is `4 ‖ IPv4 (4 bytes) ‖ port (2 bytes, big endian)` or `6 ‖ IPv6 (16 bytes) ‖ port (2 bytes, big endian)`; at most 8 hints, home-network IPv4 addresses first. Decoding is strict: an unknown version or hint kind, a truncated or trailing byte, or port 0 is refused.
+  - The payload is base64url without padding. The default pairing domain is `pair.usevesta.com` (`DEFAULT_PAIRING_DOMAIN`, configurable per hub). The phone does not check the domain: it is not a security boundary.
 - The part after `#` is never sent to a server, but scripts on the page could read it. So the page at the pairing domain is **static HTML with `Content-Security-Policy: script-src 'none'`**, and only explains how to install VESTA.
 - The domain is a project-controlled static site (a GitHub Pages subdomain works). It is a convenience for opening the app, not a dependency: the app can scan the QR itself.
 - Because S rotates while the screen is open, someone who leaves to install the app first can come back and scan again.
@@ -119,8 +121,9 @@ https://<pairing domain>/p#<base64url(payload)>
 ## Data at rest
 | Where | Contents |
 |---|---|
-| Hub `clients.json` | EndpointId, name, role, created/expires/last-seen per client. Public keys only. |
+| Hub `clients.json` | `schema_version`, an opaque `home_id`, and per client: an opaque id (what the API shows), EndpointId, name, role, created/expires/last-seen. Public keys only. Written atomically, mode `0600`. |
 | Hub `identity.key` | Hub secret key (see Identities). |
+| Hub `clients.lock` | Empty. Locked by the running hub so a second one cannot use the same directory. |
 | Phone | Per-home key in the keystore; per-home entry (hub EndpointId, name, role, cached addresses, mDNS name secret). |
 
 Pairing secrets live only in memory, and only while a window is open.
@@ -146,6 +149,61 @@ Out of scope for now: a compromised hub OS, malware with root on the phone.
 - **Signed hub-key rotation** pushed to current phones. This limits the damage of a leaked EndpointId and is also the base for "move to new hardware".
 - **Delay address candidates until the hook accepts:** to be raised with iroh upstream (see the EndpointId row of the threat model).
 - **Self-hosted relay** setting.
+
+## Implementation status
+
+`crates/vesta-link` (features `hub` and `client`; iroh 1.5 built with `default-features = false, features = ["tls-ring"]`, so without iroh's port mapper and metrics). An independent security review of the first version found no way to pair without the current code or to reach `vesta/api/1` without a paired key; what it did find is fixed as listed here, or listed as still open.
+
+### Implemented and tested
+| Rule | Where | Test |
+|---|---|---|
+| QR payload and link, strict decoding, secret from the OS CSPRNG, constant-time compare, `Debug` redacted | `payload.rs` | unit tests (round trip, every truncation, unknown version, garbage, foreign links) |
+| Window: role fixed at open, guests need a future end time, rotation every 30 s, current and previous secret accepted, single use, closes by itself after 10 min, replaced window | `window.rs` (pure state machine, time and randomness passed in) | unit tests |
+| Rotation and the 10-minute limit run on a monotonic clock **and** the wall clock, whichever gets there first: setting the wall clock back cannot keep a code or the window alive, and a jump ahead only closes early | `window.rs` (`Moment`), `Clock::monotonic` | unit tests; loopback test |
+| No failure counter and no shared limit on pairing: junk from other keys never keeps a real phone out | `host.rs` (hook) | loopback test (40 wrong codes with the clock standing still, then junk in parallel with the real phone) |
+| Before the handshake: QUIC Retry (the sender must prove its address), at most 8 handshakes in progress per source (an IPv4 address or an IPv6 /64) out of 64, handshake dropped after 5 s | `host.rs` (`accept_loop`, `handshake`) | unit tests for the per-source count; Retry runs in every loopback test; **no test with stalled handshakes** |
+| A silent peer, an unfinished, an oversized or a truncated pairing request: dropped, nothing changes | `host.rs` (`serve_pair`) | loopback tests |
+| Hub identity (`identity.key`, `0600`, created on first start) and `clients.json`; the directory is fsynced after each rename; temporary files left by a crash are swept at start; one hub per data directory (an OS file lock on `clients.lock`, so two hubs cannot overwrite each other's list or undo each other's removals) | `store.rs`, `lib.rs` | unit tests (mode, restart, damaged file, newer schema, failed save, sweep, lock); loopback test (second hub refused) |
+| Guest expiry cannot be undone by the clock: an expired guest is **deleted** from `clients.json`; the latest time seen is stored (`latest_time`) and time never counts as earlier than it or than any stored added/last-seen time | `store.rs` (`purge`, `observe`), `host.rs` (tick) | unit tests; loopback test (clock set back, then restart) |
+| No trustworthy time: while the clock reads more than 5 s earlier than the latest time seen, guests are not listed, not accepted and disconnected (not deleted); everyone else is unaffected | `store.rs` | unit test; loopback test |
+| Removing a phone never fails open: it is cut off, refused by the hook and gone from memory **before** the save; if the save fails the caller gets an error and the save is repeated until it works | `host.rs` (`remove_phone`, deny set), `store.rs` (`remove`, `flush`) | unit test; loopback test (data directory gone) |
+| Endpoint: `Minimal` preset, `RelayMode::Disabled`, no address lookup service: nothing published, nothing resolved | `host.rs`, `client.rs` | by construction |
+| `vesta/pair/1` only while a window is open, otherwise closed right after the handshake (`after_handshake` hook) | `host.rs` | loopback test (never opened, closed, timed out) |
+| Pairing only at home-network addresses: the hook requires every path's remote address to be private, unique-local, link-local or loopback; the QR code only carries such addresses; the phone only dials and stores such addresses | `payload.rs` (`is_home_network`), `host.rs`, `client.rs` | unit test of the address rule; loopback test of the hints and of the phone's refusal. **The hook's refusal of a public source address is not exercised** (it needs a non-private peer) |
+| `PairRequest`/`PairResponse`; the phone only talks to the key in the QR; a fresh key per home | `wire.rs`, `client.rs` | loopback tests |
+| A used secret answers loudly on both sides (`LinkEvent::CodeReused` with the phone that used it; the second phone gets "someone else used this code") | `window.rs`, `host.rs` | unit test; loopback test |
+| A phone of this home that scans a code for a lesser role is refused and the code stays unused; a changed role or end time closes its open connections | `host.rs` (`Shared::pair`) | loopback test |
+| `vesta/api/1` admits only paired, unexpired keys (hook); at most 4 connections per phone; each stream is handed to the Hub as bytes with the phone's opaque id | `host.rs` (`LinkHost::api_streams`) | loopback test |
+| Last-seen times stay in memory and reach the file at most once a minute, not on every connect and disconnect | `store.rs` (`touch`, `flush`) | unit test |
+
+Loopback tests (`crates/vesta-link/tests/pairing.rs`) run a home and phones as iroh endpoints in one process, without relays or internet. `cargo run -p vesta-link --all-features --example pair_in_process` shows the whole flow.
+
+### Differences from the design above
+- **The hub key is not secret on the home network.** iroh's server answers every handshake with the hub's key, whatever the client asks for, so any device that can reach the hub's port learns its EndpointId with one connection attempt. ("Semi-secret" in the Identities table holds only against people who are not on the home network. A phone does **not** give it away to someone merely listening: iroh 1.5 does not put the hub id in the ClientHello.) What an id is good for without a paired key is the "Anyone who learned the hub's EndpointId" row of the threat model.
+- **No global rate limit on unknown keys.** The design asked for one in the hook. There it bounds nothing (the handshake is already paid for and the answer is a refusal either way), and on the pairing path it let anyone on the Wi-Fi keep real phones out, against the threat model. What strangers can cost is bounded before the handshake instead (Retry, per-source cap, timeout; see the table).
+- **0-RTT.** iroh's server TLS configuration always allows early data (`max_early_data_size = u32::MAX`) and the endpoint builder has no switch for it, so early data cannot be refused at the TLS layer. The guarantee rests on what this document asked for: the hub obtains a connection only by awaiting the complete handshake and never calls `into_0rtt`, so nothing a phone sends is read before that phone has proved it is live; a replayed first flight never completes a handshake and never reaches a handler. Streams flagged as early data are refused as well. Two limits, stated plainly: a client that chose to put its request in 0-RTT packets would still have it processed, but only once its handshake has completed (VESTA's own client never sends early data: it makes a new endpoint, hence no session ticket, for every connection); and the test is a **source check** (it searches every source file of the crate for the `into_0rtt` call), not a network test with a replayed flight.
+- **"Direct path only" became "home-network addresses only"** for pairing. A direct path can also come from the internet (a port forward, IPv6 without a firewall), so a direct path alone did not make a photographed code useless away from home. The hub still listens on every interface, and `vesta/api/1` is not limited to home-network addresses. A home that only has public IPv6 addresses on its network cannot pair over them; it needs IPv4 or unique-local IPv6. Not exercised against a relay either (relays are off).
+- **Used secrets** are remembered until the window closes or is replaced (longer than "until it expires"). After that a reused code is simply refused, without an alert. If the panel closes the window as soon as a phone joins, a later reuse of that code is not reported as "someone else used this code" (the addition itself was announced).
+- **The window stays open** after a phone joins, and the code on screen is replaced at once, so the next phone scans a fresh one.
+- **Window times.** `rotates_at` and `closes_at` given to the panel are wall-clock times worked out when they are read; decisions use the two clocks described in the table. The monotonic clock does not run while the device is suspended; the wall clock covers that.
+- **The time floor fails closed, sometimes too closed.** If the hub's clock once ran far ahead (a wrong time source) and that time was saved, guests stay refused, and new guests cannot be used, until real time catches up with the saved `latest_time` (or someone deletes that field from `clients.json`). Members and admins never depend on the clock.
+- **`PairResponse`** also carries the guest's end time. `clients.json` also holds the opaque `home_id` and `latest_time`.
+- **Names.** The suggested name is trimmed, stripped of control, invisible and text-reordering characters (this also removes zero-width joiners inside some emoji) and cut to 40 characters; an empty suggestion is stored as "Phone" until the household names it.
+- **A refusal reaches the phone as a close code**, not as a message, when the hook closes the connection (no window open, not paired, not on the home network). After connecting on `vesta/api/1` the client waits 300 ms for such a close before calling the connection usable; a slower refusal shows up on the first stream instead.
+- **Announcing on the home network** (the "Starts announcing itself" step and the per-home multicast DNS name) is not implemented: a phone finds the home through the address hints in the QR code and its cached addresses only.
+- **Logs.** `vesta-link` never logs keys, links or secrets. iroh's own tracing spans carry a short prefix of the endpoint id, which a log formatter that prints span fields will show.
+
+### Known gaps in what is implemented
+- **Saves run on the async executor, under the one lock.** Adding, renaming and removing a phone, and the periodic save (at most once a minute when nothing fails), write and fsync `clients.json` while holding the lock the handshake hook also takes. The per-connection writes are gone; moving the rest to a blocking thread is not done.
+- **The directory fsync after a rename is not tested** (it needs a power cut), and the lock is an advisory OS lock: it stops a second hub, not another program that writes the file.
+- **The handshake bounds are not load-tested**: there is no test that stalls 64 handshakes from several sources.
+
+### Not implemented yet
+- Key storage in OS keystores, on both sides. The client's `KeyStore` trait has one implementation, a `0600` file per home (the headless-Linux fallback); the hub's `identity.key` is a `0600` file, not yet wrapped with an Android Keystore key.
+- The phone's local reverse proxy (Origin/Host/cookie checks) and serving the Hub's router on the tunnelled streams (hyper); `max_concurrent_bidi_streams` is iroh's default.
+- Changing a phone's role from the panel (there is no API for it yet; pairing again with a higher role, removal and guest expiry do close connections).
+- A source of trustworthy time. The hub only notices that its clock went back; it cannot tell a clock that is wrong but ahead.
+- Everything in v1.1: relays and DNS lookup, invite links, approval on an admin phone, hub key backup, "Replace <home>".
 
 ## Implementation plan
 1. **`vesta-link` (v1, LAN only, relays off):**

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/vesta-core",
     "crates/vesta-hub",
+    "crates/vesta-link",
     "crates/vesta-drivers",
     "crates/drivers/vesta-driver-sim",
     "crates/drivers/vesta-driver-v2c",
@@ -23,6 +24,7 @@ publish = false
 # Internal crates
 vesta-core = { path = "crates/vesta-core" }
 vesta-hub = { path = "crates/vesta-hub" }
+vesta-link = { path = "crates/vesta-link", default-features = false }
 # Drivers are opt-in per Cargo feature; members enable the ones they need.
 vesta-drivers = { path = "crates/vesta-drivers", default-features = false }
 vesta-driver-sim = { path = "crates/drivers/vesta-driver-sim" }
@@ -37,6 +39,10 @@ tauri-plugin-vesta-panel = { path = "apps/tauri/plugins/panel" }
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1.0"
+# The settings PIN is only ever stored as an Argon2id hash (RFC 9106).
+# RustCrypto's implementation, pure Rust; only the raw hashing API (no PHC
+# strings, no built-in RNG: the salt comes from `getrandom`).
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"
@@ -47,8 +53,19 @@ futures-util = { version = "0.3", default-features = false }
 # OS CSPRNG for login codes and session ids.
 getrandom = "0.3"
 hmac = "0.13"
+# The secure link between a home and its phones (QUIC + TLS 1.3 with raw
+# public keys). No metrics, no port mapping (nothing asks the router for
+# anything), ring like the rest of the workspace.
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 percent-encoding = "2.3"
+# QR encoder for the "Add a phone" code on the Hub's screen. The most used
+# pure-Rust encoder, maintained, no dependencies without its image/SVG
+# features: the Hub only needs the module matrix, the panel draws it.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# Test-only QR decoder (no image features): proves the matrix the panel
+# draws reads back as the pairing link.
+rqrr = { version = "0.11", default-features = false }
 # HTTP client for drivers that talk to devices on the home network (plain
 # HTTP on the LAN: no TLS, no proxy, no HTTP/2).
 reqwest = { version = "0.13", default-features = false }
@@ -88,3 +105,12 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# The settings PIN's hash (Argon2id) is sized for optimized code: about
+# 12 ms on a laptop, but 20 times that unoptimized, which would mean seconds
+# per PIN on a wall tablet running a debug build.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

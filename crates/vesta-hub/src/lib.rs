@@ -12,6 +12,17 @@
 //! | `GET /api/v1/dashboard` | `Dashboard`, with an `ETag` |
 //! | `PUT /api/v1/dashboard` | Saves a `Dashboard` (`If-Match` required; see `dashboard.rs`) |
 //! | `GET /api/v1/ws` | WebSocket: `ServerMessage` / `ClientMessage` |
+//! | `GET /api/v1/phones` | Admins: `PhoneList`, the phones added to this home |
+//! | `PATCH /api/v1/phones/{id}` | Admins: renames a phone (`PhoneUpdate` → `Phone`) |
+//! | `DELETE /api/v1/phones/{id}` | Admins: removes a phone |
+//! | `GET /api/v1/pairing` | Admins: `PairingStatus` (the code to scan while "Add a phone" is open) |
+//! | `POST /api/v1/pairing` | Admins: `OpenPairing` → shows a code; the settings PIN for anyone but a short-stay guest |
+//! | `DELETE /api/v1/pairing` | Admins: stops showing the code |
+//! | `PUT /api/v1/settings-pin` | Admins: `SetPin`, chooses or changes the settings PIN |
+//!
+//! Codes and details of the phone routes: `phones.rs`. With
+//! [`HubOptions::simulated_phones`] (development only) there are also
+//! `POST /api/v1/dev/phone-joined` and `POST /api/v1/dev/code-reused`.
 //!
 //! The API is brand-free and never exposes driver keys or driver config:
 //! devices are described only by their endpoints and capabilities.
@@ -20,6 +31,7 @@
 //! `docs/architecture/local-session.md`). With [`HubOptions::ui`] set, the
 //! same origin also serves the wall-panel UI.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,7 +42,7 @@ use axum::Router;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use vesta_core::{Dashboard, EventBus, HubConfig};
+use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink};
 pub use vesta_drivers::Registry;
 
 mod api;
@@ -38,6 +50,10 @@ mod assets;
 mod auth;
 mod dashboard;
 mod http;
+mod memory_link;
+mod phones;
+mod pin;
+mod qr;
 mod runtime;
 mod state;
 mod ws;
@@ -49,12 +65,16 @@ pub use auth::{
 };
 use dashboard::Dashboards;
 pub use dashboard::{DashboardStore, JsonFileStore, MemoryStore};
+pub use memory_link::MemoryLink;
+pub use phones::MAX_GUEST_STAY_WITHOUT_PIN;
+use phones::Phones;
+pub use pin::{JsonPinFile, MAX_PIN_DIGITS, MIN_PIN_DIGITS, MemoryPinStore, PinRecord, PinStore};
 pub use state::{FileState, STATE_SCHEMA_VERSION, StateStorage};
 
 use runtime::Runtime;
 
 /// Tunables. `Default` matches the documented behaviour.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HubOptions {
     /// How long a driver has to accept a command before the client gets
     /// `timeout`.
@@ -77,6 +97,43 @@ pub struct HubOptions {
     /// Where drivers keep their per-device state between restarts (e.g. a
     /// charger's last known hours). In memory unless told otherwise.
     pub driver_state: StateStorage,
+    /// The secure link to this home's phones ("Add a phone"), from
+    /// `vesta-link`. Without one no phone can be added and
+    /// `GET /api/v1/pairing` says `available: false`.
+    pub phone_link: Option<Arc<dyn PhoneLink>>,
+    /// Development only: adds `POST /api/v1/dev/phone-joined` and
+    /// `POST /api/v1/dev/code-reused`, which play a phone's part on this
+    /// link (normally the one in `phone_link`). [`Hub::start`] refuses it
+    /// unless `auth` is [`ApiAuth::Disabled`].
+    pub simulated_phones: Option<MemoryLink>,
+}
+
+impl HubOptions {
+    /// Development only: phones live in memory in `link`, and the
+    /// `/api/v1/dev/*` routes play their part (see
+    /// [`HubOptions::simulated_phones`]).
+    #[must_use]
+    pub fn with_simulated_phones(mut self, link: MemoryLink) -> Self {
+        self.phone_link = Some(Arc::new(link.clone()));
+        self.simulated_phones = Some(link);
+        self
+    }
+}
+
+impl fmt::Debug for HubOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubOptions")
+            .field("command_timeout", &self.command_timeout)
+            .field("slow_command_timeout", &self.slow_command_timeout)
+            .field("bus_capacity", &self.bus_capacity)
+            .field("auth", &self.auth)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("ui", &self.ui)
+            .field("driver_state", &self.driver_state)
+            .field("phone_link", &self.phone_link.is_some())
+            .field("simulated_phones", &self.simulated_phones.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HubOptions {
@@ -93,6 +150,8 @@ impl Default for HubOptions {
             allowed_origins: Vec::new(),
             ui: None,
             driver_state: StateStorage::Memory,
+            phone_link: None,
+            simulated_phones: None,
         }
     }
 }
@@ -102,6 +161,7 @@ impl Default for HubOptions {
 pub struct Hub {
     runtime: Arc<Runtime>,
     dashboards: Arc<Dashboards>,
+    phones: Arc<Phones>,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
     shutdown: watch::Sender<bool>,
@@ -127,6 +187,13 @@ impl Hub {
                  any program on this machine can control the home"
             );
         }
+        if options.simulated_phones.is_some() && options.auth != ApiAuth::Disabled {
+            bail!("simulated phones are for development: they need `ApiAuth::Disabled`");
+        }
+        let phones = Arc::new(Phones::new(
+            options.phone_link.clone(),
+            options.simulated_phones.clone(),
+        ));
         let ui = options.ui.clone().map(assets::UiService::new).transpose()?;
         let mut tasks = JoinSet::new();
         let runtime = Runtime::start(config, registry, &options, &mut tasks);
@@ -136,6 +203,7 @@ impl Hub {
         Ok(Self {
             runtime,
             dashboards,
+            phones,
             auth,
             ui,
             shutdown,
@@ -150,6 +218,19 @@ impl Hub {
     pub fn with_dashboard_store(self, store: impl DashboardStore) -> Self {
         self.dashboards.set_store(Arc::new(store));
         self
+    }
+
+    /// Keeps the settings PIN in `store` (e.g. a [`JsonPinFile`] in the
+    /// Hub's data directory) and starts with the PIN it holds. Without
+    /// this the PIN lives in memory and a restart forgets it. Fails when
+    /// the stored PIN cannot be read: better not to start than to start
+    /// unprotected.
+    pub fn with_pin_store(self, store: impl PinStore) -> anyhow::Result<Self> {
+        self.phones
+            .pins
+            .set_store(Arc::new(store))
+            .context("could not load the settings PIN")?;
+        Ok(self)
     }
 
     /// Issues one-time login codes for the panel; `None` when
@@ -169,6 +250,7 @@ impl Hub {
         let api = api::router(api::AppState {
             runtime: Arc::clone(&self.runtime),
             dashboards: Arc::clone(&self.dashboards),
+            phones: Arc::clone(&self.phones),
             shutdown: self.shutdown.subscribe(),
         });
         http::app(api, self.auth.policy(local), self.ui.clone())

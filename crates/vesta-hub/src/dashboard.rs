@@ -86,6 +86,17 @@ impl DashboardStore for JsonFileStore {
 /// Replaces `path` with `contents` atomically (see [`JsonFileStore`]). The
 /// new file keeps the old one's permissions.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_file(path, contents, false)
+}
+
+/// Like [`write_atomically`], for files only this user may read (`0600`
+/// on unix, whatever the old file allowed): the temporary file is created
+/// that way, so the contents are never readable by others.
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_file(path, contents, true)
+}
+
+fn write_file(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -99,12 +110,28 @@ pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     let temp = dir.join(temp_name);
 
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
-        if let Ok(existing) = fs::metadata(path) {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        if private {
+            // Created by this call and private from its first byte. A
+            // leftover (or a link someone put in its place) is removed,
+            // never opened or followed.
+            match fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            options.create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+        } else {
+            options.create(true).truncate(true);
+        }
+        let mut file = options.open(&temp)?;
+        if !private && let Ok(existing) = fs::metadata(path) {
             file.set_permissions(existing.permissions())?;
         }
         file.write_all(contents)?;
@@ -307,7 +334,7 @@ struct ApiError {
     message: Option<String>,
 }
 
-fn error(status: StatusCode, error: &'static str, message: Option<String>) -> Response {
+pub(crate) fn error(status: StatusCode, error: &'static str, message: Option<String>) -> Response {
     (status, Json(ApiError { error, message })).into_response()
 }
 
@@ -345,7 +372,7 @@ fn authorize_edit(_headers: &HeaderMap) -> Result<(), NotAllowed> {
 /// The caller's role may not edit the dashboard.
 struct NotAllowed;
 
-fn is_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

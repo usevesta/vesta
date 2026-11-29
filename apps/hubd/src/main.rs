@@ -14,21 +14,50 @@
 //! Without `--dev` the API needs a session: at start-up the hub logs a
 //! one-time sign-in URL (single use, valid for 60 s) to open in a browser
 //! on this machine. `--dev` turns sign-in off (development only).
+//!
+//! "Add a phone" in `--dev` uses a link that lives in memory
+//! ([`vesta_hub::MemoryLink`]): the code on screen looks real but leads
+//! nowhere, so two routes play the phone's part while a code is shown
+//! (`409 no_window` otherwise). They only exist with `--dev`:
+//!
+//! ```sh
+//! curl -X POST localhost:8080/api/v1/dev/phone-joined                       # "New phone" joins
+//! curl -X POST localhost:8080/api/v1/dev/phone-joined -d '{"name":"Sam"}'   # with a name
+//! curl -X POST localhost:8080/api/v1/dev/code-reused                        # "Someone else used this code"
+//! ```
+//!
+//! The settings PIN of a `--dev` hub lives in memory too: none after a
+//! restart.
+//!
+//! With `--data-dir DIR` phones are added for real (`vesta-link`): the hub
+//! keeps its own key, the phones of the home and the hashed settings PIN
+//! in DIR (owner-only) and listens for phones on the home network over an
+//! encrypted, authenticated connection. Together with `--dev` it replaces
+//! the simulated phones (and their two routes):
+//!
+//! ```sh
+//! vesta-hubd --config config.json --dashboard dashboard.json --data-dir /var/lib/vesta
+//! cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev   # real pairing, simulated devices
+//! ```
 
 mod tuya_import;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vesta_core::{Dashboard, HubConfig};
+use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
+use vesta_hub::JsonPinFile;
 use vesta_hub::{
-    ApiAuth, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, StateStorage, UiFiles, bind_loopback,
+    ApiAuth, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage, UiFiles,
+    bind_loopback,
 };
+use vesta_link::{LinkHost, LinkOptions};
 
 /// The simulated home used by `--dev`. No secrets: every device uses the
 /// `sim` driver.
@@ -73,7 +102,10 @@ struct Args {
     port: Option<u16>,
 
     /// Run the built-in simulated home (no hardware, no config files) with
-    /// sign-in turned off. Development only.
+    /// sign-in turned off. Development only. "Add a phone" is simulated:
+    /// while a code is shown, `POST /api/v1/dev/phone-joined` (optional
+    /// body `{"name":"..."}`) makes a phone join and
+    /// `POST /api/v1/dev/code-reused` raises "Someone else used this code".
     #[arg(long)]
     dev: bool,
 
@@ -93,6 +125,17 @@ struct Args {
     /// keeps it in memory.
     #[arg(long, value_name = "DIR", conflicts_with = "dev")]
     state_dir: Option<PathBuf>,
+
+    /// Where the hub keeps its own key, the phones added to the home and
+    /// the settings PIN (created if missing, readable by its owner only).
+    /// With it, phones can be added by scanning the code on a panel;
+    /// without it, they cannot.
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// What phones call this home when they are added.
+    #[arg(long, value_name = "NAME", default_value = "Home")]
+    home_name: String,
 }
 
 /// One-off tools; without one, the hub runs.
@@ -146,6 +189,36 @@ fn driver_state(args: &Args) -> StateStorage {
     }
 }
 
+/// The phones of the simulated home: enough to try the list, renaming and
+/// removing before anyone "joins".
+fn dev_phones() -> MemoryLink {
+    let now = Timestamp::now();
+    let days_ago = |days: u64| {
+        now.checked_sub(Duration::from_secs(days * 24 * 60 * 60))
+            .unwrap_or(now)
+    };
+    MemoryLink::with_phones(vec![
+        Phone {
+            id: "phone-sam".to_owned(),
+            name: "Sam's phone".to_owned(),
+            role: PhoneRole::Admin,
+            added_at: days_ago(40),
+            expires_at: None,
+            last_seen_at: Some(now),
+            connected: true,
+        },
+        Phone {
+            id: "tablet-kitchen".to_owned(),
+            name: "Kitchen tablet".to_owned(),
+            role: PhoneRole::Member,
+            added_at: days_ago(12),
+            expires_at: None,
+            last_seen_at: Some(days_ago(2)),
+            connected: false,
+        },
+    ])
+}
+
 fn options(args: &Args) -> anyhow::Result<HubOptions> {
     let ui = match &args.ui {
         Some(dir) => {
@@ -155,7 +228,7 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
         }
         None => None,
     };
-    Ok(HubOptions {
+    let options = HubOptions {
         // Only `--dev` turns sign-in off.
         auth: if args.dev {
             ApiAuth::Disabled
@@ -166,7 +239,41 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
         ui,
         driver_state: driver_state(args),
         ..HubOptions::default()
+    };
+    // Phones: the real link with `--data-dir` (started in `main`), the
+    // simulated one with `--dev` alone; otherwise phones cannot be added
+    // and the panel says so.
+    Ok(if args.dev && args.data_dir.is_none() {
+        options.with_simulated_phones(dev_phones())
+    } else {
+        options
     })
+}
+
+/// The settings PIN (hashed) lives next to the link's files.
+const SETTINGS_PIN_FILE: &str = "settings-pin.json";
+
+/// Creates the data directory, for its owner only (it holds the hub's key).
+fn prepare_data_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not protect {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Starts the home's side of the link (`vesta-link`): its key and its list
+/// of phones live in `dir`.
+async fn start_link(dir: &Path, home_name: &str) -> anyhow::Result<Arc<LinkHost>> {
+    prepare_data_dir(dir)?;
+    let host = LinkHost::start(LinkOptions::new(dir, home_name))
+        .await
+        .context("could not start the link for phones")?;
+    tracing::info!(dir = %dir.display(), "phones can be added to this home");
+    Ok(Arc::new(host))
 }
 
 async fn shutdown_signal() {
@@ -219,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
     if args.dev {
         tracing::info!("running the simulated home (--dev)");
     }
-    let options = options(&args)?;
+    let mut options = options(&args)?;
     match &options.driver_state {
         StateStorage::Dir(dir) => {
             tracing::info!(dir = %dir.display(), "devices keep their state here")
@@ -228,7 +335,28 @@ async fn main() -> anyhow::Result<()> {
     }
     let addr = SocketAddr::new(config.hub.bind_address, config.hub.port);
 
+    let link = match &args.data_dir {
+        Some(dir) => {
+            let link = start_link(dir, &args.home_name).await?;
+            if args.dev {
+                // Sign-in is off, so any program on this machine can add a
+                // phone (even one that can change settings) to this
+                // directory's list.
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "--dev with --data-dir: phones can be added without signing in \
+                     (development only). Never reuse this directory for a real home"
+                );
+            }
+            options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
+            Some(link)
+        }
+        None => None,
+    };
     let mut hub = Hub::start(&config, dashboard, &Registry::builtin(), options).await?;
+    if let Some(dir) = &args.data_dir {
+        hub = hub.with_pin_store(JsonPinFile::new(dir.join(SETTINGS_PIN_FILE)))?;
+    }
     // `--dev` keeps edits in memory: a restart resets the simulated home.
     if let Some(path) = &args.dashboard {
         hub = hub.with_dashboard_store(JsonFileStore::new(path));
@@ -249,7 +377,11 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    hub.serve(listener, shutdown_signal()).await
+    let served = hub.serve(listener, shutdown_signal()).await;
+    if let Some(link) = link {
+        link.shutdown().await;
+    }
+    served
 }
 
 #[cfg(test)]
@@ -321,7 +453,10 @@ mod tests {
     #[test]
     fn sign_in_is_off_only_with_dev() {
         let dev = Args::try_parse_from(["vesta-hubd", "--dev"]).unwrap();
-        assert_eq!(options(&dev).unwrap().auth, ApiAuth::Disabled);
+        let dev = options(&dev).unwrap();
+        assert_eq!(dev.auth, ApiAuth::Disabled);
+        // Simulated phones (and their dev routes) only with --dev.
+        assert!(dev.phone_link.is_some() && dev.simulated_phones.is_some());
         let real = Args::try_parse_from([
             "vesta-hubd",
             "--config",
@@ -335,7 +470,14 @@ mod tests {
         let options = options(&real).unwrap();
         assert_eq!(options.auth, ApiAuth::Sessions);
         assert_eq!(options.allowed_origins, ["http://localhost:5173"]);
+        assert!(options.phone_link.is_none() && options.simulated_phones.is_none());
         assert!(options.ui.is_none());
+
+        // `--dev --data-dir`: the real link replaces the simulated phones.
+        let real_link =
+            Args::try_parse_from(["vesta-hubd", "--dev", "--data-dir", "/nonexistent"]).unwrap();
+        let options = super::options(&real_link).unwrap();
+        assert!(options.phone_link.is_none() && options.simulated_phones.is_none());
 
         let missing_ui = Args::try_parse_from(["vesta-hubd", "--dev", "--ui", "/nonexistent"]);
         assert!(super::options(&missing_ui.unwrap()).is_err());

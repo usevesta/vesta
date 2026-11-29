@@ -1,0 +1,49 @@
+[package]
+name = "vesta-link"
+description = "VESTA secure link: \"Add a phone\" pairing and the authenticated iroh connection between a home and its phones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# The home's side: identity, the list of phones, the pairing window and the
+# accepting endpoint. Never enabled in iOS builds.
+hub = []
+# A phone's side: scanning a pairing link and joining a home.
+client = []
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+iroh.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tracing.workspace = true
+vesta-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "pair_in_process"
+required-features = ["hub", "client"]
+
+[[example]]
+name = "join"
+required-features = ["client"]
+
+[[test]]
+name = "pairing"
+required-features = ["hub", "client"]
+
+[lints]
+workspace = true

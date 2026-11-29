@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { decodeDashboard, decodeServerMessage } from '@/api/protocol'
+import {
+  decodeDashboard,
+  decodePairingStatus,
+  decodePhone,
+  decodePhoneList,
+  decodeQrMatrix,
+  decodeServerMessage,
+} from '@/api/protocol'
 import { makeTarget, parseTarget } from '@/api/target'
 import { sampleDevices } from '@/live/test-fixtures'
 
@@ -172,6 +179,83 @@ describe('decodeDashboard', () => {
     expect(decodeDashboard({ ...dashboard, kiosk: {} })).toBeNull()
     expect(decodeDashboard({ ...dashboard, pages: [{ id: 'x', title: 'X', grid_columns: 2, widgets: [{}] }] })).toBeNull()
     expect(decodeDashboard({ ...dashboard, doorbell_overlay: { auto_dismiss_sec: 5 } })).toBeNull()
+  })
+})
+
+describe('phones', () => {
+  const phone = {
+    id: 'p1',
+    name: 'Kitchen tablet',
+    role: 'member',
+    added_at: '2026-01-10T12:00:00Z',
+    last_seen_at: '2026-01-10T12:30:00Z',
+    connected: true,
+  }
+  const guest = { id: 'p2', name: 'iPhone', role: 'guest', added_at: '2026-01-10T12:00:00Z', expires_at: '2026-01-11T22:59:00Z', connected: false }
+  const window = {
+    role: 'guest',
+    guest_until: '2026-01-11T22:59:00Z',
+    qr: { size: 2, modules: '1001' },
+    rotates_at: '2026-01-10T12:00:30Z',
+    closes_at: '2026-01-10T12:10:00Z',
+  }
+
+  it('accepts phones and drops what does not belong', () => {
+    expect(decodePhone(phone)).toEqual(phone)
+    expect(decodePhone(guest)).toEqual(guest)
+    // Nothing the home should never send reaches the screen.
+    expect(decodePhone({ ...phone, key: 'abc' })).toEqual(phone)
+    for (const bad of [null, {}, { ...phone, id: '' }, { ...phone, role: 'owner' }, { ...phone, connected: 'yes' }]) {
+      expect(decodePhone(bad)).toBeNull()
+    }
+  })
+
+  it('skips phones it cannot read in the list', () => {
+    expect(decodePhoneList({ phones: [phone, { id: 3 }, guest] })).toEqual({ phones: [phone, guest] })
+    expect(decodePhoneList({ phones: [] })).toEqual({ phones: [] })
+    expect(decodePhoneList({})).toBeNull()
+    expect(decodePhoneList([phone])).toBeNull()
+  })
+
+  it('accepts the two messages about phones', () => {
+    expect(decodeServerMessage({ type: 'phones_changed' })).toEqual({ type: 'phones_changed' })
+    expect(decodeServerMessage({ type: 'phones_changed', added: guest })).toEqual({ type: 'phones_changed', added: guest })
+    // Still a reason to reload the list.
+    expect(decodeServerMessage({ type: 'phones_changed', added: { id: 3 } })).toEqual({ type: 'phones_changed' })
+
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'code_reused', phone })).toEqual({
+      type: 'pairing_alert',
+      kind: 'code_reused',
+      phone,
+    })
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'window_closed' })).toEqual({
+      type: 'pairing_alert',
+      kind: 'window_closed',
+    })
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'something_new' })).toBeNull()
+    expect(decodeServerMessage({ type: 'pairing_alert' })).toBeNull()
+  })
+
+  it('accepts only codes that can be drawn', () => {
+    expect(decodeQrMatrix({ size: 2, modules: '1001' })).toEqual({ size: 2, modules: '1001' })
+    for (const bad of [{ size: 2, modules: '100' }, { size: 2, modules: '10a1' }, { size: 0, modules: '' }, { size: '2', modules: '1001' }]) {
+      expect(decodeQrMatrix(bad)).toBeNull()
+    }
+  })
+
+  it('reads whether a code is being shown', () => {
+    expect(decodePairingStatus({ available: true, pin_set: false })).toEqual({ available: true, pin_set: false })
+    expect(decodePairingStatus({ available: true, pin_set: true, window, pin_retry_at: '2026-01-10T12:05:00Z' })).toEqual({
+      available: true,
+      pin_set: true,
+      window,
+      pin_retry_at: '2026-01-10T12:05:00Z',
+    })
+    // `null` for "no code" is as good as leaving it out.
+    expect(decodePairingStatus({ available: false, pin_set: true, window: null })).toEqual({ available: false, pin_set: true })
+    expect(decodePairingStatus({ available: true, pin_set: true, window: { ...window, qr: { size: 3, modules: '1' } } })).toBeNull()
+    expect(decodePairingStatus({ available: true })).toBeNull()
+    expect(decodePairingStatus(null)).toBeNull()
   })
 })
 

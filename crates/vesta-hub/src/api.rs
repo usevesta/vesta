@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use vesta_core::Snapshot;
 
 use crate::dashboard::{self, Dashboards};
+use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
 use crate::ws;
 
@@ -22,6 +23,8 @@ use crate::ws;
 pub(crate) struct AppState {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) dashboards: Arc<Dashboards>,
+    /// Paired phones, the pairing window and the settings PIN.
+    pub(crate) phones: Arc<Phones>,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
     /// instead of holding graceful shutdown open.
     pub(crate) shutdown: watch::Receiver<bool>,
@@ -38,6 +41,7 @@ pub(crate) fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(dashboard::MAX_BODY_BYTES)),
         )
         .route("/api/v1/ws", get(ws::upgrade))
+        .merge(phones::routes(Arc::clone(&state.phones)))
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }

@@ -3,10 +3,12 @@ import type { AvailabilityChange } from "./AvailabilityChange";
 import type { CommandResult } from "./CommandResult";
 import type { DashboardChanged } from "./DashboardChanged";
 import type { EndpointEvent } from "./EndpointEvent";
+import type { PairingAlert } from "./PairingAlert";
+import type { PhonesChanged } from "./PhonesChanged";
 import type { Snapshot } from "./Snapshot";
 import type { StateChange } from "./StateChange";
 
 /**
  * Hub → client.
  */
-export type ServerMessage = { "type": "snapshot" } & Snapshot | { "type": "state" } & StateChange | { "type": "event" } & EndpointEvent | { "type": "availability" } & AvailabilityChange | { "type": "command_result" } & CommandResult | { "type": "dashboard_changed" } & DashboardChanged;
+export type ServerMessage = { "type": "snapshot" } & Snapshot | { "type": "state" } & StateChange | { "type": "event" } & EndpointEvent | { "type": "availability" } & AvailabilityChange | { "type": "command_result" } & CommandResult | { "type": "dashboard_changed" } & DashboardChanged | { "type": "phones_changed" } & PhonesChanged | { "type": "pairing_alert" } & PairingAlert;

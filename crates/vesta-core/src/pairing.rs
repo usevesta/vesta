@@ -1,0 +1,339 @@
+//! "Add a phone": what the panel and the Hub say to each other about paired
+//! phones and the pairing window, and the seam ([`PhoneLink`]) between the
+//! Hub's API (`vesta-hub`) and the secure link (`vesta-link`).
+//!
+//! Protocol and threat model: `docs/architecture/pairing.md`. Nothing the
+//! API serializes carries a key or a pairing secret: a phone is named by an
+//! opaque id, and the pairing link only ever leaves the Hub as the QR code
+//! drawn on its own screen ([`QrMatrix`]).
+
+use std::fmt;
+
+use async_trait::async_trait;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use ts_rs::TS;
+
+/// Longest name of a phone, in characters ("Móvil de la abuela").
+pub const MAX_PHONE_NAME_CHARS: usize = 40;
+/// A pairing window never stays open longer than this.
+pub const MAX_PAIRING_WINDOW_SECS: u64 = 600;
+/// How often the secret in the QR code is replaced while the window is open.
+pub const PAIRING_SECRET_ROTATION_SECS: u64 = 30;
+
+/// What a paired phone may do. Looked up on every request, never cached
+/// per connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneRole {
+    /// A household member who can also change settings and add phones.
+    Admin,
+    /// Someone who lives here: can use everything, no settings.
+    Member,
+    /// A visitor, until [`Phone::expires_at`].
+    Guest,
+}
+
+/// A phone, tablet or computer that was added to this home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct Phone {
+    /// Opaque and stable. Never the phone's key.
+    pub id: String,
+    /// What the household calls it, e.g. "Dad's phone".
+    pub name: String,
+    pub role: PhoneRole,
+    pub added_at: Timestamp,
+    /// Guests only: when their access ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// Last time it talked to the home; absent if it never has since it
+    /// was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<Timestamp>,
+    /// Connected to the home right now.
+    pub connected: bool,
+}
+
+/// `GET /api/v1/phones`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+pub struct PhoneList {
+    pub phones: Vec<Phone>,
+}
+
+/// `PATCH /api/v1/phones/{id}`: what the household may change about a phone.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PhoneUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Who the next phone is for. Fixed when the window opens, so a phone can
+/// never ask for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PairingGrant {
+    pub role: PhoneRole,
+    /// Required for guests (when their access ends); ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_until: Option<Timestamp>,
+}
+
+/// `POST /api/v1/pairing`: open the pairing window ("Add a phone").
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct OpenPairing {
+    pub role: PhoneRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_until: Option<Timestamp>,
+    /// The settings PIN. Needed for anyone who is not a guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+impl OpenPairing {
+    pub fn grant(&self) -> PairingGrant {
+        PairingGrant {
+            role: self.role,
+            guest_until: self.guest_until,
+        }
+    }
+}
+
+impl fmt::Debug for OpenPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenPairing")
+            .field("role", &self.role)
+            .field("guest_until", &self.guest_until)
+            .field("pin", &self.pin.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `PUT /api/v1/settings-pin`: choose or change the settings PIN.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct SetPin {
+    /// The PIN in use now; absent when none has been chosen yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    pub new: String,
+}
+
+impl fmt::Debug for SetPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SetPin(<redacted>)")
+    }
+}
+
+/// A QR code as a square of modules. The Hub encodes it, so the panel
+/// draws it with the theme's own colours and needs no encoder.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct QrMatrix {
+    /// Modules per side, without a quiet zone (the panel adds 4 modules of
+    /// margin).
+    pub size: u16,
+    /// `size * size` characters, row by row: `1` dark, `0` light.
+    pub modules: String,
+}
+
+impl fmt::Debug for QrMatrix {
+    /// Only the size: the modules *are* the code (a pairing link, an app's
+    /// sign-in code), so a stray `{:?}` in a log line must not print them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QrMatrix")
+            .field("size", &self.size)
+            .field("modules", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The open pairing window as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PairingWindow {
+    pub role: PhoneRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_until: Option<Timestamp>,
+    /// The code to scan now.
+    pub qr: QrMatrix,
+    /// When `qr` is replaced: the panel asks again then. The previous code
+    /// keeps working for one more rotation.
+    pub rotates_at: Timestamp,
+    /// When the window closes by itself.
+    pub closes_at: Timestamp,
+}
+
+/// `GET /api/v1/pairing`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PairingStatus {
+    /// Absent while no window is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<PairingWindow>,
+    /// A settings PIN has been chosen. Without one, the panel asks to
+    /// choose it before adding anyone who is not a guest.
+    pub pin_set: bool,
+    /// Too many wrong PINs: no attempt is accepted before this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_retry_at: Option<Timestamp>,
+    /// This home can add phones at all (false: the link is not running,
+    /// e.g. a hub started without it).
+    pub available: bool,
+}
+
+/// WebSocket: the list of phones changed (added, renamed, removed,
+/// expired, connected or disconnected). Screens that show it reload
+/// `GET /api/v1/phones`. Sent to admins only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PhonesChanged {
+    /// The phone that just joined, so the panel can say "<name> added ·
+    /// Undo" and every admin sees "<name> was added · Remove".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Phone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingAlertKind {
+    /// A second phone presented a code that was already used: "Someone
+    /// else used this code".
+    CodeReused,
+    /// The pairing window closed by itself (time limit).
+    WindowClosed,
+}
+
+/// WebSocket: something about pairing the people at the panel must see.
+/// Sent to admins only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct PairingAlert {
+    pub kind: PairingAlertKind,
+    /// `code_reused`: the phone that used the code first, so the panel can
+    /// offer to remove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<Phone>,
+}
+
+// ---------------------------------------------------------------------------
+// The seam between the Hub's API and the link
+// ---------------------------------------------------------------------------
+
+/// The open window as the link reports it to the Hub. Holds the pairing
+/// link (with its secret): the Hub turns it into a [`QrMatrix`] for its own
+/// screen and never serializes or logs it. `Debug` does not print it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingTicket {
+    /// `https://<pairing domain>/p#<payload>`, see `pairing.md`.
+    pub link: String,
+    pub grant: PairingGrant,
+    pub rotates_at: Timestamp,
+    pub closes_at: Timestamp,
+}
+
+impl fmt::Debug for PairingTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingTicket")
+            .field("link", &"<redacted>")
+            .field("grant", &self.grant)
+            .field("rotates_at", &self.rotates_at)
+            .field("closes_at", &self.closes_at)
+            .finish()
+    }
+}
+
+/// What the link tells the Hub, so it can tell the admins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// A phone joined through the pairing window.
+    PhoneAdded(Phone),
+    /// The list changed in another way: renamed, removed, expired, or a
+    /// phone connected or disconnected.
+    PhonesChanged,
+    /// A second phone presented a pairing code that was already used.
+    /// `first` is the phone that used it, if it is still paired.
+    CodeReused { first: Option<Phone> },
+    /// The window closed by itself (time limit).
+    WindowClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LinkError {
+    #[error("no such phone")]
+    UnknownPhone,
+    #[error("a phone's name must have 1 to {MAX_PHONE_NAME_CHARS} characters")]
+    InvalidName,
+    #[error("a guest needs an end time in the future")]
+    InvalidGrant,
+    /// Could not save the list of phones; details stay in the Hub's log.
+    #[error("could not save the list of phones")]
+    Storage,
+    /// The link is not running.
+    #[error("the link is not running")]
+    Unavailable,
+}
+
+/// The secure link, as the Hub's API uses it: the list of paired phones
+/// and the pairing window. Implemented by `vesta-link`; the Hub only ever
+/// holds an `Arc<dyn PhoneLink>`.
+///
+/// Authorization (who may open a window, the settings PIN) is the Hub's
+/// job and happens before these are called.
+#[async_trait]
+pub trait PhoneLink: Send + Sync + 'static {
+    /// Every paired phone, oldest first. Expired guests are not listed.
+    async fn phones(&self) -> Vec<Phone>;
+
+    /// Opens the pairing window for `grant`, replacing an open one. It
+    /// closes by itself after at most [`MAX_PAIRING_WINDOW_SECS`].
+    async fn open_window(&self, grant: PairingGrant) -> Result<PairingTicket, LinkError>;
+
+    /// The open window with the link to show now; `None` while closed.
+    async fn window(&self) -> Option<PairingTicket>;
+
+    /// Closes the window (the "Add a phone" screen was left). No-op when
+    /// none is open.
+    async fn close_window(&self);
+
+    /// Renames a phone. The name is trimmed; see [`MAX_PHONE_NAME_CHARS`].
+    async fn rename_phone(&self, id: &str, name: &str) -> Result<Phone, LinkError>;
+
+    /// Removes a phone and closes its connections at once.
+    async fn remove_phone(&self, id: &str) -> Result<(), LinkError>;
+
+    /// Changes to tell the admins about. A receiver that lags should
+    /// reload [`PhoneLink::phones`].
+    fn subscribe(&self) -> broadcast::Receiver<LinkEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_prints_a_code_or_a_pin() {
+        let qr = QrMatrix {
+            size: 2,
+            modules: "1001".to_owned(),
+        };
+        let printed = format!("{qr:?}");
+        assert!(printed.contains("size: 2"), "{printed}");
+        assert!(!printed.contains("1001"), "{printed}");
+
+        let open = OpenPairing {
+            role: PhoneRole::Member,
+            guest_until: None,
+            pin: Some("2468".to_owned()),
+        };
+        assert!(!format!("{open:?}").contains("2468"));
+        let set = SetPin {
+            current: Some("2468".to_owned()),
+            new: "1357".to_owned(),
+        };
+        let printed = format!("{set:?}");
+        assert!(!printed.contains("2468") && !printed.contains("1357"));
+    }
+}

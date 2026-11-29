@@ -22,6 +22,7 @@ pub mod driver_state;
 pub mod event;
 pub mod id;
 pub mod message;
+pub mod pairing;
 pub mod units;
 
 pub use async_trait::async_trait;
@@ -66,5 +67,11 @@ pub use event::{EndpointEvent, EventKind};
 pub use id::{DeviceId, EndpointId, IdError, RoomId, Target};
 pub use message::{
     AvailabilityChange, ClientMessage, DashboardChanged, ServerMessage, Snapshot, StateChange,
+};
+pub use pairing::{
+    LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS, OpenPairing,
+    PAIRING_SECRET_ROTATION_SECS, PairingAlert, PairingAlertKind, PairingGrant, PairingStatus,
+    PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneUpdate,
+    PhonesChanged, QrMatrix, SetPin,
 };
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};

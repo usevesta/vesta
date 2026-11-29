@@ -61,6 +61,9 @@
   --color-background: var(--background);
   --color-scrim: var(--scrim);
   --color-scrim-foreground: var(--scrim-foreground);
+  /* The code to scan ("Add a phone"): the same in every preset, see :root. */
+  --color-code-light: var(--code-light);
+  --color-code-dark: var(--code-dark);
   /* Energy flow (EV charger widget): one color per kind of power. */
   --color-energy-grid: var(--energy-grid);
   --color-energy-solar: var(--energy-solar);

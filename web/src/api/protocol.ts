@@ -22,6 +22,13 @@ import type {
   JsonValue,
   Kiosk,
   Page,
+  PairingAlertKind,
+  PairingStatus,
+  PairingWindow,
+  Phone,
+  PhoneList,
+  PhoneRole,
+  QrMatrix,
   RejectReason,
   ServerMessage,
   Snapshot,
@@ -259,8 +266,103 @@ export function decodeServerMessage(value: unknown): ServerMessage | null {
       const { revision } = value
       return isString(revision) && revision !== '' ? { type: 'dashboard_changed', revision } : null
     }
+    case 'phones_changed': {
+      // The list is reloaded either way; a phone this version cannot read
+      // only loses its "just added" notice.
+      const added = value.added === undefined ? null : decodePhone(value.added)
+      return { type: 'phones_changed', ...(added === null ? {} : { added }) }
+    }
+    case 'pairing_alert': {
+      if (!isOneOf(PAIRING_ALERT_KINDS, value.kind)) return null
+      const phone = value.phone === undefined ? null : decodePhone(value.phone)
+      return { type: 'pairing_alert', kind: value.kind, ...(phone === null ? {} : { phone }) }
+    }
     default:
       return null
+  }
+}
+
+const PHONE_ROLES: Readonly<Record<PhoneRole, true>> = {
+  admin: true,
+  member: true,
+  guest: true,
+}
+
+const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
+  code_reused: true,
+  window_closed: true,
+}
+
+/** One phone of `GET /api/v1/phones` (also inside the two WebSocket messages). */
+export function decodePhone(value: unknown): Phone | null {
+  if (!isRecord(value)) return null
+  const { id, name, role, added_at: addedAt, expires_at: expiresAt, last_seen_at: lastSeenAt, connected } = value
+  if (
+    !isString(id) ||
+    id === '' ||
+    !isString(name) ||
+    !isOneOf(PHONE_ROLES, role) ||
+    !isString(addedAt) ||
+    !optionalString(expiresAt) ||
+    !optionalString(lastSeenAt) ||
+    typeof connected !== 'boolean'
+  ) {
+    return null
+  }
+  return {
+    id,
+    name,
+    role,
+    added_at: addedAt,
+    connected,
+    ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
+    ...(lastSeenAt === undefined ? {} : { last_seen_at: lastSeenAt }),
+  }
+}
+
+/** Check the body of `GET /api/v1/phones`. Phones this version cannot read are skipped. */
+export function decodePhoneList(value: unknown): PhoneList | null {
+  if (!isRecord(value) || !Array.isArray(value.phones)) return null
+  return { phones: value.phones.map(decodePhone).filter((phone) => phone !== null) }
+}
+
+/** A code to draw: `size * size` characters, each `1` or `0`. */
+export function decodeQrMatrix(value: unknown): QrMatrix | null {
+  if (!isRecord(value)) return null
+  const { size, modules } = value
+  if (!isCount(size) || size === 0 || !isString(modules)) return null
+  if (modules.length !== size * size || !/^[01]+$/.test(modules)) return null
+  return { size, modules }
+}
+
+function decodePairingWindow(value: unknown): PairingWindow | null {
+  if (!isRecord(value)) return null
+  const { role, guest_until: guestUntil, rotates_at: rotatesAt, closes_at: closesAt } = value
+  const qr = decodeQrMatrix(value.qr)
+  if (!isOneOf(PHONE_ROLES, role) || !optionalString(guestUntil) || qr === null || !isString(rotatesAt) || !isString(closesAt)) {
+    return null
+  }
+  return {
+    role,
+    qr,
+    rotates_at: rotatesAt,
+    closes_at: closesAt,
+    ...(guestUntil === undefined ? {} : { guest_until: guestUntil }),
+  }
+}
+
+/** Check the body of `GET /api/v1/pairing` (and of a successful `POST`). */
+export function decodePairingStatus(value: unknown): PairingStatus | null {
+  if (!isRecord(value)) return null
+  const { pin_set: pinSet, pin_retry_at: pinRetryAt, available } = value
+  if (typeof pinSet !== 'boolean' || typeof available !== 'boolean' || !optionalString(pinRetryAt)) return null
+  const window = value.window === undefined || value.window === null ? undefined : decodePairingWindow(value.window)
+  if (window === null) return null
+  return {
+    pin_set: pinSet,
+    available,
+    ...(window === undefined ? {} : { window }),
+    ...(pinRetryAt === undefined ? {} : { pin_retry_at: pinRetryAt }),
   }
 }
 

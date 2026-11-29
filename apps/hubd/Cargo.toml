@@ -20,6 +20,8 @@ tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt"
 vesta-core.workspace = true
 vesta-drivers = { workspace = true, features = ["sim", "tuya", "v2c"] }
 vesta-hub.workspace = true
+# The real link for "Add a phone" (`--data-dir`).
+vesta-link = { workspace = true, features = ["hub"] }
 
 [dev-dependencies]
 serde_json.workspace = true

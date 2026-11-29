@@ -1,0 +1,97 @@
+//! What travels inside the two protocols, after TLS has authenticated both
+//! keys.
+
+// Each side uses its half of this module.
+#![cfg_attr(not(all(feature = "hub", feature = "client")), allow(dead_code))]
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use vesta_core::pairing::PhoneRole;
+
+use crate::payload::{PairingSecret, SECRET_LEN};
+
+/// "Add a phone". Accepted only while a pairing window is open.
+pub const ALPN_PAIR: &[u8] = b"vesta/pair/1";
+/// A paired phone talking to its home.
+pub const ALPN_API: &[u8] = b"vesta/api/1";
+
+/// Application close codes. The phone turns them into plain sentences;
+/// none of them says anything about the secret.
+pub(crate) mod close {
+    /// The exchange finished.
+    pub const DONE: u32 = 0;
+    /// No pairing window is open.
+    pub const WINDOW_CLOSED: u32 = 1;
+    /// Pairing only works over a direct path on the home network.
+    pub const NOT_DIRECT: u32 = 2;
+    /// Too many unknown devices are knocking; try again in a moment.
+    pub const BUSY: u32 = 3;
+    /// This key is not (or no longer) a phone of this home.
+    pub const NOT_PAIRED: u32 = 4;
+    /// The request could not be read.
+    pub const BAD_REQUEST: u32 = 5;
+    /// The phone was removed, or its time as a guest ended.
+    pub const REMOVED: u32 = 6;
+}
+
+/// Longest suggested name on the wire, in bytes. The hub trims it to
+/// `MAX_PHONE_NAME_CHARS` characters anyway.
+pub(crate) const MAX_NAME_BYTES: usize = 256;
+pub(crate) const MAX_REQUEST_BYTES: usize = SECRET_LEN + MAX_NAME_BYTES;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4096;
+
+/// `secret (16 bytes) ‖ suggested name (UTF-8, the rest of the stream)`.
+/// Not a serde type on purpose: the secret has no text form to leak.
+pub(crate) struct PairRequest {
+    pub secret: PairingSecret,
+    pub suggested_name: String,
+}
+
+impl PairRequest {
+    #[cfg(feature = "client")]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut name = self.suggested_name.as_str();
+        while name.len() > MAX_NAME_BYTES {
+            // Cut at a character boundary.
+            let mut end = MAX_NAME_BYTES;
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            name = &name[..end];
+        }
+        let mut out = Vec::with_capacity(SECRET_LEN + name.len());
+        out.extend_from_slice(self.secret.expose());
+        out.extend_from_slice(name.as_bytes());
+        out
+    }
+
+    #[cfg(feature = "hub")]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (secret, name) = bytes.split_first_chunk::<SECRET_LEN>()?;
+        if name.len() > MAX_NAME_BYTES {
+            return None;
+        }
+        Some(Self {
+            secret: PairingSecret::from_bytes(*secret),
+            suggested_name: std::str::from_utf8(name).ok()?.to_owned(),
+        })
+    }
+}
+
+/// The home's answer, as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(crate) enum PairResponse {
+    Paired {
+        home_id: String,
+        home_name: String,
+        role: PhoneRole,
+        /// Guests: when their access ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+    },
+    /// Another phone already used this code.
+    AlreadyUsed,
+    /// Wrong or expired code, or the home could not save the phone.
+    Refused,
+}
