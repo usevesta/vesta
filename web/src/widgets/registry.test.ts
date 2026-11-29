@@ -69,6 +69,6 @@ describe('picking a widget for a thing in the home', () => {
 
   it('has metadata for every widget, and the clock needs no device', () => {
     expect(Object.keys(widgetMeta).sort()).toEqual([...WIDGET_TYPES].sort())
-    expect(EXTRA_WIDGET_TYPES).toEqual(['clock-weather'])
+    expect(EXTRA_WIDGET_TYPES).toEqual(['clock-weather', 'scene-button'])
   })
 })

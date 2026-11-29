@@ -32,6 +32,7 @@ import { newPageId, widgetLabel, type DraftPage, type DraftWidget, type HomeItem
 import { PageNameDialog, TileNameDialog } from '@/editor/NameDialogs'
 import { PagesDialog } from '@/editor/PagesDialog'
 import { TileSheet } from '@/editor/TileSheet'
+import type { SceneEditing } from '@/scenes/scenes'
 
 export interface EditScreenProps {
   session: EditSession
@@ -42,6 +43,8 @@ export interface EditScreenProps {
   items: readonly HomeItem[]
   itemsReady: boolean
   save: SaveDashboard
+  /** Scenes that can get a button, and saving a new one. Absent: no scenes offered. */
+  scenes?: SceneEditing
   banner?: ReactNode
   selectedPageId: string | null
   onSelectPage: (pageId: string) => void
@@ -78,13 +81,14 @@ export function EditScreen({
   items,
   itemsReady,
   save,
+  scenes,
   banner,
   selectedPageId,
   onSelectPage,
 }: EditScreenProps) {
   const { t } = useTranslation()
   const saving = useEditorStore((s) => s.saving)
-  const describe = useDescribeTile()
+  const describe = useDescribeTile(scenes?.scenes)
   const [addOpen, setAddOpen] = useState(false)
   // Asked for from outside (after bringing things in from an app).
   const addRequested = useEditorStore((s) => s.addRequested)
@@ -313,6 +317,7 @@ export function EditScreen({
           columns={page.grid_columns}
           items={items}
           itemsReady={itemsReady}
+          scenes={scenes}
           onPage={new Set(page.widgets.flatMap(({ widget }) => (widget.target === undefined ? [] : [widget.target])))}
           onAdd={(widget) => {
             editDraft({ type: 'addWidget', pageId: page.id, widget })

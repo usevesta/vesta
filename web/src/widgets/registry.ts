@@ -20,6 +20,7 @@ import { FanControl, type FanControlProps } from '@/widgets/fan-control/FanContr
 import { LightControl, type LightControlProps } from '@/widgets/light-control/LightControl'
 import { OutletControl, type OutletControlProps } from '@/widgets/outlet-control/OutletControl'
 import { RobotVacuum, type RobotVacuumProps } from '@/widgets/robot-vacuum/RobotVacuum'
+import { SceneButton, type SceneButtonProps } from '@/widgets/scene-button/SceneButton'
 import type { SizePreset } from '@/widgets/sizes'
 
 /** Props of every registered widget, keyed by its `type` string. */
@@ -33,6 +34,7 @@ export interface WidgetPropsMap {
   'ev-charger': EvChargerProps
   'robot-vacuum': RobotVacuumProps
   'clock-weather': ClockWeatherProps
+  'scene-button': SceneButtonProps
 }
 
 export type WidgetType = keyof WidgetPropsMap
@@ -49,6 +51,7 @@ export const widgetRegistry: WidgetRegistry = {
   'ev-charger': EvCharger,
   'robot-vacuum': RobotVacuum,
   'clock-weather': ClockWeather,
+  'scene-button': SceneButton,
 }
 
 export const WIDGET_TYPES = [
@@ -61,6 +64,7 @@ export const WIDGET_TYPES = [
   'ev-charger',
   'robot-vacuum',
   'clock-weather',
+  'scene-button',
 ] as const satisfies readonly WidgetType[]
 
 /** A widget type plus props that match it (a discriminated union). */
@@ -127,6 +131,8 @@ export const widgetMeta: Readonly<Record<WidgetType, WidgetMeta>> = {
     icon: 'robot_vacuum',
   },
   'clock-weather': { endpointTypes: [], defaultSize: 'wide', icon: 'clock' },
+  // Shows no device: a scene sets several at once (`props.scene` names it).
+  'scene-button': { endpointTypes: [], defaultSize: 'wide', icon: 'scene' },
 }
 
 /**
@@ -145,7 +151,7 @@ export function pickWidgetType(type: EndpointType, capabilities: readonly Capabi
   )
 }
 
-/** Widgets that show no device and can go on any page (the clock). */
+/** Widgets that show no device and can go on any page (the clock, a scene's button). */
 export const EXTRA_WIDGET_TYPES: readonly WidgetType[] = WIDGET_TYPES.filter(
   (type) => widgetMeta[type].endpointTypes.length === 0,
 )

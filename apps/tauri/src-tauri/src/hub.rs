@@ -92,7 +92,12 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         // home keeps them in memory, like `vesta-hubd --dev`.
         match dashboard_file {
             Some(path) => {
-                hub = hub.with_dashboard_store(JsonFileStore::new(path));
+                // Scenes live in `scenes.json` next to the dashboard; the
+                // file appears with the first scene someone saves.
+                let scenes = path.with_file_name("scenes.json");
+                hub = hub
+                    .with_dashboard_store(JsonFileStore::new(path))
+                    .with_scenes_file(scenes);
                 // Devices added from the panel ("connect an app") are saved
                 // to the home's config, so they survive a restart.
                 hub = hub.with_config_store(JsonConfigStore::new(data_dir.join(CONFIG_FILE)));

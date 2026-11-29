@@ -53,6 +53,12 @@ resize, rename or remove it, **Add** and **Pages** for new tiles and pages, **Do
 `--dev`, changes live in memory only (restarting the hub resets the simulated home); with
 `vesta-hubd --config config.json --dashboard dashboard.json` they are saved back to that file.
 
+**Add → Add a scene** makes one button for several things at once ("Good night"): set the lights,
+blinds and fans the way you want them, tick them, and the home saves how they are. Pressing the
+button sets them once; it never keeps them that way afterwards, so a wall switch always wins
+([`docs/architecture/scenes.md`](docs/architecture/scenes.md)). Scenes are saved to `scenes.json`
+next to the dashboard file (in memory with `--dev`).
+
 Devices keep what they must remember across restarts (for example a charger's last known
 charging hours) in a `state` folder next to the config file, one JSON file per device, or
 wherever `--state-dir <DIR>` says; `--dev` keeps it in memory. These files never hold secrets

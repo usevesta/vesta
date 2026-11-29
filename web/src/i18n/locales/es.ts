@@ -396,6 +396,33 @@ export const es: Translation = {
       emptyBody:
         'Las luces, enchufes, persianas, puertas, cámaras, cargadores del coche y robots aspiradores aparecerán aquí cuando estén configurados en tu casa.',
       waiting: 'Esperando a tu casa…',
+      scenes: 'Escenas',
+      newScene: 'Añadir una escena',
+      newSceneHint: 'Un botón para varias cosas a la vez',
+    },
+    scene: {
+      tile: 'Escena',
+      title: 'Nueva escena',
+      description:
+        'Primero deja las luces, persianas y ventiladores como los quieres. Después marca lo que debe poner este botón.',
+      name: 'Nombre',
+      namePlaceholder: 'Buenas noches',
+      empty: 'Todavía no hay luces, enchufes, ventiladores ni persianas para elegir.',
+      save: 'Guardar como están ahora',
+      saving: 'Guardando…',
+      nothing: 'Ahora no se ha podido guardar ninguna de estas cosas. Comprueba que responden e inténtalo de nuevo.',
+      limit: 'Tu casa ya tiene todas las escenas que puede guardar.',
+      failed: 'No se ha podido guardar. Inténtalo de nuevo.',
+      badName: 'Este nombre tiene caracteres que no se pueden mostrar, o es demasiado largo. Escríbelo de nuevo.',
+      saved: '{{name}} guardada',
+      savedOneSkipped: '{{name}} guardada. Se ha dejado fuera 1 cosa porque ahora no se puede cambiar.',
+      savedSomeSkipped: '{{name}} guardada. Se han dejado fuera {{n}} cosas porque ahora no se pueden cambiar.',
+      remove: 'Quitar la escena {{name}}',
+      removeTitle: '¿Quitar la escena «{{name}}»?',
+      removeBody:
+        'Sus botones siguen en la pantalla pero dejan de funcionar hasta que también los quites. Las luces y persianas no se tocan.',
+      removeConfirm: 'Quitar',
+      removeFailed: 'No se ha podido quitar. Inténtalo de nuevo.',
     },
     pageList: {
       title: 'Páginas',
@@ -434,6 +461,19 @@ export const es: Translation = {
       fan: 'Ventilador',
       ev_charger: 'Cargador del coche',
     },
+  },
+  scene: {
+    running: 'Poniendo todo…',
+    missing: 'Esta escena ya no existe',
+    done: '{{name}}: hecho',
+    oneFailed: '{{name}}: 1 cosa no ha respondido',
+    someFailed: '{{name}}: {{n}} cosas no han respondido',
+    noneResponded: '{{name}}: nada ha respondido',
+    oneGone: '{{name}}: hecho, pero 1 cosa ya no está en tu casa',
+    someGone: '{{name}}: hecho, pero {{n}} cosas ya no están en tu casa',
+    allGone: '{{name}}: nada de lo que tenía sigue en tu casa',
+    mixed: '{{name}}: {{n}} cosas no han respondido o ya no están en tu casa',
+    failed: 'No se ha podido activar {{name}}. Inténtalo de nuevo.',
   },
   doorbell: {
     title: 'Hay alguien en la puerta',
@@ -674,6 +714,9 @@ export const es: Translation = {
   demo: {
     badge: 'Casa de ejemplo',
     notice: 'Los cambios aquí no son reales.',
+    scenes: {
+      goodNight: 'Buenas noches',
+    },
     pages: {
       home: 'Inicio',
       livingRoom: 'Salón',

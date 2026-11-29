@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { Dashboard } from '@/api/generated'
@@ -15,9 +15,11 @@ import { startScreenControl } from '@/live/kiosk/screen'
 import { liveClient, startLive } from '@/live/live'
 import { LiveWidget } from '@/live/LiveWidget'
 import { startLivePhones } from '@/live/phones'
+import { captureLiveScene, removeLiveScene, startLiveScenes, useSceneStore } from '@/live/scene-store'
 import { startLiveThings } from '@/live/things'
 import { useConnectionStore } from '@/lib/ws/connection-store'
 import { platform } from '@/platform'
+import type { SceneEditing } from '@/scenes/scenes'
 
 /**
  * Screensaver and doorbell overlay, configured by the dashboard. The screen
@@ -48,8 +50,14 @@ export function LiveApp() {
   const failed = useDashboardStore((s) => s.failed)
   const status = useConnectionStore((s) => s.status)
   const { items, ready } = useHomeItems()
+  const scenes = useSceneStore((s) => s.scenes)
+  const sceneEditing = useMemo<SceneEditing>(
+    () => ({ scenes, capture: captureLiveScene, remove: removeLiveScene }),
+    [scenes],
+  )
 
   useEffect(() => startLive(), [])
+  useEffect(() => startLiveScenes(), [])
   useEffect(() => startLivePhones(), [])
   useEffect(() => startLiveAccounts(), [])
   useEffect(() => startLiveThings(), [])
@@ -74,6 +82,7 @@ export function LiveApp() {
         items={items}
         itemsReady={ready}
         save={saveLiveDashboard}
+        scenes={sceneEditing}
         banner={
           <ConnectionBanner
             onRetry={() => {
