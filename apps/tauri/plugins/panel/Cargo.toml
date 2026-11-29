@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-vesta-panel"
-description = "Native side of the VESTA app's panel window: loopback-only cleartext and screen controls (Android today)"
+description = "Native side of the VESTA app's panel window: loopback-only cleartext, screen controls and the home's foreground service (Android today)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,13 @@ tauri-plugin = { workspace = true, features = ["build"] }
 [dependencies]
 serde.workspace = true
 tauri.workspace = true
+# Reports an unexpected event from the Kotlin side, like the rest of the app
+# (already in the workspace).
+tracing.workspace = true
+
+[dev-dependencies]
+# Checks the JSON the Kotlin side sends (already in the workspace).
+serde_json.workspace = true
 
 [lints]
 workspace = true
