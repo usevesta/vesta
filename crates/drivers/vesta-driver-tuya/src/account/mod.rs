@@ -39,7 +39,8 @@
 //! and never another project's, so none is in this repository. The provider
 //! takes a [`Registration`]; the hub reads it from the environment
 //! variables [`ENV_CLIENT_ID`] and [`ENV_SCHEMA`] ([`provider_from_env`]),
-//! and offers nothing when they are not set. A registration is not a
+//! or, for an app built with them (`vesta_drivers::tuya_registration`),
+//! from the build, and offers nothing when there is neither. A registration is not a
 //! household's setting (it belongs to whoever builds and distributes the
 //! app), which is why it is not in `config.json`.
 //!

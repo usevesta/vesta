@@ -32,7 +32,9 @@ export function PinPrompt() {
     >
       <DialogContent
         showCloseButton={false}
-        className="gap-6 p-6 sm:max-w-md"
+        // Never taller than the screen; on a short, wide one (a wall tablet in
+        // landscape) wide enough for the keys to sit beside the explanation.
+        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-6 p-6 sm:max-w-md short-wide:max-w-3xl short-wide:gap-4"
         // The pad takes the focus itself, so typing works at once.
         onOpenAutoFocus={(event) => {
           event.preventDefault()
@@ -54,19 +56,22 @@ export function PinPrompt() {
         )}
         {prompt !== null && label !== null && !prompt.unknown && (
           <>
-            <PinPad
-              // A fresh pad whenever the kind of question changes.
-              key={prompt.mode}
-              mode={prompt.mode}
-              busy={prompt.busy}
-              problem={prompt.problem}
-              retryAt={prompt.retryAt}
-              body={label.body}
-              onPin={(pin) => {
-                void submitPromptPin(pin)
-              }}
-            />
-            <Button variant="secondary" className="h-auto min-h-14 w-full text-lg" onClick={closePinPrompt}>
+            {/* Where the screen is too short even so, the pad scrolls and "Cancel" stays in sight. */}
+            <div className="-m-1 min-h-0 overflow-y-auto p-1">
+              <PinPad
+                // A fresh pad whenever the kind of question changes.
+                key={prompt.mode}
+                mode={prompt.mode}
+                busy={prompt.busy}
+                problem={prompt.problem}
+                retryAt={prompt.retryAt}
+                body={label.body}
+                onPin={(pin) => {
+                  void submitPromptPin(pin)
+                }}
+              />
+            </div>
+            <Button variant="secondary" className="h-auto min-h-14 w-full shrink-0 text-lg" onClick={closePinPrompt}>
               {t('common.cancel')}
             </Button>
           </>

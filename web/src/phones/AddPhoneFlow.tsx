@@ -46,19 +46,19 @@ function Message({
   children?: ReactNode
 }) {
   return (
-    <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-6 text-center">
+    <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-6 text-center short-wide:gap-3">
       <span
         className={cn(
-          'flex size-20 items-center justify-center rounded-3xl',
+          'flex size-20 items-center justify-center rounded-3xl short-wide:size-12 short-wide:rounded-2xl',
           tone === 'muted' && 'bg-muted text-muted-foreground',
           tone === 'success' && 'bg-primary/15 text-primary',
           tone === 'warning' && 'bg-warning/15 text-warning-strong',
         )}
       >
-        <Icon name={icon} className="size-10" />
+        <Icon name={icon} className="size-10 short-wide:size-7" />
       </span>
       <div className="flex flex-col gap-2">
-        <h3 data-step-heading tabIndex={-1} className="text-3xl font-semibold text-balance outline-none">
+        <h3 data-step-heading tabIndex={-1} className="text-3xl font-semibold text-balance outline-none short-wide:text-2xl">
           {title}
         </h3>
         {body !== undefined && <p className="text-lg text-pretty text-muted-foreground">{body}</p>}
@@ -85,7 +85,7 @@ function BigChoice({
     <Button
       variant={selected ? 'default' : 'secondary'}
       aria-pressed={selected}
-      className="h-auto min-h-24 flex-1 justify-start gap-4 p-5 text-left whitespace-normal"
+      className="h-auto min-h-24 flex-1 justify-start gap-4 p-5 text-left whitespace-normal short-wide:min-h-20 short-wide:py-3"
       onClick={onSelect}
     >
       <Icon name={icon} className="size-9" />
@@ -115,8 +115,8 @@ function WhoStep({ busy, failed }: { busy: boolean; failed: boolean }) {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      <h3 data-step-heading tabIndex={-1} className="text-center text-3xl font-semibold outline-none">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 short-wide:gap-4">
+      <h3 data-step-heading tabIndex={-1} className="text-center text-3xl font-semibold outline-none short-wide:text-2xl">
         {t('phones.who.title')}
       </h3>
       <div role="group" aria-label={t('phones.who.title')} className="flex flex-col gap-3 md:flex-row">
@@ -520,7 +520,8 @@ export function AddPhoneFlow() {
               </Button>
             </div>
           </header>
-          <div className="flex flex-1 flex-col overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-8 sm:pb-[max(2rem,env(safe-area-inset-bottom))]">
+          {/* Tighter on a short, wide screen (a wall tablet in landscape), so each step fits without scrolling. */}
+          <div className="flex flex-1 flex-col overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-8 sm:pb-[max(2rem,env(safe-area-inset-bottom))] short-wide:pt-4 short-wide:pb-[max(1rem,env(safe-area-inset-bottom))]">
             <div ref={stepArea} className="my-auto">
               {flow !== null && <Step flow={flow} />}
             </div>

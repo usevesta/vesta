@@ -43,17 +43,92 @@ pub mod tuya {
 ///
 /// | App | Feature | Offered when |
 /// |---|---|---|
-/// | Smart Life / Tuya Smart | `tuya` | the environment holds a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` (`vesta_driver_tuya::account`) |
+/// | Smart Life / Tuya Smart | `tuya` | there is a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when it runs, or else when it was built ([`tuya_registration`]) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
     let mut providers: Vec<Arc<dyn AccountProvider>> = Vec::new();
     // `None` without a registration: the app is then simply not offered.
     #[cfg(feature = "tuya")]
     providers.extend(
-        vesta_driver_tuya::account::provider_from_env()
+        tuya_registration()
+            .and_then(tuya_provider)
             .map(|app| own_devices_only(vesta_driver_tuya::import::DRIVER, app)),
     );
     providers
+}
+
+/// VESTA's registration with Tuya, which belongs to whoever builds and
+/// distributes the app, never to a household:
+///
+/// 1. `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when
+///    the hub runs (`vesta-hubd` on a computer);
+/// 2. otherwise the same two names in the environment **when it was
+///    compiled** (`option_env!`): the only way for an app that has no
+///    environment of its own, such as the Android wall tablet's. They are
+///    then inside the binary, readable by whoever holds it (README,
+///    "Android").
+///
+/// Either variable set at run time means the run-time pair is used, even if
+/// it is incomplete or not usable (then nothing is offered and nothing is
+/// silently taken from the build). No registration of any project is ever
+/// written in this repository; a build without them offers nothing.
+#[cfg(feature = "tuya")]
+pub fn tuya_registration() -> Option<vesta_driver_tuya::account::Registration> {
+    use vesta_driver_tuya::account::{ENV_CLIENT_ID, ENV_SCHEMA};
+    let run_time = (
+        std::env::var(ENV_CLIENT_ID).ok(),
+        std::env::var(ENV_SCHEMA).ok(),
+    );
+    let registration = choose_tuya_registration(run_time, BUILT_IN_TUYA_REGISTRATION);
+    if registration.is_none() && (BUILT_IN_TUYA_REGISTRATION.0.is_some() || run_time_set()) {
+        tracing::warn!("the Tuya registration is incomplete or not usable: the app is not offered");
+    }
+    registration
+}
+
+/// `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` as they were when this
+/// crate was compiled (Cargo rebuilds it when they change); both `None` in
+/// a build without them.
+#[cfg(feature = "tuya")]
+const BUILT_IN_TUYA_REGISTRATION: (Option<&str>, Option<&str>) = (
+    option_env!("VESTA_TUYA_CLIENT_ID"),
+    option_env!("VESTA_TUYA_SCHEMA"),
+);
+
+#[cfg(feature = "tuya")]
+fn run_time_set() -> bool {
+    use vesta_driver_tuya::account::{ENV_CLIENT_ID, ENV_SCHEMA};
+    std::env::var_os(ENV_CLIENT_ID).is_some() || std::env::var_os(ENV_SCHEMA).is_some()
+}
+
+/// The rule of [`tuya_registration`], without the environment.
+#[cfg(feature = "tuya")]
+fn choose_tuya_registration(
+    run_time: (Option<String>, Option<String>),
+    built_in: (Option<&str>, Option<&str>),
+) -> Option<vesta_driver_tuya::account::Registration> {
+    use vesta_driver_tuya::account::Registration;
+    match run_time {
+        (None, None) => match built_in {
+            (Some(client_id), Some(schema)) => Registration::new(client_id, schema),
+            _ => None,
+        },
+        (Some(client_id), Some(schema)) => Registration::new(&client_id, &schema),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "tuya")]
+fn tuya_provider(
+    registration: vesta_driver_tuya::account::Registration,
+) -> Option<Arc<dyn AccountProvider>> {
+    match vesta_driver_tuya::account::TuyaAccount::new(registration) {
+        Ok(account) => Some(Arc::new(account)),
+        Err(error) => {
+            tracing::warn!(%error, "signing in to the Tuya apps is not available");
+            None
+        }
+    }
 }
 
 /// Wraps an app so that a sign-in only ever sees the devices of its own
@@ -401,23 +476,79 @@ mod tests {
         );
     }
 
-    /// Only reads the environment: it belongs to the whole process and
-    /// tests run in parallel, so nothing here sets or clears a variable.
+    /// Holds whatever the environment was when this test was built and is
+    /// run: it belongs to the whole process and tests run in parallel, so
+    /// nothing here sets or clears a variable.
     #[cfg(feature = "tuya")]
     #[test]
     fn the_tuya_apps_are_offered_only_with_a_registration() {
-        use vesta_driver_tuya::account::{ENV_CLIENT_ID, ENV_SCHEMA, provider_from_env};
-
         let offered = account_providers()
             .iter()
             .any(|provider| provider.info().id == "smart_life");
-        let registered =
-            std::env::var_os(ENV_CLIENT_ID).is_some() && std::env::var_os(ENV_SCHEMA).is_some();
-        if !registered {
-            assert!(!offered, "offered without a registration");
+        assert_eq!(offered, tuya_registration().is_some());
+        if !offered {
             assert!(account_providers().is_empty());
         }
-        assert_eq!(offered, provider_from_env().is_some());
+    }
+
+    /// Made-up values only: no project's registration is ever written here.
+    #[cfg(feature = "tuya")]
+    #[test]
+    fn the_tuya_registration_comes_from_the_run_time_else_the_build() {
+        use vesta_driver_tuya::account::Registration;
+
+        let set =
+            |client_id: &str, schema: &str| (Some(client_id.to_owned()), Some(schema.to_owned()));
+        let fake = Registration::new("fake-client-id", "fakeschema");
+        let built = Registration::new("fake-built-in-id", "fakebuiltin");
+        assert!(fake.is_some() && built.is_some());
+
+        // A build without one, run without one: not offered, as before.
+        assert_eq!(choose_tuya_registration((None, None), (None, None)), None);
+        // Run time only (vesta-hubd on a computer).
+        assert_eq!(
+            choose_tuya_registration(set("fake-client-id", "fakeschema"), (None, None)),
+            fake
+        );
+        // Built in only (the Android app).
+        assert_eq!(
+            choose_tuya_registration(
+                (None, None),
+                (Some("fake-built-in-id"), Some("fakebuiltin"))
+            ),
+            built
+        );
+        // Both: the run time wins.
+        assert_eq!(
+            choose_tuya_registration(
+                set("fake-client-id", "fakeschema"),
+                (Some("fake-built-in-id"), Some("fakebuiltin"))
+            ),
+            fake
+        );
+        // Half a pair, or an unusable one, is never completed from the
+        // other source.
+        let built_in = (Some("fake-built-in-id"), Some("fakebuiltin"));
+        assert_eq!(
+            choose_tuya_registration((Some("fake-client-id".to_owned()), None), built_in),
+            None
+        );
+        assert_eq!(
+            choose_tuya_registration((None, Some("fakeschema".to_owned())), built_in),
+            None
+        );
+        assert_eq!(
+            choose_tuya_registration(set("..", "fakeschema"), built_in),
+            None
+        );
+        assert_eq!(
+            choose_tuya_registration((None, None), (Some("fake-built-in-id"), None)),
+            None
+        );
+        assert_eq!(
+            choose_tuya_registration((None, None), (Some("not plain!"), Some("x"))),
+            None
+        );
     }
 
     #[test]

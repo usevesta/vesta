@@ -111,6 +111,9 @@ describe('the start-up check (public/browser-check.js)', () => {
     expect(titles).toEqual(['This screen needs an update', 'Esta pantalla necesita una actualización'])
     expect(page.body.text).toContain('Android System WebView')
     expect(page.body.text).toContain('Play Store')
+    // A wall tablet often has no Play Store: the page says what to do then.
+    expect(page.body.text).toContain('On a tablet without the Play Store')
+    expect(page.body.text).toContain('En una tableta sin Play Store')
     expect(page.body.all('section').map((section) => section.attributes.get('lang'))).toEqual(['en', 'es'])
     expect(page.title()).toBe('This screen needs an update')
   })

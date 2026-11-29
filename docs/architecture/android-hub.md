@@ -93,6 +93,53 @@ Android opens the Home entry in a new activity of its own while the app's activi
 open. The plugin keeps one panel: it closes the older activity and the window moves to the new
 one.
 
+## Safe areas and the keyboard
+
+Tauri's activity draws edge to edge: the page fills the screen under the status bar, the
+navigation bar (gesture handle, three buttons, or the tablet's taskbar) and any display cutout,
+and keeps its controls clear of them with CSS `env(safe-area-inset-*)` and
+`viewport-fit=cover`, as on an iPad. Android's WebView fills those values from a display cutout
+only, never from the system bars, so on Android they all read 0 and the first run's bottom
+buttons sat on the gesture bar.
+
+The panel plugin (`SafeArea.kt`) listens to the window's insets and hands the WebView the system
+bars as the safe insets of a display cutout, which is what the WebView reads: the page's own
+`env()` padding then comes out right, its backgrounds still reach the edges, and the web code is
+the same on every device. The system bars themselves are not passed to the WebView, so one that
+reads them itself one day does not count them twice. With the keyboard up (Android no longer
+makes room for it when the app draws edge to edge) the WebView gets the space above it, and the
+bottom inset drops to what the keyboard leaves of the navigation bar (none). Before Android 10 a
+WebView cannot be handed a cutout this way; there the page is laid out inside the bars (and
+`env()` reads 0, rightly). The window keeps the screen on from the moment it exists, so "This
+screen needs an update" and the first run do not let the tablet sleep while someone reads them.
+
+Measured on the emulator (Pixel Tablet, 2560×1600 px screen, 1280×800 CSS px, 2 px per CSS px);
+`env()` as top/right/bottom/left in CSS px, and the lowest button of the first run's welcome
+step:
+
+| Navigation | Orientation | `env()` | Page | Lowest button (top–bottom) |
+|---|---|---|---|---|
+| gesture | landscape | 24 / 0 / 32 / 0 (was 0 / 0 / 0 / 0) | 1280×800 | 688–752, clear of the bar at 768 |
+| gesture | portrait | 24 / 0 / 32 / 0 | 800×1280 | 1168–1232, clear of 1248 |
+| three buttons (taskbar) | landscape | 24 / 0 / 56 / 0 | 1280×800 | 664–728, clear of 744 |
+| three buttons | portrait | 24 / 0 / 56 / 0 | 800×1280 | 1144–1208, clear of 1224 |
+| three buttons, keyboard up (name step) | landscape | 24 / 0 / 0 / 0 | 1280×432 | "Next" 352–416, above the keyboard |
+| VESTA as the Home screen | three buttons landscape; gesture landscape and portrait; after a restart | same values as above | | |
+
+## When Android recreates the activity
+
+Rotation, the keyboard and the other changes in the activity's `configChanges` reach the running
+page. Others (switching between gesture and three-button navigation, the font or display size,
+the system's colours) make Android rebuild the activity. The window stays, but wry rebuilds its
+WebView on the page it first opened: the one-time sign-in link, spent by then, so the panel
+showed "Webpage not available" (`ERR_HTTP_RESPONSE_CODE_FAILURE`) until the app restarted. The
+plugin now notices the rebuild (the activity was destroyed for a configuration change and its new
+WebView is in place) and the shell loads a fresh sign-in link straight into that WebView. The
+window's own navigation would reach the old WebView, which wry keeps until its rebuild is
+done. The first run resumes where it was; nothing else is lost but what the page held in memory.
+The generated manifest (`gen/android`) cannot list more `configChanges`: it is CLI output, and a
+library's manifest cannot override the app's.
+
 ## When Android kills it
 
 A real process death (a crash, Android out of memory, or a maker's battery killer) ends the hub

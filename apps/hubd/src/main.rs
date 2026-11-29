@@ -808,15 +808,21 @@ mod tests {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700, "it will hold the hub's key");
         }
-        // Only the link's own files: the home's come with the first saves.
-        for name in [
-            HomeFolder::CONFIG_FILE,
-            HomeFolder::DASHBOARD_FILE,
-            HomeFolder::SCENES_FILE,
-            SETTINGS_PIN_FILE,
-        ] {
+        // The link keeps its own files there from the start; the home's
+        // come with the first saves.
+        for name in HomeFolder::HOME_FILES
+            .into_iter()
+            .chain([SETTINGS_PIN_FILE])
+        {
             assert!(!dir.join(name).exists(), "{name}");
         }
+        drop(hub);
+        if let Some(link) = link {
+            link.shutdown().await;
+        }
+        // Started again on that folder: the link's files are not a home.
+        let (hub, _, link) = start_home(&args, &dir).await.unwrap();
+        assert!(HomeFolder::load(&dir).unwrap().is_new());
         drop(hub);
         if let Some(link) = link {
             link.shutdown().await;
