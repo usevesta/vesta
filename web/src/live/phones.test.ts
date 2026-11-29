@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import type { PairingStatus, Phone, ServerMessage } from '@/api/generated'
 import { createLivePhonesApi } from '@/live/phones'
@@ -151,6 +151,17 @@ describe('phones of the real home', () => {
     ])
   })
 
+  it('closes the code with a request that outlives the page when the page goes away', async () => {
+    const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(empty(204)))
+    const api = createLivePhonesApi({ onMessage: () => () => undefined }, { fetch: fetchMock })
+    await api.closePairing()
+    await api.closePairing({ keepalive: true })
+    expect(fetchMock.mock.calls.map(([, init]) => [init?.method, init?.keepalive])).toEqual([
+      ['DELETE', undefined],
+      ['DELETE', true],
+    ])
+  })
+
   it('names every PIN problem', async () => {
     for (const problem of ['pin_not_set', 'pin_required', 'pin_wrong', 'pin_unknown'] as const) {
       expect(await home(json({ error: problem }, 403)).api.openPairing({ role: 'member' })).toEqual({ ok: false, problem })
@@ -211,17 +222,20 @@ describe('phones of the real home', () => {
     }
   })
 
-  it('passes on the two messages about phones, and nothing else', () => {
+  it('passes on the two messages about phones, a new connection, and nothing else', () => {
     const { api, send, listening } = home(empty(204))
     const events: PhonesEvent[] = []
     const unsubscribe = api.subscribe((event) => events.push(event))
     send({ type: 'availability', device_id: 'fan', online: true })
+    // First on every connection: what was said while away was missed.
+    send({ type: 'snapshot', devices: [] })
     send({ type: 'phones_changed' })
     send({ type: 'phones_changed', added: PHONE })
     send({ type: 'pairing_alert', kind: 'code_reused', phone: PHONE })
     send({ type: 'pairing_alert', kind: 'window_closed' })
     send({ type: 'pairing_alert', kind: 'pin_changed' })
     expect(events).toEqual([
+      { type: 'resync' },
       { type: 'phones_changed' },
       { type: 'phones_changed', added: PHONE },
       { type: 'pairing_alert', kind: 'code_reused', phone: PHONE },

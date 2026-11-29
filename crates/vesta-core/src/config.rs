@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::MeterRole;
 use crate::device::{Endpoint, EndpointType};
+use crate::home::SetupState;
 use crate::id::{DeviceId, EndpointId, IdError, RoomId};
 
 /// `schema_version` understood by this build for `config.json`.
@@ -49,7 +50,14 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubConfig {
     pub schema_version: u32,
+    /// What the household calls the home; empty until it has been given a
+    /// name (a new home, see [`HubConfig::new_home`]).
     pub home_name: String,
+    /// Whether the home has been set up on the panel (the first run).
+    /// Optional (added within `schema_version` 1): a config without it is
+    /// set up. See [`crate::home`].
+    #[serde(default, skip_serializing_if = "SetupState::is_done")]
+    pub setup: SetupState,
     #[serde(default)]
     pub hub: HubSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +72,26 @@ pub struct HubConfig {
 }
 
 impl HubConfig {
+    /// A home nobody has set up yet: no name, no things, and the panel
+    /// shows the first run. Nothing is written until something is saved.
+    pub fn new_home() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            home_name: String::new(),
+            setup: SetupState::Pending,
+            hub: HubSettings::default(),
+            notifications: None,
+            rooms: BTreeMap::new(),
+            devices: Vec::new(),
+        }
+    }
+
+    /// What the household calls the home; `None` until it has a name.
+    pub fn name(&self) -> Option<&str> {
+        let name = self.home_name.trim();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Parses and validates a `config.json` document.
     pub fn from_json(json: &str) -> Result<Self, ConfigError> {
         let config: Self = serde_json::from_str(json)?;

@@ -131,8 +131,9 @@ including settings this build does not know. On unix the file ends up readable b
 so the keys are never readable by others on the way. Other platforms get no such restriction
 from this code.
 
-**Where it is not saved.** A Hub without a config file (`vesta-hubd --dev`, the app before a home
-is set up) keeps added devices in memory. Real apps are **not offered** there: "done" must never
+**Where it is not saved.** A Hub without a config file (`vesta-hubd --dev`) keeps added devices
+in memory. (A new home, `vesta-hubd --home` or the app, has a config store before it has a file:
+the first save creates `config.json`, see [`first-run.md`](first-run.md).) Real apps are **not offered** there: "done" must never
 be followed by devices that are gone after a restart. Only made-up apps are.
 
 **What it does not do.** The things are added to the home, not to a screen. The last step points
@@ -175,8 +176,9 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
   in `account_providers()`, one per driver feature that has one, and the embedder passes that
   list to `Hub::with_accounts`. `vesta-hubd` and the app both do.
 - `demo_account_providers()` (feature `sim`) is the made-up **"Demo app"** with simulated
-  devices and no secrets, passed to `Hub::with_demo_accounts`: by `vesta-hubd` only with `--dev`,
-  by the app only while no home is set up.
+  devices and no secrets, passed to `Hub::with_demo_accounts`: by `vesta-hubd` only with `--dev`
+  or `--demo-app` (to try the first run's things step; what it adds is saved in that home), never
+  by the app (its sample home is the panel's own, [`first-run.md`](first-run.md)).
 - **Shelly needs nothing.** `account_providers()` includes it whenever the `shelly` feature is
   on. There is no sign-in: it finds the devices on the home network (multicast DNS), asks for a
   device's password only when one is set, and lists what it found

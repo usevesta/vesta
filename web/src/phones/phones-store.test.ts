@@ -14,11 +14,12 @@ vi.mock('i18next', () => ({ default: { t: (key: string) => key } }))
 
 import type { PairingStatus, Phone } from '@/api/generated'
 import { createDemoPhonesApi, DEMO_CODES } from '@/demo/demo-phones'
-import type { PhonesApi, PhonesEvent } from '@/phones/api'
+import type { OpenPairingResult, PhonesApi, PhonesEvent } from '@/phones/api'
 import {
   chooseGrant,
   closeAddFlow,
   connectPhones,
+  leavePhonesForGood,
   loadPhones,
   openAddFlow,
   closePinPrompt,
@@ -444,6 +445,174 @@ describe('the list of phones', () => {
     const disconnect = connectPhones(api)
     await loadPhones()
     expect(usePhonesStore.getState().status).toBe('failed')
+    disconnect()
+  })
+})
+
+describe('a code on screen when the page goes away', () => {
+  it('is closed by a request that outlives the page; nothing else is', async () => {
+    const window = { role: 'guest' as const, qr: { size: 1, modules: '1' }, rotates_at: '2026-01-10T12:00:30Z', closes_at: '2026-01-10T12:10:00Z' }
+    const { api } = scripted({
+      openPairing: () => Promise.resolve({ ok: true, status: { available: true, pin_set: true, pin_unknown: false, window } }),
+    })
+    const disconnect = connectPhones(api)
+    leavePhonesForGood()
+    // No code of this screen's: another screen's code is left alone.
+    expect(api.closePairing).not.toHaveBeenCalled()
+
+    await openAddFlow()
+    await chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+    expect(flow()).toMatchObject({ step: 'code' })
+    leavePhonesForGood()
+    expect(api.closePairing).toHaveBeenCalledWith({ keepalive: true })
+    expect(flow()).toBeNull()
+    disconnect()
+    expect(api.closePairing).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('after the panel was away from the home', () => {
+  const MEMBER_WINDOW = { role: 'member' as const, qr: { size: 1, modules: '1' }, rotates_at: '2026-01-10T12:00:30Z', closes_at: '2026-01-10T12:10:00Z' }
+  const OLD: Phone = { ...PHONE, id: 'old', name: 'Old phone', added_at: '2026-01-01T12:00:00Z' }
+  const NEW: Phone = { ...PHONE, id: 'new', name: 'Kitchen tablet', added_at: '2026-01-10T12:01:00Z' }
+  const GUEST: Phone = { ...PHONE, id: 'guest', name: 'Visitor', role: 'guest', added_at: '2026-01-10T12:01:00Z' }
+
+  async function showMemberCode(list: () => Promise<Phone[] | null>) {
+    const home = scripted({
+      list: vi.fn(list),
+      openPairing: () =>
+        Promise.resolve({ ok: true, status: { available: true, pin_set: true, pin_unknown: false, window: MEMBER_WINDOW } }),
+    })
+    const disconnect = connectPhones(home.api)
+    await loadPhones()
+    await openAddFlow()
+    await chooseGrant({ role: 'member' })
+    await submitPin('2468')
+    expect(flow()).toMatchObject({ step: 'code' })
+    return { ...home, disconnect }
+  }
+
+  it('shows a phone that joined through the code meanwhile as added', async () => {
+    let phones: Phone[] = [OLD]
+    const { send, disconnect } = await showMemberCode(() => Promise.resolve(phones))
+    // Joined while the message about it could not reach the panel; a guest
+    // added from elsewhere is not this code's.
+    phones = [OLD, GUEST, NEW]
+    send({ type: 'resync' })
+    await vi.waitFor(() => {
+      expect(flow()).toEqual({ step: 'added', phone: NEW })
+    })
+    expect(usePhonesStore.getState().phones).toEqual([OLD, GUEST, NEW])
+    disconnect()
+  })
+
+  it('only reads the list again when nobody joined', async () => {
+    const { send, api, disconnect } = await showMemberCode(() => Promise.resolve([OLD]))
+    const asked = vi.mocked(api.list).mock.calls.length
+    send({ type: 'resync' })
+    await vi.waitFor(() => {
+      expect(api.list).toHaveBeenCalledTimes(asked + 1)
+    })
+    expect(flow()).toMatchObject({ step: 'code' })
+    disconnect()
+  })
+
+  it('does not ask for a list nobody has looked at', () => {
+    const { api, send } = scripted()
+    const disconnect = connectPhones(api)
+    send({ type: 'resync' })
+    expect(api.list).not.toHaveBeenCalled()
+    disconnect()
+  })
+})
+
+describe('"Show the code" asked for twice', () => {
+  const window = (role: 'member' | 'guest') => ({
+    role,
+    qr: { size: 1, modules: '1' },
+    rotates_at: '2026-01-10T12:00:30Z',
+    closes_at: '2026-01-10T12:10:00Z',
+  })
+  const opened = (role: 'member' | 'guest') =>
+    ({ ok: true, status: { available: true, pin_set: true, pin_unknown: false, window: window(role) } }) as const
+
+  /** A home whose answers to "Show the code" come when the test says. */
+  function slowHome() {
+    const answers: ((role: 'member' | 'guest') => void)[] = []
+    const home = scripted({
+      openPairing: vi.fn(
+        () =>
+          new Promise<OpenPairingResult>((resolve) => {
+            answers.push((role) => {
+              resolve(opened(role))
+            })
+          }),
+      ),
+    })
+    return { ...home, answer: (index: number, role: 'member' | 'guest') => answers[index]?.(role) }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-10T12:00:00Z'))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('never lets the first, late answer close the second code', async () => {
+    const { api, answer } = slowHome()
+    vi.mocked(api.pairingStatus).mockResolvedValue({ available: true, pin_set: true, pin_unknown: false, window: window('guest') })
+    const disconnect = connectPhones(api)
+    await openAddFlow()
+    const first = chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+    restartAddFlow()
+    const second = chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+
+    // The first answer arrives while the second is still on its way.
+    answer(0, 'guest')
+    await first
+    expect(api.closePairing).not.toHaveBeenCalled()
+    answer(1, 'guest')
+    await second
+    // It asks the home which code it holds now, and keeps showing it.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.pairingStatus).toHaveBeenCalledTimes(2)
+    expect(flow()).toMatchObject({ step: 'code' })
+    expect(api.closePairing).not.toHaveBeenCalled()
+    disconnect()
+  })
+
+  it('never shows a code the home opened for someone else under "for a guest"', async () => {
+    const { api, answer } = slowHome()
+    // The home finished the first request (for someone who lives here) last.
+    vi.mocked(api.pairingStatus).mockResolvedValue({ available: true, pin_set: true, pin_unknown: false, window: window('member') })
+    const disconnect = connectPhones(api)
+    await openAddFlow()
+    const first = chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+    restartAddFlow()
+    const second = chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+    answer(1, 'guest')
+    await second
+    expect(flow()).toMatchObject({ step: 'code', grant: { role: 'guest' } })
+    answer(0, 'member')
+    await first
+    await vi.waitFor(() => {
+      expect(flow()).toMatchObject({ step: 'closed', grant: { role: 'guest' } })
+    })
+    disconnect()
+  })
+
+  it('still closes a code nobody is shown when no newer one is coming', async () => {
+    const { api, answer } = slowHome()
+    const disconnect = connectPhones(api)
+    await openAddFlow()
+    const first = chooseGrant({ role: 'guest', until: GUEST_UNTIL })
+    closeAddFlow()
+    answer(0, 'guest')
+    await first
+    expect(api.closePairing).toHaveBeenCalledTimes(1)
     disconnect()
   })
 })

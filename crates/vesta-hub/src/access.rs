@@ -4,10 +4,12 @@
 //!
 //! | | Admin | Member | Guest |
 //! |---|---|---|---|
-//! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, the WebSocket's updates | yes | yes | yes |
+//! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, `GET /api/v1/home` (its name, whether it is set up), the WebSocket's updates | yes | yes | yes |
 //! | Everyday commands (lights, blinds, fans, the charger's hours…) | yes | yes | yes |
 //! | Sensitive commands (unlock, open a door, gate or garage; see [`Command::is_sensitive`]) | yes | yes | **no** |
-//! | Settings: every other route (dashboard edits, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`) | yes | no | no |
+//! | See the scenes: `GET /api/v1/scenes` | yes | yes | yes |
+//! | Activate a scene: `POST /api/v1/scenes/{id}/activate` | yes | yes | **no** |
+//! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`, naming the home and finishing its first run: `PATCH /api/v1/home`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
 //!
 //! - Sensitive commands also need `"confirmed": true` from everyone
@@ -17,6 +19,10 @@
 //!   Choosing that per guest is a later feature; until then a guest gets
 //!   every everyday command and **no** sensitive one, the conservative
 //!   reading.
+//! - Scenes are the household's own shortcuts (`docs/architecture/scenes.md`):
+//!   a guest sees them but does not activate them. A scene never holds a
+//!   sensitive command, so this is not what keeps doors shut; it keeps a
+//!   guest from switching half the home at once.
 //! - The route table is an allow-list: a route that is not listed here is
 //!   a setting (admins only), so a route added later is closed to members
 //!   and guests until someone decides otherwise here.
@@ -25,9 +31,9 @@
 //!   ([`Roles::current`]); WebSocket commands and admin messages look it up
 //!   again each time, so a socket never outlives a change of role.
 //!
-//! The phone, sign-in and things routes keep their own admin check as well
-//! (`phones.rs`, `accounts.rs`, `devices.rs`): a second lock on the same
-//! door.
+//! The phone, sign-in, things and scene routes keep their own role check
+//! as well (`phones.rs`, `accounts.rs`, `devices.rs`, `scenes.rs`): a second
+//! lock on the same door.
 
 use std::sync::Arc;
 
@@ -45,7 +51,17 @@ const PUBLIC: [&str; 2] = ["/api/v1/health", LOGIN_PATH];
 
 /// Routes every member of the household (guests included) may read. Only
 /// `GET` (and `HEAD`): writing to any of them is a setting.
-const HOME: [&str; 3] = ["/api/v1/devices", "/api/v1/dashboard", "/api/v1/ws"];
+const HOME: [&str; 5] = [
+    "/api/v1/devices",
+    "/api/v1/dashboard",
+    "/api/v1/ws",
+    "/api/v1/scenes",
+    "/api/v1/home",
+];
+
+/// Routes for the household, admins and members but not guests: using
+/// what the household set up for itself. Only `POST`.
+const HOUSEHOLD: [&str; 1] = ["/api/v1/scenes/{id}/activate"];
 
 /// What a route needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +70,8 @@ pub(crate) enum Access {
     Public,
     /// Anyone of this home: seeing it and using it.
     Home,
+    /// Admins and members, not guests: activating a scene.
+    Household,
     /// Changing how the home is set up: admins only.
     Settings,
 }
@@ -65,6 +83,8 @@ pub(crate) fn route_access(method: &Method, path: &str) -> Access {
         Access::Public
     } else if (method == Method::GET || method == Method::HEAD) && HOME.contains(&path) {
         Access::Home
+    } else if method == Method::POST && HOUSEHOLD.contains(&path) {
+        Access::Household
     } else {
         Access::Settings
     }
@@ -73,6 +93,7 @@ pub(crate) fn route_access(method: &Method, path: &str) -> Access {
 pub(crate) fn may(role: Role, access: Access) -> bool {
     match access {
         Access::Public | Access::Home => true,
+        Access::Household => matches!(role, Role::Admin | Role::Member),
         Access::Settings => role == Role::Admin,
     }
 }
@@ -181,6 +202,32 @@ mod tests {
                 );
             }
         }
+        for path in HOUSEHOLD {
+            assert_eq!(route_access(&Method::POST, path), Access::Household);
+            for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert_eq!(
+                    route_access(&method, path),
+                    Access::Settings,
+                    "{method} {path}"
+                );
+            }
+        }
+        // Changing scenes is a setting.
+        assert_eq!(
+            route_access(&Method::POST, "/api/v1/scenes/capture"),
+            Access::Settings
+        );
+        assert_eq!(
+            route_access(&Method::POST, "/api/v1/scenes"),
+            Access::Settings
+        );
+        for method in [Method::PATCH, Method::DELETE] {
+            assert_eq!(
+                route_access(&method, "/api/v1/scenes/{id}"),
+                Access::Settings,
+                "{method}"
+            );
+        }
         // Anything not listed is a setting, including routes added later.
         for path in [
             "/api/v1/phones",
@@ -202,6 +249,29 @@ mod tests {
                 "{method}"
             );
         }
+        // Everyone may read the home's name; naming it and finishing its
+        // first run are settings, not the household's level that scenes
+        // use: a member activates a scene but does not rename the home.
+        assert_eq!(route_access(&get, "/api/v1/home"), Access::Home);
+        for method in [Method::PATCH, Method::PUT, Method::POST, Method::DELETE] {
+            assert_eq!(
+                route_access(&method, "/api/v1/home"),
+                Access::Settings,
+                "{method}"
+            );
+        }
+        for role in [Role::Admin, Role::Member, Role::Guest] {
+            assert!(may(role, route_access(&get, "/api/v1/home")), "{role:?}");
+            assert_eq!(
+                may(role, route_access(&Method::PATCH, "/api/v1/home")),
+                role == Role::Admin,
+                "{role:?}"
+            );
+        }
+        assert!(may(
+            Role::Member,
+            route_access(&Method::POST, "/api/v1/scenes/{id}/activate")
+        ));
     }
 
     #[test]
@@ -209,6 +279,7 @@ mod tests {
         for role in [Role::Admin, Role::Member, Role::Guest] {
             assert!(may(role, Access::Public));
             assert!(may(role, Access::Home));
+            assert_eq!(may(role, Access::Household), role != Role::Guest);
             assert_eq!(may(role, Access::Settings), role == Role::Admin);
             assert_eq!(hears_about_phones(role), role == Role::Admin);
         }

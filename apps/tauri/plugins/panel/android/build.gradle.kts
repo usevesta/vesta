@@ -28,4 +28,8 @@ kotlin {
 dependencies {
     // Tauri's Android library; the plugin's build script copies it into `.tauri/`.
     implementation(project(":tauri-android"))
+    // `AppCompatActivity` and `ActivityResult` in the plugin's lifecycle and
+    // activity-result callbacks. Tauri's library uses them but does not
+    // export them; the app already ships this exact version.
+    implementation("androidx.appcompat:appcompat:1.7.1")
 }

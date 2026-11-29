@@ -96,7 +96,8 @@ impl Clock for SystemClock {
 pub struct LinkOptions {
     /// Where `identity.key` and `clients.json` live.
     pub data_dir: PathBuf,
-    /// What phones call this home ("(home name) is ready").
+    /// What phones that join are told the home is called ("(home name) is
+    /// ready"), until [`LinkHost::set_home_name`] says otherwise.
     pub home_name: String,
     /// Host of the link in the QR code; see [`DEFAULT_PAIRING_DOMAIN`].
     pub pairing_domain: String,
@@ -196,7 +197,7 @@ struct Shared {
     state: Mutex<State>,
     events: broadcast::Sender<LinkEvent>,
     clock: Arc<dyn Clock>,
-    home_name: String,
+    home_name: Mutex<String>,
     pair_timeout: Duration,
     streams: mpsc::Sender<PhoneStream>,
     /// Given to every phone that joins; never logged.
@@ -289,7 +290,11 @@ impl Shared {
     fn paired(&self, state: &State, phone: &Phone) -> PairResponse {
         PairResponse::Paired {
             home_id: state.store.home_id().to_owned(),
-            home_name: self.home_name.clone(),
+            home_name: self
+                .home_name
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             role: phone.role,
             expires_at: phone.expires_at,
             lookup: self.lookup.clone(),
@@ -714,7 +719,7 @@ impl LinkHost {
             }),
             events,
             clock,
-            home_name,
+            home_name: Mutex::new(home_name),
             pair_timeout,
             streams: streams_tx,
             lookup,
@@ -787,6 +792,22 @@ impl LinkHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// What the home is called now (also [`PhoneLink::set_home_name`]):
+    /// every phone that joins from here on is told this name. Cleaned like
+    /// any name that comes from elsewhere; one with nothing left to show is
+    /// ignored. Phones that joined before learn it from the Hub's API.
+    pub fn set_home_name(&self, name: &str) {
+        let Some(name) = vesta_core::clean_name(name, vesta_core::MAX_HOME_NAME_CHARS) else {
+            tracing::debug!("a home name with nothing to show was ignored");
+            return;
+        };
+        *self
+            .shared
+            .home_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = name;
     }
 
     /// The phone with this id as it is now: `None` once it was removed or
@@ -931,6 +952,10 @@ impl PhoneLink for LinkHost {
 
     async fn phone(&self, id: &str) -> Option<Phone> {
         LinkHost::phone(self, id)
+    }
+
+    fn set_home_name(&self, name: &str) {
+        LinkHost::set_home_name(self, name);
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {

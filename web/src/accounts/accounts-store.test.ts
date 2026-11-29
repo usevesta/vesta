@@ -6,6 +6,7 @@ import {
   addThings,
   closeFlow,
   connectAccounts,
+  leaveAccountsForGood,
   loadProviders,
   openFlow,
   retryFlow,
@@ -32,6 +33,8 @@ function ok(step: AccountStep, id = 's1'): SessionResult {
 }
 
 const UNREACHABLE: SessionResult = { ok: false, problem: 'unreachable' }
+const BUSY: SessionResult = { ok: false, problem: 'busy' }
+const REFUSED: SessionResult = { ok: false, problem: 'refused' }
 
 function fakeApi() {
   return {
@@ -120,17 +123,42 @@ describe('a sign-in', () => {
     await openFlow(PROVIDER)
     api.answer.mockResolvedValueOnce(ok({ ...ASK, error: 'wrong_answer' }))
     await submitAnswer('nope')
-    expect(useAccountsStore.getState().flow).toMatchObject({ busy: false, unsent: false, step: { step: 'ask', error: 'wrong_answer' } })
+    expect(useAccountsStore.getState().flow).toMatchObject({ busy: false, unsent: null, step: { step: 'ask', error: 'wrong_answer' } })
   })
 
   it('lets the answer be sent again when the home did not hear it', async () => {
     await openFlow(PROVIDER)
     api.answer.mockResolvedValueOnce(UNREACHABLE)
     await submitAnswer('code')
-    expect(useAccountsStore.getState().flow).toMatchObject({ busy: false, unsent: true, step: { step: 'ask' } })
+    expect(useAccountsStore.getState().flow).toMatchObject({ busy: false, unsent: 'unreachable', step: { step: 'ask' } })
     await submitAnswer('code')
     expect(step()).toBe('scan')
-    expect(useAccountsStore.getState().flow?.unsent).toBe(false)
+    expect(useAccountsStore.getState().flow?.unsent).toBeNull()
+  })
+
+  it('lets the answer be sent again when the home was busy', async () => {
+    await openFlow(PROVIDER)
+    api.answer.mockResolvedValueOnce(BUSY)
+    await submitAnswer('code')
+    expect(useAccountsStore.getState().flow).toMatchObject({ busy: false, unsent: 'busy', step: { step: 'ask' } })
+  })
+
+  it('does not offer to send again what the home will never take', async () => {
+    api.start.mockResolvedValueOnce(ok(REVIEW))
+    await openFlow(PROVIDER)
+    api.add.mockResolvedValueOnce(REFUSED)
+    await addThings(['a'])
+    expect(useAccountsStore.getState().flow).toMatchObject({ unsent: null, step: { step: 'failed', reason: 'refused' } })
+  })
+
+  it('says an app is not offered (and reads the list again), not that it took too long', async () => {
+    api.start.mockResolvedValueOnce({ ok: false, problem: 'not_offered' })
+    api.providers.mockResolvedValueOnce([])
+    await openFlow(PROVIDER)
+    expect(useAccountsStore.getState().flow?.step).toEqual({ step: 'failed', reason: 'not_offered' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.providers).toHaveBeenCalledTimes(2)
+    expect(useAccountsStore.getState().providers).toEqual([])
   })
 
   it('adds the chosen things', async () => {
@@ -224,6 +252,15 @@ describe('asking the home while a code is on screen', () => {
     expect(useAccountsStore.getState().flow?.step).toEqual({ step: 'failed', reason: 'unreachable' })
   })
 
+  it('keeps asking while the home is busy, and gives up the same way', async () => {
+    api.start.mockResolvedValueOnce(ok(SCAN))
+    await openFlow(PROVIDER)
+    api.read.mockResolvedValue(BUSY)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(api.read).toHaveBeenCalledTimes(POLL_GIVE_UP_AFTER)
+    expect(useAccountsStore.getState().flow?.step).toEqual({ step: 'failed', reason: 'busy' })
+  })
+
   it('says the sign-in is gone when the home no longer has it', async () => {
     api.start.mockResolvedValueOnce(ok(SCAN))
     await openFlow(PROVIDER)
@@ -313,6 +350,18 @@ describe('leaving', () => {
     expect(step()).toBe('ask')
     closeFlow()
     expect(api.cancel).toHaveBeenLastCalledWith('s2')
+  })
+
+  it('drops the sign-in with a request that outlives the page when the page goes away', async () => {
+    api.start.mockResolvedValueOnce(ok(SCAN))
+    await openFlow(PROVIDER)
+    leaveAccountsForGood()
+    expect(api.cancel).toHaveBeenCalledWith('s1', { keepalive: true })
+    expect(useAccountsStore.getState().flow).toBeNull()
+    await vi.advanceTimersByTimeAsync(POLL_MS * 10)
+    expect(api.read).not.toHaveBeenCalled()
+    leaveAccountsForGood()
+    expect(api.cancel).toHaveBeenCalledTimes(1)
   })
 
   it('disconnecting the home drops the sign-in and forgets everything', async () => {

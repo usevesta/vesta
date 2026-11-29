@@ -16,6 +16,7 @@ import {
   type PinRefusal,
   type RemoveResult,
   type RenameResult,
+  type SetPinResult,
 } from '@/phones/api'
 import { rotationDelayMs } from '@/phones/logic'
 
@@ -112,6 +113,20 @@ let windowOpen = false
  */
 let flowPin: string | null = null
 const flowPhones = new Set<string>()
+/**
+ * The phones there were when this screen's code appeared: a phone that
+ * joined while the panel was away from the home (no message reached it)
+ * is told apart by not being among them. null: not known.
+ */
+let phonesBefore: ReadonlySet<string> | null = null
+/** "Show the code" requests on their way to the home. */
+let codeRequests = 0
+/**
+ * A request the screen had stopped waiting for opened a code anyway, while
+ * a newer one was on its way: the newer one decides what to do with it
+ * (closing it then could close the newer code instead).
+ */
+let strayCode = false
 
 function forgetFlowPin(): void {
   flowPin = null
@@ -131,11 +146,13 @@ function stopRotation(): void {
   rotationTimer = null
 }
 
-function closeWindow(): void {
+/** Stop showing this screen's code. `keepalive`: the page is going away, the request must outlive it. */
+function closeWindow(keepalive = false): void {
   stopRotation()
-  if (!windowOpen) return
+  phonesBefore = null
+  if (!windowOpen || api === null) return
   windowOpen = false
-  void api?.closePairing()
+  void (keepalive ? api.closePairing({ keepalive }) : api.closePairing())
 }
 
 function problemOf(refusal: PinRefusal): PinProblem | null {
@@ -313,6 +330,38 @@ export function closePinPrompt(): void {
   usePhonesStore.setState({ pinPrompt: null })
 }
 
+/**
+ * Ask the home whether a settings PIN has been chosen (the first run's
+ * PIN step). False when it could not be asked: the last answer stays.
+ */
+export async function loadPinStatus(): Promise<boolean> {
+  if (api === null) return false
+  const status = await api.pairingStatus()
+  if (status === null) return false
+  usePhonesStore.setState({ pinSet: status.pin_set, pinUnknown: status.pin_unknown })
+  return true
+}
+
+/**
+ * The first run: choose the home's first settings PIN (already typed
+ * twice on the pad). Someone choosing one meanwhile (`pin_wrong`) leaves
+ * the home with a PIN all the same, as the store then says.
+ */
+export async function chooseFirstPin(pin: string): Promise<SetPinResult> {
+  if (api === null) return { ok: false, problem: 'failed' }
+  const result = await api.setPin({ new: pin })
+  if (result.ok) {
+    usePhonesStore.setState({ pinSet: true, pinUnknown: false, pinLocked: false, pinRetryAt: null })
+  } else if (result.problem === 'pin_wrong') {
+    usePhonesStore.setState({ pinSet: true })
+  } else if (result.problem === 'pin_unknown') {
+    noteRefusal('pin_unknown', null)
+  } else if (result.problem === 'pin_locked') {
+    noteRefusal('pin_locked', result.retryAt ?? null)
+  }
+  return result
+}
+
 /** Open the "Add a phone" screen. */
 export async function openAddFlow(): Promise<void> {
   if (api === null) {
@@ -347,6 +396,17 @@ export function closeAddFlow(): void {
   setFlow(null)
 }
 
+/**
+ * The page is going away (a reload, the app's view closing): the code on
+ * screen stops working, by a request that outlives the page.
+ */
+export function leavePhonesForGood(): void {
+  closeWindow(true)
+  forgetFlowPin()
+  setFlow(null)
+  usePhonesStore.setState({ pinPrompt: null })
+}
+
 /** Back to "Who is it for?" (also "Add another"). */
 export function restartAddFlow(): void {
   closeWindow()
@@ -379,7 +439,9 @@ async function refreshCode(): Promise<void> {
     }, REFRESH_RETRY_MS)
     return
   }
-  if (status.window === undefined) {
+  // Gone, or not the code this screen asked for (another screen's, or one an
+  // older request of this screen opened last): never show it under these words.
+  if (status.window?.role !== before.grant.role) {
     windowOpen = false
     setFlow({ step: 'closed', grant: before.grant })
     return
@@ -400,6 +462,8 @@ function applyOpenResult(grant: Grant, result: OpenPairingResult, pin: string | 
     windowOpen = true
     forgetFlowPin()
     if (pin !== undefined) flowPin = pin
+    const { phones, status } = usePhonesStore.getState()
+    phonesBefore = status === 'ready' ? new Set(phones.map((phone) => phone.id)) : null
     setFlow({ step: 'code', grant, window })
     scheduleRotation(window)
     return
@@ -438,19 +502,49 @@ function applyOpenResult(grant: Grant, result: OpenPairingResult, pin: string | 
 }
 
 async function showCode(grant: Grant, pin: string | undefined, busy: AddFlow): Promise<void> {
-  if (api === null) return
+  const current = api
+  if (current === null) return
   setFlow(busy)
-  const result = await api.openPairing({
-    role: grant.role,
-    ...(grant.role === 'guest' ? { guest_until: grant.until } : {}),
-    ...(pin === undefined ? {} : { pin }),
-  })
+  codeRequests += 1
+  const result = await current
+    .openPairing({
+      role: grant.role,
+      ...(grant.role === 'guest' ? { guest_until: grant.until } : {}),
+      ...(pin === undefined ? {} : { pin }),
+    })
+    .finally(() => {
+      codeRequests -= 1
+    })
+  if (api !== current) return
   if (usePhonesStore.getState().flow !== busy) {
-    // The person left meanwhile: do not leave a code open behind them.
-    if (result.ok && usePhonesStore.getState().flow?.step !== 'code') void api.closePairing()
+    // The person went back or left meanwhile, so this code is shown to nobody.
+    if (result.ok) leftBehind()
     return
   }
+  const stray = strayCode
+  strayCode = false
   applyOpenResult(grant, result, pin)
+  if (!stray) return
+  // An older request opened a code too, and the home may have opened it last.
+  if (usePhonesStore.getState().flow?.step === 'code') void refreshCode()
+  else void current.closePairing()
+}
+
+/** A code was opened for a screen that has moved on. */
+function leftBehind(): void {
+  // A newer code is on screen: make sure it is the one the home holds now.
+  if (usePhonesStore.getState().flow?.step === 'code') {
+    void refreshCode()
+    return
+  }
+  // A newer "Show the code" is on its way: it replaces this one at the home,
+  // and closing now could close that one instead. It decides.
+  if (codeRequests > 0) {
+    strayCode = true
+    return
+  }
+  // Do not leave a code open behind the person.
+  void api?.closePairing()
 }
 
 function pinFlow(grant: Grant): AddFlow {
@@ -518,8 +612,37 @@ export async function showCodeAgain(): Promise<void> {
   setFlow(pinFlow(flow.grant))
 }
 
+/**
+ * The panel is connected again: read the list again, and if a phone joined
+ * through this screen's code meanwhile (its message was missed), say so as
+ * if it had just arrived.
+ */
+async function resync(): Promise<void> {
+  const { status, flow } = usePhonesStore.getState()
+  const waiting = flow?.step === 'code' || flow?.step === 'closed'
+  // Nobody has looked at the list yet: nothing to bring up to date.
+  if (status === 'idle' && !waiting) return
+  await loadPhones()
+  const before = phonesBefore
+  const now = usePhonesStore.getState().flow
+  if (before === null || (now?.step !== 'code' && now?.step !== 'closed')) return
+  const joined = usePhonesStore
+    .getState()
+    .phones.filter((phone) => !before.has(phone.id) && phone.role === now.grant.role)
+    .sort((a, b) => Date.parse(b.added_at) - Date.parse(a.added_at))[0]
+  if (joined === undefined) return
+  stopRotation()
+  // Not added to `flowPhones`: told apart only by the list, it might have
+  // joined through another screen's code, so "Undo" asks for the PIN.
+  setFlow({ step: 'added', phone: joined })
+}
+
 function onEvent(event: PhonesEvent): void {
   const { flow } = usePhonesStore.getState()
+  if (event.type === 'resync') {
+    void resync()
+    return
+  }
   if (event.type === 'phones_changed') {
     void loadPhones()
     const { added } = event

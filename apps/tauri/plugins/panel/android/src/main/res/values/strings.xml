@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The home's notice on Android (HomeService.kt). Plain language only
+  (AGENTS.md glossary): the home is "your home", the tablet "this screen";
+  never hub, server or service. Spanish in values-es.
+-->
+<resources>
+    <string name="vesta_channel_name">Your home</string>
+    <string name="vesta_channel_description">Shows that your home is running on this screen.</string>
+    <string name="vesta_home_running">Your home is running on this screen</string>
+    <string name="vesta_home_stopped">Your home stopped on this screen</string>
+    <string name="vesta_home_stopped_tap">Tap to start it again.</string>
+</resources>

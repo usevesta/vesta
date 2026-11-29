@@ -16,6 +16,7 @@ import { Switch } from '@/components/ui/switch'
 import { useEditorStore } from '@/editor/editor-store'
 import { setLanguage } from '@/i18n'
 import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
+import { KeepRunningSettings } from '@/live/kiosk/KeepRunningSettings'
 import type { IconName } from '@/lib/icons'
 import { AddPhoneFlow } from '@/phones/AddPhoneFlow'
 import { PhonesSection } from '@/phones/PhonesSection'
@@ -70,7 +71,10 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
-/** Per-screen display choices: style, light/dark, transparency, language. */
+/**
+ * Per-screen display choices: style, light/dark, transparency, language,
+ * and on a wall tablet what keeps the home running with the screen off.
+ */
 function DisplaySection() {
   const { t, i18n } = useTranslation()
   const { presetOverride, colorScheme, glass, setPresetOverride, setColorScheme, setGlass } = useThemeStore()
@@ -139,6 +143,8 @@ function DisplaySection() {
           choices={SUPPORTED_LANGUAGES.map((value) => ({ value, label: t(`language.${value}`) }))}
         />
       </Group>
+
+      <KeepRunningSettings />
     </section>
   )
 }

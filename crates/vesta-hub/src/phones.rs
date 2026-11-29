@@ -124,6 +124,13 @@ impl Phones {
         }
     }
 
+    /// A settings PIN has been chosen (or must exist and cannot be checked,
+    /// which also keeps anyone at the panel from adding themselves): what
+    /// finishing the first run needs.
+    pub(crate) async fn pin_chosen(&self) -> bool {
+        self.pins.state(self.household().await) != PinState::NotSet
+    }
+
     async fn status(&self, window: Option<PairingWindow>) -> PairingStatus {
         let pin = self.pins.state(self.household().await);
         PairingStatus {

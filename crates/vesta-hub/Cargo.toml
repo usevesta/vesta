@@ -27,7 +27,7 @@ vesta-core.workspace = true
 vesta-drivers.workspace = true
 
 [dev-dependencies]
-# A phone's HTTP client on its streams (tests/phone_api.rs).
+# A phone's HTTP client on its streams (tests/phone_api.rs, tests/scenes.rs).
 hyper = { workspace = true, features = ["client", "http1"] }
 rqrr.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

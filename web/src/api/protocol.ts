@@ -19,6 +19,7 @@ import type {
   EndpointType,
   EventKind,
   EventRef,
+  HomeInfo,
   JsonValue,
   Kiosk,
   Page,
@@ -361,6 +362,14 @@ function decodePairingWindow(value: unknown): PairingWindow | null {
     closes_at: closesAt,
     ...(guestUntil === undefined ? {} : { guest_until: guestUntil }),
   }
+}
+
+/** Check the body of `GET /api/v1/home` (and of a successful `PATCH`). */
+export function decodeHomeInfo(value: unknown): HomeInfo | null {
+  if (!isRecord(value)) return null
+  const { name, set_up: setUp } = value
+  if (typeof setUp !== 'boolean' || !optionalString(name)) return null
+  return name === undefined || name.trim() === '' ? { set_up: setUp } : { name, set_up: setUp }
 }
 
 /** Check the body of `GET /api/v1/pairing` (and of a successful `POST`). */

@@ -5,6 +5,7 @@ import { browserPlatform, shellPlatform, type Platform } from '@/platform/platfo
 export {
   browserPlatform,
   NO_CAPABILITIES,
+  NOTHING_TO_KEEP_RUNNING,
   shellPlatform,
   type Platform,
   type PlatformResult,
