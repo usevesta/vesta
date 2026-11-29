@@ -5,6 +5,12 @@
 //! - Admins also receive `phones_changed` and `pairing_alert` (see
 //!   `phones.rs`). A session that falls behind those gets a bare
 //!   `phones_changed`: reload the list.
+//! - A paired phone's role is looked up again for every command and every
+//!   admin message (`access.rs`), so promoting or demoting it takes effect
+//!   on its open socket. Once the phone is removed (or its time as a guest
+//!   ends) the socket closes with `1008` (policy).
+//! - Commands a role does not allow (a guest opening a door) get
+//!   `rejected` / `not_allowed`.
 //! - If the session falls behind the bus (`RecvError::Lagged`), it sends a
 //!   fresh `snapshot` instead of the missed updates.
 //! - Every `command` gets exactly one `command_result`. Commands run
@@ -18,7 +24,8 @@ use std::time::Duration;
 use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
@@ -28,8 +35,9 @@ use vesta_core::{
     BusRecv, ClientMessage, CommandError, CommandRequest, CommandResult, LinkEvent, ServerMessage,
 };
 
+use crate::access::{self, CommandRights, Roles};
 use crate::api::AppState;
-use crate::auth::{Identity, Role};
+use crate::auth::{Identity, IdentityKind, Role};
 use crate::dashboard;
 use crate::phones;
 
@@ -48,13 +56,16 @@ pub(crate) async fn upgrade(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
 ) -> Response {
-    let admin = hears_about_phones(identity.map(|Extension(identity)| identity));
+    // The identity layers never let a request without one this far.
+    let Some(Extension(identity)) = identity else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_failed_upgrade(|error| tracing::debug!(%error, "websocket upgrade failed"))
         .on_upgrade(move |socket| async move {
             let mut commands = JoinSet::new();
-            if let Err(error) = session(socket, state, admin, &mut commands).await {
+            if let Err(error) = session(socket, state, identity, &mut commands).await {
                 tracing::debug!(%error, "websocket session ended with an error");
             }
             // Commands already sent run to completion even if the client
@@ -63,11 +74,22 @@ pub(crate) async fn upgrade(
         })
 }
 
-/// Who added which phone, and pairing alerts, are for admins only. The
-/// auth layer attaches the identity; a session without one hears nothing
-/// about phones.
-fn hears_about_phones(identity: Option<Identity>) -> bool {
-    identity.is_some_and(|identity| identity.role == Role::Admin)
+/// Whether this session may ever hear about phones: an admin, or a phone
+/// (which may be made an admin while connected; its role is checked again
+/// for each message).
+fn may_hear_about_phones(identity: &Identity) -> bool {
+    matches!(identity.kind, IdentityKind::Phone { .. }) || identity.role == Role::Admin
+}
+
+/// The phone behind this session is no longer part of the home.
+async fn close_removed(tx: &mut Sender) -> anyhow::Result<()> {
+    let close = CloseFrame {
+        code: close_code::POLICY,
+        reason: "removed".into(),
+    };
+    // Best effort: the link closes the connection anyway.
+    let _ = tx.send(Message::Close(Some(close))).await;
+    Ok(())
 }
 
 type Sender = SplitSink<WebSocket, Message>;
@@ -81,13 +103,14 @@ async fn send(tx: &mut Sender, message: &ServerMessage) -> anyhow::Result<()> {
 async fn session(
     socket: WebSocket,
     state: AppState,
-    admin: bool,
+    identity: Identity,
     commands: &mut JoinSet<CommandResult>,
 ) -> anyhow::Result<()> {
     let AppState {
         runtime,
         dashboards,
         phones,
+        roles,
         mut shutdown,
         ..
     } = state;
@@ -97,7 +120,11 @@ async fn session(
     let mut updates = runtime.subscribe();
     let mut dashboard_changes = dashboards.subscribe();
     let mut dashboard_open = true;
-    let mut phone_events = if admin { phones.subscribe() } else { None };
+    let mut phone_events = if may_hear_about_phones(&identity) {
+        phones.subscribe()
+    } else {
+        None
+    };
     send(&mut tx, &ServerMessage::Snapshot(runtime.snapshot())).await?;
 
     let mut keepalive = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -106,9 +133,14 @@ async fn session(
             incoming = rx.next(), if commands.len() < MAX_IN_FLIGHT => match incoming {
                 Some(Ok(Message::Text(text))) => match parse(text.as_str()) {
                     Incoming::Command(request) => {
+                        // The role as it is now, not as it was when the
+                        // socket opened.
+                        let Some(rights) = rights_now(&roles, &identity).await else {
+                            return close_removed(&mut tx).await;
+                        };
                         let runtime = runtime.clone();
                         commands.spawn(async move {
-                            let result = runtime.execute(&request).await;
+                            let result = runtime.execute(&request, rights).await;
                             CommandResult::new(request.request_id, result)
                         });
                     }
@@ -142,7 +174,15 @@ async fn session(
             },
             message = phone_message(&mut phone_events), if phone_events.is_some() => {
                 if let Some(message) = message {
-                    send(&mut tx, &message).await?;
+                    match roles.current(&identity).await {
+                        Some(role) if access::hears_about_phones(role) => {
+                            send(&mut tx, &message).await?;
+                        }
+                        Some(_) => {}
+                        // Removing a phone is announced: its own socket
+                        // ends here.
+                        None => return close_removed(&mut tx).await,
+                    }
                 }
             }
             Some(done) = commands.join_next() => match done {
@@ -161,6 +201,12 @@ async fn session(
             }
         }
     }
+}
+
+/// What the caller may send now; `None` once it is no longer part of the
+/// home.
+async fn rights_now(roles: &Roles, identity: &Identity) -> Option<CommandRights> {
+    roles.current(identity).await.map(CommandRights::of)
 }
 
 /// The next thing to tell an admin about phones. `None`, with `events`
@@ -227,19 +273,25 @@ mod tests {
     }
 
     #[test]
-    fn only_admins_hear_about_phones() {
-        use crate::auth::IdentityKind;
-
-        assert!(hears_about_phones(Some(Identity::LOCAL_PANEL)));
-        assert!(hears_about_phones(Some(Identity::DEV)));
+    fn admins_and_phones_listen_for_phone_news() {
+        assert!(may_hear_about_phones(&Identity::LOCAL_PANEL));
+        assert!(may_hear_about_phones(&Identity::DEV));
         for role in [Role::Member, Role::Guest] {
-            let identity = Identity {
+            let session = Identity {
                 kind: IdentityKind::LocalPanel,
                 role,
             };
-            assert!(!hears_about_phones(Some(identity)), "{role:?}");
+            assert!(!may_hear_about_phones(&session), "{role:?}");
+            // A phone listens whatever its role, and each message is
+            // checked against its role at that moment.
+            let phone = Identity {
+                kind: IdentityKind::Phone {
+                    id: "phone-1".to_owned(),
+                },
+                role,
+            };
+            assert!(may_hear_about_phones(&phone), "{role:?}");
         }
-        assert!(!hears_about_phones(None));
     }
 
     #[tokio::test]

@@ -1,4 +1,9 @@
 //! HTTP routes and the local-only guard.
+//!
+//! [`router`] is the same for the loopback listener (`http.rs`, which puts
+//! the local-only guard and the session layer in front) and for paired
+//! phones (`tunnel.rs`, whose requests are authenticated by the link and
+//! never by `Host` or `Origin`).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -6,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{HOST, ORIGIN};
-use axum::middleware::{self, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -14,6 +19,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use vesta_core::Snapshot;
 
+use crate::access::Roles;
 use crate::accounts::{self, Accounts};
 use crate::dashboard::{self, Dashboards};
 use crate::phones::{self, Phones};
@@ -28,6 +34,8 @@ pub(crate) struct AppState {
     pub(crate) accounts: Arc<Accounts>,
     /// Paired phones, the pairing window and the settings PIN.
     pub(crate) phones: Arc<Phones>,
+    /// A caller's role now (a phone's can change while it is connected).
+    pub(crate) roles: Roles,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
     /// instead of holding graceful shutdown open.
     pub(crate) shutdown: watch::Receiver<bool>,
@@ -46,7 +54,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/ws", get(ws::upgrade))
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
-        .layer(middleware::from_fn(local_only))
         .with_state(state)
 }
 

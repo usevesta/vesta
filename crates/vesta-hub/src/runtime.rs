@@ -34,6 +34,7 @@ use vesta_core::{
 use vesta_drivers::{BuildError, Registry};
 
 use crate::HubOptions;
+use crate::access::CommandRights;
 use crate::dashboard::write_private;
 
 /// Updates buffered between drivers and the cache. Bounded so a runaway
@@ -270,12 +271,18 @@ impl Runtime {
             .is_some_and(|device| device.endpoint(target.endpoint()).is_some())
     }
 
-    /// Runs one command. Checks, in order: the target exists and supports
-    /// the command (`unsupported`), sensitive commands carry
-    /// `confirmed: true` (`rejected`), the device is online (`offline`);
-    /// then the driver gets `command_timeout` (`slow_command_timeout` for a
-    /// slow command) to accept it (`timeout`).
-    pub(crate) async fn execute(&self, request: &CommandRequest) -> Result<(), CommandError> {
+    /// Runs one command for a caller with `rights` (`access.rs`). Checks, in
+    /// order: the target exists and supports the command (`unsupported`),
+    /// the caller may send it (`rejected` / `not_allowed`), sensitive
+    /// commands carry `confirmed: true` (`rejected` /
+    /// `confirmation_required`), the device is online (`offline`); then the
+    /// driver gets `command_timeout` (`slow_command_timeout` for a slow
+    /// command) to accept it (`timeout`).
+    pub(crate) async fn execute(
+        &self,
+        request: &CommandRequest,
+        rights: CommandRights,
+    ) -> Result<(), CommandError> {
         let target = &request.target;
         let (endpoint_type, online) = {
             let devices = self.read();
@@ -291,6 +298,11 @@ impl Runtime {
             }
             (endpoint.endpoint_type, device.online)
         };
+        if !rights.allow(&request.command, endpoint_type) {
+            return Err(CommandError::Rejected {
+                reason: RejectReason::NotAllowed,
+            });
+        }
         if request.command.is_sensitive(endpoint_type) && !request.confirmed {
             return Err(CommandError::Rejected {
                 reason: RejectReason::ConfirmationRequired,
@@ -941,7 +953,7 @@ mod tests {
             "command": { "capability": "on_off", "action": "on" }
         }))
         .unwrap();
-        runtime.execute(&request).await.unwrap();
+        runtime.execute(&request, CommandRights::All).await.unwrap();
 
         runtime.stop().await;
         tasks.shutdown().await;
