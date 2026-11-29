@@ -30,9 +30,30 @@ export interface EditorState {
   readonly saving: boolean
   /** A save was refused because someone else saved first: the screen says so once. */
   readonly conflictNotice: boolean
+  /**
+   * Someone asked to put things on a screen from outside the editor (after
+   * bringing them in from an app): the screen starts arranging with the
+   * "Add" sheet open.
+   */
+  readonly addRequested: boolean
 }
 
-export const useEditorStore = create<EditorState>()(() => ({ session: null, saving: false, conflictNotice: false }))
+export const useEditorStore = create<EditorState>()(() => ({
+  session: null,
+  saving: false,
+  conflictNotice: false,
+  addRequested: false,
+}))
+
+/** Ask the screen to start arranging with the "Add" sheet open. */
+export function requestAdd(): void {
+  useEditorStore.setState({ addRequested: true })
+}
+
+/** The "Add" sheet was closed (or the request no longer applies). */
+export function clearAddRequest(): void {
+  if (useEditorStore.getState().addRequested) useEditorStore.setState({ addRequested: false })
+}
 
 export function startEditing(dashboard: Dashboard, revision: string | null): void {
   if (useEditorStore.getState().session !== null) return
@@ -42,6 +63,7 @@ export function startEditing(dashboard: Dashboard, revision: string | null): voi
 function highlightFor(action: EditAction, before: Draft, after: Draft): string | null {
   switch (action.type) {
     case 'moveWidget':
+    case 'reorderWidget':
     case 'resizeWidget':
       return action.key
     case 'restoreWidget':
@@ -75,7 +97,7 @@ export function dismissConflictNotice(): void {
 /** Leave edit mode without saving. */
 export function cancelEditing(): void {
   if (useEditorStore.getState().saving) return
-  useEditorStore.setState({ session: null })
+  useEditorStore.setState({ session: null, addRequested: false })
 }
 
 /**
@@ -94,7 +116,7 @@ export async function finishEditing(save: SaveDashboard): Promise<FinishOutcome>
   if (saving) return 'busy'
   if (session === null) return 'unchanged'
   if (!isDirty(session.draft)) {
-    useEditorStore.setState({ session: null })
+    useEditorStore.setState({ session: null, addRequested: false })
     return 'unchanged'
   }
 
@@ -106,11 +128,11 @@ export async function finishEditing(save: SaveDashboard): Promise<FinishOutcome>
     outcome = { ok: false, reason: 'failed' }
   }
   if (outcome.ok) {
-    useEditorStore.setState({ session: null, saving: false })
+    useEditorStore.setState({ session: null, addRequested: false, saving: false })
     return 'saved'
   }
   if (outcome.reason === 'conflict') {
-    useEditorStore.setState({ session: null, saving: false, conflictNotice: true })
+    useEditorStore.setState({ session: null, addRequested: false, saving: false, conflictNotice: true })
     return 'conflict'
   }
   useEditorStore.setState({ saving: false })

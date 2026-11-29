@@ -94,6 +94,36 @@ describe('tiles', () => {
     expect(isDirty(later)).toBe(true)
   })
 
+  it('are dragged to any place on the page, the others closing the gap', () => {
+    const draft = toDraft(dashboard())
+    const clock = keyAt(draft, 0)
+    const toEnd = applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: 2 })
+    expect(types(toEnd)).toEqual(['living_room_light/main', 'front_door_strike/main', 'clock-weather'])
+    expect(keyAt(toEnd, 2)).toBe(clock)
+    expect(isDirty(toEnd)).toBe(true)
+    const toFront = applyEdit(toEnd, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: 0 })
+    expect(types(toFront)).toEqual(types(draft))
+    expect(isDirty(toFront)).toBe(false)
+    const door = keyAt(draft, 2)
+    expect(types(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: door, toIndex: 1 }))).toEqual([
+      'clock-weather',
+      'front_door_strike/main',
+      'living_room_light/main',
+    ])
+    // Past the ends is the end; fractions round down.
+    expect(types(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: 99 })).at(-1)).toBe('clock-weather')
+    expect(types(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: door, toIndex: -3 }))[0]).toBe('front_door_strike/main')
+    expect(keyAt(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: 1.9 }), 1)).toBe(clock)
+    // Nothing changes: same place, not a number, unknown tile or page.
+    expect(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: 0 })).toBe(draft)
+    expect(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: clock, toIndex: Number.NaN })).toBe(draft)
+    expect(applyEdit(draft, { type: 'reorderWidget', pageId: 'home', key: 'nope', toIndex: 1 })).toBe(draft)
+    expect(applyEdit(draft, { type: 'reorderWidget', pageId: 'nope', key: clock, toIndex: 1 })).toBe(draft)
+    // Only the order changes: the tiles themselves are the same.
+    expect(toEnd.pages[0]?.widgets.every((entry) => draft.pages[0]?.widgets.includes(entry))).toBe(true)
+    expect(toEnd.pages[0]?.widgets).toHaveLength(3)
+  })
+
   it('resize to presets relative to the page columns', () => {
     const draft = toDraft(dashboard())
     const lamp = keyAt(draft, 1)

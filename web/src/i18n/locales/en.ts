@@ -82,7 +82,7 @@ export const en = {
   editor: {
     edit: 'Edit',
     editLabel: 'Change what this screen shows',
-    hint: 'Move, resize, rename or remove tiles. Tap Done to save.',
+    hint: 'Hold a tile and drag it to move it. Tap a tile to change it. Tap Done to save.',
     staleHint:
       "This screen was just changed from another screen or phone. Your changes here can't be saved: tap Cancel to see the latest version.",
     add: 'Add',
@@ -124,6 +124,15 @@ export const en = {
       removed: '{{name}} removed from this page',
       undo: 'Undo',
       added: '{{name}} added',
+      change: 'Change {{name}}',
+      moved: '{{name}} is now number {{position}} of {{count}}',
+    },
+    options: {
+      description: 'Change its size, its place or its name, or remove it from this page.',
+      size: 'Size',
+      place: 'Place on the page: {{position}} of {{count}}',
+      earlier: 'Earlier',
+      later: 'Later',
     },
     rename: {
       title: 'Rename',

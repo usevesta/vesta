@@ -43,7 +43,8 @@ from its settings (the **Energy** page). Like a real charger that does not repor
 shows them as last read or saved, with where they came from and when ("Hours read from the
 charger just now"), and reads them again when someone opens **Change hours**.
 
-Tap **Edit** on the screen to add, move, resize, rename or remove tiles and to manage pages. With
+Press and hold a tile (or tap **Edit**) to arrange the screen: drag tiles to move them, tap one to
+resize, rename or remove it, **Add** and **Pages** for new tiles and pages, **Done** to save. With
 `--dev`, changes live in memory only (restarting the hub resets the simulated home); with
 `vesta-hubd --config config.json --dashboard dashboard.json` they are saved back to that file.
 
