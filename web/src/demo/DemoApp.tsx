@@ -283,9 +283,15 @@ export function DemoApp() {
       itemsReady
       save={saveDemoDashboard}
       headerExtra={
-        <Badge variant="secondary" className="h-auto gap-1.5 px-3 py-1.5 text-sm" title={t('demo.notice')}>
+        <Badge
+          variant="secondary"
+          className="h-auto gap-1.5 px-3 py-1.5 text-sm"
+          title={t('demo.notice')}
+          aria-label={t('demo.badge')}
+        >
           <Icon name="demo" />
-          {t('demo.badge')}
+          {/* Phones: the icon alone, so the header stays on one line. */}
+          <span className="hidden sm:inline">{t('demo.badge')}</span>
         </Badge>
       }
     />

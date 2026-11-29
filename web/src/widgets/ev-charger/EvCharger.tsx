@@ -126,10 +126,13 @@ function ChargeBar({ charging }: { charging: boolean }) {
 
 function Stat({ label, value, detail }: { label: string; value: ReactNode; detail?: string }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-xl bg-muted/60 px-3 py-2.5">
+    <div className="flex min-w-0 flex-col gap-1 rounded-xl bg-muted/60 px-2.5 py-2.5 sm:px-3">
       <span className="truncate text-xs font-medium tracking-wide text-muted-foreground uppercase">{label}</span>
-      <span className="truncate text-xl leading-tight font-semibold tracking-tight tabular-nums">{value}</span>
-      {detail !== undefined && <span className="truncate text-xs text-muted-foreground tabular-nums">{detail}</span>}
+      {/* Three across in a phone-wide dialog: a size at which "12,4 kWh" is not cut short. */}
+      <span className="truncate text-base leading-tight font-semibold tracking-tight tabular-nums sm:text-xl">{value}</span>
+      {detail !== undefined && (
+        <span className="text-xs leading-tight text-muted-foreground tabular-nums">{detail}</span>
+      )}
     </div>
   )
 }
@@ -402,8 +405,9 @@ export function EvCharger(props: EvChargerProps) {
       </WidgetFrame>
       {withDialog && (
         <Dialog open={open} onOpenChange={setOpen}>
-          <DialogContent className="max-h-[94dvh] gap-5 overflow-y-auto p-6 sm:max-w-5xl">
-            <DialogHeader className="flex-row items-center gap-3 pr-10 text-left">
+          <DialogContent className="max-h-[94dvh] gap-5 overflow-x-hidden overflow-y-auto p-4 sm:max-w-5xl sm:p-6">
+            {/* On a phone the pause button takes its own row, so the name is not squeezed. */}
+            <DialogHeader className="flex-row flex-wrap items-center gap-3 text-left sm:flex-nowrap sm:pr-14">
               <span
                 className={cn(
                   'flex size-12 shrink-0 items-center justify-center rounded-xl',
@@ -412,11 +416,13 @@ export function EvCharger(props: EvChargerProps) {
               >
                 <Icon name={icon} className="size-6" />
               </span>
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5 max-sm:pr-10">
                 <DialogTitle className="text-2xl">{label}</DialogTitle>
                 <DialogDescription className="text-base">{key === null ? '' : t(key, { power })}</DialogDescription>
               </span>
-              {primary === undefined ? null : primaryButton}
+              {primary === undefined ? null : (
+                <span className="flex max-sm:basis-full max-sm:*:flex-1">{primaryButton}</span>
+              )}
             </DialogHeader>
             <ChargerDetails {...props} />
           </DialogContent>

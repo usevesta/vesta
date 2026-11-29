@@ -173,7 +173,7 @@ export function ChargerControls({
       {modes.length > 0 && onModeChange !== undefined && pickable ? (
         <div className="flex flex-col gap-2">
           <span className="text-sm text-muted-foreground">{t('ev.mode')}</span>
-          <div role="group" aria-label={t('ev.mode')} className="grid auto-cols-fr grid-flow-col gap-2">
+          <div role="group" aria-label={t('ev.mode')} className="grid gap-2 sm:auto-cols-fr sm:grid-flow-col">
             {modes.map((option) => {
               const selected = option === mode
               return (

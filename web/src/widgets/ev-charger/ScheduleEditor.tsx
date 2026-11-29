@@ -155,7 +155,7 @@ function TimeField({
         value={value}
         disabled={disabled}
         required
-        className="h-14 rounded-xl px-3 text-2xl font-semibold tabular-nums md:text-2xl"
+        className="h-14 rounded-xl px-2.5 text-xl font-semibold tabular-nums sm:px-3 sm:text-2xl md:text-2xl"
         onChange={(event) => {
           onChange(event.target.value)
         }}
@@ -182,7 +182,7 @@ function WindowFields({
   const { t } = useTranslation()
   const titleId = useId()
   return (
-    <section aria-labelledby={titleId} className="flex flex-col gap-3 rounded-xl bg-muted/60 p-4">
+    <section aria-labelledby={titleId} className="flex flex-col gap-3 rounded-xl bg-muted/60 p-3 sm:p-4">
       <div className="flex min-h-10 items-center justify-between gap-2">
         <h3 id={titleId} className="text-base font-medium">
           {t('ev.hours.window', { number })}
@@ -237,7 +237,7 @@ function WindowFields({
                   aria-pressed={on}
                   aria-label={t(`ev.days.long.${day}`)}
                   disabled={disabled}
-                  className="h-auto min-h-14 min-w-0 px-0 text-base capitalize"
+                  className="h-auto min-h-14 min-w-0 px-0 text-sm tracking-tight capitalize sm:text-base sm:tracking-normal"
                   onClick={() => {
                     onChange({ ...window, days: toggleDay(window.days, day) })
                   }}
@@ -424,11 +424,11 @@ export function ScheduleEditor({ open, onOpenChange, ...props }: ScheduleEditorP
       }}
     >
       <DialogContent
-        className={cn('max-h-[94dvh] gap-5 overflow-y-auto p-6 sm:max-w-2xl')}
+        className={cn('max-h-[94dvh] gap-5 overflow-x-hidden overflow-y-auto p-4 sm:max-w-2xl sm:p-6')}
         showCloseButton={!saving}
         data-slot="schedule-editor"
       >
-        <DialogHeader className="flex-row items-center gap-3 pr-10 text-left">
+        <DialogHeader className="flex-row items-center gap-3 pr-14 text-left">
           <span className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
             <Icon name="schedule" className="size-6" />
           </span>

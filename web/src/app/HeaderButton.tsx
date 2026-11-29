@@ -26,7 +26,7 @@ export function HeaderButton({
   return (
     <Button
       variant={variant}
-      className="h-14 min-w-14 gap-2 rounded-xl px-4 text-base"
+      className="h-14 min-w-14 gap-2 rounded-2xl px-4 text-base font-semibold"
       aria-label={label}
       disabled={disabled || busy}
       aria-busy={busy || undefined}

@@ -7,13 +7,23 @@ import type { IconName } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import type { WidgetStatusProps } from '@/widgets/types'
 
+/**
+ * The kind of thing a tile controls. It picks the tile's accent (see
+ * "Tiles" in index.css): warm for lights, cool for fans… Without one the
+ * tile uses the app's own accent.
+ */
+export type WidgetTone = 'light' | 'climate' | 'power' | 'cover' | 'clean'
+
 export interface WidgetFrameProps extends WidgetStatusProps {
   icon: IconName
   title: string
   /** Short state line under the title, e.g. "On · 80%". */
   subtitle?: ReactNode
-  /** Highlights the icon (light on, fan running, cover moving). */
+  /** On, running, open: the tile looks lit (tinted surface, bright icon). */
   active?: boolean
+  tone?: WidgetTone
+  /** Extra classes for the icon itself, e.g. a turning fan (see `.tile-spin`). */
+  iconClassName?: string
   /** Control at the end of the header row, e.g. an on/off switch. */
   headerAction?: ReactNode
   /**
@@ -26,15 +36,20 @@ export interface WidgetFrameProps extends WidgetStatusProps {
 }
 
 /**
- * Common tile chrome: icon, name, state line, pending and unavailable
- * states. While a command waits for the device the tile gets a ring and
- * `aria-busy`; the control that sent it shows its own spinner.
+ * Common tile chrome: icon, name, state line, and the states you can read
+ * from across the room. Active tiles are tinted with their accent, idle
+ * ones recede, one that is not responding is dimmed and says so. While a
+ * command waits for the device the tile gets a ring and `aria-busy`; the
+ * control that sent it shows its own spinner. State is never color alone:
+ * the state line says it in words.
  */
 export function WidgetFrame({
   icon,
   title,
   subtitle,
   active = false,
+  tone,
+  iconClassName,
   headerAction,
   headerControlId,
   pending = false,
@@ -53,35 +68,55 @@ export function WidgetFrame({
     subtitle
   )
 
+  const lit = active && !unavailable
+
   const header = (
     <>
       <span
+        data-slot="widget-icon"
+        className="flex size-12 shrink-0 items-center justify-center rounded-2xl"
+      >
+        <Icon name={icon} className={cn('size-6', lit && iconClassName)} />
+      </span>
+      <span
         className={cn(
-          'flex size-12 shrink-0 items-center justify-center rounded-xl transition-colors',
-          active && !unavailable ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground',
+          'flex min-w-0 flex-1 flex-col gap-0.5',
+          // A narrow tile has no room for the name between the icon and the
+          // switch: the name takes its own line under them instead of vanishing.
+          headerAction != null && 'order-last basis-full @[16rem]:order-none @[16rem]:basis-0',
         )}
       >
-        <Icon name={icon} className="size-6" />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="line-clamp-2 text-lg leading-tight font-medium break-words">{title}</span>
-        {status != null && <span className="truncate text-sm text-muted-foreground">{status}</span>}
+        <span className="line-clamp-2 text-lg leading-tight font-semibold tracking-tight break-words">{title}</span>
+        {status != null && (
+          <span
+            className={cn(
+              'text-sm tabular-nums transition-colors',
+              // "Not responding" must never be cut short.
+              unavailable ? 'leading-tight break-words' : 'truncate',
+              lit ? 'font-medium text-foreground/85' : 'text-muted-foreground',
+            )}
+          >
+            {status}
+          </span>
+        )}
       </span>
       {headerAction}
     </>
   )
 
-  const headerClass = 'flex min-h-14 items-center gap-3 px-(--card-spacing)'
+  const headerClass = 'flex min-h-14 flex-wrap items-center justify-between gap-3 px-(--card-spacing) @[16rem]:flex-nowrap'
 
   return (
     <Card
       data-slot="widget"
+      data-tone={tone}
+      data-active={lit || undefined}
       data-pending={pending || undefined}
       data-unavailable={unavailable || undefined}
       aria-busy={pending || undefined}
       className={cn(
-        'glass-surface h-full gap-4 text-base transition-[opacity,box-shadow] [--card-spacing:--spacing(4)] md:[--card-spacing:--spacing(5)]',
-        pending && 'ring-2 ring-primary/50',
+        'glass-surface @container h-full gap-4 rounded-2xl text-base shadow-xs [--card-spacing:--spacing(4)] md:[--card-spacing:--spacing(5)] dark:shadow-none',
+        pending && 'ring-2',
         unavailable && 'opacity-60',
         className,
       )}

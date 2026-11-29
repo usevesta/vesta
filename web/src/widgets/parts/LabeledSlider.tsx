@@ -4,6 +4,7 @@ import { BusyIcon } from '@/components/BusyIcon'
 import { Slider } from '@/components/ui/slider'
 import type { CommandHandler } from '@/lib/command-gate'
 import { useCommand } from '@/lib/use-command'
+import { cn } from '@/lib/utils'
 
 /** Arrow keys: send once the person stopped pressing for this long. */
 export const KEYBOARD_SETTLE_MS = 400
@@ -24,6 +25,11 @@ export interface LabeledSliderProps {
   onCommit: CommandHandler<[number]>
   startLabel?: ReactNode
   endLabel?: ReactNode
+  /**
+   * A scale that is not an amount (warm … cool): the track shows the two
+   * ends instead of filling up to the value.
+   */
+  scale?: 'warm-cool'
 }
 
 /**
@@ -42,6 +48,7 @@ export function LabeledSlider({
   onCommit,
   startLabel,
   endLabel,
+  scale,
 }: LabeledSliderProps) {
   const [draft, setDraft] = useState<number | null>(null)
   const command = useCommand(onCommit)
@@ -80,7 +87,13 @@ export function LabeledSlider({
         step={step}
         disabled={disabled || command.busy}
         // Busy is not unavailable: keep it readable.
-        className={command.busy ? 'data-disabled:opacity-100' : undefined}
+        className={cn(
+          command.busy && 'data-disabled:opacity-100',
+          scale !== undefined && '**:data-[slot=slider-range]:hidden',
+        )}
+        trackClassName={
+          scale === 'warm-cool' ? 'bg-linear-to-r from-kind-light/70 via-muted to-kind-climate/70' : undefined
+        }
         thumbLabel={label}
         thumbValueText={valueText}
         onPointerDown={() => {

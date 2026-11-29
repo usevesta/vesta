@@ -52,6 +52,10 @@ charging hours) in a `state` folder next to the config file, one JSON file per d
 wherever `--state-dir <DIR>` says; `--dev` keeps it in memory. These files never hold secrets
 (keys and passwords stay in `config.json`), and one that cannot be read is ignored.
 
+The look is the "hearth" palette in `web/src/index.css`: warm neutral surfaces, one accent, and
+one color per kind of thing (warm for lights, cool for fans, and so on) so a tile that is on
+reads from across the room. Components only use those variables.
+
 To look at the UI without a hub, open `http://localhost:5173/?demo=1` (a sample home with mock
 state). Add `&lang=es` to force Spanish.
 

@@ -160,6 +160,7 @@ export function RobotVacuum({
         title={label}
         subtitle={key === null ? undefined : t(key)}
         active={active}
+        tone="clean"
         pending={pending}
         unavailable={unavailable}
         headerAction={compact ? undefined : battery}

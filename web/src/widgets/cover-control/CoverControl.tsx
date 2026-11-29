@@ -100,6 +100,7 @@ export function CoverControl({
       title={label}
       subtitle={subtitle}
       active={motion !== 'stopped' || (position ?? 0) > 0 || isOpen === true}
+      tone="cover"
       pending={pending}
       unavailable={unavailable}
     >
@@ -133,6 +134,7 @@ export function CoverControl({
             disabled={unavailable}
             busy={stop.busy}
             icon="cover_stop"
+            iconClassName="size-6"
             onClick={() => {
               stop.run()
             }}

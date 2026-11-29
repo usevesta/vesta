@@ -98,6 +98,7 @@ export function OutletControl({
           )
         }
         active={isOn}
+        tone="power"
         pending={pending}
         unavailable={unavailable}
         headerControlId={onToggle === undefined ? undefined : switchId}
