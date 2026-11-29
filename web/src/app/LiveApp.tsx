@@ -9,6 +9,8 @@ import { useDashboardStore } from '@/live/dashboard-store'
 import { startLiveAccounts } from '@/live/accounts'
 import { saveLiveDashboard, useHomeItems } from '@/live/editor'
 import { DoorbellOverlayView } from '@/live/kiosk/DoorbellOverlayView'
+import { startKeepRunning } from '@/live/kiosk/keep-running'
+import { KeepRunningOffer } from '@/live/kiosk/KeepRunningOffer'
 import { startDoorbell, startScreensaver } from '@/live/kiosk/kiosk'
 import { Screensaver } from '@/live/kiosk/Screensaver'
 import { startScreenControl } from '@/live/kiosk/screen'
@@ -26,17 +28,20 @@ import { useSetupStore } from '@/setup/setup-store'
 
 /**
  * Screensaver and doorbell overlay, configured by the dashboard. The screen
- * stays awake and dims with the screensaver where the device allows it.
+ * stays awake and dims with the screensaver where the device allows it; a
+ * wall tablet offers, once, what keeps the home running with the screen off.
  */
 function Kiosk({ dashboard }: { dashboard: Dashboard }) {
   const { kiosk, doorbell_overlay: overlay } = dashboard
   useEffect(() => startScreenControl(platform()), [])
+  useEffect(() => startKeepRunning(platform()), [])
   useEffect(() => startScreensaver(kiosk, liveClient()), [kiosk])
   useEffect(() => (overlay === undefined ? undefined : startDoorbell(overlay, liveClient())), [overlay])
   return (
     <>
       <Screensaver />
       {overlay !== undefined && <DoorbellOverlayView overlay={overlay} />}
+      <KeepRunningOffer />
     </>
   )
 }

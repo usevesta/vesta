@@ -51,6 +51,34 @@ export const en = {
     effectsHint: 'Turn off if this screen feels slow.',
     language: 'Language',
   },
+  keepRunning: {
+    title: 'Keep your home running',
+    allowed: 'Allowed',
+    allow: 'Allow',
+    openSettings: 'Open tablet settings',
+    failed: "The tablet didn't open its settings. Try again.",
+    notice: {
+      label: 'Show that your home is running',
+      why: 'Allow notifications so the tablet can show that your home is running, and tell you if it stops.',
+      refused: "Your home keeps running, but you won't see that it is running or be told if it stops.",
+    },
+    battery: {
+      label: 'Keep running with the screen off',
+      why: "Let VESTA run with the screen off, so the tablet doesn't pause your home to save battery.",
+      refused: 'Your home works while the screen is on. With the screen off, some tablets pause it to save battery.',
+    },
+    openOnStart: {
+      label: 'Open VESTA when this tablet starts',
+      hint: "The tablet's Home button will show this screen, also after a power cut. Turn this off to undo it.",
+    },
+    offer: {
+      title: 'Keep your home running on this screen',
+      body: 'The tablet will ask you. Your home works either way while the screen is on.',
+      later: 'You can change this later in Settings, under This screen.',
+      notNow: 'Not now',
+      done: 'Done',
+    },
+  },
   settings: {
     open: 'Settings',
     title: 'Settings',

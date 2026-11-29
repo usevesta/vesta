@@ -50,6 +50,35 @@ export const es: Translation = {
     effectsHint: 'Desactívalos si la pantalla va lenta.',
     language: 'Idioma',
   },
+  keepRunning: {
+    title: 'Que tu casa siga funcionando',
+    allowed: 'Permitido',
+    allow: 'Permitir',
+    openSettings: 'Abrir los ajustes de la tableta',
+    failed: 'La tableta no ha abierto sus ajustes. Inténtalo de nuevo.',
+    notice: {
+      label: 'Mostrar que tu casa está funcionando',
+      why: 'Permite las notificaciones para que la tableta muestre que tu casa está funcionando y te avise si se detiene.',
+      refused: 'Tu casa sigue funcionando, pero no verás que funciona ni te enterarás si se detiene.',
+    },
+    battery: {
+      label: 'Seguir funcionando con la pantalla apagada',
+      why: 'Deja que VESTA funcione con la pantalla apagada para que la tableta no pause tu casa para ahorrar batería.',
+      refused:
+        'Tu casa funciona mientras la pantalla está encendida. Con la pantalla apagada, algunas tabletas la pausan para ahorrar batería.',
+    },
+    openOnStart: {
+      label: 'Abrir VESTA al encender esta tableta',
+      hint: 'El botón de inicio de la tableta mostrará esta pantalla, también después de un corte de luz. Desactívalo para deshacerlo.',
+    },
+    offer: {
+      title: 'Que tu casa siga funcionando en esta pantalla',
+      body: 'La tableta te lo preguntará. Mientras la pantalla esté encendida, tu casa funciona igualmente.',
+      later: 'Puedes cambiarlo más tarde en Ajustes, en Esta pantalla.',
+      notNow: 'Ahora no',
+      done: 'Hecho',
+    },
+  },
   settings: {
     open: 'Ajustes',
     title: 'Ajustes',

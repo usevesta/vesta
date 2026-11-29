@@ -54,6 +54,13 @@ describe('translations', () => {
       /\bapi\b/i,
       /\bjson\b/i,
       /\bwidgets?\b/i,
+      // Android words for what the tablet does (the wall panel's own words
+      // are "your home", "this screen", the "Home button").
+      /\blaunchers?\b/i,
+      /\bhome app\b/i,
+      /\bactivit(y|ies)\b/i,
+      /\bservices?\b/i,
+      /\bservicios?\b/i,
     ]
     for (const [key, text] of [...EN, ...ES]) {
       for (const pattern of forbidden) {
