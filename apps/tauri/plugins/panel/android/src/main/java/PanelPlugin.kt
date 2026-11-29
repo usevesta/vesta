@@ -12,7 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.ActivityCallback
@@ -35,6 +38,11 @@ class OpenOnStartArgs {
     var on: Boolean = false
 }
 
+@InvokeArg
+class LoadPanelArgs {
+    lateinit var url: String
+}
+
 @TauriPlugin(
     permissions = [
         Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = PanelPlugin.NOTICE),
@@ -47,7 +55,7 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
 
         /**
          * Listened to by Rust (`registerListener`):
-         * `{"kind": "shown" | "moved" | "home_stopped"}`.
+         * `{"kind": "shown" | "moved" | "recreated" | "home_stopped"}`.
          */
         const val PANEL_EVENT = "panel"
     }
@@ -66,6 +74,14 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
     private val activities = mutableListOf(activity)
 
     /**
+     * Android is recreating the activity for a configuration change the
+     * app does not handle itself (navigation mode, font or display size,
+     * the system's colours). The WebView comes back loading the page it
+     * first opened: the panel's one-time sign-in link, already spent.
+     */
+    private var recreating = false
+
+    /**
      * `setOpenOnStart` waiting for Android's answer. When the answer is
      * yes, Android opens VESTA as the Home screen at once, in a new
      * activity, and the old one closes (see [onResume]) before its result
@@ -77,13 +93,54 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
         HomeService.onStoppedByAndroid = {
             trigger(PANEL_EVENT, JSObject().put("kind", "home_stopped"))
         }
+        activity.runOnUiThread { prepare(activity) }
+    }
+
+    /**
+     * Each activity that shows the panel, as soon as its window exists:
+     * the safe area ([SafeArea]), and the screen kept on. The panel keeps
+     * it on while it shows anyway (`setKeepScreenOn`), but only once it has
+     * started; before that the person may be reading "This screen needs an
+     * update" (which shows instead of the panel on an old WebView) or be
+     * in the first run, and on a wall tablet that is usually the installer.
+     */
+    private fun prepare(activity: Activity) {
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+        SafeArea.follow(content)
+        // The WebView is put in after the activity starts.
+        content.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View, child: View) {
+                SafeArea.refresh(parent)
+                signInAgainIfRecreated(parent)
+            }
+
+            override fun onChildViewRemoved(parent: View, child: View) {}
+        })
+        if (content.childCount > 0) signInAgainIfRecreated(content)
+    }
+
+    /**
+     * The rebuilt WebView is in place: once its own start is done (posted
+     * after it), Rust signs it in again (see [recreating]).
+     */
+    private fun signInAgainIfRecreated(content: View) {
+        if (!recreating) return
+        recreating = false
+        content.post { trigger(PANEL_EVENT, JSObject().put("kind", "recreated")) }
     }
 
     override fun onResume(activity: AppCompatActivity) {
         current = activity
-        if (activities.none { it === activity }) activities.add(activity)
+        if (activities.none { it === activity }) {
+            activities.add(activity)
+            prepare(activity)
+        }
         val older = activities.filter { it !== activity }
-        if (older.isEmpty()) {
+        if (recreating) {
+            // Rust signs the panel in again once its rebuilt WebView is in
+            // place (prepare).
+        } else if (older.isEmpty()) {
             // Rust opens the panel window again if Android destroyed it.
             trigger(PANEL_EVENT, JSObject().put("kind", "shown"))
         } else {
@@ -98,7 +155,9 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onDestroy(activity: AppCompatActivity) {
         activities.removeAll { it === activity }
-        if (!activity.isChangingConfigurations && activities.isNotEmpty()) {
+        if (activity.isChangingConfigurations) {
+            recreating = true
+        } else if (activities.isNotEmpty()) {
             trigger(PANEL_EVENT, JSObject().put("kind", "moved"))
         }
     }
@@ -116,6 +175,25 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
                 activity.window.clearFlags(flag)
             }
             invoke.resolve()
+        }
+    }
+
+    /**
+     * Loads a page in the WebView that is in the activity on screen now:
+     * a fresh sign-in link after Android rebuilt the WebView on the spent
+     * one (see [recreating]). Answers whether there was a WebView.
+     */
+    @Command
+    fun loadPanel(invoke: Invoke) {
+        val args = invoke.parseArgs(LoadPanelArgs::class.java)
+        val activity = current
+        activity.runOnUiThread {
+            val content = activity.findViewById<ViewGroup>(android.R.id.content)
+            val webView = content?.let { group ->
+                (0 until group.childCount).map { group.getChildAt(it) }.firstOrNull { it is WebView }
+            } as WebView?
+            webView?.loadUrl(args.url)
+            invoke.resolve(JSObject().put("loaded", webView != null))
         }
     }
 

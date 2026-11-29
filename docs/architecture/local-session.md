@@ -101,7 +101,9 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
   handlers whenever Android gets round to destroying it, possibly after the new one exists. The
   kiosk capability names `main` and, on Android only, `main-*`, still for the exact origin.
   The old WebView stays in memory until the process ends (wry does not destroy it on Android),
-  which happens rarely on a wall panel.
+  which happens rarely on a wall panel. When Android rebuilds the activity for a configuration
+  change (navigation mode, font or display size), the window stays but its WebView reloads its
+  first, spent sign-in link: the shell then loads a fresh one into it.
 - The UI's `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self'
   'unsafe-inline'` (UI libraries insert `<style>` elements); `connect-src 'self'` plus, in the
   app, Tauri's IPC transport (`ipc:`, `http://ipc.localhost`); `object-src 'none'; base-uri

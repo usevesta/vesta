@@ -280,6 +280,11 @@ To watch the service with `adb`: `adb shell dumpsys activity services com.useves
 `adb shell dumpsys power | grep vesta` (the wake lock). The hub's port is in
 `adb shell run-as com.usevesta.app cat /data/user/0/com.usevesta.app/panel-port`.
 
+The app keeps the screen on from the moment its window exists (the first run and "This screen
+needs an update" included), and keeps the panel clear of the status bar, the navigation bar or
+taskbar and the keyboard: Android's WebView does not report them to the page by itself
+([`docs/architecture/android-hub.md`](docs/architecture/android-hub.md), "Safe areas").
+
 ## Devices
 
 Each kind of device has its own driver crate in `crates/drivers/`, enabled by a Cargo feature of
