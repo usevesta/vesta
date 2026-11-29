@@ -592,7 +592,7 @@ fn full_catalog_endpoint_round_trips() {
 #[test]
 fn snapshot_and_availability_messages() {
     assert_wire(
-        &ServerMessage::Snapshot(Snapshot { devices: vec![] }),
+        &ServerMessage::Snapshot(Snapshot::default()),
         json!({ "type": "snapshot", "devices": [] }),
     );
     assert_wire(

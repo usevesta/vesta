@@ -24,6 +24,8 @@ pub mod event;
 pub mod id;
 pub mod message;
 pub mod pairing;
+pub mod presentation;
+pub mod room;
 pub mod units;
 
 pub use async_trait::async_trait;
@@ -57,7 +59,7 @@ pub use command::{
 };
 pub use config::{
     CONFIG_SCHEMA_VERSION, ConfigError, DeviceConfig, EndpointOverride, Go2rtcSettings, HubConfig,
-    HubSettings, NotificationsConfig,
+    HubSettings, NotificationsConfig, RoomConfig,
 };
 pub use dashboard::{
     DASHBOARD_SCHEMA_VERSION, Dashboard, DoorbellOverlay, EventRef, JsonObject, Kiosk,
@@ -81,4 +83,8 @@ pub use pairing::{
     PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneStream, PhoneUpdate,
     PhonesChanged, QrMatrix, RemovePhone, SetPin, StreamIo, clean_phone_name, typed_phone_name,
 };
+pub use presentation::{
+    DeviceUpdate, EndpointUpdate, MAX_DEVICE_NAME_CHARS, RoomChoice, clean_name,
+};
+pub use room::{MAX_ROOM_NAME_CHARS, Room};
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};
