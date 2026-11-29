@@ -1,6 +1,6 @@
 # Pairing & the Secure Link
 
-Status: **design, revised after an adversarial review; partly implemented.** `crates/vesta-link` implements pairing with the QR code, the list of phones and the authenticated connection on the home network (v1). What exists, what does not, and where the code differs from this design is listed under [Implementation status](#implementation-status). Away from home is v1.1.
+Status: **design, revised after an adversarial review; partly implemented.** `crates/vesta-link` implements pairing with the QR code, the list of phones and the authenticated connection on the home network (v1); `crates/vesta-hub` serves its API on that connection with each phone's role. What exists, what does not, and where the code differs from this design is listed under [Implementation status](#implementation-status). Away from home is v1.1.
 
 This document specifies how a phone or tablet becomes a trusted client of a home ("Add a phone"), how it reaches the Hub afterwards, and what an attacker can and cannot do. How the UI and API are served on each device (one-time login code + `HttpOnly` cookie) is covered in [`local-session.md`](local-session.md); this document covers everything between devices.
 
@@ -29,7 +29,7 @@ Honest limits:
 |---|---|---|
 | Admin | "Can change settings" / "Puede cambiar ajustes" (option on a household member) | Everything, including adding and removing phones and editing screens |
 | Member | "Someone who lives here" / "Alguien de casa" | Use everything, including doors (with confirmation); no settings |
-| Guest | "Guest until…" / "Invitado hasta…" | Only what the admin allowed, until the expiry |
+| Guest | "Guest until…" / "Invitado hasta…" | Only what the admin allowed, until the expiry (as built: everything except sensitive commands and settings; see [Implementation status](#implementation-status)) |
 
 - The role is **looked up on every request**, never cached per connection.
 - Changing or removing a role closes that client's open connections, so a WebSocket cannot outlive a demotion.
@@ -173,7 +173,12 @@ Out of scope for now: a compromised hub OS, malware with root on the phone.
 | `PairRequest`/`PairResponse`; the phone only talks to the key in the QR; a fresh key per home | `wire.rs`, `client.rs` | loopback tests |
 | A used secret answers loudly on both sides (`LinkEvent::CodeReused` with the phone that used it; the second phone gets "someone else used this code") | `window.rs`, `host.rs` | unit test; loopback test |
 | A phone of this home that scans a code for a lesser role is refused and the code stays unused; a changed role or end time closes its open connections | `host.rs` (`Shared::pair`) | loopback test |
-| `vesta/api/1` admits only paired, unexpired keys (hook); at most 4 connections per phone; each stream is handed to the Hub as bytes with the phone's opaque id | `host.rs` (`LinkHost::api_streams`) | loopback test |
+| `vesta/api/1` admits only paired, unexpired keys (hook); at most 4 connections per phone and 16 streams at once on each (`max_concurrent_bidi_streams`; no one-way streams); each stream is handed to the Hub as bytes with the phone's opaque id (`PhoneStream`, through `PhoneLink::take_streams`) | `host.rs` (`LinkHost::api_streams`) | loopback test |
+| **Hub:** each stream is served by hyper (`http1` with upgrades) with the same Axum routes as the loopback listener, without its loopback parts: no session cookie, no Host/Origin guard, no login route, no UI. Every request gets an `Identity` for the phone that opened the stream (set by the Hub, never read from a header) with its role looked up through the link **for that request**; a phone that is gone gets `401 not_paired` | `vesta-hub`: `tunnel.rs`, `auth.rs` (`IdentityKind::Phone`) | `tests/phone_api.rs` (in-memory streams, `MemoryLink`); `tests/phone_link.rs` (end to end: a real `LinkHost`, the Hub, and `vesta_link::client` pairing, then `GET /api/v1/devices` and a WebSocket command over `HomeConnection::open_stream`) |
+| Authorization in one place, from `Identity` and the current role: admins everything; members everything except settings; guests everything except settings and sensitive commands. A route that is not in the table is a setting (admins only) | `vesta-hub`: `access.rs` (route table, `CommandRights`), `runtime.rs` (`execute` checks the rights before `confirmed`) | unit tests; every role against every class of route and command in `tests/phone_api.rs` |
+| WebSocket commands are checked against the role **at the time of each command**; `phones_changed` and `pairing_alert` go to whoever is an admin when the message is sent. A changed role counts from the next request and the next message on open connections, even when the link leaves them open | `vesta-hub`: `ws.rs` | `tests/phone_api.rs` (a member made a guest, an admin and a member again on one socket and one kept-alive stream) |
+| Removal and the end of a guest's time cut off what the phone has open **on the Hub's side too**: every stream of that phone, upgraded WebSockets included, fails at once on the link's next event, and at the latest within a second (the Hub checks open streams against the list of phones every second); its socket is closed with `1008` | `vesta-hub`: `tunnel.rs` (`Open`, `Cut`), `ws.rs` | `tests/phone_api.rs` (removal on an in-memory link that closes nothing itself; a guest whose time ends); end to end in `tests/phone_link.rs` |
+| What a phone can make the Hub hold: 16 streams served per phone and 128 in all (beyond that `503 busy` and the stream is closed; a WebSocket keeps its place while open); 30 s to send a request's headers, which also closes a kept-alive connection left idle; 16 KiB of headers; 64 KiB of body unless a route allows less (or, for the dashboard, 256 KiB); 120 s per request | `vesta-hub`: `tunnel.rs` | `tests/phone_api.rs` (busy, header and body limits, idle streams) |
 | Last-seen times stay in memory and reach the file at most once a minute, not on every connect and disconnect | `store.rs` (`touch`, `flush`) | unit test |
 
 Loopback tests (`crates/vesta-link/tests/pairing.rs`) run a home and phones as iroh endpoints in one process, without relays or internet. `cargo run -p vesta-link --all-features --example pair_in_process` shows the whole flow.
@@ -192,16 +197,22 @@ Loopback tests (`crates/vesta-link/tests/pairing.rs`) run a home and phones as i
 - **A refusal reaches the phone as a close code**, not as a message, when the hook closes the connection (no window open, not paired, not on the home network). After connecting on `vesta/api/1` the client waits 300 ms for such a close before calling the connection usable; a slower refusal shows up on the first stream instead.
 - **Announcing on the home network** (the "Starts announcing itself" step and the per-home multicast DNS name) is not implemented: a phone finds the home through the address hints in the QR code and its cached addresses only.
 - **Logs.** `vesta-link` never logs keys, links or secrets. iroh's own tracing spans carry a short prefix of the endpoint id, which a log formatter that prints span fields will show.
+- **Guests: no per-guest choice yet.** The Roles table says a guest may use "only what the admin allowed". Choosing that per guest is a later feature; until then the Hub applies the conservative rule: a guest sees the whole home and may send every everyday command (lights, blinds, fans, the charger's hours), but **no sensitive command** (unlock, open a door, gate or garage, fire a door strike, unlock a charger), confirmed or not, and no settings. Members may send sensitive commands with `"confirmed": true`.
+- **Settings is an allow-list.** "No settings" is enforced as: members and guests may only `GET` the devices, the dashboard and the WebSocket (and `/api/v1/health`); every other route, including any route added later, is for admins until it is put in the table in `access.rs`. The phone and sign-in routes keep their own admin check as well.
+- **What was already running keeps running.** A WebSocket command a phone sent before it was removed or demoted runs to completion (it was allowed when it arrived); an HTTP request still being handled when the phone's stream is cut does not get to answer.
 
 ### Known gaps in what is implemented
 - **Saves run on the async executor, under the one lock.** Adding, renaming and removing a phone, and the periodic save (at most once a minute when nothing fails), write and fsync `clients.json` while holding the lock the handshake hook also takes. The per-connection writes are gone; moving the rest to a blocking thread is not done.
 - **The directory fsync after a rename is not tested** (it needs a power cut), and the lock is an advisory OS lock: it stops a second hub, not another program that writes the file.
 - **The handshake bounds are not load-tested**: there is no test that stalls 64 handshakes from several sources.
+- **A guest's end, seen from the Hub,** takes up to a second (the Hub's check of open streams; the link's own tick hangs the guest up within half a second). Removal is announced by the link and takes effect at once on both sides.
+- **The stream limits are per Hub, in memory**: 16 per phone and 128 in all. They are not load-tested beyond one phone filling its 16.
 
 ### Not implemented yet
 - Key storage in OS keystores, on both sides. The client's `KeyStore` trait has one implementation, a `0600` file per home (the headless-Linux fallback); the hub's `identity.key` is a `0600` file, not yet wrapped with an Android Keystore key.
-- The phone's local reverse proxy (Origin/Host/cookie checks) and serving the Hub's router on the tunnelled streams (hyper); `max_concurrent_bidi_streams` is iroh's default.
-- Changing a phone's role from the panel (there is no API for it yet; pairing again with a higher role, removal and guest expiry do close connections).
+- The phone's local reverse proxy (Origin/Host/cookie checks).
+- Changing a phone's role from the panel (there is no API for it yet; pairing again with a higher role, removal and guest expiry do close connections). The Hub does not depend on that: it looks the role up for every request and every WebSocket message.
+- Choosing what a guest may use ("only what the admin allowed"): see Differences.
 - A source of trustworthy time. The hub only notices that its clock went back; it cannot tell a clock that is wrong but ahead.
 - Everything in v1.1: relays and DNS lookup, invite links, approval on an admin phone, hub key backup, "Replace <home>".
 

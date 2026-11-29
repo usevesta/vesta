@@ -321,7 +321,7 @@ Notes:
 
 ### Sensitive Commands
 `lock.unlock`, `lock.unlatch`, `trigger.fire`, `ev_charger.unlock` (anyone could charge afterwards), and `cover.open` / `cover.set_position` on endpoints that guard access to the home (`garage_door`, `gate`, `door`, `lock` — the types marked sensitive above) are **sensitive**:
-- They require a role that allows them (Guests may be limited to specific targets and time windows).
+- They require a role that allows them: admins and members ("someone who lives here"); a command from a role that does not allow it is `rejected` with `not_allowed`, before `confirmed` is looked at. Guests may later be allowed specific targets and time windows; until that choice exists they may send no sensitive command at all (`crates/vesta-hub/src/access.rs`).
 - For example, unlocking a charger after the person confirmed it:
   ```json
   { "type": "command", "request_id": "c-43", "target": "car_charger/charger",
