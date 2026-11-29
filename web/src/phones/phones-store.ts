@@ -16,6 +16,7 @@ import {
   type PinRefusal,
   type RemoveResult,
   type RenameResult,
+  type SetPinResult,
 } from '@/phones/api'
 import { rotationDelayMs } from '@/phones/logic'
 
@@ -311,6 +312,38 @@ export async function submitPromptPin(pin: string): Promise<void> {
 /** Leave the PIN prompt without doing anything. */
 export function closePinPrompt(): void {
   usePhonesStore.setState({ pinPrompt: null })
+}
+
+/**
+ * Ask the home whether a settings PIN has been chosen (the first run's
+ * PIN step). False when it could not be asked: the last answer stays.
+ */
+export async function loadPinStatus(): Promise<boolean> {
+  if (api === null) return false
+  const status = await api.pairingStatus()
+  if (status === null) return false
+  usePhonesStore.setState({ pinSet: status.pin_set, pinUnknown: status.pin_unknown })
+  return true
+}
+
+/**
+ * The first run: choose the home's first settings PIN (already typed
+ * twice on the pad). Someone choosing one meanwhile (`pin_wrong`) leaves
+ * the home with a PIN all the same, as the store then says.
+ */
+export async function chooseFirstPin(pin: string): Promise<SetPinResult> {
+  if (api === null) return { ok: false, problem: 'failed' }
+  const result = await api.setPin({ new: pin })
+  if (result.ok) {
+    usePhonesStore.setState({ pinSet: true, pinUnknown: false, pinLocked: false, pinRetryAt: null })
+  } else if (result.problem === 'pin_wrong') {
+    usePhonesStore.setState({ pinSet: true })
+  } else if (result.problem === 'pin_unknown') {
+    noteRefusal('pin_unknown', null)
+  } else if (result.problem === 'pin_locked') {
+    noteRefusal('pin_locked', result.retryAt ?? null)
+  }
+  return result
 }
 
 /** Open the "Add a phone" screen. */

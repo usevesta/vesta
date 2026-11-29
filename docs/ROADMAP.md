@@ -10,6 +10,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 - Tuya local driver: lights, switches, blinds, garage door, fans.
 - Pairing with a QR code and per-home device keys (LAN only). Status: implemented for the home network in `crates/vesta-link`, with the panel's "Add a phone" screens and `vesta-hubd --data-dir`; not wired into the app, and no phone app scans the code yet (`docs/architecture/pairing.md`, "Implementation status").
 - Dashboard rendered from `dashboard.json`, basic in-app editor (now with an arrange mode: press and hold a tile, then drag), themes, kiosk basics.
+- First run: a new installation (`vesta-hubd --home DIR`, or the app) is a real, empty home that the panel walks through naming, the settings PIN, bringing things in and a first screen, with a sample home to look at first. Status: implemented, checked in a browser; not yet on the tablet (`docs/architecture/first-run.md`).
 - Safe degradation from day one (see `AGENTS.md`, rule 7).
 
 ### v1.1 — Away from home
@@ -34,7 +35,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 
 | Challenge | Why it is hard | Mitigation |
 |---|---|---|
-| Configuration from the UI (no JSON editing) | Largest chunk of work; decides whether VESTA is really out-of-the-box | Start with a simple editor; JSON is only the persistence format |
+| Configuration from the UI (no JSON editing) | Largest chunk of work; decides whether VESTA is really out-of-the-box | Start with a simple editor; JSON is only the persistence format. A new installation now sets itself up from the screen (first run); what is left is mostly what no app offers yet (a real "connect an app" registration) and settings without a screen (renaming the home) |
 | Android specifics | Device Owner needed for real kiosk and silent OTA; `go2rtc` can't be a Tauri sidecar on Android and can't run from writable storage (ship as `lib*.so` in `jniLibs`); Hub must live in a Foreground Service | Early spike on real hardware |
 | Pairing & secure tunnel | Must be right without inventing crypto; local proxy on every platform | iroh (QUIC/TLS 1.3), design review before implementation |
 | Device APIs without a password (e.g. EV chargers on the home Wi-Fi) | Anyone on the network can already control them; their safety settings must never be touched by mistake | VESTA adds no exposure; drivers write only a closed list of everyday settings, tested (AGENTS.md rule 7) |

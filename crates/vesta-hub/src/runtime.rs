@@ -21,7 +21,9 @@
 //! and remove it from the home ([`Runtime::remove_device`]). The same
 //! rule holds: saved first, then live, and a failed save changes nothing.
 //! Removing stops the device's loop; nothing is ever sent to the device.
-//! One change of any kind at a time.
+//! The home's own name and whether it is set up (the first run) are kept
+//! here too ([`Runtime::update_home`]), because they live in the same
+//! `config.json`. One change of any kind at a time.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -37,9 +39,9 @@ use vesta_core::config::room_name;
 use vesta_core::{
     AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, DeviceConfig,
     DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
-    EndpointOverride, EventBus, EventSink, HubConfig, MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS,
-    RejectReason, Room, RoomChoice, RoomConfig, RoomId, Snapshot, Subscription, Target, Timestamp,
-    typed_name,
+    EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig, MAX_DEVICE_NAME_CHARS,
+    MAX_ROOM_NAME_CHARS, RejectReason, Room, RoomChoice, RoomConfig, RoomId, SetupState, Snapshot,
+    Subscription, Target, Timestamp, typed_home_name, typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -70,6 +72,9 @@ pub(crate) struct Runtime {
     /// Names the household gave its rooms (`config.json`'s `rooms`). Never
     /// held across an `.await`.
     rooms: RwLock<BTreeMap<RoomId, RoomConfig>>,
+    /// The home's name and whether it is set up (`config.json`'s
+    /// `home_name` and `setup`). Never held across an `.await`.
+    home: RwLock<HomeSettings>,
     /// Builds the drivers of devices added later.
     registry: Registry,
     /// Where added, changed and removed devices are saved.
@@ -133,6 +138,10 @@ impl Runtime {
             drivers: RwLock::new(drivers),
             configs: RwLock::new(config.devices.clone()),
             rooms: RwLock::new(config.rooms.clone()),
+            home: RwLock::new(HomeSettings {
+                name: config.home_name.trim().to_owned(),
+                setup: config.setup,
+            }),
             registry: registry.clone(),
             store: RwLock::new(Arc::new(MemoryConfigStore)),
             driver_state: options.driver_state.clone(),
@@ -493,6 +502,62 @@ impl Runtime {
         Ok(())
     }
 
+    /// The home's name and whether it is set up, as anyone of it may see
+    /// them.
+    pub(crate) fn home(&self) -> HomeInfo {
+        self.home
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .info()
+    }
+
+    /// Renames the home and, with `finish`, ends the first run: saved
+    /// first, then live, and every session resyncs (so every screen asks
+    /// again what to show). A request that changes nothing saves nothing.
+    /// Whether the first run may end (the settings PIN) is the caller's to
+    /// check.
+    ///
+    /// Not cancel safe between saving and going live: callers run it in a
+    /// task of its own.
+    pub(crate) async fn update_home(
+        &self,
+        name: Option<String>,
+        finish: bool,
+    ) -> Result<HomeInfo, ChangeError> {
+        let _changing = self.changing.lock().await;
+        let current = self
+            .home
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut next = current.clone();
+        if let Some(name) = name {
+            next.name = typed_home_name(&name).ok_or(ChangeError::InvalidName)?;
+        }
+        if finish {
+            next.setup = SetupState::Done;
+        }
+        if next == current {
+            return Ok(current.info());
+        }
+        let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
+        let saved = next.clone();
+        tokio::task::spawn_blocking(move || store.set_home(&saved.name, saved.setup))
+            .await
+            .context("config store task failed")
+            .and_then(|stored| stored)
+            .map_err(ChangeError::Store)?;
+
+        // Saved: from here on nothing can fail and nothing awaits.
+        *self.home.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if next.setup != current.setup {
+            tracing::info!("the home is set up: the panel shows it from now on");
+        }
+        Ok(next.info())
+    }
+
     /// Stops the loops of devices added after start (the others belong to
     /// the Hub's own task set).
     pub(crate) async fn stop(&self) {
@@ -734,7 +799,24 @@ fn rooms_of(devices: &[vesta_core::Device], named: &BTreeMap<RoomId, RoomConfig>
     rooms
 }
 
-/// Why a device was not changed or removed. Nothing changed.
+/// The home's name (empty: not named yet) and whether it is set up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HomeSettings {
+    name: String,
+    setup: SetupState,
+}
+
+impl HomeSettings {
+    fn info(&self) -> HomeInfo {
+        HomeInfo {
+            name: (!self.name.is_empty()).then(|| self.name.clone()),
+            set_up: self.setup == SetupState::Done,
+        }
+    }
+}
+
+/// Why a device (or the home itself) was not changed or removed. Nothing
+/// changed.
 #[derive(Debug)]
 pub(crate) enum ChangeError {
     /// No such device in the home.
@@ -807,6 +889,14 @@ pub trait ConfigStore: Send + Sync + 'static {
         bail!("this config store cannot remove devices")
     }
 
+    /// Saves the home's name (`home_name`) and whether it is set up
+    /// (`setup`, written only while the first run is not over), leaving
+    /// everything else as it is. A store that only adds devices refuses,
+    /// so nothing changes.
+    fn set_home(&self, _name: &str, _setup: SetupState) -> anyhow::Result<()> {
+        bail!("this config store cannot change the home")
+    }
+
     /// Whether what is added survives a restart. Apps that bring in real
     /// devices are only offered when it does: otherwise the household would
     /// be told "done" and find the devices gone the next day.
@@ -837,6 +927,10 @@ impl ConfigStore for MemoryConfigStore {
         Ok(())
     }
 
+    fn set_home(&self, _name: &str, _setup: SetupState) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn is_durable(&self) -> bool {
         false
     }
@@ -852,14 +946,33 @@ impl ConfigStore for MemoryConfigStore {
 /// device keys: the temporary file is created that way (and created new,
 /// never opened through something left in its place), so the keys are at
 /// no point readable by others.
+///
+/// For a home that has no `config.json` yet (a new home), [`Self::or_new`]
+/// says what the file holds until it is first written: the first save
+/// creates it.
 #[derive(Debug, Clone)]
 pub struct JsonConfigStore {
     path: PathBuf,
+    /// The text to start from while the file does not exist.
+    missing: Option<String>,
 }
 
 impl JsonConfigStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            missing: None,
+        }
+    }
+
+    /// While the file does not exist, starts from `config` (the home the
+    /// Hub was started with), so the first save creates it with everything
+    /// else in `config`. Without this, a missing file is an error.
+    pub fn or_new(mut self, config: &HubConfig) -> anyhow::Result<Self> {
+        let mut text = serde_json::to_string_pretty(config).context("could not encode config")?;
+        text.push('\n');
+        self.missing = Some(text);
+        Ok(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -872,8 +985,15 @@ impl JsonConfigStore {
     /// with a `devices` list.
     fn load(&self) -> anyhow::Result<(String, serde_json::Value)> {
         let shown = self.path.display();
-        let text =
-            fs::read_to_string(&self.path).with_context(|| format!("could not read {shown}"))?;
+        let text = match (fs::read_to_string(&self.path), &self.missing) {
+            (Ok(text), _) => text,
+            (Err(error), Some(missing)) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.clone()
+            }
+            (Err(error), _) => {
+                return Err(error).with_context(|| format!("could not read {shown}"));
+            }
+        };
         let document: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("{shown} is not valid JSON"))?;
         if !document.is_object() {
@@ -1033,6 +1153,48 @@ impl ConfigStore for JsonConfigStore {
         let spliced = root_list(&text, "devices")
             .and_then(|(open, _)| json_text::remove_element(&text, open, index))
             .and_then(|splice| json_text::apply(&text, vec![splice]));
+        self.save(spliced, &document)
+    }
+
+    /// Sets `home_name`, and `setup` while the first run is not over
+    /// (removed once it is). Every other byte stays as it is when the
+    /// file is laid out the usual way.
+    fn set_home(&self, name: &str, setup: SetupState) -> anyhow::Result<()> {
+        let shown = self.path.display();
+        let (text, mut document) = self.load()?;
+        let root = document
+            .as_object_mut()
+            .with_context(|| format!("{shown} is not a JSON object"))?;
+        let name = serde_json::Value::String(name.to_owned());
+        let setup = (!setup.is_done())
+            .then(|| serde_json::to_value(setup))
+            .transpose()
+            .context("could not encode the setup state")?;
+        root.insert("home_name".to_owned(), name.clone());
+        match &setup {
+            Some(setup) => root.insert("setup".to_owned(), setup.clone()),
+            None => root.remove("setup"),
+        };
+        let start = json_text::skip_space(text.as_bytes(), 0);
+        let spliced = json_text::set_member(
+            &text,
+            start,
+            "home_name",
+            Some(&name),
+            Place::After("schema_version"),
+        )
+        .and_then(|splices| json_text::apply(&text, splices))
+        .and_then(|text| {
+            let start = json_text::skip_space(text.as_bytes(), 0);
+            let splices = json_text::set_member(
+                &text,
+                start,
+                "setup",
+                setup.as_ref(),
+                Place::After("home_name"),
+            )?;
+            json_text::apply(&text, splices)
+        });
         self.save(spliced, &document)
     }
 }
@@ -2409,5 +2571,125 @@ mod tests {
         store.remove_device(&device_id("b")).unwrap();
         let saved = saved_config(&file);
         assert_eq!(saved.devices, [renamed]);
+    }
+
+    #[test]
+    fn a_new_home_s_config_is_created_by_its_first_save() {
+        let file = TempFile::new("placeholder", "");
+        let path = file.0.with_file_name("config.json");
+        let new = HubConfig::new_home();
+        let store = JsonConfigStore::new(&path).or_new(&new).unwrap();
+        assert!(!path.exists(), "nothing is written before a save");
+
+        store.set_home("Casa", SetupState::Pending).unwrap();
+        let saved = HubConfig::from_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.name(), Some("Casa"));
+        assert_eq!(saved.setup, SetupState::Pending);
+        assert!(saved.devices.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "it will hold device keys");
+        }
+
+        // The file is there now: what it says counts, not the template.
+        store.add_devices(&[sim("lamp", "light")]).unwrap();
+        store.set_home("Casa", SetupState::Done).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let saved = HubConfig::from_json(&text).unwrap();
+        assert_eq!(saved.setup, SetupState::Done);
+        assert!(
+            !text.contains("setup"),
+            "a home that is set up says nothing: {text}"
+        );
+        assert_eq!(saved.devices.len(), 1);
+
+        // Without a template a missing file is an error, as before.
+        let elsewhere = path.with_file_name("other.json");
+        assert!(
+            JsonConfigStore::new(&elsewhere)
+                .set_home("X", SetupState::Done)
+                .is_err()
+        );
+        assert!(!elsewhere.exists());
+    }
+
+    #[test]
+    fn naming_the_home_keeps_the_rest_of_the_text() {
+        let text = "{\n  \"schema_version\": 1,\n  \"home_name\": \"Home\",\n  \"devices\": [\n    { \"id\": \"a\", \"name\": \"A\", \"driver\": \"sim\" }\n  ],\n  \"installer_note\": \"kept\"\n}\n";
+        let file = TempFile::new("config.json", text);
+        let store = JsonConfigStore::new(&file.0);
+        store.set_home("Casa", SetupState::Done).unwrap();
+        assert_eq!(file.text(), text.replace("\"Home\"", "\"Casa\""));
+        store.set_home("Casa", SetupState::Pending).unwrap();
+        assert!(
+            file.text()
+                .contains("\"home_name\": \"Casa\",\n  \"setup\": \"pending\",\n  \"devices\""),
+            "{}",
+            file.text()
+        );
+        store.set_home("Casa", SetupState::Done).unwrap();
+        assert_eq!(file.text(), text.replace("\"Home\"", "\"Casa\""));
+    }
+
+    #[tokio::test]
+    async fn the_home_is_renamed_and_set_up_saved_first() {
+        let mut tasks = JoinSet::new();
+        let runtime = Runtime::start(
+            &HubConfig::new_home(),
+            &Registry::builtin(),
+            &HubOptions::default(),
+            &mut tasks,
+        );
+        assert_eq!(
+            runtime.home(),
+            HomeInfo {
+                name: None,
+                set_up: false
+            }
+        );
+        let resyncs = runtime.subscribe();
+        let named = runtime
+            .update_home(Some("  Casa ".to_owned()), false)
+            .await
+            .unwrap();
+        assert_eq!(named.name.as_deref(), Some("Casa"));
+        assert!(!named.set_up);
+        assert!(
+            resyncs.devices.has_changed().unwrap(),
+            "every screen asks again"
+        );
+
+        for refused in ["", "   ", "Ca\u{202E}sa", &"x".repeat(41)] {
+            assert!(matches!(
+                runtime.update_home(Some(refused.to_owned()), true).await,
+                Err(ChangeError::InvalidName)
+            ));
+        }
+        assert!(!runtime.home().set_up, "a refused request changes nothing");
+
+        // A store that cannot save: nothing changes.
+        struct Broken;
+        impl ConfigStore for Broken {
+            fn add_devices(&self, _devices: &[DeviceConfig]) -> anyhow::Result<()> {
+                bail!("broken")
+            }
+            fn set_home(&self, _name: &str, _setup: SetupState) -> anyhow::Result<()> {
+                bail!("broken")
+            }
+        }
+        runtime.set_store(Arc::new(Broken));
+        assert!(matches!(
+            runtime.update_home(None, true).await,
+            Err(ChangeError::Store(_))
+        ));
+        assert!(!runtime.home().set_up);
+
+        runtime.set_store(Arc::new(MemoryConfigStore));
+        let done = runtime.update_home(None, true).await.unwrap();
+        assert!(done.set_up);
+        assert_eq!(done.name.as_deref(), Some("Casa"));
+        tasks.shutdown().await;
     }
 }

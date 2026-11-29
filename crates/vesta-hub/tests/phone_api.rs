@@ -363,6 +363,7 @@ fn settings_routes() -> Vec<(Method, &'static str, Option<Value>)> {
             Some(json!({ "name": "x" })),
         ),
         (Method::DELETE, "/api/v1/devices/nothing", None),
+        (Method::PATCH, "/api/v1/home", Some(json!({}))),
     ]
 }
 
@@ -391,6 +392,14 @@ async fn every_role_reads_the_home_and_only_admins_change_settings() {
         let dashboard = call(&mut phone, Method::GET, "/api/v1/dashboard").await;
         assert_eq!(dashboard.status, StatusCode::OK, "{id}");
         assert_eq!(dashboard.json["pages"][0]["id"], "home", "{id}");
+        // So does its name, and whether it is set up.
+        let home = call(&mut phone, Method::GET, "/api/v1/home").await;
+        assert_eq!(home.status, StatusCode::OK, "{id}");
+        assert_eq!(
+            home.json,
+            json!({ "name": "Test Home", "set_up": true }),
+            "{id}"
+        );
 
         // Settings are for admins. For an admin each call reaches its
         // handler (which may still say no for its own reasons).

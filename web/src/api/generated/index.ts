@@ -72,6 +72,8 @@ export type * from "./FanFeatures";
 export type * from "./FanState";
 export type * from "./FoundStatus";
 export type * from "./FoundThing";
+export type * from "./HomeInfo";
+export type * from "./HomeUpdate";
 export type * from "./Hue";
 export type * from "./HumidityCapability";
 export type * from "./HumidityState";

@@ -33,10 +33,13 @@
 //! | `POST /api/v1/account-sessions/{id}/answer` | Admins: `AccountAnswer` (what was typed) → `AccountSession` |
 //! | `POST /api/v1/account-sessions/{id}/add` | Admins: `AccountChoice` → adds and saves the chosen things; every WebSocket session gets a fresh `snapshot` |
 //! | `DELETE /api/v1/account-sessions/{id}` | Admins: drops a sign-in |
+//! | `GET /api/v1/home` | `HomeInfo`: the home's name, and whether it is set up (the first run) |
+//! | `PATCH /api/v1/home` | Admins: `HomeUpdate` → `HomeInfo`: names the home, finishes the first run (needs a settings PIN); every WebSocket session gets a fresh `snapshot` |
 //!
 //! Codes and details of the sign-in routes: `accounts.rs`; of the routes
 //! that change the home's things: `devices.rs`; of the scene routes:
-//! `scenes.rs` and `docs/architecture/scenes.md`.
+//! `scenes.rs` and `docs/architecture/scenes.md`; of the home itself:
+//! `home.rs`. A home kept in one folder (a new one included): [`HomeFolder`].
 //!
 //! Codes and details of the phone routes: `phones.rs`. With
 //! [`HubOptions::simulated_phones`] (development only) there are also
@@ -82,6 +85,8 @@ mod assets;
 mod auth;
 mod dashboard;
 mod devices;
+mod folder;
+mod home;
 mod http;
 mod json_text;
 mod memory_link;
@@ -101,6 +106,7 @@ pub use auth::{
 };
 use dashboard::Dashboards;
 pub use dashboard::{DashboardStore, JsonFileStore, MemoryStore};
+pub use folder::HomeFolder;
 pub use memory_link::MemoryLink;
 pub use phones::MAX_GUEST_STAY_WITHOUT_PIN;
 use phones::Phones;

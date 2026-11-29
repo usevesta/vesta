@@ -11,8 +11,9 @@ platform: install it, scan a QR code, hang it on the wall.
   ...) modeled after Matter; each protocol lives in its own driver crate.
 - **The UI is data**: pages and widgets come from a dashboard the home serves, rendered through
   a widget registry and themed with CSS variables only.
-- **Set up from the screen, never from files**: "Connect an app" brings in the things a household
-  already uses with another app, "Things in your home" renames them, moves them to a room or
+- **Set up from the screen, never from files**: a new installation walks you through naming the
+  home, choosing a settings PIN, bringing your things in and making the first screen; afterwards
+  "Connect an app" brings in the things a household already uses with another app, "Things in your home" renames them, moves them to a room or
   removes them, "Add a phone" pairs a phone by scanning a code, and holding a tile rearranges
   the screen. The first two are early: see
   [Setting up from the screen](#setting-up-from-the-screen).
@@ -20,6 +21,29 @@ platform: install it, scan a QR code, hang it on the wall.
 
 Architecture notes and the roadmap live in [`docs/`](docs/); contributor rules are in
 [`AGENTS.md`](AGENTS.md).
+
+## Install and follow the screen
+
+A new installation is a real, empty home. Open the panel and follow the screen: the language, the
+home's name, a settings PIN, the things to bring in from an app, the first screen. Nothing to write
+by hand. See [`docs/architecture/first-run.md`](docs/architecture/first-run.md).
+
+**A headless hub** (a Linux box, or this computer), with everything in one folder:
+
+```sh
+cd web && pnpm install && pnpm build && cd ..
+cargo run --release -p vesta-hubd -- --home ~/vesta-home --ui web/dist
+```
+
+Open the sign-in link it prints (it works once, within 60 s) in a browser on the same machine. The
+folder is created readable by you only and holds the whole home (its things, its screen, its
+scenes, the settings PIN, the phones); start the hub again with the same command. A real home offers no app to
+bring things in from yet ([`docs/architecture/accounts.md`](docs/architecture/accounts.md)): to try
+that step, add `--demo-app` for a made-up one whose things are simulated (and saved in that home).
+
+**The app** ([below](#the-app)) shows the same first run the first time it starts, and keeps the
+home in its own data folder. "Look around with a sample home first" shows a made-up home, kept on
+the screen only, until "Set up my home".
 
 ## Development loop
 
@@ -51,13 +75,20 @@ charger just now"), and reads them again when someone opens **Change hours**.
 Press and hold a tile (or tap **Edit**) to arrange the screen: drag tiles to move them, tap one to
 resize, rename or remove it, **Add** and **Pages** for new tiles and pages, **Done** to save. With
 `--dev`, changes live in memory only (restarting the hub resets the simulated home); with
-`vesta-hubd --config config.json --dashboard dashboard.json` they are saved back to that file.
+`--home DIR` they are saved in that folder. Hand-written files still work, for development and
+tests: `vesta-hubd --config config.json --dashboard dashboard.json` saves changes back to them
+(`config.example.json` and `dashboard.example.json` show the format).
+
+The simulated home is set up, so `--dev` never shows the first run. To try it: `vesta-hubd --home`
+on an empty folder (`--demo-app` for "Connect an app"), or `http://localhost:5173/?demo=1&first_run=1`
+with no hub at all (in memory).
 
 **Add → Add a scene** makes one button for several things at once ("Good night"): set the lights,
 blinds and fans the way you want them, tick them, and the home saves how they are. Pressing the
 button sets them once; it never keeps them that way afterwards, so a wall switch always wins
 ([`docs/architecture/scenes.md`](docs/architecture/scenes.md)). Scenes are saved to `scenes.json`
-next to the dashboard file (in memory with `--dev`).
+next to the dashboard file (in the `--home` folder or the app's data folder, with the home's other
+files; in memory with `--dev`).
 
 Devices keep what they must remember across restarts (for example a charger's last known
 charging hours) in a `state` folder next to the config file, one JSON file per device, or
@@ -77,7 +108,7 @@ Both live under the gear button (**Settings**) and are for admins; with `--dev` 
 
 **Connect an app** adds the things a household already uses with another app: sign in once on the
 panel, choose what to add, and the hub adds it to the running home and saves it. `--dev` offers a
-made-up **Demo app** that walks through every step: type any six characters or more (`000000` is
+made-up **Demo app** (so does any hub started with `--demo-app`) that walks through every step: type any six characters or more (`000000` is
 refused, to show the error), wait a few seconds at the code to scan (nothing has to scan it),
 then choose from a list with one thing of every status. What it adds are simulated devices, kept
 in memory like the rest of `--dev`; put them on a page with **Edit**, then **Add**. The first real
@@ -115,11 +146,13 @@ cargo run -p vesta-link --features client --example join -- /tmp/vesta-phone
 `--dev --data-dir` is real pairing with sign-in off, so `vesta-hubd` marks such a folder
 `DEVELOPMENT-ONLY` and a hub with sign-in on refuses to use it; `--dev` in turn refuses a folder a
 real home uses. A forgotten settings PIN is cleared from the hub's own storage, never from the panel:
-stop the hub, run `vesta-hubd clear-settings-pin --data-dir DIR`, start it and choose a new one on
+stop the hub, run `vesta-hubd clear-settings-pin --data-dir DIR` (with `--home DIR`, the same
+folder), start it and choose a new one on
 the panel (every admin is told). Deleting the file is not enough: a home with phones of people who
 live here and no PIN file keeps the PIN locked.
 
-`--home-name NAME` sets what phones call the home (default "Home"). What is built, what is not
+`--home-name NAME` sets what phones call the home (default "Home"); with `--home`, it is the name
+chosen on the panel, as of the hub's last start. What is built, what is not
 and where the code differs from the design:
 [`docs/architecture/pairing.md`](docs/architecture/pairing.md).
 
@@ -132,9 +165,10 @@ dev UI (open the same `/api/v1/session?code=…` path on `http://localhost:5173`
 ### The app
 
 `apps/tauri` is the Tauri v2 app. With `--features hub` it runs the hub in-process and shows the
-wall panel in a native window. Without a home set up (`config.json` + `dashboard.json` in the
-app data folder, e.g. `~/Library/Application Support/com.usevesta.app/` on macOS) it runs the
-simulated home. With a home set up, devices keep their state in `state/` in that same folder.
+wall panel in a native window. The home lives in the app data folder (e.g. `~/Library/Application
+Support/com.usevesta.app/` on macOS), laid out like `vesta-hubd --home`: with nothing there it is a
+new home and the panel shows the first run; delete the folder's `config.json`, `dashboard.json`,
+`settings-pin.json` and `state/` to start over.
 
 ```sh
 cd web && pnpm install && cd ../apps/tauri && pnpm install
@@ -175,9 +209,8 @@ adb shell am start -n com.usevesta.app/.MainActivity
 adb logcat -s RustStdoutStderr:V Tauri/Console:V
 ```
 
-Without `config.json` + `dashboard.json` in the app's private folder
-(`/data/user/0/com.usevesta.app/`, reachable with `adb shell run-as com.usevesta.app` on debug
-builds) it runs the simulated home. Debug builds can be inspected from desktop Chrome at
+The home lives in the app's private folder (`/data/user/0/com.usevesta.app/`, reachable with
+`adb shell run-as com.usevesta.app` on debug builds); a fresh install shows the first run. Debug builds can be inspected from desktop Chrome at
 `chrome://inspect`. A release APK (`pnpm tauri android build --target aarch64 --apk --features
 hub`) comes out unsigned; signing for distribution is not set up yet.
 
@@ -233,7 +266,7 @@ cargo test --workspace --all-features
 
 cd web
 pnpm typecheck && pnpm lint && pnpm test && pnpm build
-pnpm test:e2e   # end-to-end tests (live control, the car charger, editing the screen, adding a phone) against a real vesta-hubd --dev
+pnpm test:e2e   # end-to-end tests (live control, the car charger, editing the screen, adding a phone) against a real vesta-hubd --dev, and the first run against vesta-hubd --home on an empty folder
 
 cd ../apps/tauri
 pnpm tauri build --features hub --debug --bundles app   # the app still builds
@@ -248,8 +281,9 @@ it on Linux needs the WebKitGTK development packages
 ([Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)).
 
 `pnpm test:e2e` starts its own `vesta-hubd --dev` with `cargo run` on a free port and stops it
-afterwards. To use a hub that is already running instead:
-`VESTA_HUB_URL=http://127.0.0.1:8080 pnpm test:e2e`.
+afterwards (the first run's test starts `--home` on an empty temporary folder and signs in like the
+panel). To use a `--dev` hub that is already running instead:
+`VESTA_HUB_URL=http://127.0.0.1:8080 pnpm test:e2e` (the first run's test still starts its own).
 
 ## License
 
