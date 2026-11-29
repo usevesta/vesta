@@ -3,8 +3,9 @@
 //! Hardware is described as **Device → Endpoint → Capability** (see
 //! `docs/architecture/capabilities.md`). Everything here is plain, serializable
 //! data: capabilities, their static `features` and dynamic `state`, typed
-//! commands, events, WebSocket messages and the versioned config/dashboard
-//! schemas. Brands never appear in this crate; they live in `crates/drivers/*`.
+//! commands, events, WebSocket messages, scenes and the versioned
+//! config/dashboard schemas. Brands never appear in this crate; they live in
+//! `crates/drivers/*`.
 //!
 //! Wire types derive [`ts_rs::TS`] and are exported to
 //! `web/src/api/generated/` by `cargo test -p vesta-core`. [`HubConfig`] is
@@ -26,6 +27,7 @@ pub mod message;
 pub mod pairing;
 pub mod presentation;
 pub mod room;
+pub mod scene;
 pub mod text;
 pub mod units;
 
@@ -74,7 +76,7 @@ pub use driver_state::{
     check_no_secrets,
 };
 pub use event::{EndpointEvent, EventKind};
-pub use id::{DeviceId, EndpointId, IdError, RoomId, Target};
+pub use id::{DeviceId, EndpointId, IdError, RoomId, SceneId, Target};
 pub use message::{
     AvailabilityChange, ClientMessage, DashboardChanged, ServerMessage, Snapshot, StateChange,
 };
@@ -86,5 +88,10 @@ pub use pairing::{
 };
 pub use presentation::{DeviceUpdate, EndpointUpdate, MAX_DEVICE_NAME_CHARS, RoomChoice};
 pub use room::{MAX_ROOM_NAME_CHARS, Room};
+pub use scene::{
+    CaptureScene, CapturedScene, MAX_SCENE_NAME_CHARS, MAX_SCENE_STEPS, MAX_SCENES,
+    SCENES_SCHEMA_VERSION, Scene, SceneError, SceneFailure, SceneFileError, SceneResult, SceneStep,
+    SceneUpdate, Scenes, valid_scene_icon, valid_scene_name,
+};
 pub use text::{clean_name, typed_name};
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};

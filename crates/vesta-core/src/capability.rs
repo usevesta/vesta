@@ -12,8 +12,10 @@ use ts_rs::TS;
 
 use crate::Timestamp;
 use crate::command::{
-    Command, CoverCommand, EvChargerCommand, FanCommand, LockCommand, RobotVacuumCommand,
+    ColorTemperatureCommand, Command, CoverCommand, EvChargerCommand, FanCommand, LevelCommand,
+    LockCommand, OnOffCommand, RobotVacuumCommand,
 };
+use crate::device::EndpointType;
 use crate::units::{Hue, Percent, TimeOfDay};
 
 /// Name of a capability, as used for the keys of [`Capabilities`].
@@ -1025,6 +1027,90 @@ impl Capabilities {
                 }
             }),
         }
+    }
+
+    /// Commands that bring the endpoint back to the state it is in now, for
+    /// saving a scene (`docs/architecture/scenes.md`). In the order they
+    /// should be sent.
+    ///
+    /// Empty when nothing can or may be reproduced: the state is not known
+    /// yet, the endpoint is set up for monitoring only, it guards access to
+    /// the home (garage door, gate, door, lock: a scene never moves those,
+    /// not even to close them) or it is an EV charger or a robot vacuum.
+    /// Never returns a sensitive command, a command the endpoint does not
+    /// support, or `lock`, `trigger`, `ev_charger` and `robot_vacuum`
+    /// commands. `color` is left out too: the state does not say whether a
+    /// light shows its colour or its white tone.
+    pub fn restore_commands(&self, endpoint_type: EndpointType) -> Vec<Command> {
+        if endpoint_type.guards_access()
+            || matches!(
+                endpoint_type,
+                EndpointType::EvCharger | EndpointType::RobotVacuum
+            )
+            || self.ev_charger.is_some()
+            || self.robot_vacuum.is_some()
+        {
+            return Vec::new();
+        }
+
+        let mut commands = Vec::new();
+        // `None`: the endpoint has no switch. Otherwise whether it is on.
+        let switched = match &self.on_off {
+            // Watching only: nothing on this endpoint is ours to set.
+            Some(on_off) if on_off.read_only() => return Vec::new(),
+            // On or off? Brightness or speed alone would switch it on.
+            Some(OnOffCapability { state: None, .. }) => return Vec::new(),
+            Some(OnOffCapability {
+                state: Some(state), ..
+            }) => Some(state.on),
+            None => None,
+        };
+        if switched == Some(false) {
+            // Off is the whole state: `level.set` would turn it back on.
+            commands.push(Command::OnOff(OnOffCommand::Off));
+        } else {
+            // Brightness first (it also switches a light on, already at the
+            // right brightness), then on, then what only applies while on.
+            if let Some(state) = self.level.as_ref().and_then(|cap| cap.state) {
+                commands.push(Command::Level(LevelCommand::Set {
+                    level: state.level,
+                    transition_ms: None,
+                }));
+            }
+            if switched == Some(true) {
+                commands.push(Command::OnOff(OnOffCommand::On));
+            }
+            if let Some(state) = self.color_temperature.as_ref().and_then(|cap| cap.state) {
+                commands.push(Command::ColorTemperature(ColorTemperatureCommand::Set {
+                    kelvin: state.kelvin,
+                    transition_ms: None,
+                }));
+            }
+            if let Some(state) = self.fan.as_ref().and_then(|cap| cap.state) {
+                commands.push(Command::Fan(FanCommand::SetDirection {
+                    direction: state.direction,
+                }));
+                commands.push(Command::Fan(FanCommand::SetSpeed { speed: state.speed }));
+            }
+        }
+        if let Some((features, state)) = self
+            .cover
+            .as_ref()
+            .and_then(|cap| Some((cap.features, cap.state?)))
+        {
+            match (features.position, state.position, state.open) {
+                (true, Some(position), _) => {
+                    commands.push(Command::Cover(CoverCommand::SetPosition { position }));
+                }
+                (_, _, Some(true)) => commands.push(Command::Cover(CoverCommand::Open)),
+                (_, _, Some(false)) => commands.push(Command::Cover(CoverCommand::Close)),
+                _ => {}
+            }
+        }
+        // The rules above already keep to this; a new capability or feature
+        // must not slip through.
+        commands.retain(|command| self.supports(command) && !command.is_sensitive(endpoint_type));
+        commands
     }
 
     /// Stores a state update reported by the driver. Returns `false` (and

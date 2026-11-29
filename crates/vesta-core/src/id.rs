@@ -153,6 +153,18 @@ id_type! {
     RoomId
 }
 
+id_type! {
+    /// Stable ID of a scene, e.g. `good_night` (see [`crate::scene`]).
+    SceneId
+}
+
+impl SceneId {
+    /// `scene`: the id of last resort for a name no id can be made from.
+    pub(crate) fn fallback() -> Self {
+        Self("scene".to_owned())
+    }
+}
+
 impl EndpointId {
     /// The endpoint of a single-function device.
     pub fn main() -> Self {
