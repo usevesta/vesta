@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { Dashboard } from '@/api/generated'
@@ -46,13 +46,29 @@ function Kiosk({ dashboard }: { dashboard: Dashboard }) {
   )
 }
 
+export interface LiveAppProps {
+  onTrySample?: () => void
+  /**
+   * `false` on a phone (`src/phone/`): no screensaver, no doorbell overlay,
+   * the screen is not kept awake, and a home that is not set up yet says so
+   * instead of starting its first run (that happens on the wall panel).
+   */
+  wallPanel?: boolean
+  /** What to call the home while it is not set up (phones). */
+  homeName?: string
+  /** Extra header items (a phone's choice of home). */
+  headerExtra?: ReactNode
+  /** In place of the connection banner (a phone says it more quietly). */
+  connection?: ReactNode
+}
+
 /**
  * Live mode: one connection to the home (see `src/live/live.ts`); pages
  * and widgets come from the home's dashboard, state from its devices.
  * The screen editor saves back to the home. While the home is not set up,
  * the first run takes the whole screen (`src/setup/`).
  */
-export function LiveApp({ onTrySample }: { onTrySample?: () => void }) {
+export function LiveApp({ onTrySample, wallPanel = true, homeName, headerExtra, connection: phoneConnection }: LiveAppProps) {
   const { t } = useTranslation()
   const dashboard = useDashboardStore((s) => s.dashboard)
   const revision = useDashboardStore((s) => s.revision)
@@ -73,13 +89,22 @@ export function LiveApp({ onTrySample }: { onTrySample?: () => void }) {
   useEffect(() => startLiveThings(), [])
   useEffect(() => startLiveSetup(), [])
 
-  const connection = (
+  const connection = phoneConnection ?? (
     <ConnectionBanner
       onRetry={() => {
         liveClient().socket.reconnectNow()
       }}
     />
   )
+  if (home?.set_up === false && !wallPanel) {
+    const name = homeName ?? home.name ?? t('phone.yourHome')
+    return (
+      <div className="flex h-dvh w-full flex-col bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-foreground">
+        <header className="flex min-h-20 items-center justify-end px-4 py-3">{headerExtra}</header>
+        <EmptyState icon="busy" title={t('phone.settingUp.title', { name })} body={t('phone.settingUp.body')} />
+      </div>
+    )
+  }
   if (home?.set_up === false) {
     return (
       <FirstRun
@@ -115,14 +140,15 @@ export function LiveApp({ onTrySample }: { onTrySample?: () => void }) {
         itemsReady={ready}
         save={saveLiveDashboard}
         scenes={sceneEditing}
+        headerExtra={headerExtra}
         banner={
           <>
             {connection}
-            <FinishedHint />
+            {wallPanel && <FinishedHint />}
           </>
         }
       />
-      {dashboard !== null && home !== null && <Kiosk dashboard={dashboard} />}
+      {wallPanel && dashboard !== null && home !== null && <Kiosk dashboard={dashboard} />}
     </>
   )
 }

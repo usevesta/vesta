@@ -155,11 +155,11 @@ only: the hub keeps its key, its phones, the hashed settings PIN and the port it
 (so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
 are gone. It also announces itself on the home network with multicast DNS, under a name only its
 phones can work out, so they find it when its address or port changes (`--home DIR` does the same,
-with its folder, and so does the app). No app scans the code yet, so a small example joins in a
-phone's place. It reads the link the code holds from standard input (the link carries a secret,
-so keep it out of the shell history): `read_code` reads it from a screenshot of the panel (PNG)
-or from what the hub gives its panel (`GET /api/v1/pairing`), and writes it to standard output
-only:
+with its folder, and so does the app). The phone's app joins by scanning the code ("The phone's
+app", below); a small example can also join in a phone's place. It reads the link the code holds
+from standard input (the link carries a secret, so keep it out of the shell history): `read_code`
+reads it from a screenshot of the panel (PNG) or from what the hub gives its panel
+(`GET /api/v1/pairing`), and writes it to standard output only:
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
@@ -257,6 +257,63 @@ pnpm tauri build --features hub --debug --bundles app
 
 iOS/iPadOS never get the `hub` feature (iPhones and iPads are always clients); the iOS app is
 not built yet.
+
+### The phone's app
+
+Built **without** `--features hub`, the same app is the phone's: no home inside, only the homes
+this device was added to. It starts `vesta-link`'s local proxy on `127.0.0.1` (the UI embedded in
+the app, `/api` forwarded to the home over the encrypted link), signs its window in with a one-time
+code, and shows "Scan the code on your wall panel" until it belongs to a home. Then the home's own
+panel, with a button in the header for which home is on screen (switch, "Add another home",
+"Remove this home"). A member's or a guest's phone does not offer arranging the screens or the
+home's settings. What is built and what is not:
+[`docs/architecture/pairing.md`](docs/architecture/pairing.md), "The phone's app".
+
+On a computer (development: a computer has no camera, so a **debug** build takes the link from the
+terminal it was started from; `read_code`, above, turns a screenshot of the code into the link):
+
+```sh
+cd apps/tauri
+# The home: the app with the hub, on a scratch folder (both builds write
+# target/debug/vesta-app, so keep a copy of this one), or `vesta-hubd --home`
+pnpm tauri build --features hub --debug --bundles app
+cp -R ../../target/debug/bundle/macos/VESTA.app /tmp/VESTA-home.app
+VESTA_DEV_HOME=/tmp/vesta-app-home /tmp/VESTA-home.app/Contents/MacOS/vesta-app &
+# The phone, built without the hub
+pnpm tauri build --debug --bundles app
+# On the home's panel: Settings → Phones → Add a phone; screenshot the code
+# (code.png), and hand its link straight to the phone
+cargo run -p vesta-hub --example read_code -- code.png | ../../target/debug/vesta-app
+```
+
+On macOS the app keeps its key for each home in the login keychain. A rebuilt debug app is a new
+program to macOS, so the first time it reads a key an earlier build saved, macOS asks for the
+login password ("Always Allow" ends it for that build). `VESTA_DEV_FILE_KEYS=1` makes a debug build
+keep its keys in `0600` files instead (development only). Its homes are in
+`~/Library/Application Support/com.usevesta.app/phone/`; delete that folder (and the keychain
+items named `com.usevesta.app.home-key`) to start over.
+
+On Android (same prerequisites as the tablet, below):
+
+```sh
+cd apps/tauri
+pnpm tauri android build --debug --target aarch64 --apk      # without --features hub
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+adb shell am start -n com.usevesta.app/.MainActivity
+# The link from the code, as the phone's camera app would hand it over (keep the quotes: `#`)
+adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.com/p#…' com.usevesta.app"
+```
+
+The app's scanner needs the camera permission (asked in plain words first, with the way to the
+phone's settings after a "no") and, on Android, Google Play services: the reading of the code is
+Google's ML Kit, whose model Play services downloads the first time it is used.
+
+**Opening the app from the phone's own camera** needs the pairing domain to vouch for the app; until
+then the link opens in the browser. For Android, `https://pair.usevesta.com/.well-known/assetlinks.json`
+must list `com.usevesta.app` with the SHA-256 fingerprint of the certificate the app is signed with
+(a release key; debug keys differ per machine); the app already asks Android to verify it
+(`autoVerify`). For iOS, `https://pair.usevesta.com/.well-known/apple-app-site-association` with the
+app's Team ID and bundle id, and the Associated Domains entitlement `applinks:pair.usevesta.com`.
 
 ### Android (the wall tablet)
 

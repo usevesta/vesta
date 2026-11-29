@@ -1,7 +1,7 @@
 //! Declares the app's own commands so Tauri generates an `allow-<command>`
 //! permission for each and checks every call against the capabilities the
 //! shell grants (see `src/panel.rs`). Keep in sync with `kiosk::COMMANDS`
-//! (a test checks it).
+//! and `phone::COMMANDS` (tests check it).
 
 fn main() {
     let manifest = tauri_build::AppManifest::new().commands(&[
@@ -15,6 +15,13 @@ fn main() {
         "kiosk_allow_notice",
         "kiosk_allow_battery",
         "kiosk_set_open_on_start",
+        // The phone's app (built without `hub`): keep in sync with
+        // `phone::COMMANDS` (a test checks it).
+        "phone_state",
+        "phone_join",
+        "phone_show",
+        "phone_remove",
+        "phone_dismiss",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .unwrap_or_else(|error| panic!("tauri-build failed: {error:#}"));

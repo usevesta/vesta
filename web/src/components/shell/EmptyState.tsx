@@ -32,8 +32,8 @@ export function EmptyState({ icon, title, body }: EmptyStateProps) {
         </span>
       </span>
       <div className="flex flex-col items-center gap-2">
-        <h2 className="text-2xl font-semibold text-balance md:text-3xl">{title}</h2>
-        <p className="max-w-md text-lg text-pretty text-muted-foreground">{body}</p>
+        <h2 className="max-w-full text-2xl font-semibold text-balance break-words md:text-3xl">{title}</h2>
+        <p className="max-w-md text-lg text-pretty break-words text-muted-foreground">{body}</p>
       </div>
     </div>
   )

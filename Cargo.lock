@@ -5724,7 +5724,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-barcode-scanner"
+version = "2.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b57ad7e6ed3e8927205dade785400d9829b8208f59cfe24324fcb324f61482b2"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tauri-plugin-vesta-panel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "tracing",
+]
+
+[[package]]
+name = "tauri-plugin-vesta-phone"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -6478,12 +6503,17 @@ name = "vesta-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "jiff 0.2.46",
  "keepawake",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-plugin-barcode-scanner",
  "tauri-plugin-vesta-panel",
+ "tauri-plugin-vesta-phone",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

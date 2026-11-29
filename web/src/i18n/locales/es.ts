@@ -83,6 +83,7 @@ export const es: Translation = {
     open: 'Ajustes',
     title: 'Ajustes',
     description: 'Las cosas de tu casa y las apps de las que vienen, los móviles que pueden usar tu casa y el aspecto de esta pantalla.',
+    screenOnly: 'Cómo se ve esta pantalla. El resto solo lo puede cambiar alguien que pueda cambiar ajustes.',
     display: 'Esta pantalla',
   },
   phones: {
@@ -744,6 +745,112 @@ export const es: Translation = {
   unknownWidget: {
     title: 'Este recuadro no se puede mostrar',
     body: 'Necesita una versión más nueva de la app.',
+  },
+  phone: {
+    yourHome: 'Tu casa',
+    back: 'Atrás',
+    scan: {
+      title: 'Escanea el código de la pantalla',
+      body: 'El código está en la pantalla de tu casa, en Ajustes → Móviles → Añadir un móvil.',
+      addTitle: 'Añadir otra casa',
+      start: 'Escanear el código',
+      cameraWhy: 'VESTA usa la cámara solo para leer el código.',
+      cameraOffTitle: 'La cámara está desactivada para VESTA',
+      cameraOffBody: 'Para leer el código, activa la cámara para VESTA en los ajustes de este móvil.',
+      cameraAskBody: 'Para leer el código, VESTA necesita la cámara. Toca abajo y permítelo.',
+      openSettings: 'Abrir ajustes',
+      noCamera: 'Este dispositivo no tiene cámara para leer el código.',
+      devHint: 'Versión de desarrollo: pega el enlace del código en la ventana desde la que se abrió VESTA y pulsa Intro.',
+      pointAt: 'Apunta la cámara al código de la pantalla',
+      cancel: 'Cancelar',
+      failed: 'La cámara no se ha abierto. Inténtalo de nuevo.',
+    },
+    joining: {
+      title: 'Añadiendo este móvil…',
+      body: 'Mantén este móvil cerca de la pantalla un momento.',
+    },
+    joined: {
+      title: '{{name}} ya está en este móvil',
+      body: 'Este móvil ya puede usar {{name}}.',
+      show: 'Ver {{name}}',
+      later: 'Ahora no',
+    },
+    join: {
+      scanAgain: 'Escanear de nuevo',
+      code_used: {
+        title: 'Otra persona ha usado este código',
+        body: 'Pide un código nuevo en la pantalla y revisa su lista de móviles por si hay alguno que no conoces.',
+      },
+      code_gone: {
+        title: 'El código ya no está en la pantalla',
+        body: 'Pide uno nuevo: en la pantalla, Ajustes → Móviles → Añadir un móvil.',
+      },
+      not_vesta: {
+        title: 'Este no es un código de VESTA',
+        body: 'Escanea el código de la pantalla de tu casa, en Ajustes → Móviles → Añadir un móvil.',
+      },
+      not_at_home: {
+        title: 'Tienes que estar en casa, en la misma wifi',
+        body: 'Conecta este móvil a la wifi de casa y vuelve a escanear el código.',
+      },
+      busy: {
+        title: 'La pantalla está ocupada',
+        body: 'Vuelve a escanear el código en un momento.',
+      },
+      outdated: {
+        title: 'Hace falta una actualización',
+        body: 'Esta app o la pantalla de tu casa no están al día. Actualiza las dos y vuelve a escanear el código.',
+      },
+      not_kept: {
+        title: 'No se ha podido añadir este móvil',
+        body: 'No ha cambiado nada en la pantalla. Vuelve a escanear el código.',
+      },
+      not_kept_listed: {
+        title: 'No se ha podido añadir este móvil',
+        body: 'Puede que la pantalla ya lo muestre en Ajustes → Móviles: quítalo allí y escanea un código nuevo.',
+      },
+      failed: {
+        title: 'No ha funcionado',
+        body: 'Vuelve a escanear el código. Si sigue pasando, cierra VESTA y ábrela de nuevo.',
+      },
+    },
+    gone: {
+      scan: 'Escanear un código nuevo',
+      remove: 'Quitar {{name}} de este móvil',
+      other: 'Ver otra casa',
+      removed: {
+        title: 'Este móvil se ha quitado de {{name}}',
+        body: 'Para volver a usar {{name}}, pide a alguien de casa que vuelva a añadir este móvil.',
+      },
+      guest_time_over: {
+        title: 'Tu tiempo como invitado de {{name}} ha terminado',
+        body: 'Para volver a usar {{name}}, pide un código nuevo a alguien de allí.',
+      },
+      add_again: {
+        title: 'Vuelve a añadir este móvil a {{name}}',
+        body: 'Este móvil se ha restaurado o reiniciado y hay que añadirlo otra vez. Escanea un código nuevo en la pantalla.',
+      },
+    },
+    homes: {
+      title: 'Tus casas',
+      description: 'Las casas que puede usar este móvil. Quitar una aquí solo afecta a este móvil.',
+      open: 'Tus casas. En pantalla: {{name}}',
+      showing: 'En pantalla',
+      add: 'Añadir otra casa',
+      remove: 'Quitar esta casa',
+      removeTitle: '¿Quitar {{name}} de este móvil?',
+      removeBody: 'Este móvil ya no podrá usar {{name}}. Para volver a hacerlo, alguien de casa tendrá que añadir este móvil de nuevo.',
+      removeConfirm: 'Quitar',
+      failed: 'No ha funcionado. Inténtalo de nuevo.',
+    },
+    unreachable: {
+      title: 'Ahora mismo no se puede conectar con {{name}}',
+      body: 'Este móvil lo sigue intentando. Por ahora solo funciona en casa, en la misma wifi.',
+    },
+    settingUp: {
+      title: '{{name}} todavía se está preparando',
+      body: 'Termina la puesta en marcha en la pantalla y vuelve después.',
+    },
   },
   firstRun: {
     progress: 'Paso {{number}} de {{of}}',

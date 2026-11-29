@@ -188,6 +188,8 @@ pub const COMMANDS: [&str; 10] = [
 ];
 
 /// The permissions the panel page gets: these commands and nothing else.
+/// (A phone's page gets none of them: `crate::phone::permissions`.)
+#[cfg_attr(not(any(feature = "hub", test)), allow(dead_code))]
 pub fn permissions() -> impl Iterator<Item = String> {
     COMMANDS
         .iter()
