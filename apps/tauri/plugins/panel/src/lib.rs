@@ -9,7 +9,8 @@
 //!   `usesCleartextTraffic` switch, which Android ignores once a network
 //!   security config is present.
 //! - [`Panel`]: keeps the screen on while the panel is in the foreground
-//!   (`FLAG_KEEP_SCREEN_ON` on the activity's window).
+//!   (`FLAG_KEEP_SCREEN_ON` on the activity's window), except in the app
+//!   built for a phone ([`Panel::use_on_phone`]).
 //! - The home's foreground service (`HomeService.kt`): started when the
 //!   in-process hub starts and stopped when it stops, it keeps the process
 //!   running with the screen off and shows the quiet notice "Your home is
@@ -129,6 +130,12 @@ mod android {
         /// when the app goes to the background.
         pub fn set_keep_on(&self, on: bool) -> Result<(), PluginInvokeError> {
             self.0.run_mobile_plugin("setKeepScreenOn", On { on })
+        }
+
+        /// The app runs on a phone, not as a wall panel: the screen times
+        /// out as usual (the plugin keeps it on for a panel otherwise).
+        pub fn use_on_phone(&self) -> Result<(), PluginInvokeError> {
+            self.0.run_mobile_plugin("useOnPhone", ())
         }
 
         /// The hub has started: start the foreground service that keeps it

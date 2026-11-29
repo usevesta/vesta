@@ -3,15 +3,8 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { closePinPrompt, submitPromptPin, usePhonesStore, type PinPrompt as Prompt } from '@/phones/phones-store'
+import { closePinPrompt, submitPromptPin, usePhonesStore } from '@/phones/phones-store'
 import { PinPad } from '@/phones/PinPad'
-
-function actionLabel(prompt: Prompt, t: ReturnType<typeof useTranslation>['t']): { title: string; body: string } {
-  const { name } = prompt.action.phone
-  return prompt.action.kind === 'remove'
-    ? { title: t('phones.removeLabel', { name }), body: t('phones.pin.removeBody', { name }) }
-    : { title: t('phones.renameLabel', { name }), body: t('phones.pin.renameBody', { name }) }
-}
 
 /**
  * Asks for the settings PIN before renaming or removing the phone of
@@ -21,7 +14,17 @@ function actionLabel(prompt: Prompt, t: ReturnType<typeof useTranslation>['t']):
 export function PinPrompt() {
   const { t } = useTranslation()
   const prompt = usePhonesStore((state) => state.pinPrompt)
-  const label = prompt === null ? null : actionLabel(prompt, t)
+  // Worked out here rather than in a helper that takes `t`: passing `t`
+  // around makes TypeScript expand every translation key, too deep once
+  // there are many.
+  let label: { title: string; body: string } | null = null
+  if (prompt !== null) {
+    const { name } = prompt.action.phone
+    label =
+      prompt.action.kind === 'remove'
+        ? { title: t('phones.removeLabel', { name }), body: t('phones.pin.removeBody', { name }) }
+        : { title: t('phones.renameLabel', { name }), body: t('phones.pin.renameBody', { name }) }
+  }
 
   return (
     <Dialog

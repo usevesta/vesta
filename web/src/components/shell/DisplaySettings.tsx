@@ -2,6 +2,7 @@ import { useEffect, useId, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AccountsSection } from '@/accounts/AccountsSection'
+import { useCanChangeSettings } from '@/app/viewer'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import {
@@ -159,6 +160,9 @@ function DisplaySection() {
 export function DisplaySettings() {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  // On a member's or a guest's phone only this screen's own choices
+  // (`app/viewer.ts`): the home refuses the rest to them anyway.
+  const canChange = useCanChangeSettings()
 
   // Settings step aside when the screen starts being arranged (e.g. "Put
   // them on a screen" after bringing things in from an app).
@@ -181,19 +185,23 @@ export function DisplaySettings() {
         <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-xl lg:max-w-5xl">
           <DialogHeader className="border-b border-border p-4 pr-16 sm:p-6 sm:pr-16">
             <DialogTitle className="text-2xl">{t('settings.title')}</DialogTitle>
-            <DialogDescription className="text-base">{t('settings.description')}</DialogDescription>
+            <DialogDescription className="text-base">
+              {canChange ? t('settings.description') : t('settings.screenOnly')}
+            </DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-1 gap-x-10 gap-y-8 overflow-x-hidden overflow-y-auto p-4 sm:p-6 lg:grid-cols-2 [&>*]:min-w-0">
-            <div className="flex flex-col gap-8 [&>*]:min-w-0">
-              <AccountsSection />
-              <ThingsSection />
-              <PhonesSection />
-            </div>
+            {canChange && (
+              <div className="flex flex-col gap-8 [&>*]:min-w-0">
+                <AccountsSection />
+                <ThingsSection />
+                <PhonesSection />
+              </div>
+            )}
             <DisplaySection />
           </div>
         </DialogContent>
       </Dialog>
-      <AddPhoneFlow />
+      {canChange && <AddPhoneFlow />}
     </>
   )
 }

@@ -41,11 +41,17 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-features --locked
+      # `--all-features` builds the app with the hub inside; the phone's app is
+      # the same crate without it, and exports its own bindings.
+      - name: The phone's app (vesta-app without hub)
+        run: |
+          cargo clippy -p vesta-app --all-targets --locked -- -D warnings
+          cargo test -p vesta-app --locked
       - name: TypeScript bindings are up to date
         run: |
           if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
             git status --porcelain -- web/src/api/generated
-            echo "::error::web/src/api/generated is stale. Run 'cargo test -p vesta-core' and commit the result."
+            echo "::error::web/src/api/generated is stale. Run 'cargo test -p vesta-core' and 'cargo test -p vesta-app' and commit the result."
             exit 1
           fi
 

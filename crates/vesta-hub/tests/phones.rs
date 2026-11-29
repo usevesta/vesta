@@ -1199,6 +1199,60 @@ async fn without_a_link_phones_cannot_be_added() {
     }
 }
 
+/// The app runs a home whose link could not start (another hub holds its
+/// folder, a damaged list of phones) without phones, but the list is still
+/// there and may hold phones of people who live here: without a PIN file
+/// the PIN fails closed, as it does with the link, and nobody at the panel
+/// can choose one (nor finish the first run without one). With a PIN file,
+/// the PIN works as usual.
+#[tokio::test]
+async fn phones_the_hub_cannot_list_keep_the_pin_closed() {
+    let dir = TempDir::new("unlisted");
+    let path = dir.path().join("settings-pin.json");
+    let hub = start(no_sign_in())
+        .await
+        .with_pin_store(JsonPinFile::new(&path))
+        .with_unlisted_phones();
+    let router = hub.router();
+    assert_eq!(
+        get(&router, "/api/v1/pairing").await.body,
+        json!({ "pin_set": true, "pin_unknown": true, "available": false })
+    );
+    let chosen = set_pin(&router, json!({ "new": PIN })).await;
+    assert_eq!(chosen.status, StatusCode::FORBIDDEN);
+    assert_eq!(chosen.body, json!({ "error": "pin_unknown" }));
+    assert!(!path.exists(), "nothing was written");
+    // Phones still cannot be added: the link is not there.
+    assert_eq!(
+        open(&router, guest_for_an_hour()).await.body,
+        json!({ "error": "unavailable" })
+    );
+
+    // A home that has its PIN file keeps using it.
+    let (hub, _link) = dev_hub().await;
+    let chose = set_pin(
+        &hub.with_pin_store(JsonPinFile::new(&path)).router(),
+        json!({ "new": PIN }),
+    )
+    .await;
+    assert_eq!(chose.status, StatusCode::NO_CONTENT);
+    let hub = start(no_sign_in())
+        .await
+        .with_pin_store(JsonPinFile::new(&path))
+        .with_unlisted_phones();
+    let router = hub.router();
+    assert_eq!(
+        get(&router, "/api/v1/pairing").await.body,
+        json!({ "pin_set": true, "pin_unknown": false, "available": false })
+    );
+    assert_eq!(
+        set_pin(&router, json!({ "current": PIN, "new": OTHER_PIN }))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+}
+
 /// A link that lists one guest, `p`, refuses everything with `error`,
 /// and says what it is told to.
 struct Scripted {

@@ -4,11 +4,13 @@
 //! The phone makes a new key for every home, talks only to the home key
 //! printed in the QR code, and never sends its private key anywhere.
 //!
-//! Where the key rests is behind [`KeyStore`]. The only implementation
-//! here is [`FileKeyStore`] (a `0600` file per home): the fallback
-//! `pairing.md` allows for headless Linux. Wrapping it with the OS keystore
-//! (iOS Keychain, Android Keystore, macOS keychain, DPAPI, Secret Service)
-//! is a platform task that is **not done yet**.
+//! Where the key rests is behind [`KeyStore`]. Two implementations live
+//! here: [`FileKeyStore`] (a `0600` file per home: the fallback
+//! `pairing.md` allows where there is no OS keystore, e.g. headless Linux)
+//! and [`SealedFileKeyStore`] (a file per home sealed by a [`KeySealer`],
+//! whose own key the OS keystore holds and never lets out: the Android
+//! app's Keystore). Stores that keep the key in the OS keystore itself
+//! (the macOS keychain) are the app's (`apps/tauri`).
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -376,6 +378,105 @@ pub trait KeyStore: Send + Sync {
     fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError>;
 }
 
+/// A store chosen at run time (the app picks one per platform).
+impl<K: KeyStore + ?Sized> KeyStore for Box<K> {
+    fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
+        (**self).save(hub, key)
+    }
+    fn load(&self, hub: &EndpointId) -> Result<Option<SecretKey>, KeyStoreError> {
+        (**self).load(hub)
+    }
+    fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError> {
+        (**self).remove(hub)
+    }
+}
+
+/// Seals and opens this phone's per-home keys with a key that never leaves
+/// the OS keystore (on Android an AES key in the Android Keystore, which
+/// is not exported and is not in any backup). A sealed key copied to
+/// another device, or kept after the app's data was cleared, opens
+/// nothing there: the app says "Add this phone again".
+pub trait KeySealer: Send + Sync {
+    /// Seals a home key for storage. Authenticated encryption: a sealed key
+    /// that was changed does not open.
+    fn seal(&self, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError>;
+    /// Opens what [`KeySealer::seal`] made. [`KeyStoreError::Damaged`]
+    /// when it never will (the keystore's key is gone or the sealed key was
+    /// changed); [`KeyStoreError::Io`] for a failure that may pass.
+    fn open(&self, sealed: &[u8]) -> Result<[u8; 32], KeyStoreError>;
+}
+
+/// Keys as files sealed by a [`KeySealer`], one per home, in a directory of
+/// the app's private data (written atomically, `0600` on unix, like
+/// [`FileKeyStore`]). The file alone is useless: opening it takes the
+/// sealer's key, which the OS keystore holds.
+pub struct SealedFileKeyStore<S> {
+    dir: PathBuf,
+    sealer: S,
+}
+
+impl<S> fmt::Debug for SealedFileKeyStore<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedFileKeyStore")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Largest sealed key read back: the sealers in use add a nonce and a tag
+/// (a few dozen bytes); anything far larger is not one of ours.
+const MAX_SEALED_BYTES: u64 = 4096;
+
+impl<S: KeySealer> SealedFileKeyStore<S> {
+    pub fn new(dir: impl Into<PathBuf>, sealer: S) -> Self {
+        Self {
+            dir: dir.into(),
+            sealer,
+        }
+    }
+
+    fn path(&self, hub: &EndpointId) -> PathBuf {
+        self.dir.join(format!("{hub}.sealed"))
+    }
+}
+
+impl<S: KeySealer> KeyStore for SealedFileKeyStore<S> {
+    fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
+        crate::create_private_dir(&self.dir)?;
+        let mut bytes = key.to_bytes();
+        let sealed = self.sealer.seal(&bytes);
+        bytes.fill(0);
+        Ok(crate::write_private(&self.path(hub), &sealed?)?)
+    }
+
+    fn load(&self, hub: &EndpointId) -> Result<Option<SecretKey>, KeyStoreError> {
+        let path = self.path(hub);
+        let sealed = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_SEALED_BYTES => return Err(KeyStoreError::Damaged),
+            Ok(_) => std::fs::read(&path),
+            Err(err) => Err(err),
+        };
+        match sealed {
+            Ok(sealed) => {
+                let mut bytes = self.sealer.open(&sealed)?;
+                let key = SecretKey::from_bytes(&bytes);
+                bytes.fill(0);
+                Ok(Some(key))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError> {
+        match std::fs::remove_file(self.path(hub)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
 /// Keys as `0600` files in a directory of the app's private data. **Not**
 /// an OS keystore: see the module documentation.
 #[derive(Debug, Clone)]
@@ -475,6 +576,92 @@ mod tests {
 
         std::fs::write(store.path(&home_a), b"short").unwrap();
         assert!(matches!(store.load(&home_a), Err(KeyStoreError::Damaged)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Stands in for the OS keystore: "seals" with a fixed pad and a
+    /// check byte, so a changed or foreign file does not open.
+    struct TestSealer {
+        pad: u8,
+    }
+
+    impl KeySealer for TestSealer {
+        fn seal(&self, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError> {
+            let mut sealed: Vec<u8> = key.iter().map(|b| b ^ self.pad).collect();
+            sealed.push(self.pad);
+            Ok(sealed)
+        }
+        fn open(&self, sealed: &[u8]) -> Result<[u8; 32], KeyStoreError> {
+            match sealed.split_last() {
+                Some((check, body)) if *check == self.pad && body.len() == 32 => {
+                    let mut key = [0u8; 32];
+                    for (out, b) in key.iter_mut().zip(body) {
+                        *out = b ^ self.pad;
+                    }
+                    Ok(key)
+                }
+                _ => Err(KeyStoreError::Damaged),
+            }
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let mut suffix = [0u8; 8];
+        crate::os_random(&mut suffix).unwrap();
+        std::env::temp_dir().join(format!(
+            "vesta-link-{name}-{}",
+            suffix
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ))
+    }
+
+    #[test]
+    fn sealed_file_key_store_keeps_nothing_usable_without_the_sealer() {
+        let dir = temp_dir("sealed");
+        let store = SealedFileKeyStore::new(&dir, TestSealer { pad: 0x5a });
+        let home = crate::new_secret_key().unwrap().public();
+        let key = crate::new_secret_key().unwrap();
+
+        assert!(store.load(&home).unwrap().is_none());
+        store.save(&home, &key).unwrap();
+        assert_eq!(store.load(&home).unwrap().unwrap().public(), key.public());
+        // The file holds the sealed key, never the key itself.
+        let on_disk = std::fs::read(store.path(&home)).unwrap();
+        assert!(!on_disk.windows(32).any(|w| w == key.to_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path(&home))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Another device's (or a reset keystore's) key opens nothing: the
+        // app says "Add this phone again".
+        let elsewhere = SealedFileKeyStore::new(&dir, TestSealer { pad: 0x33 });
+        assert!(matches!(elsewhere.load(&home), Err(KeyStoreError::Damaged)));
+        let homes_err = crate::homes::HomesError::Key(KeyStoreError::Damaged);
+        assert!(homes_err.needs_adding_again());
+
+        // A changed file, or one far too large, does not open either.
+        std::fs::write(store.path(&home), b"changed").unwrap();
+        assert!(matches!(store.load(&home), Err(KeyStoreError::Damaged)));
+        std::fs::write(store.path(&home), vec![0u8; 8192]).unwrap();
+        assert!(matches!(store.load(&home), Err(KeyStoreError::Damaged)));
+
+        store.remove(&home).unwrap();
+        store.remove(&home).unwrap();
+        assert!(store.load(&home).unwrap().is_none());
+
+        // Chosen at run time, behind a box.
+        let boxed: Box<dyn KeyStore> = Box::new(store);
+        boxed.save(&home, &key).unwrap();
+        assert_eq!(boxed.load(&home).unwrap().unwrap().public(), key.public());
+        boxed.remove(&home).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

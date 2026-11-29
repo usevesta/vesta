@@ -10,8 +10,10 @@
 //!   renamed, mode `0600` on unix, with a `schema_version` (2; version 1
 //!   files, from before homes carried a lookup secret, are still read).
 //! - The phone's private key for each home goes to a [`KeyStore`], never to
-//!   this file. Today that is [`FileKeyStore`](crate::client::FileKeyStore)
-//!   (a `0600` file per home); OS keystores are a later, per-platform task.
+//!   this file: the OS keystore where the app has one (see
+//!   [`SealedFileKeyStore`](crate::client::SealedFileKeyStore) and the
+//!   app's own stores), a `0600` file per home
+//!   ([`FileKeyStore`](crate::client::FileKeyStore)) where it has none.
 //!
 //! Every change locks `homes.lock` (an OS file lock) and reads the file
 //! again first, so two programs using the same folder (the developer's

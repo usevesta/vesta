@@ -58,6 +58,13 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
          * `{"kind": "shown" | "moved" | "recreated" | "home_stopped"}`.
          */
         const val PANEL_EVENT = "panel"
+
+        /**
+         * A wall panel keeps its screen on from the moment a window exists
+         * ([prepare]); the same app on a phone does not (`useOnPhone`).
+         */
+        @Volatile
+        private var keepScreenOnAtStart = true
     }
 
     private val context = activity.applicationContext
@@ -105,7 +112,7 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
      * in the first run, and on a wall tablet that is usually the installer.
      */
     private fun prepare(activity: Activity) {
-        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (keepScreenOnAtStart) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
         SafeArea.follow(content)
         // The WebView is put in after the activity starts.
@@ -174,6 +181,20 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
             } else {
                 activity.window.clearFlags(flag)
             }
+            invoke.resolve()
+        }
+    }
+
+    /**
+     * The app on a phone (built without the home inside): its screen times
+     * out as usual, from now on and in every activity it opens.
+     */
+    @Command
+    fun useOnPhone(invoke: Invoke) {
+        keepScreenOnAtStart = false
+        val activity = current
+        activity.runOnUiThread {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             invoke.resolve()
         }
     }
