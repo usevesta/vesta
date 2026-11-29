@@ -4,15 +4,22 @@
 //! | Route | Answer |
 //! |---|---|
 //! | `GET /api/v1/phones` | `PhoneList` |
-//! | `PATCH /api/v1/phones/{id}` | `Phone` · `404 unknown_phone` · `422 invalid_name` |
-//! | `DELETE /api/v1/phones/{id}` | `204` · `404 unknown_phone` |
+//! | `PATCH /api/v1/phones/{id}` | `PhoneUpdate` → `Phone` · `404 unknown_phone` · `422 invalid_name` · the PIN's refusals |
+//! | `DELETE /api/v1/phones/{id}` | optional `RemovePhone` → `204` · `404 unknown_phone` · the PIN's refusals |
 //! | `GET /api/v1/pairing` | `PairingStatus` |
-//! | `POST /api/v1/pairing` | `PairingStatus` with the window · `403 pin_not_set`, `pin_required`, `pin_wrong` · `429 pin_locked` · `422 invalid_grant` · `503 unavailable` |
+//! | `POST /api/v1/pairing` | `PairingStatus` with the window · the PIN's refusals · `422 invalid_grant` · `503 unavailable` |
 //! | `DELETE /api/v1/pairing` | `204` |
-//! | `PUT /api/v1/settings-pin` | `204` · `403 pin_wrong` · `422 pin_invalid` · `429 pin_locked` |
+//! | `PUT /api/v1/settings-pin` | `204` · `403 pin_wrong`, `pin_unknown` · `422 pin_invalid` · `429 pin_locked` |
+//!
+//! The PIN's refusals: `403 pin_not_set` (none chosen yet), `pin_required`
+//! (none sent), `pin_wrong`, `pin_unknown` (this Hub cannot check it, see
+//! `pin.rs`) · `422 pin_invalid` (not 4 to 8 digits; not counted as a
+//! guess) · `429 pin_locked` with `Retry-After` in seconds.
 //!
 //! Everything else is `403 not_allowed` (not an admin), `415 json_required`,
-//! `400 invalid_json`, `413`, or `500` with `save_failed` / `internal_error`.
+//! `400 invalid_json`, `413 too_large`, or `500` with `save_failed` /
+//! `internal_error`. An id that cannot be read names no phone:
+//! `404 unknown_phone`.
 //!
 //! The Hub only sees the link as an `Arc<dyn PhoneLink>`
 //! ([`crate::HubOptions::phone_link`]). Without one, the list is empty,
@@ -22,10 +29,18 @@
 //! **What a person at the panel can do.** The panel's session is an admin,
 //! and anyone in the room can touch it. Without the settings PIN that
 //! person can add a guest whose access ends within
-//! [`MAX_GUEST_STAY_WITHOUT_PIN`], rename and remove phones, and see the
+//! [`MAX_GUEST_STAY_WITHOUT_PIN`], rename and remove guests, and see the
 //! list. Adding someone who lives here, or a guest who stays longer, needs
-//! the PIN on every window. Until a PIN has been chosen, whoever is at the
-//! panel can choose it: the first-run flow should ask for it.
+//! the PIN on every window; so does renaming or removing anyone who is not
+//! a guest. The PIN travels in the JSON body, never in a URL. (Today every
+//! caller is held to this, admin phones included once they reach these
+//! routes.)
+//!
+//! A home without phones of people who live here has no PIN until someone
+//! at the panel chooses one: that is the installer's first step, and every
+//! admin is told when it happens (and when it changes). A home that has
+//! such phones but no PIN this Hub can use fails closed (`pin_unknown`): no
+//! new PIN can be chosen from the panel, see `pin.rs`.
 //!
 //! **Secrets.** The pairing link leaves this module only as the QR code of
 //! the open window; it is never serialized as text, logged or put in an
@@ -36,6 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{CACHE_CONTROL, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -47,18 +63,19 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast;
 use vesta_core::{
-    LinkError, LinkEvent, MAX_PHONE_NAME_CHARS, OpenPairing, PairingAlert, PairingAlertKind,
-    PairingGrant, PairingStatus, PairingTicket, PairingWindow, PhoneLink, PhoneList, PhoneRole,
-    PhoneUpdate, PhonesChanged, ServerMessage, SetPin, Timestamp,
+    LinkError, LinkEvent, OpenPairing, PairingAlert, PairingAlertKind, PairingGrant, PairingStatus,
+    PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneUpdate,
+    PhonesChanged, RemovePhone, ServerMessage, SetPin, Timestamp, typed_phone_name,
 };
 
 use crate::auth::{Identity, Role};
 use crate::dashboard::{error, is_json};
 use crate::memory_link::MemoryLink;
-use crate::pin::{PinError, Pins};
+use crate::pin::{PinError, PinState, Pins};
 use crate::qr::qr_matrix;
 
-/// Largest accepted body: these are a name, a role and a PIN.
+/// Largest accepted body: these are a name, a role and a PIN. A longer one
+/// is `413 too_large`.
 const MAX_BODY_BYTES: usize = 4 * 1024;
 /// Ids are opaque and short; anything longer names no phone.
 const MAX_PHONE_ID_BYTES: usize = 128;
@@ -88,13 +105,59 @@ impl Phones {
         self.link.as_ref().map(|link| link.subscribe())
     }
 
-    fn status(&self, window: Option<PairingWindow>) -> PairingStatus {
+    /// What admins hear about the settings PIN (chosen, changed), with or
+    /// without a link.
+    pub(crate) fn pin_alerts(&self) -> broadcast::Receiver<PairingAlertKind> {
+        self.pins.subscribe()
+    }
+
+    /// The home has phones of people who live here (anyone who is not a
+    /// guest), so it must have a settings PIN.
+    async fn household(&self) -> bool {
+        match &self.link {
+            Some(link) => link
+                .phones()
+                .await
+                .iter()
+                .any(|phone| phone.role != PhoneRole::Guest),
+            None => false,
+        }
+    }
+
+    async fn status(&self, window: Option<PairingWindow>) -> PairingStatus {
+        let pin = self.pins.state(self.household().await);
         PairingStatus {
             window,
-            pin_set: self.pins.is_set(),
+            pin_set: pin != PinState::NotSet,
+            pin_unknown: pin == PinState::Unknown,
             pin_retry_at: self.pins.retry_at(),
             available: self.link.is_some(),
         }
+    }
+
+    /// Passes when `pin` is the settings PIN.
+    async fn require_pin(&self, pin: Option<&str>) -> Result<(), PinRefused> {
+        let household = self.household().await;
+        match self.pins.state(household) {
+            PinState::NotSet => Err(PinRefused::Pin(PinError::NotSet)),
+            PinState::Unknown => Err(PinRefused::Pin(PinError::Unknown)),
+            PinState::Set => {
+                let pin = pin.ok_or(PinRefused::Required)?;
+                self.pins
+                    .check(pin, household)
+                    .await
+                    .map_err(PinRefused::Pin)
+            }
+        }
+    }
+
+    /// Renaming or removing `phone` takes the settings PIN unless it is a
+    /// guest's.
+    async fn may_change(&self, phone: &Phone, pin: Option<&str>) -> Result<(), PinRefused> {
+        if phone.role == PhoneRole::Guest {
+            return Ok(());
+        }
+        self.require_pin(pin).await
     }
 }
 
@@ -119,6 +182,23 @@ pub(crate) fn message_for(event: LinkEvent) -> ServerMessage {
 /// What a session that missed link events is told: reload the list.
 pub(crate) fn resync_message() -> ServerMessage {
     PhonesChanged::default().into()
+}
+
+/// The next thing to tell an admin about the settings PIN. `None`, with
+/// `alerts` cleared, once the Hub is gone. A session that fell behind
+/// hears "changed": what it missed is a change either way.
+pub(crate) async fn next_pin_alert(
+    alerts: &mut Option<broadcast::Receiver<PairingAlertKind>>,
+) -> Option<ServerMessage> {
+    let kind = match alerts.as_mut()?.recv().await {
+        Ok(kind) => kind,
+        Err(broadcast::error::RecvError::Lagged(_)) => PairingAlertKind::PinChanged,
+        Err(broadcast::error::RecvError::Closed) => {
+            *alerts = None;
+            return None;
+        }
+    };
+    Some(PairingAlert { kind, phone: None }.into())
 }
 
 /// The routes of the module docs. With a simulated link, also the routes
@@ -165,6 +245,23 @@ async fn admins_only(request: Request, next: Next) -> Response {
     response
 }
 
+/// Why something that takes the settings PIN was refused.
+#[derive(Debug)]
+enum PinRefused {
+    /// None was sent.
+    Required,
+    Pin(PinError),
+}
+
+impl IntoResponse for PinRefused {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Required => error(StatusCode::FORBIDDEN, "pin_required", None),
+            Self::Pin(refused) => pin_error(refused),
+        }
+    }
+}
+
 /// A refusal that is only a status and a code: never a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Refusal(StatusCode, &'static str);
@@ -180,19 +277,36 @@ impl IntoResponse for Refusal {
 /// code for JSON that is not what the route takes.
 fn body<T: DeserializeOwned>(
     headers: &HeaderMap,
-    bytes: &[u8],
+    bytes: Result<Bytes, BytesRejection>,
     invalid: &'static str,
 ) -> Result<T, Refusal> {
+    let bytes = bytes.map_err(refused_body)?;
     if !is_json(headers) {
         return Err(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required"));
     }
-    serde_json::from_slice(bytes).map_err(|parse| {
+    serde_json::from_slice(&bytes).map_err(|parse| {
         if parse.is_data() {
             Refusal(StatusCode::UNPROCESSABLE_ENTITY, invalid)
         } else {
             Refusal(StatusCode::BAD_REQUEST, "invalid_json")
         }
     })
+}
+
+/// A body that could not be read: too long, or cut short.
+fn refused_body(rejection: BytesRejection) -> Refusal {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        Refusal(StatusCode::PAYLOAD_TOO_LARGE, "too_large")
+    } else {
+        Refusal(StatusCode::BAD_REQUEST, "invalid_json")
+    }
+}
+
+/// The id in the path; one that cannot be read names no phone.
+fn phone_id(id: Result<Path<String>, PathRejection>) -> Option<String> {
+    id.ok()
+        .map(|Path(id)| id)
+        .filter(|id| !id.is_empty() && id.len() <= MAX_PHONE_ID_BYTES)
 }
 
 fn unavailable() -> Response {
@@ -217,6 +331,7 @@ fn link_error(link_error: LinkError) -> Response {
 fn pin_error(pin_error: PinError) -> Response {
     match pin_error {
         PinError::NotSet => error(StatusCode::FORBIDDEN, "pin_not_set", None),
+        PinError::Unknown => error(StatusCode::FORBIDDEN, "pin_unknown", None),
         PinError::Wrong => {
             tracing::info!("a wrong settings PIN was entered");
             error(StatusCode::FORBIDDEN, "pin_wrong", None)
@@ -238,10 +353,6 @@ fn pin_error(pin_error: PinError) -> Response {
     }
 }
 
-fn usable_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_PHONE_ID_BYTES
-}
-
 /// `GET /api/v1/phones`.
 async fn list(State(phones): State<Arc<Phones>>) -> Json<PhoneList> {
     let phones = match &phones.link {
@@ -254,45 +365,68 @@ async fn list(State(phones): State<Arc<Phones>>) -> Json<PhoneList> {
 /// `PATCH /api/v1/phones/{id}`.
 async fn rename(
     State(phones): State<Arc<Phones>>,
-    Path(id): Path<String>,
+    id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let update: PhoneUpdate = match body(&headers, &bytes, "invalid_name") {
+    let update: PhoneUpdate = match body(&headers, bytes, "invalid_name") {
         Ok(update) => update,
         Err(refused) => return refused.into_response(),
     };
     let Some(link) = &phones.link else {
         return unavailable();
     };
-    if !usable_id(&id) {
+    let Some(id) = phone_id(id) else {
         return unknown_phone();
-    }
+    };
+    let Some(phone) = link.phone(&id).await else {
+        return unknown_phone();
+    };
     let Some(name) = update.name else {
         // Nothing to change: answer with the phone as it is.
-        let phone = link.phones().await.into_iter().find(|phone| phone.id == id);
-        return phone.map_or_else(unknown_phone, |phone| Json(phone).into_response());
+        return Json(phone).into_response();
     };
-    let name = name.trim();
-    let valid = !name.is_empty()
-        && name.chars().count() <= MAX_PHONE_NAME_CHARS
-        && !name.chars().any(char::is_control);
-    if !valid {
+    // The rule the link applies to the names phones suggest: nothing
+    // invisible or text-reordering, so no phone can pass for another.
+    // Checked before the PIN, so a bad name never costs a guess.
+    let Some(name) = typed_phone_name(&name) else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name", None);
+    };
+    if let Err(refused) = phones.may_change(&phone, update.pin.as_deref()).await {
+        return refused.into_response();
     }
-    match link.rename_phone(&id, name).await {
+    match link.rename_phone(&id, &name).await {
         Ok(phone) => Json(phone).into_response(),
         Err(refused) => link_error(refused),
     }
 }
 
-/// `DELETE /api/v1/phones/{id}`.
-async fn remove(State(phones): State<Arc<Phones>>, Path(id): Path<String>) -> Response {
+/// `DELETE /api/v1/phones/{id}`, with a `RemovePhone` body when the phone
+/// is not a guest's.
+async fn remove(
+    State(phones): State<Arc<Phones>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    let request: RemovePhone = match bytes {
+        Ok(bytes) if bytes.is_empty() => RemovePhone::default(),
+        bytes => match body(&headers, bytes, "pin_invalid") {
+            Ok(request) => request,
+            Err(refused) => return refused.into_response(),
+        },
+    };
     let Some(link) = &phones.link else {
         return unavailable();
     };
-    if !usable_id(&id) {
+    let Some(id) = phone_id(id) else {
         return unknown_phone();
+    };
+    let Some(phone) = link.phone(&id).await else {
+        return unknown_phone();
+    };
+    if let Err(refused) = phones.may_change(&phone, request.pin.as_deref()).await {
+        return refused.into_response();
     }
     match link.remove_phone(&id).await {
         Ok(()) => {
@@ -325,7 +459,7 @@ async fn pairing(State(phones): State<Arc<Phones>>) -> Response {
         None => None,
     };
     match ticket.as_ref().map(window_of).transpose() {
-        Ok(window) => Json(phones.status(window)).into_response(),
+        Ok(window) => Json(phones.status(window).await).into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -347,9 +481,9 @@ fn needs_pin(grant: &PairingGrant, now: Timestamp) -> bool {
 async fn open_pairing(
     State(phones): State<Arc<Phones>>,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let request: OpenPairing = match body(&headers, &bytes, "invalid_grant") {
+    let request: OpenPairing = match body(&headers, bytes, "invalid_grant") {
         Ok(request) => request,
         Err(refused) => return refused.into_response(),
     };
@@ -367,16 +501,10 @@ async fn open_pairing(
             guest_until: None,
         },
     };
-    if needs_pin(&grant, now) {
-        if !phones.pins.is_set() {
-            return error(StatusCode::FORBIDDEN, "pin_not_set", None);
-        }
-        let Some(pin) = request.pin.as_deref() else {
-            return error(StatusCode::FORBIDDEN, "pin_required", None);
-        };
-        if let Err(refused) = phones.pins.check(pin).await {
-            return pin_error(refused);
-        }
+    if needs_pin(&grant, now)
+        && let Err(refused) = phones.require_pin(request.pin.as_deref()).await
+    {
+        return refused.into_response();
     }
     let ticket = match link.open_window(grant).await {
         Ok(ticket) => ticket,
@@ -384,7 +512,7 @@ async fn open_pairing(
     };
     tracing::info!(role = ?grant.role, "showing a code to add a phone");
     match window_of(&ticket) {
-        Ok(window) => Json(phones.status(Some(window))).into_response(),
+        Ok(window) => Json(phones.status(Some(window)).await).into_response(),
         Err(failed) => {
             // Nobody can scan a code that cannot be drawn.
             link.close_window().await;
@@ -401,23 +529,23 @@ async fn close_pairing(State(phones): State<Arc<Phones>>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// `PUT /api/v1/settings-pin`.
-async fn set_pin(State(phones): State<Arc<Phones>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let request: SetPin = match body(&headers, &bytes, "pin_invalid") {
+/// `PUT /api/v1/settings-pin`. Every admin hears about it (`pin.rs`).
+async fn set_pin(
+    State(phones): State<Arc<Phones>>,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    let request: SetPin = match body(&headers, bytes, "pin_invalid") {
         Ok(request) => request,
         Err(refused) => return refused.into_response(),
     };
-    let pins = &phones.pins;
-    let first = !pins.is_set();
-    match pins.set(request.current.as_deref(), &request.new).await {
-        Ok(()) => {
-            if first {
-                tracing::info!("a settings PIN was chosen");
-            } else {
-                tracing::info!("the settings PIN was changed");
-            }
-            StatusCode::NO_CONTENT.into_response()
-        }
+    let household = phones.household().await;
+    match phones
+        .pins
+        .set(request.current.as_deref(), &request.new, household)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(refused) => pin_error(refused),
     }
 }
@@ -431,9 +559,16 @@ struct DevJoin {
 
 /// `POST /api/v1/dev/phone-joined`: a phone scans the code on screen.
 /// `200 Phone`, or `409 no_window` when no code is being shown.
-async fn dev_phone_joined(State(phones): State<Arc<Phones>>, bytes: Bytes) -> Response {
+async fn dev_phone_joined(
+    State(phones): State<Arc<Phones>>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
     let Some(link) = &phones.simulated else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(rejection) => return refused_body(rejection).into_response(),
     };
     let join: DevJoin = if bytes.is_empty() {
         DevJoin::default()
@@ -519,6 +654,29 @@ mod tests {
             serde_json::to_value(resync_message()).unwrap(),
             serde_json::json!({ "type": "phones_changed" })
         );
+    }
+
+    #[tokio::test]
+    async fn pin_alerts_become_messages_until_the_hub_is_gone() {
+        let (alerts, receiver) = broadcast::channel(1);
+        let mut receiver = Some(receiver);
+        alerts.send(PairingAlertKind::PinChosen).unwrap();
+        let message = next_pin_alert(&mut receiver).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            serde_json::json!({ "type": "pairing_alert", "kind": "pin_chosen" })
+        );
+        // Missed some: what was missed is a change either way.
+        alerts.send(PairingAlertKind::PinChosen).unwrap();
+        alerts.send(PairingAlertKind::PinChosen).unwrap();
+        let message = next_pin_alert(&mut receiver).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            serde_json::json!({ "type": "pairing_alert", "kind": "pin_changed" })
+        );
+        drop(alerts);
+        while next_pin_alert(&mut receiver).await.is_some() {}
+        assert!(receiver.is_none());
     }
 
     /// The phone routes as a caller with `role` reaches them. Sessions

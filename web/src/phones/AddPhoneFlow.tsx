@@ -27,6 +27,7 @@ import {
   type Grant,
 } from '@/phones/phones-store'
 import { PinPad } from '@/phones/PinPad'
+import { PinPrompt } from '@/phones/PinPrompt'
 import { QrCode } from '@/phones/QrCode'
 
 /** One calm message in the middle of the screen, with its buttons below. */
@@ -239,24 +240,23 @@ function AddedStep({ phone }: { phone: Phone }) {
     event.preventDefault()
     if (name.trim() === '' || busy !== null) return
     setBusy('name')
-    void renamePhone(phone.id, name).then((ok) => {
+    // Added through this screen: the PIN typed for it is not asked again.
+    void renamePhone(phone, name).then((outcome) => {
       setBusy(null)
-      if (ok) {
+      if (outcome === 'done') {
         setName('')
         toast.success(t('phones.added.nameSaved'))
-      } else toast.error(t('phones.renameFailed'))
+      } else if (outcome === 'failed') toast.error(t('phones.renameFailed'))
     })
   }
 
   const undo = () => {
     if (busy !== null) return
     setBusy('undo')
-    void removePhone(phone.id).then((ok) => {
+    void removePhone(phone).then((outcome) => {
       setBusy(null)
-      if (!ok) {
-        toast.error(t('phones.removeFailed', { name: phone.name }))
-        return
-      }
+      if (outcome === 'failed') toast.error(t('phones.removeFailed', { name: phone.name }))
+      if (outcome !== 'done') return
       toast.success(t('phones.added.undone', { name: phone.name }))
       restartAddFlow()
     })
@@ -339,12 +339,10 @@ function ReusedStep({ phone }: { phone: Phone | null }) {
 
   const remove = () => {
     setBusy(true)
-    void removePhone(phone.id).then((ok) => {
+    void removePhone(phone).then((outcome) => {
       setBusy(false)
-      if (!ok) {
-        toast.error(t('phones.removeFailed', { name: phone.name }))
-        return
-      }
+      if (outcome === 'failed') toast.error(t('phones.removeFailed', { name: phone.name }))
+      if (outcome !== 'done') return
       toast.success(t('phones.removed', { name: phone.name }))
       closeAddFlow()
     })
@@ -410,6 +408,14 @@ function Step({ flow }: { flow: AddFlow }) {
           }}
         />
       )
+    case 'pin_unknown':
+      return (
+        <Message icon="warning" tone="warning" title={t('phones.pinUnknown.title')} body={t('phones.pinUnknown.body')}>
+          <Button className="h-auto min-h-16 w-full max-w-md text-xl" onClick={restartAddFlow}>
+            {t('phones.pinUnknown.back')}
+          </Button>
+        </Message>
+      )
     case 'code':
       return <CodeStep grant={flow.grant} window={flow.window} />
     case 'closed':
@@ -441,51 +447,57 @@ function phoneKey(phone: Phone): string {
  * The "Add a phone" screen: who it is for, the settings PIN, the code to
  * scan, and what happened. Full screen, readable from arm's length. It is
  * always mounted, so the home's warnings show even with settings closed.
- * Leaving it (any way) makes the code stop working.
+ * Leaving it (any way) makes the code stop working. Brings the PIN prompt
+ * for renaming and removing phones along.
  */
 export function AddPhoneFlow() {
   const { t } = useTranslation()
   const flow = usePhonesStore((state) => state.flow)
-  const canGoBack = flow !== null && (flow.step === 'pin' || flow.step === 'code' || flow.step === 'closed')
+  const canGoBack =
+    flow !== null && (flow.step === 'pin' || flow.step === 'pin_unknown' || flow.step === 'code' || flow.step === 'closed')
 
   return (
-    <Dialog
-      open={flow !== null}
-      onOpenChange={(open) => {
-        if (!open) closeAddFlow()
-      }}
-    >
-      <DialogContent
-        showCloseButton={false}
-        // Solid, also in see-through themes: nothing behind may show through the code.
-        className="top-0 left-0 flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none bg-background p-0 text-foreground ring-0 sm:max-w-none"
+    <>
+      <Dialog
+        open={flow !== null}
+        onOpenChange={(open) => {
+          if (!open) closeAddFlow()
+        }}
       >
-        <header className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border p-3">
-          <div className="flex justify-start">
-            {canGoBack && (
-              <Button
-                variant="ghost"
-                className="h-auto min-h-14 gap-2 rounded-xl px-3 text-lg sm:px-4"
-                aria-label={t('phones.flow.back')}
-                onClick={restartAddFlow}
-              >
-                <Icon name="move_earlier" className="size-6" />
-                <span className="max-sm:hidden">{t('phones.flow.back')}</span>
+        <DialogContent
+          showCloseButton={false}
+          // Solid, also in see-through themes: nothing behind may show through the code.
+          className="top-0 left-0 flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none bg-background p-0 text-foreground ring-0 sm:max-w-none"
+        >
+          <header className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border p-3">
+            <div className="flex justify-start">
+              {canGoBack && (
+                <Button
+                  variant="ghost"
+                  className="h-auto min-h-14 gap-2 rounded-xl px-3 text-lg sm:px-4"
+                  aria-label={t('phones.flow.back')}
+                  onClick={restartAddFlow}
+                >
+                  <Icon name="move_earlier" className="size-6" />
+                  <span className="max-sm:hidden">{t('phones.flow.back')}</span>
+                </Button>
+              )}
+            </div>
+            <DialogTitle className="truncate text-center text-2xl">{t('phones.flow.title')}</DialogTitle>
+            <DialogDescription className="sr-only">{t('phones.description')}</DialogDescription>
+            <div className="flex justify-end">
+              <Button variant="ghost" className="size-14 rounded-xl" aria-label={t('common.close')} onClick={closeAddFlow}>
+                <Icon name="close" className="size-7" />
               </Button>
-            )}
+            </div>
+          </header>
+          <div className="flex flex-1 flex-col overflow-y-auto p-4 sm:p-8">
+            <div className="my-auto">{flow !== null && <Step flow={flow} />}</div>
           </div>
-          <DialogTitle className="truncate text-center text-2xl">{t('phones.flow.title')}</DialogTitle>
-          <DialogDescription className="sr-only">{t('phones.description')}</DialogDescription>
-          <div className="flex justify-end">
-            <Button variant="ghost" className="size-14 rounded-xl" aria-label={t('common.close')} onClick={closeAddFlow}>
-              <Icon name="close" className="size-7" />
-            </Button>
-          </div>
-        </header>
-        <div className="flex flex-1 flex-col overflow-y-auto p-4 sm:p-8">
-          <div className="my-auto">{flow !== null && <Step flow={flow} />}</div>
-        </div>
-      </DialogContent>
-    </Dialog>
+        </DialogContent>
+      </Dialog>
+      {/* Mounted with this screen, which is always mounted: notices can ask for the PIN too. */}
+      <PinPrompt />
+    </>
   )
 }

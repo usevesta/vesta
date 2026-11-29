@@ -136,9 +136,22 @@ export const en = {
       failed: "That didn't work. Please try again.",
       ok: 'OK',
       delete: 'Delete the last digit',
+      enteredOne: '1 digit entered',
       entered: '{{value}} digits entered',
+      removeBody: 'Needed to remove {{name}}.',
+      renameBody: 'Needed to rename {{name}}.',
       seconds: '{{value}} s',
       minutes: '{{value}} min',
+    },
+    pinUnknown: {
+      title: "The settings PIN can't be checked",
+      body: 'Guests can still be added. Adding or removing someone who lives here has to wait until whoever set up the wall panel fixes the settings PIN.',
+      back: 'Back',
+      ok: 'OK',
+    },
+    pinAlert: {
+      chosen: 'A settings PIN was chosen',
+      changed: 'The settings PIN was changed',
     },
     code: {
       title: 'Scan this code with the phone',

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useId, useRef, useState, type MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BusyIcon } from '@/components/BusyIcon'
@@ -22,23 +22,36 @@ function useWait(retryAt: string | null): string | null {
 
 /**
  * A large numeric pad for the settings PIN. `enter` asks once; `choose`
- * asks twice and only reports a PIN when both were the same.
+ * asks twice and only reports a PIN when both were the same. Typing works
+ * too: the pad takes the focus when it appears, and digits, Backspace and
+ * Enter do what its buttons do.
  */
 export function PinPad({
   mode,
   busy,
   problem,
   retryAt,
+  body: enterBody,
   onPin,
 }: {
   mode: 'enter' | 'choose'
   busy: boolean
   problem: PinProblem | null
+  /** `locked`: when to try again, on this screen's clock. */
   retryAt: string | null
+  /** What the PIN is needed for, instead of the usual line (`enter` only). */
+  body?: string
   onPin: (pin: string) => void
 }) {
   const { t } = useTranslation()
+  const titleId = useId()
+  const bodyId = useId()
+  const pad = useRef<HTMLDivElement>(null)
   const [entry, setEntry] = useState(() => newPinEntry(mode))
+
+  useEffect(() => {
+    pad.current?.focus({ preventScroll: true })
+  }, [])
   const wait = useWait(problem === 'locked' ? retryAt : null)
   // Locked with no time given: let them try; the home says no if it is too soon.
   const locked = wait !== null
@@ -51,8 +64,18 @@ export function PinPad({
     if (step.pin !== null) onPin(step.pin)
   }
 
+  /** A tap on a key: the pad keeps the focus (a key that turns disabled would drop it). */
+  const tap = (event: MouseEvent<HTMLButtonElement>, action: PinAction) => {
+    act(action)
+    // `detail` is 0 when the keyboard pressed the button: leave its focus alone.
+    if (event.detail > 0) pad.current?.focus({ preventScroll: true })
+  }
+
   const title = entry.mode === 'enter' ? 'enterTitle' : entry.repeating ? 'repeatTitle' : 'chooseTitle'
   const body = entry.mode === 'enter' ? 'enterBody' : entry.repeating ? 'repeatBody' : 'chooseBody'
+  const bodyText = entry.mode === 'enter' && enterBody !== undefined ? enterBody : t(`phones.pin.${body}`)
+  const count = entry.digits.length
+  const entered = count === 1 ? t('phones.pin.enteredOne') : t('phones.pin.entered', { value: count })
 
   let message: string | null = null
   if (entry.mismatch) message = t('phones.pin.mismatch')
@@ -61,27 +84,41 @@ export function PinPad({
   else if (problem !== null) message = t(`phones.pin.${problem}`)
 
   return (
+    // Focusable, so a physical keyboard reaches the key handler; keys
+    // pressed on its buttons bubble up to it too.
     <div
-      className="mx-auto flex w-full max-w-sm flex-col items-center gap-5"
+      ref={pad}
+      role="group"
+      tabIndex={0}
+      aria-labelledby={titleId}
+      aria-describedby={bodyId}
+      className="mx-auto flex w-full max-w-sm flex-col items-center gap-5 rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
       onKeyDown={(event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return
         if (/^[0-9]$/.test(event.key)) act({ type: 'digit', digit: event.key })
         else if (event.key === 'Backspace') act({ type: 'backspace' })
+        // A focused button answers Enter itself.
         else if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) act({ type: 'submit' })
+        else return
+        event.preventDefault()
       }}
     >
       <div className="flex flex-col items-center gap-2 text-center">
-        <h3 className="text-2xl font-semibold">{t(`phones.pin.${title}`)}</h3>
-        <p className="text-base text-muted-foreground">{t(`phones.pin.${body}`)}</p>
+        <h3 id={titleId} className="text-2xl font-semibold">
+          {t(`phones.pin.${title}`)}
+        </h3>
+        <p id={bodyId} className="text-base text-muted-foreground">
+          {bodyText}
+        </p>
       </div>
 
-      <div
-        role="status"
-        aria-label={t('phones.pin.entered', { value: entry.digits.length })}
-        className="flex h-8 items-center justify-center gap-3"
-      >
+      <div role="status" className="flex h-8 items-center justify-center gap-3">
+        {/* What a screen reader announces as digits come and go. */}
+        <span className="sr-only">{entered}</span>
         {Array.from({ length: Math.max(entry.digits.length, 4) }, (_, index) => (
           <span
             key={index}
+            aria-hidden
             className={
               index < entry.digits.length
                 ? 'size-4 rounded-full bg-foreground'
@@ -102,8 +139,8 @@ export function PinPad({
             variant="secondary"
             className="h-auto min-h-16 text-3xl font-medium"
             disabled={disabled || entry.digits.length >= PIN_MAX_DIGITS}
-            onClick={() => {
-              act({ type: 'digit', digit })
+            onClick={(event) => {
+              tap(event, { type: 'digit', digit })
             }}
           >
             {digit}
@@ -114,8 +151,8 @@ export function PinPad({
           className="h-auto min-h-16"
           aria-label={t('phones.pin.delete')}
           disabled={disabled || entry.digits === ''}
-          onClick={() => {
-            act({ type: 'backspace' })
+          onClick={(event) => {
+            tap(event, { type: 'backspace' })
           }}
         >
           <Icon name="backspace" className="size-8" />
@@ -124,8 +161,8 @@ export function PinPad({
           variant="secondary"
           className="h-auto min-h-16 text-3xl font-medium"
           disabled={disabled || entry.digits.length >= PIN_MAX_DIGITS}
-          onClick={() => {
-            act({ type: 'digit', digit: '0' })
+          onClick={(event) => {
+            tap(event, { type: 'digit', digit: '0' })
           }}
         >
           0
@@ -134,8 +171,8 @@ export function PinPad({
           className="h-auto min-h-16 gap-2 text-xl aria-busy:opacity-100"
           disabled={disabled || !pinComplete(entry)}
           aria-busy={busy || undefined}
-          onClick={() => {
-            act({ type: 'submit' })
+          onClick={(event) => {
+            tap(event, { type: 'submit' })
           }}
         >
           <BusyIcon busy={busy} className="size-6" />

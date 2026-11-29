@@ -1,11 +1,18 @@
 //! "Add a phone": the phone list, the pairing window, the settings PIN and
 //! what admins hear on the WebSocket, driven like the panel does.
+//!
+//! A test per finding of the review of the settings PIN: the lockout
+//! survives a restart (paused time, a real file), a home with phones and
+//! no PIN file fails closed, removing or renaming someone who lives here
+//! takes the PIN, a damaged or newer PIN file keeps the home running, and
+//! every admin hears when the PIN is chosen or changed.
 
 // Integration-test crate: helpers outside #[test] fns may panic too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -50,6 +57,19 @@ const DASHBOARD: &str = r#"{
 const PIN: &str = "73519264";
 const WRONG_PIN: &str = "86420975";
 const OTHER_PIN: &str = "20481357";
+
+/// A PIN file exactly as the first version wrote it (schema 1: the hash
+/// alone), for [`PIN`]. Homes in the field have one of these.
+const SCHEMA_1_FILE: &str = r#"{
+  "algorithm": "argon2id",
+  "hash": "XD5dEh0hkecSwVSfeqNWrPUWlM/lsoaKOdcojMfbZrw",
+  "lanes": 1,
+  "memory_kib": 19456,
+  "passes": 2,
+  "salt": "yfIV7SXf2VCvuk+/NN8H5A",
+  "schema_version": 1
+}
+"#;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -111,6 +131,56 @@ fn no_sign_in() -> HubOptions {
 async fn dev_hub() -> (Hub, MemoryLink) {
     let link = MemoryLink::new();
     let hub = start(no_sign_in().with_simulated_phones(link.clone())).await;
+    (hub, link)
+}
+
+/// A folder of its own for one test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("vesta-hub-phones-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn phone(id: &str, role: PhoneRole) -> Phone {
+    let now = Timestamp::now();
+    Phone {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        role,
+        added_at: now,
+        expires_at: (role == PhoneRole::Guest).then(in_an_hour),
+        last_seen_at: None,
+        connected: false,
+    }
+}
+
+/// A home with an admin, a member and a guest on `link`, its PIN in
+/// `pins`.
+async fn household(pins: impl PinStore) -> (Hub, MemoryLink) {
+    let link = MemoryLink::with_phones(vec![
+        phone("admin-phone", PhoneRole::Admin),
+        phone("member-phone", PhoneRole::Member),
+        phone("guest-phone", PhoneRole::Guest),
+    ]);
+    let hub = start(no_sign_in().with_simulated_phones(link.clone()))
+        .await
+        .with_pin_store(pins);
     (hub, link)
 }
 
@@ -255,6 +325,10 @@ async fn phones_are_listed_renamed_and_removed() {
         json!("   "),
         json!("x".repeat(41)),
         json!("a\nb"),
+        // Would look like another phone's name in the list.
+        json!("Visitor\u{200B}"),
+        json!("\u{202E}rotisiV"),
+        json!("Vis\u{2066}itor"),
         json!(7),
         json!(null),
     ] {
@@ -269,7 +343,12 @@ async fn phones_are_listed_renamed_and_removed() {
     }
 
     let long_id = format!("/api/v1/phones/{}", "x".repeat(200));
-    for missing in ["/api/v1/phones/nobody", long_id.as_str()] {
+    // Not UTF-8 once decoded: names no phone either.
+    for missing in [
+        "/api/v1/phones/nobody",
+        long_id.as_str(),
+        "/api/v1/phones/%FF%FE",
+    ] {
         let reply = call_json(&router, Method::PATCH, missing, json!({ "name": "X" })).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{missing}");
         assert_eq!(reply.body, json!({ "error": "unknown_phone" }));
@@ -299,6 +378,7 @@ async fn bodies_must_be_small_json() {
     let router = hub.router();
     for (method, path) in [
         (Method::PATCH, "/api/v1/phones/phone-1"),
+        (Method::DELETE, "/api/v1/phones/phone-1"),
         (Method::POST, "/api/v1/pairing"),
         (Method::PUT, "/api/v1/settings-pin"),
     ] {
@@ -326,11 +406,9 @@ async fn bodies_must_be_small_json() {
             .header("content-type", "application/json")
             .body(Body::from(" ".repeat(8 * 1024)))
             .unwrap();
-        assert_eq!(
-            send(&router, huge).await.status,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "{path}"
-        );
+        let reply = send(&router, huge).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert_eq!(reply.body, json!({ "error": "too_large" }), "{path}");
     }
 }
 
@@ -345,7 +423,10 @@ async fn a_guest_window_shows_a_code_that_reads_as_the_link() {
 
     let closed = get(&router, "/api/v1/pairing").await;
     assert_eq!(closed.status, StatusCode::OK);
-    assert_eq!(closed.body, json!({ "pin_set": false, "available": true }));
+    assert_eq!(
+        closed.body,
+        json!({ "pin_set": false, "pin_unknown": false, "available": true })
+    );
     assert_eq!(closed.headers["cache-control"], "no-store");
 
     let until = in_an_hour();
@@ -517,6 +598,20 @@ async fn the_pin_is_four_to_eight_digits_and_changing_it_takes_the_old_one() {
     // A new PIN that is not a PIN is refused before the current one is looked at.
     let invalid = set_pin(&router, json!({ "current": WRONG_PIN, "new": "12" })).await;
     assert_eq!(invalid.error(), "pin_invalid");
+    // So is a current one with stray spaces: invalid, and never a guess.
+    for _ in 0..10 {
+        let spaced = set_pin(&router, json!({ "current": " 0412", "new": PIN })).await;
+        assert_eq!(spaced.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(spaced.error(), "pin_invalid");
+        let spaced = open(&router, json!({ "role": "member", "pin": "0412\n" })).await;
+        assert_eq!(spaced.error(), "pin_invalid");
+    }
+    assert!(
+        status(&get(&router, "/api/v1/pairing").await)
+            .pin_retry_at
+            .is_none(),
+        "twenty of those lock nothing"
+    );
 
     let changed = set_pin(&router, json!({ "current": "0412", "new": PIN })).await;
     assert_eq!(changed.status, StatusCode::NO_CONTENT);
@@ -650,12 +745,11 @@ async fn parallel_guesses_count_like_sequential_ones() {
 
 #[tokio::test]
 async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
-    let dir = std::env::temp_dir().join(format!("vesta-hub-phones-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("settings-pin.json");
+    let dir = TempDir::new("restart");
+    let path = dir.path().join("settings-pin.json");
 
     let hub = start(no_sign_in().with_simulated_phones(MemoryLink::new())).await;
-    let hub = hub.with_pin_store(JsonPinFile::new(&path)).unwrap();
+    let hub = hub.with_pin_store(JsonPinFile::new(&path));
     let router = hub.router();
     assert_eq!(get(&router, "/api/v1/pairing").await.body["pin_set"], false);
     assert_eq!(
@@ -666,8 +760,9 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
     let file = std::fs::read_to_string(&path).unwrap();
     assert!(!file.contains(PIN));
     let stored: Value = serde_json::from_str(&file).unwrap();
-    assert_eq!(stored["schema_version"], 1);
-    assert_eq!(stored["algorithm"], "argon2id");
+    assert_eq!(stored["schema_version"], 2);
+    assert_eq!(stored["pin_hash"]["algorithm"], "argon2id");
+    assert_eq!(stored["failures"], 0);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -676,7 +771,7 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
     }
 
     let restarted = start(no_sign_in().with_simulated_phones(MemoryLink::new())).await;
-    let restarted = restarted.with_pin_store(JsonPinFile::new(&path)).unwrap();
+    let restarted = restarted.with_pin_store(JsonPinFile::new(&path));
     let router = restarted.router();
     assert_eq!(get(&router, "/api/v1/pairing").await.body["pin_set"], true);
     assert_eq!(
@@ -693,9 +788,9 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
     );
 
     // The PIN may be the first file of a new data folder.
-    let fresh = dir.join("new-folder").join("settings-pin.json");
+    let fresh = dir.path().join("new-folder").join("settings-pin.json");
     let first_run = start(no_sign_in()).await;
-    let first_run = first_run.with_pin_store(JsonPinFile::new(&fresh)).unwrap();
+    let first_run = first_run.with_pin_store(JsonPinFile::new(&fresh));
     assert_eq!(
         set_pin(&first_run.router(), json!({ "new": PIN }))
             .await
@@ -717,7 +812,7 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
         }
     }
 
-    let full = start(no_sign_in()).await.with_pin_store(Full).unwrap();
+    let full = start(no_sign_in()).await.with_pin_store(Full);
     let failed = set_pin(&full.router(), json!({ "new": PIN })).await;
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(failed.body, json!({ "error": "save_failed" }));
@@ -725,20 +820,325 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
         get(&full.router(), "/api/v1/pairing").await.body["pin_set"],
         false
     );
+}
 
-    // A file this Hub cannot read stops it from starting unprotected.
-    std::fs::write(&path, "{}").unwrap();
-    let unreadable = start(no_sign_in())
+#[tokio::test]
+async fn a_pin_file_from_the_first_version_keeps_working() {
+    let dir = TempDir::new("schema-1");
+    let path = dir.path().join("settings-pin.json");
+    std::fs::write(&path, SCHEMA_1_FILE).unwrap();
+
+    let (hub, _link) = household(JsonPinFile::new(&path)).await;
+    let router = hub.router();
+    let status = get(&router, "/api/v1/pairing").await;
+    assert_eq!(
+        (&status.body["pin_set"], &status.body["pin_unknown"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SCHEMA_1_FILE);
+
+    // A wrong guess is the first thing written in the new format.
+    let wrong = open(&router, json!({ "role": "member", "pin": WRONG_PIN })).await;
+    assert_eq!(wrong.error(), "pin_wrong");
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["schema_version"], 2);
+    assert_eq!(stored["failures"], 1);
+    assert_eq!(
+        open(&router, json!({ "role": "member", "pin": PIN }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lockout_survives_a_restart_and_keeps_growing() {
+    let dir = TempDir::new("lockout");
+    let path = dir.path().join("settings-pin.json");
+    let member = |pin: &str| json!({ "role": "member", "pin": pin });
+    let hub_on_the_file = || async {
+        start(no_sign_in().with_simulated_phones(MemoryLink::new()))
+            .await
+            .with_pin_store(JsonPinFile::new(&path))
+    };
+
+    let hub = hub_on_the_file().await;
+    let router = hub.router();
+    assert_eq!(
+        set_pin(&router, json!({ "new": PIN })).await.status,
+        StatusCode::NO_CONTENT
+    );
+    for _ in 0..4 {
+        assert_eq!(open(&router, member(WRONG_PIN)).await.error(), "pin_wrong");
+    }
+    drop((router, hub));
+
+    // Power cut: the four wrong guesses are still counted, the fifth locks.
+    let hub = hub_on_the_file().await;
+    let router = hub.router();
+    assert!(
+        status(&get(&router, "/api/v1/pairing").await)
+            .pin_retry_at
+            .is_none()
+    );
+    assert_eq!(open(&router, member(WRONG_PIN)).await.error(), "pin_wrong");
+    let locked = open(&router, member(PIN)).await;
+    assert_eq!(locked.error(), "pin_locked");
+    assert_eq!(locked.headers["retry-after"], "30");
+    drop((router, hub));
+
+    // Power cut while locked: still locked, not even the right PIN.
+    let hub = hub_on_the_file().await;
+    let router = hub.router();
+    assert!(
+        status(&get(&router, "/api/v1/pairing").await)
+            .pin_retry_at
+            .is_some()
+    );
+    let locked = open(&router, member(PIN)).await;
+    assert_eq!(locked.status, StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = locked.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=30).contains(&wait), "{wait} s");
+    assert_eq!(
+        open(&router, guest_for_an_hour()).await.status,
+        StatusCode::OK,
+        "guests never wait"
+    );
+
+    // Once over, the next wrong guess locks for twice as long, restart or not.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(open(&router, member(WRONG_PIN)).await.error(), "pin_wrong");
+    drop((router, hub));
+    let hub = hub_on_the_file().await;
+    let router = hub.router();
+    let locked = open(&router, member(PIN)).await;
+    assert_eq!(locked.error(), "pin_locked");
+    let wait: u64 = locked.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((31..=60).contains(&wait), "{wait} s");
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["failures"], 6);
+    assert!(stored["locked_until"].is_string());
+
+    // The right PIN, once the wait is over, starts over for good.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(open(&router, member(PIN)).await.status, StatusCode::OK);
+    drop((router, hub));
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["failures"], 0);
+    assert!(stored.get("locked_until").is_none());
+}
+
+#[tokio::test]
+async fn a_home_with_phones_and_no_pin_file_fails_closed() {
+    let dir = TempDir::new("fail-closed");
+    let path = dir.path().join("settings-pin.json");
+    let (hub, link) = household(JsonPinFile::new(&path)).await;
+    let router = hub.router();
+
+    // There must be a PIN (the home has people in it), and it cannot be checked.
+    let status = get(&router, "/api/v1/pairing").await;
+    assert_eq!(
+        status.body,
+        json!({ "pin_set": true, "pin_unknown": true, "available": true })
+    );
+    for body in [
+        json!({ "new": PIN }),
+        json!({ "current": PIN, "new": OTHER_PIN }),
+    ] {
+        let chosen = set_pin(&router, body).await;
+        assert_eq!(chosen.status, StatusCode::FORBIDDEN);
+        assert_eq!(chosen.body, json!({ "error": "pin_unknown" }));
+    }
+    for role in ["member", "admin"] {
+        let refused = open(&router, json!({ "role": role, "pin": PIN })).await;
+        assert_eq!(refused.body, json!({ "error": "pin_unknown" }), "{role}");
+    }
+    let remove = call_json(
+        &router,
+        Method::DELETE,
+        "/api/v1/phones/admin-phone",
+        json!({ "pin": PIN }),
+    )
+    .await;
+    assert_eq!(remove.body, json!({ "error": "pin_unknown" }));
+    assert!(!path.exists(), "nothing was written");
+    assert_eq!(link.phones().await.len(), 3);
+
+    // The rest of the home works: guests come and go without the PIN.
+    assert_eq!(
+        open(&router, guest_for_an_hour()).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&router, Method::DELETE, "/api/v1/phones/guest-phone")
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // Only a home without people in it may choose its first PIN at the panel.
+    let (hub, _link) = dev_hub().await;
+    let empty_home = hub.with_pin_store(JsonPinFile::new(&path));
+    assert_eq!(
+        set_pin(&empty_home.router(), json!({ "new": PIN }))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // A record cleared on purpose by the owner lets the panel choose again.
+    std::fs::remove_file(&path).unwrap();
+    JsonPinFile::new(&path).save(&PinRecord::cleared()).unwrap();
+    let (hub, _link) = household(JsonPinFile::new(&path)).await;
+    let router = hub.router();
+    assert_eq!(
+        get(&router, "/api/v1/pairing").await.body,
+        json!({ "pin_set": false, "pin_unknown": false, "available": true })
+    );
+    assert_eq!(
+        set_pin(&router, json!({ "new": PIN })).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        open(&router, json!({ "role": "member", "pin": PIN }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_or_newer_pin_file_keeps_the_home_running() {
+    let dir = TempDir::new("damaged");
+    let path = dir.path().join("settings-pin.json");
+    let newer = r#"{ "schema_version": 3, "pin_hash": null, "failures": 0 }"#;
+    for contents in [newer, "{ not json", "", r#"{ "pin": "73519264" }"#] {
+        std::fs::write(&path, contents).unwrap();
+        let (hub, _link) = household(JsonPinFile::new(&path)).await;
+        let router = hub.router();
+        let status = get(&router, "/api/v1/pairing").await;
+        assert_eq!(status.body["pin_unknown"], true, "{contents}");
+        assert_eq!(status.body["pin_set"], true, "{contents}");
+        assert_eq!(
+            set_pin(&router, json!({ "new": PIN })).await.error(),
+            "pin_unknown"
+        );
+        assert_eq!(
+            open(&router, json!({ "role": "admin", "pin": PIN }))
+                .await
+                .error(),
+            "pin_unknown"
+        );
+        assert_eq!(
+            open(&router, guest_for_an_hour()).await.status,
+            StatusCode::OK,
+            "{contents}"
+        );
+        assert_eq!(get(&router, "/api/v1/devices").await.status, StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            contents,
+            "never overwritten from the panel"
+        );
+    }
+    // Also without phones: a damaged record is not "no PIN".
+    std::fs::write(&path, newer).unwrap();
+    let hub = start(no_sign_in())
         .await
         .with_pin_store(JsonPinFile::new(&path));
-    assert!(unreadable.is_err());
-    assert!(
-        start(no_sign_in())
-            .await
-            .with_pin_store(MemoryPinStore::default())
-            .is_ok()
+    assert_eq!(
+        set_pin(&hub.router(), json!({ "new": PIN })).await.error(),
+        "pin_unknown"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(logged().contains("the settings PIN cannot be read"));
+    assert!(!logged().contains(PIN));
+}
+
+#[tokio::test]
+async fn removing_or_renaming_someone_who_lives_here_takes_the_pin() {
+    let (hub, link) = household(MemoryPinStore::cleared()).await;
+    let router = hub.router();
+    let remove = |id: &str, body: Option<Value>| {
+        let path = format!("/api/v1/phones/{id}");
+        let router = router.clone();
+        async move {
+            match body {
+                Some(body) => call_json(&router, Method::DELETE, &path, body).await,
+                None => call(&router, Method::DELETE, &path).await,
+            }
+        }
+    };
+    let rename = |id: &str, body: Value| {
+        let path = format!("/api/v1/phones/{id}");
+        let router = router.clone();
+        async move { call_json(&router, Method::PATCH, &path, body).await }
+    };
+
+    // No PIN chosen yet (cleared): choose one first.
+    assert_eq!(remove("admin-phone", None).await.error(), "pin_not_set");
+    assert_eq!(
+        set_pin(&router, json!({ "new": PIN })).await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    for id in ["admin-phone", "member-phone"] {
+        let refused = remove(id, None).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{id}");
+        assert_eq!(refused.body, json!({ "error": "pin_required" }), "{id}");
+        let wrong = remove(id, Some(json!({ "pin": WRONG_PIN }))).await;
+        assert_eq!(wrong.body, json!({ "error": "pin_wrong" }), "{id}");
+        let renamed = rename(id, json!({ "name": "Not yours" })).await;
+        assert_eq!(renamed.error(), "pin_required", "{id}");
+        let renamed = rename(id, json!({ "name": "Not yours", "pin": WRONG_PIN })).await;
+        assert_eq!(renamed.error(), "pin_wrong", "{id}");
+    }
+    let listed = link.phones().await;
+    assert_eq!(listed.len(), 3, "nothing was removed");
+    assert!(listed.iter().all(|phone| phone.name != "Not yours"));
+
+    // With the PIN, in the body.
+    let renamed = rename("member-phone", json!({ "name": "Hall tablet", "pin": PIN })).await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text);
+    assert_eq!(renamed.body["name"], "Hall tablet");
+    assert!(!renamed.text.contains(PIN));
+    let removed = remove("admin-phone", Some(json!({ "pin": PIN }))).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    // Nothing to change asks for nothing.
+    assert_eq!(
+        rename("member-phone", json!({})).await.status,
+        StatusCode::OK
+    );
+
+    // A guest's phone takes no PIN.
+    let renamed = rename("guest-phone", json!({ "name": "Visitor" })).await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    assert_eq!(
+        remove("guest-phone", None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let ids: Vec<String> = link.phones().await.into_iter().map(|p| p.id).collect();
+    assert_eq!(ids, ["member-phone"]);
+
+    // Wrong ones count toward the lock like anywhere else.
+    for _ in 0..5 {
+        remove("member-phone", Some(json!({ "pin": WRONG_PIN }))).await;
+    }
+    let locked = remove("member-phone", Some(json!({ "pin": PIN }))).await;
+    assert_eq!(locked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked.body, json!({ "error": "pin_locked" }));
+    assert!(locked.headers.contains_key("retry-after"));
+    let bad_body = remove("member-phone", Some(json!({ "pin": 73_519_264 }))).await;
+    assert_eq!(bad_body.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_body.body, json!({ "error": "pin_invalid" }));
+    assert_eq!(link.phones().await.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -754,7 +1154,7 @@ async fn without_a_link_phones_cannot_be_added() {
     assert_eq!(pairing.status, StatusCode::OK);
     assert_eq!(
         pairing.body,
-        json!({ "pin_set": false, "available": false })
+        json!({ "pin_set": false, "pin_unknown": false, "available": false })
     );
     assert_eq!(
         get(&router, "/api/v1/phones").await.body,
@@ -799,7 +1199,8 @@ async fn without_a_link_phones_cannot_be_added() {
     }
 }
 
-/// A link that refuses everything with `error`, and says what it is told to.
+/// A link that lists one guest, `p`, refuses everything with `error`,
+/// and says what it is told to.
 struct Scripted {
     error: LinkError,
     events: broadcast::Sender<LinkEvent>,
@@ -817,7 +1218,7 @@ impl Scripted {
 #[async_trait]
 impl PhoneLink for Scripted {
     async fn phones(&self) -> Vec<Phone> {
-        Vec::new()
+        vec![phone("p", PhoneRole::Guest)]
     }
 
     async fn open_window(&self, _grant: PairingGrant) -> Result<PairingTicket, LinkError> {
@@ -959,7 +1360,10 @@ async fn every_route_needs_the_session() {
         .unwrap();
     let reply = send(&router, request).await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.body, json!({ "pin_set": false, "available": true }));
+    assert_eq!(
+        reply.body,
+        json!({ "pin_set": false, "pin_unknown": false, "available": true })
+    );
 }
 
 #[tokio::test]
@@ -1133,6 +1537,48 @@ async fn a_window_that_closes_by_itself_is_announced() {
 }
 
 #[tokio::test]
+async fn every_admin_hears_when_the_pin_is_chosen_or_changed() {
+    // Also on a hub without a link: the PIN is the Hub's own.
+    let hub = start(no_sign_in()).await;
+    let router = hub.router();
+    let addr = serve(hub).await;
+    let mut panel = connect(addr).await;
+    let mut admin_phone = connect(addr).await;
+
+    assert_eq!(
+        set_pin(&router, json!({ "new": PIN })).await.status,
+        StatusCode::NO_CONTENT
+    );
+    for ws in [&mut panel, &mut admin_phone] {
+        assert_eq!(
+            next_about_phones(ws).await,
+            json!({ "type": "pairing_alert", "kind": "pin_chosen" })
+        );
+    }
+    // A refused change is not one.
+    assert_eq!(
+        set_pin(&router, json!({ "current": WRONG_PIN, "new": OTHER_PIN }))
+            .await
+            .error(),
+        "pin_wrong"
+    );
+    assert_eq!(
+        set_pin(&router, json!({ "current": PIN, "new": OTHER_PIN }))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    for ws in [&mut panel, &mut admin_phone] {
+        let heard = next_about_phones(ws).await;
+        assert_eq!(
+            heard,
+            json!({ "type": "pairing_alert", "kind": "pin_changed" })
+        );
+        assert!(!heard.to_string().contains(OTHER_PIN));
+    }
+}
+
+#[tokio::test]
 async fn a_session_that_falls_behind_is_told_to_reload_the_list() {
     let (hub, link) = dev_hub().await;
     let router = hub.router();
@@ -1215,8 +1661,11 @@ async fn no_answer_and_no_log_line_carries_the_link_or_a_pin() {
     answers.push(call(&router, Method::DELETE, "/api/v1/pairing").await);
     answers.push(open(&router, guest_for_an_hour()).await);
     links.push(link.window().await.unwrap().link);
-    let mut heard = vec![next_about_phones(&mut panel).await.to_string()];
-    heard.push(next_about_phones(&mut panel).await.to_string());
+    let mut heard = Vec::new();
+    for _ in 0..4 {
+        heard.push(next_about_phones(&mut panel).await.to_string());
+    }
+    assert!(heard[0].contains("pin_chosen"), "{heard:?}");
 
     assert_ne!(links[0], links[1]);
     let mut secrets: Vec<String> = [PIN, WRONG_PIN, OTHER_PIN].map(str::to_owned).into();

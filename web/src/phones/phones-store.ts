@@ -8,7 +8,15 @@ import { toast } from 'sonner'
 import { create } from 'zustand'
 
 import type { PairingWindow, Phone } from '@/api/generated'
-import type { OpenPairingResult, PhonesApi, PhonesEvent } from '@/phones/api'
+import {
+  isPinRefusal,
+  type OpenPairingResult,
+  type PhonesApi,
+  type PhonesEvent,
+  type PinRefusal,
+  type RemoveResult,
+  type RenameResult,
+} from '@/phones/api'
 import { rotationDelayMs } from '@/phones/logic'
 
 /** Who the phone being added is for. */
@@ -34,12 +42,30 @@ export type AddFlow =
       /** `locked`: no PIN is accepted before this time. */
       readonly retryAt: string | null
     }
+  /** The home cannot check its settings PIN: only guests can be added. */
+  | { readonly step: 'pin_unknown'; readonly grant: Grant }
   | { readonly step: 'code'; readonly grant: Grant; readonly window: PairingWindow }
   /** The code went away by itself (it only stays for a few minutes). */
   | { readonly step: 'closed'; readonly grant: Grant }
   | { readonly step: 'added'; readonly phone: Phone }
   /** A second phone tried a code that was already used. */
   | { readonly step: 'reused'; readonly phone: Phone | null }
+
+/** Renaming or removing a phone of someone who lives here, waiting for the settings PIN. */
+export type PinAction =
+  | { readonly kind: 'remove'; readonly phone: Phone }
+  | { readonly kind: 'rename'; readonly phone: Phone; readonly name: string }
+
+export interface PinPrompt {
+  readonly action: PinAction
+  /** `choose`: no settings PIN yet, pick one (typed twice), then go on. */
+  readonly mode: 'enter' | 'choose'
+  readonly busy: boolean
+  readonly problem: PinProblem | null
+  readonly retryAt: string | null
+  /** The home cannot check its PIN: say so instead of asking. */
+  readonly unknown: boolean
+}
 
 export interface PhonesState {
   readonly phones: readonly Phone[]
@@ -49,10 +75,26 @@ export interface PhonesState {
   readonly flow: AddFlow | null
   /** A settings PIN has been chosen (as of the last answer from the home). */
   readonly pinSet: boolean
+  /** The home cannot check its settings PIN (as of the last answer). */
+  readonly pinUnknown: boolean
+  /** The home said the PIN is locked; how long is only known after a try. */
+  readonly pinLocked: boolean
+  /** When the PIN unlocks, on this screen's clock (from the home's `Retry-After`). */
   readonly pinRetryAt: string | null
+  /** null: no PIN is being asked for outside "Add a phone". */
+  readonly pinPrompt: PinPrompt | null
 }
 
-const INITIAL: PhonesState = { phones: [], status: 'idle', flow: null, pinSet: false, pinRetryAt: null }
+const INITIAL: PhonesState = {
+  phones: [],
+  status: 'idle',
+  flow: null,
+  pinSet: false,
+  pinUnknown: false,
+  pinLocked: false,
+  pinRetryAt: null,
+  pinPrompt: null,
+}
 
 export const usePhonesStore = create<PhonesState>()(() => INITIAL)
 
@@ -63,6 +105,22 @@ let api: PhonesApi | null = null
 let rotationTimer: ReturnType<typeof setTimeout> | null = null
 /** The home may still be showing a code for this screen. */
 let windowOpen = false
+/**
+ * The PIN typed in this "Add a phone" flow, and the phones that joined
+ * through the code it opened: "Undo" and "Whose phone is this?" for them
+ * do not ask again. Forgotten as soon as the flow is left or restarted.
+ */
+let flowPin: string | null = null
+const flowPhones = new Set<string>()
+
+function forgetFlowPin(): void {
+  flowPin = null
+  flowPhones.clear()
+}
+
+function pinFor(phone: Phone): string | undefined {
+  return flowPin !== null && flowPhones.has(phone.id) ? flowPin : undefined
+}
 
 function setFlow(flow: AddFlow | null): void {
   usePhonesStore.setState({ flow })
@@ -78,6 +136,19 @@ function closeWindow(): void {
   if (!windowOpen) return
   windowOpen = false
   void api?.closePairing()
+}
+
+function problemOf(refusal: PinRefusal): PinProblem | null {
+  switch (refusal) {
+    case 'pin_wrong':
+      return 'wrong'
+    case 'pin_locked':
+      return 'locked'
+    case 'pin_invalid':
+      return 'invalid'
+    default:
+      return null
+  }
 }
 
 function lockedFlow(grant: Grant, retryAt: string | null): AddFlow {
@@ -96,6 +167,7 @@ export function connectPhones(next: PhonesApi): () => void {
     unsubscribe()
     if (api !== next) return
     closeWindow()
+    forgetFlowPin()
     api = null
     usePhonesStore.setState(INITIAL, true)
   }
@@ -120,20 +192,125 @@ function replacePhone(phone: Phone): void {
   }))
 }
 
-/** False when the name could not be changed. */
-export async function renamePhone(id: string, name: string): Promise<boolean> {
-  const renamed = (await api?.rename(id, name.trim())) ?? null
-  if (renamed === null) return false
-  replacePhone(renamed)
-  return true
+/**
+ * `asking`: the phone is someone's who lives here, so the settings PIN
+ * prompt took over; it says itself how it went.
+ */
+export type ChangeOutcome = 'done' | 'failed' | 'asking'
+
+async function perform(action: PinAction, pin: string | undefined): Promise<RenameResult | RemoveResult | null> {
+  if (api === null) return null
+  return action.kind === 'remove' ? api.remove(action.phone.id, pin) : api.rename(action.phone.id, action.name, pin)
 }
 
-/** False when the phone could not be removed. Removal is immediate. */
-export async function removePhone(id: string): Promise<boolean> {
-  const removed = (await api?.remove(id)) ?? false
-  if (!removed) return false
-  usePhonesStore.setState((state) => ({ phones: state.phones.filter((phone) => phone.id !== id) }))
-  return true
+function performed(action: PinAction, result: RenameResult | RemoveResult): void {
+  usePhonesStore.setState({ pinLocked: false, pinRetryAt: null })
+  if (action.kind === 'remove') {
+    usePhonesStore.setState((state) => ({ phones: state.phones.filter((phone) => phone.id !== action.phone.id) }))
+  } else if ('phone' in result) {
+    replacePhone(result.phone)
+  }
+}
+
+function promptFor(action: PinAction, refusal: PinRefusal, retryAt: string | null): PinPrompt {
+  return {
+    action,
+    mode: refusal === 'pin_not_set' ? 'choose' : 'enter',
+    busy: false,
+    problem: problemOf(refusal),
+    retryAt: refusal === 'pin_locked' ? retryAt : null,
+    unknown: refusal === 'pin_unknown',
+  }
+}
+
+function noteRefusal(refusal: PinRefusal, retryAt: string | null): void {
+  if (refusal === 'pin_unknown') usePhonesStore.setState({ pinSet: true, pinUnknown: true })
+  else if (refusal === 'pin_not_set') usePhonesStore.setState({ pinSet: false, pinUnknown: false })
+  else if (refusal === 'pin_locked') usePhonesStore.setState({ pinLocked: true, pinRetryAt: retryAt })
+}
+
+async function change(action: PinAction): Promise<ChangeOutcome> {
+  const result = await perform(action, pinFor(action.phone))
+  if (result === null) return 'failed'
+  if (result.ok) {
+    performed(action, result)
+    return 'done'
+  }
+  if (!isPinRefusal(result.problem)) return 'failed'
+  // A guest's phone never gets here; an older home never says this.
+  noteRefusal(result.problem, result.retryAt ?? null)
+  usePhonesStore.setState({ pinPrompt: promptFor(action, result.problem, result.retryAt ?? null) })
+  return 'asking'
+}
+
+/** Give a phone a new name. Anyone who is not a guest takes the settings PIN. */
+export function renamePhone(phone: Phone, name: string): Promise<ChangeOutcome> {
+  return change({ kind: 'rename', phone, name: name.trim() })
+}
+
+/** Remove a phone; immediate. Anyone who is not a guest takes the settings PIN. */
+export function removePhone(phone: Phone): Promise<ChangeOutcome> {
+  return change({ kind: 'remove', phone })
+}
+
+function toastOutcome(action: PinAction, done: boolean): void {
+  const { name } = action.phone
+  if (action.kind === 'remove') {
+    if (done) toast.success(i18n.t('phones.removed', { name }))
+    else toast.error(i18n.t('phones.removeFailed', { name }))
+  } else if (done) toast.success(i18n.t('phones.added.nameSaved'))
+  else toast.error(i18n.t('phones.renameFailed'))
+}
+
+/** The PIN prompt's OK: the settings PIN (or a new one, already typed twice). */
+export async function submitPromptPin(pin: string): Promise<void> {
+  const prompt = usePhonesStore.getState().pinPrompt
+  if (api === null || prompt === null || prompt.busy || prompt.unknown) return
+  const busy: PinPrompt = { ...prompt, busy: true, problem: null }
+  const still = () => usePhonesStore.getState().pinPrompt === busy
+  usePhonesStore.setState({ pinPrompt: busy })
+  if (prompt.mode === 'choose') {
+    const chosen = await api.setPin({ new: pin })
+    if (!still()) return
+    if (!chosen.ok) {
+      if (chosen.problem === 'failed') {
+        usePhonesStore.setState({ pinPrompt: { ...prompt, problem: 'failed' } })
+        return
+      }
+      // `pin_wrong`: someone chose one meanwhile; ask for that one.
+      const refusal: PinRefusal = chosen.problem === 'pin_wrong' ? 'pin_required' : chosen.problem
+      noteRefusal(refusal, chosen.retryAt ?? null)
+      if (refusal === 'pin_required') usePhonesStore.setState({ pinSet: true })
+      usePhonesStore.setState({ pinPrompt: promptFor(prompt.action, refusal, chosen.retryAt ?? null) })
+      return
+    }
+    usePhonesStore.setState({ pinSet: true, pinUnknown: false })
+  }
+  const result = await perform(prompt.action, pin)
+  if (!still()) return
+  if (result?.ok === true) {
+    performed(prompt.action, result)
+    usePhonesStore.setState({ pinPrompt: null })
+    toastOutcome(prompt.action, true)
+    const { flow } = usePhonesStore.getState()
+    // The phone this screen was about is gone.
+    if (prompt.action.kind === 'remove' && (flow?.step === 'added' || flow?.step === 'reused') && flow.phone?.id === prompt.action.phone.id) {
+      closeAddFlow()
+    }
+    return
+  }
+  if (result !== null && isPinRefusal(result.problem)) {
+    noteRefusal(result.problem, result.retryAt ?? null)
+    usePhonesStore.setState({ pinPrompt: { ...promptFor(prompt.action, result.problem, result.retryAt ?? null), mode: 'enter' } })
+    return
+  }
+  usePhonesStore.setState({ pinPrompt: null })
+  toastOutcome(prompt.action, false)
+}
+
+/** Leave the PIN prompt without doing anything. */
+export function closePinPrompt(): void {
+  usePhonesStore.setState({ pinPrompt: null })
 }
 
 /** Open the "Add a phone" screen. */
@@ -152,22 +329,28 @@ export async function openAddFlow(): Promise<void> {
   }
   // A code that is already open (another screen of this home) is left
   // alone: showing one from here replaces it, and it closes by itself.
-  usePhonesStore.setState({
+  const locked = status.pin_retry_at !== undefined
+  usePhonesStore.setState((state) => ({
     pinSet: status.pin_set,
-    pinRetryAt: status.pin_retry_at ?? null,
+    pinUnknown: status.pin_unknown,
+    pinLocked: locked,
+    // Only this screen's own clock counts down; the home's time only says "locked".
+    pinRetryAt: locked ? state.pinRetryAt : null,
     flow: { step: 'who', busy: false, failed: false },
-  })
+  }))
 }
 
 /** Leave the "Add a phone" screen: the code stops working. */
 export function closeAddFlow(): void {
   closeWindow()
+  forgetFlowPin()
   setFlow(null)
 }
 
 /** Back to "Who is it for?" (also "Add another"). */
 export function restartAddFlow(): void {
   closeWindow()
+  forgetFlowPin()
   setFlow({ step: 'who', busy: false, failed: false })
 }
 
@@ -205,15 +388,18 @@ async function refreshCode(): Promise<void> {
   scheduleRotation(status.window)
 }
 
-function applyOpenResult(grant: Grant, result: OpenPairingResult, fromPin: boolean): void {
+function applyOpenResult(grant: Grant, result: OpenPairingResult, pin: string | undefined): void {
+  const fromPin = pin !== undefined
   if (result.ok) {
-    const { window, pin_set: pinSet } = result.status
-    usePhonesStore.setState({ pinSet })
+    const { window, pin_set: pinSet, pin_unknown: pinUnknown } = result.status
+    usePhonesStore.setState(fromPin ? { pinSet, pinUnknown, pinLocked: false, pinRetryAt: null } : { pinSet, pinUnknown })
     if (!result.status.available || window === undefined) {
       setFlow({ step: 'unavailable' })
       return
     }
     windowOpen = true
+    forgetFlowPin()
+    if (pin !== undefined) flowPin = pin
     setFlow({ step: 'code', grant, window })
     scheduleRotation(window)
     return
@@ -231,11 +417,16 @@ function applyOpenResult(grant: Grant, result: OpenPairingResult, fromPin: boole
       setFlow({ step: 'pin', grant, mode: 'enter', busy: false, problem: null, retryAt: null })
       return
     case 'pin_wrong':
-      setFlow({ step: 'pin', grant, mode: 'enter', busy: false, problem: 'wrong', retryAt: null })
+    case 'pin_invalid':
+      setFlow({ step: 'pin', grant, mode: 'enter', busy: false, problem: problemOf(result.problem), retryAt: null })
       return
     case 'pin_locked':
-      usePhonesStore.setState({ pinRetryAt: result.retryAt ?? null })
+      noteRefusal('pin_locked', result.retryAt ?? null)
       setFlow(lockedFlow(grant, result.retryAt ?? null))
+      return
+    case 'pin_unknown':
+      noteRefusal('pin_unknown', null)
+      setFlow({ step: 'pin_unknown', grant })
       return
     case 'failed':
       setFlow(
@@ -259,12 +450,15 @@ async function showCode(grant: Grant, pin: string | undefined, busy: AddFlow): P
     if (result.ok && usePhonesStore.getState().flow?.step !== 'code') void api.closePairing()
     return
   }
-  applyOpenResult(grant, result, pin !== undefined)
+  applyOpenResult(grant, result, pin)
 }
 
 function pinFlow(grant: Grant): AddFlow {
-  const { pinSet, pinRetryAt } = usePhonesStore.getState()
+  const { pinSet, pinUnknown, pinLocked, pinRetryAt } = usePhonesStore.getState()
+  if (pinUnknown) return { step: 'pin_unknown', grant }
   if (pinSet && isFuture(pinRetryAt)) return lockedFlow(grant, pinRetryAt)
+  // Locked, for how long unknown: let them try; the home answers with the wait.
+  if (pinSet && pinLocked) return lockedFlow(grant, null)
   return { step: 'pin', grant, mode: pinSet ? 'enter' : 'choose', busy: false, problem: null, retryAt: null }
 }
 
@@ -289,18 +483,26 @@ export async function submitPin(pin: string): Promise<void> {
     const result = await api.setPin({ new: pin })
     if (usePhonesStore.getState().flow !== busy) return
     if (!result.ok) {
-      if (result.problem === 'pin_wrong') {
-        // Someone chose a PIN in the meantime: ask for that one.
-        usePhonesStore.setState({ pinSet: true })
-        setFlow({ ...flow, mode: 'enter', problem: null })
-        return
+      switch (result.problem) {
+        case 'pin_wrong':
+          // Someone chose a PIN in the meantime: ask for that one.
+          usePhonesStore.setState({ pinSet: true })
+          setFlow({ ...flow, mode: 'enter', problem: null })
+          return
+        case 'pin_unknown':
+          noteRefusal('pin_unknown', null)
+          setFlow({ step: 'pin_unknown', grant: flow.grant })
+          return
+        case 'pin_locked':
+          noteRefusal('pin_locked', result.retryAt ?? null)
+          setFlow({ ...flow, problem: 'locked', retryAt: result.retryAt ?? null })
+          return
+        default:
+          setFlow({ ...flow, problem: result.problem === 'pin_invalid' ? 'invalid' : 'failed' })
+          return
       }
-      const problem: PinProblem =
-        result.problem === 'pin_invalid' ? 'invalid' : result.problem === 'pin_locked' ? 'locked' : 'failed'
-      setFlow({ ...flow, problem })
-      return
     }
-    usePhonesStore.setState({ pinSet: true })
+    usePhonesStore.setState({ pinSet: true, pinUnknown: false })
   }
   await showCode(flow.grant, pin, { ...busy, mode: 'enter' })
 }
@@ -326,6 +528,7 @@ function onEvent(event: PhonesEvent): void {
       // The code stays valid for this screen until it is left, so a
       // second phone trying the same code is still noticed.
       stopRotation()
+      if (flowPin !== null) flowPhones.add(added.id)
       setFlow({ step: 'added', phone: added })
       return
     }
@@ -337,13 +540,21 @@ function onEvent(event: PhonesEvent): void {
         label: i18n.t('phones.remove'),
         onClick: () => {
           // Someone is removing a phone they did not expect: say plainly
-          // whether it worked.
-          void removePhone(added.id).then((ok) => {
-            if (ok) toast.success(i18n.t('phones.removed', { name: added.name }))
-            else toast.error(i18n.t('phones.removeFailed', { name: added.name }))
+          // whether it worked (the PIN prompt says so itself).
+          void removePhone(added).then((outcome) => {
+            if (outcome === 'done') toast.success(i18n.t('phones.removed', { name: added.name }))
+            else if (outcome === 'failed') toast.error(i18n.t('phones.removeFailed', { name: added.name }))
           })
         },
       },
+    })
+    return
+  }
+  if (event.kind === 'pin_chosen' || event.kind === 'pin_changed') {
+    // Every admin hears this, so a PIN chosen behind their back is noticed.
+    usePhonesStore.setState({ pinSet: true, pinUnknown: false })
+    toast(i18n.t(event.kind === 'pin_chosen' ? 'phones.pinAlert.chosen' : 'phones.pinAlert.changed'), {
+      id: `pin-alert:${event.kind}`,
     })
     return
   }

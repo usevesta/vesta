@@ -232,6 +232,9 @@ describe('phones', () => {
       type: 'pairing_alert',
       kind: 'window_closed',
     })
+    for (const kind of ['pin_chosen', 'pin_changed'] as const) {
+      expect(decodeServerMessage({ type: 'pairing_alert', kind })).toEqual({ type: 'pairing_alert', kind })
+    }
     expect(decodeServerMessage({ type: 'pairing_alert', kind: 'something_new' })).toBeNull()
     expect(decodeServerMessage({ type: 'pairing_alert' })).toBeNull()
   })
@@ -244,15 +247,33 @@ describe('phones', () => {
   })
 
   it('reads whether a code is being shown', () => {
-    expect(decodePairingStatus({ available: true, pin_set: false })).toEqual({ available: true, pin_set: false })
-    expect(decodePairingStatus({ available: true, pin_set: true, window, pin_retry_at: '2026-01-10T12:05:00Z' })).toEqual({
+    // An older home does not say whether it can check its PIN: it always can.
+    expect(decodePairingStatus({ available: true, pin_set: false })).toEqual({
+      available: true,
+      pin_set: false,
+      pin_unknown: false,
+    })
+    expect(decodePairingStatus({ available: true, pin_set: true, pin_unknown: true })).toEqual({
       available: true,
       pin_set: true,
+      pin_unknown: true,
+    })
+    expect(decodePairingStatus({ available: true, pin_set: true, pin_unknown: 'yes' })).toBeNull()
+    expect(
+      decodePairingStatus({ available: true, pin_set: true, pin_unknown: false, window, pin_retry_at: '2026-01-10T12:05:00Z' }),
+    ).toEqual({
+      available: true,
+      pin_set: true,
+      pin_unknown: false,
       window,
       pin_retry_at: '2026-01-10T12:05:00Z',
     })
     // `null` for "no code" is as good as leaving it out.
-    expect(decodePairingStatus({ available: false, pin_set: true, window: null })).toEqual({ available: false, pin_set: true })
+    expect(decodePairingStatus({ available: false, pin_set: true, window: null })).toEqual({
+      available: false,
+      pin_set: true,
+      pin_unknown: false,
+    })
     expect(decodePairingStatus({ available: true, pin_set: true, window: { ...window, qr: { size: 3, modules: '1' } } })).toBeNull()
     expect(decodePairingStatus({ available: true })).toBeNull()
     expect(decodePairingStatus(null)).toBeNull()

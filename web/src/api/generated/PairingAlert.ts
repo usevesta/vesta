@@ -3,8 +3,8 @@ import type { PairingAlertKind } from "./PairingAlertKind";
 import type { Phone } from "./Phone";
 
 /**
- * WebSocket: something about pairing the people at the panel must see.
- * Sent to admins only.
+ * WebSocket: something about pairing (or the settings PIN) the people at
+ * the panel and every admin must see. Sent to admins only.
  */
 export type PairingAlert = { kind: PairingAlertKind, 
 /**

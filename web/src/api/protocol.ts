@@ -291,6 +291,8 @@ const PHONE_ROLES: Readonly<Record<PhoneRole, true>> = {
 const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
   code_reused: true,
   window_closed: true,
+  pin_chosen: true,
+  pin_changed: true,
 }
 
 /** One phone of `GET /api/v1/phones` (also inside the two WebSocket messages). */
@@ -354,12 +356,15 @@ function decodePairingWindow(value: unknown): PairingWindow | null {
 /** Check the body of `GET /api/v1/pairing` (and of a successful `POST`). */
 export function decodePairingStatus(value: unknown): PairingStatus | null {
   if (!isRecord(value)) return null
-  const { pin_set: pinSet, pin_retry_at: pinRetryAt, available } = value
+  const { pin_set: pinSet, pin_unknown: pinUnknown, pin_retry_at: pinRetryAt, available } = value
   if (typeof pinSet !== 'boolean' || typeof available !== 'boolean' || !optionalString(pinRetryAt)) return null
+  if (pinUnknown !== undefined && typeof pinUnknown !== 'boolean') return null
   const window = value.window === undefined || value.window === null ? undefined : decodePairingWindow(value.window)
   if (window === null) return null
   return {
     pin_set: pinSet,
+    // Older homes do not say: they can always check their PIN.
+    pin_unknown: pinUnknown ?? false,
     available,
     ...(window === undefined ? {} : { window }),
     ...(pinRetryAt === undefined ? {} : { pin_retry_at: pinRetryAt }),

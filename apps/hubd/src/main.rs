@@ -6,6 +6,7 @@
 //! vesta-hubd --config config.json --dashboard dashboard.json --ui web/dist
 //! vesta-hubd --config c.json --dashboard d.json --state-dir /var/lib/vesta/state
 //! vesta-hubd tuya-import devices.json --out config.json # add Tuya devices (writes their keys!)
+//! vesta-hubd clear-settings-pin --data-dir /var/lib/vesta  # a forgotten settings PIN
 //! ```
 //!
 //! Listens on loopback only (`127.0.0.1:8080` by default). Logs go to
@@ -27,7 +28,9 @@
 //! ```
 //!
 //! The settings PIN of a `--dev` hub lives in memory too: none after a
-//! restart.
+//! restart, and the panel may choose one although the simulated home
+//! already has phones of people who live here (a real home with such
+//! phones and no PIN file fails closed instead).
 //!
 //! With `--data-dir DIR` phones are added for real (`vesta-link`): the hub
 //! keeps its own key, the phones of the home and the hashed settings PIN
@@ -41,6 +44,18 @@
 //! vesta-hubd --config config.json --dashboard dashboard.json --data-dir /var/lib/vesta
 //! cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev   # real pairing, simulated devices
 //! ```
+//!
+//! `--dev --data-dir` is real pairing with sign-in off: any program on this
+//! machine could add a phone there, even one that can change settings. So
+//! such a folder is marked as development-only (a `DEVELOPMENT-ONLY` file), a hub
+//! with sign-in on refuses to start on it, and `--dev` only takes an empty
+//! folder or one it marked itself, never a real home's.
+//!
+//! A forgotten settings PIN cannot be reset from the panel. With the hub
+//! stopped, `vesta-hubd clear-settings-pin --data-dir DIR` clears it, so
+//! that the next one can be chosen on the panel (every admin is told).
+//! Deleting the file is not enough: a home with phones of people who live
+//! here and no PIN file keeps the PIN locked (`docs/architecture/pairing.md`).
 
 mod tuya_import;
 
@@ -49,17 +64,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
-use vesta_hub::JsonPinFile;
 use vesta_hub::{
     ApiAuth, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage, UiFiles,
     bind_loopback,
 };
+use vesta_hub::{JsonPinFile, MemoryPinStore, PinRecord, PinStore};
 use vesta_link::{LinkHost, LinkOptions};
 
 /// The simulated home used by `--dev`. No secrets: every device uses the
@@ -148,6 +163,14 @@ enum Tool {
     /// hub config. The config then holds each device's local key, which
     /// controls the device: keep it out of git, chats and screenshots.
     TuyaImport(tuya_import::TuyaImport),
+    /// Forget the settings PIN of the home kept in DIR (a forgotten PIN),
+    /// so the next one can be chosen on the wall panel. Stop the hub
+    /// first. Every admin is told when the new one is chosen.
+    ClearSettingsPin {
+        /// The hub's `--data-dir`.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+    },
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {
@@ -255,9 +278,18 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
 
 /// The settings PIN (hashed) lives next to the link's files.
 const SETTINGS_PIN_FILE: &str = "settings-pin.json";
+/// In a data directory used with `--dev`: what it says, and why a hub with
+/// sign-in on will not use it.
+const DEV_ONLY_MARKER: &str = "DEVELOPMENT-ONLY";
+const DEV_ONLY_TEXT: &str = "This folder was used by `vesta-hubd --dev --data-dir`, with sign-in \
+off: any program on that machine could add phones to it, even ones that can change settings. \
+A hub with sign-in on refuses to start on it. Use another folder for a real home.\n";
 
 /// Creates the data directory, for its owner only (it holds the hub's key).
-fn prepare_data_dir(dir: &Path) -> anyhow::Result<()> {
+/// `dev`: sign-in is off, so the folder is marked development-only, and
+/// only an empty folder or one marked before is taken. Without `dev`, a
+/// marked folder is refused.
+fn prepare_data_dir(dir: &Path, dev: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -265,13 +297,77 @@ fn prepare_data_dir(dir: &Path) -> anyhow::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("could not protect {}", dir.display()))?;
     }
+    let marker = dir.join(DEV_ONLY_MARKER);
+    let marked = marker
+        .try_exists()
+        .with_context(|| format!("could not read {}", dir.display()))?;
+    if dev {
+        if !marked {
+            let used = std::fs::read_dir(dir)
+                .with_context(|| format!("could not read {}", dir.display()))?
+                .next()
+                .is_some();
+            if used {
+                bail!(
+                    "{} already holds a home that was not run with --dev. --dev turns sign-in \
+                     off, so it only uses an empty folder or one it marked itself \
+                     ({DEV_ONLY_MARKER}): pick another folder for development",
+                    dir.display()
+                );
+            }
+        }
+        std::fs::write(&marker, DEV_ONLY_TEXT)
+            .with_context(|| format!("could not write {}", marker.display()))?;
+    } else if marked {
+        bail!(
+            "{} was used by `vesta-hubd --dev`, where sign-in is off: any program on that \
+             machine could have added phones to it, even ones that can change settings. A hub \
+             with sign-in on does not trust it. Use another --data-dir for a real home (its \
+             phones are added again there), or delete this folder",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// `vesta-hubd clear-settings-pin`: writes a record without a PIN, which
+/// lets the panel choose a new one even though the home has phones. Only
+/// with the hub stopped, and only in an existing data directory.
+fn clear_settings_pin(dir: &Path) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        bail!("{} is not a hub's data folder", dir.display());
+    }
+    // The running hub holds this lock (`vesta-link`), and would overwrite
+    // what is written here with what it remembers.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(vesta_link::store::LOCK_FILE))
+        .with_context(|| format!("could not open {}", dir.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("the hub is running on {}: stop it first", dir.display())
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("could not lock {}", dir.display()));
+        }
+    }
+    let file = JsonPinFile::new(dir.join(SETTINGS_PIN_FILE));
+    file.save(&PinRecord::cleared())?;
+    tracing::info!(
+        file = %file.path().display(),
+        "the settings PIN is cleared: start the hub and choose a new one on the wall panel \
+         (\"Add a phone\", \"Someone who lives here\"); every admin is told"
+    );
     Ok(())
 }
 
 /// Starts the home's side of the link (`vesta-link`): its key and its list
 /// of phones live in `dir`.
-async fn start_link(dir: &Path, home_name: &str) -> anyhow::Result<Arc<LinkHost>> {
-    prepare_data_dir(dir)?;
+async fn start_link(dir: &Path, home_name: &str, dev: bool) -> anyhow::Result<Arc<LinkHost>> {
+    prepare_data_dir(dir, dev)?;
     let host = LinkHost::start(LinkOptions::new(dir, home_name))
         .await
         .context("could not start the link for phones")?;
@@ -331,8 +427,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    if let Some(Tool::TuyaImport(import)) = &args.tool {
-        return tuya_import::run(import).await;
+    match &args.tool {
+        Some(Tool::TuyaImport(import)) => return tuya_import::run(import).await,
+        Some(Tool::ClearSettingsPin { data_dir }) => return clear_settings_pin(data_dir),
+        None => {}
     }
 
     let (mut config, dashboard) = load(&args)?;
@@ -353,7 +451,7 @@ async fn main() -> anyhow::Result<()> {
 
     let link = match &args.data_dir {
         Some(dir) => {
-            let link = start_link(dir, &args.home_name).await?;
+            let link = start_link(dir, &args.home_name, args.dev).await?;
             if args.dev {
                 // Sign-in is off, so any program on this machine can add a
                 // phone (even one that can change settings) to this
@@ -370,9 +468,13 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let mut hub = Hub::start(&config, dashboard, &Registry::builtin(), options).await?;
-    if let Some(dir) = &args.data_dir {
-        hub = hub.with_pin_store(JsonPinFile::new(dir.join(SETTINGS_PIN_FILE)))?;
-    }
+    hub = match &args.data_dir {
+        Some(dir) => hub.with_pin_store(JsonPinFile::new(dir.join(SETTINGS_PIN_FILE))),
+        // The simulated home's phones are made up, and forgotten with the
+        // PIN: let the panel choose one.
+        None if args.dev => hub.with_pin_store(MemoryPinStore::cleared()),
+        None => hub,
+    };
     // `--dev` keeps edits in memory: a restart resets the simulated home.
     if let Some(path) = &args.dashboard {
         hub = hub.with_dashboard_store(JsonFileStore::new(path));
@@ -474,6 +576,72 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vesta-hubd-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_folder_used_with_sign_in_off_is_refused_with_it_on() {
+        let dir = temp_dir("dev-only");
+        // A new folder for development: marked as such, and fine for --dev again.
+        prepare_data_dir(&dir, true).unwrap();
+        assert!(dir.join(DEV_ONLY_MARKER).is_file());
+        std::fs::write(dir.join("clients.json"), "{}").unwrap();
+        prepare_data_dir(&dir, true).unwrap();
+
+        // A hub with sign-in on refuses it, and says why.
+        let refused = format!("{:#}", prepare_data_dir(&dir, false).unwrap_err());
+        assert!(refused.contains("sign-in is off"), "{refused}");
+        assert!(refused.contains("another --data-dir"), "{refused}");
+
+        // A real home's folder: --dev keeps out of it.
+        let real = temp_dir("real-home");
+        prepare_data_dir(&real, false).unwrap();
+        prepare_data_dir(&real, false).unwrap();
+        std::fs::write(real.join("clients.json"), "{}").unwrap();
+        let refused = format!("{:#}", prepare_data_dir(&real, true).unwrap_err());
+        assert!(refused.contains("not run with --dev"), "{refused}");
+        assert!(!real.join(DEV_ONLY_MARKER).exists());
+        prepare_data_dir(&real, false).unwrap();
+
+        for dir in [dir, real] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn clearing_the_settings_pin_needs_the_hub_stopped() {
+        assert!(Args::try_parse_from(["vesta-hubd", "clear-settings-pin"]).is_err());
+        let parsed =
+            Args::try_parse_from(["vesta-hubd", "clear-settings-pin", "--data-dir", "/x"]).unwrap();
+        assert!(matches!(parsed.tool, Some(Tool::ClearSettingsPin { .. })));
+
+        let dir = temp_dir("clear-pin");
+        assert!(clear_settings_pin(&dir).is_err(), "no such folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        clear_settings_pin(&dir).unwrap();
+        let cleared = JsonPinFile::new(dir.join(SETTINGS_PIN_FILE))
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(!cleared.has_pin());
+
+        // While a hub holds the folder, nothing is written.
+        std::fs::remove_file(dir.join(SETTINGS_PIN_FILE)).unwrap();
+        let running = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(vesta_link::store::LOCK_FILE))
+            .unwrap();
+        running.try_lock().unwrap();
+        let refused = format!("{:#}", clear_settings_pin(&dir).unwrap_err());
+        assert!(refused.contains("stop it first"), "{refused}");
+        assert!(!dir.join(SETTINGS_PIN_FILE).exists());
+        drop(running);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

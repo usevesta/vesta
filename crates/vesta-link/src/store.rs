@@ -463,46 +463,10 @@ pub enum RenameError {
     Store(StoreError),
 }
 
-/// Trims, drops control characters and cuts to [`MAX_PHONE_NAME_CHARS`].
-/// `None` when nothing is left.
-///
-/// The name comes from the phone and is shown to the household ("(name) was
-/// added"), so characters nobody can see are dropped too: the ones that
-/// reorder the text around them (bidirectional marks, embeddings,
-/// overrides, isolates) and the zero-width and other format characters.
-pub fn clean_name(name: &str) -> Option<String> {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !is_invisible(*c))
-        .take(MAX_PHONE_NAME_CHARS)
-        .collect();
-    let cleaned = cleaned.trim().to_owned();
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-/// Unicode format characters (category Cf) and other invisible ones.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
-}
+/// The one rule for a phone's name, shared with the Hub (which applies it
+/// to names the household types): trims, drops control, invisible and
+/// text-reordering characters, cuts to [`MAX_PHONE_NAME_CHARS`].
+pub use vesta_core::clean_phone_name as clean_name;
 
 /// 128 random bits as text: names a phone or a home without being a key.
 fn opaque_id() -> Result<String, RandomError> {
@@ -903,36 +867,6 @@ mod tests {
         assert!(!leftover.exists());
         assert!(dir.join("notes.tmp").exists());
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn names_from_phones_are_cleaned() {
-        // Nothing invisible survives: zero-width, marks, joiners, tags.
-        assert_eq!(
-            clean_name("Ha\u{200B}ll\u{200F} ph\u{2060}o\u{FEFF}ne\u{E0041}\u{00AD}").as_deref(),
-            Some("Hall phone")
-        );
-        assert_eq!(clean_name("\u{200B}\u{200E}\u{FEFF}"), None);
-        assert_eq!(clean_name("  Hall phone\n").as_deref(), Some("Hall phone"));
-        assert_eq!(
-            clean_name("Tel\u{0}e\u{7}fono").as_deref(),
-            Some("Telefono")
-        );
-        // A name cannot reorder the sentence it is shown in.
-        assert_eq!(
-            clean_name("\u{202E}enohp\u{202C} \u{2066}x\u{2069}").as_deref(),
-            Some("enohp x")
-        );
-        assert_eq!(
-            clean_name("Móvil de la abuela").as_deref(),
-            Some("Móvil de la abuela")
-        );
-        assert_eq!(clean_name(" \t\u{202E} "), None);
-        let long = "é".repeat(MAX_PHONE_NAME_CHARS + 10);
-        assert_eq!(
-            clean_name(&long).map(|n| n.chars().count()),
-            Some(MAX_PHONE_NAME_CHARS)
-        );
     }
 
     #[test]

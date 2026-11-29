@@ -15,6 +15,15 @@ window?: PairingWindow,
  */
 pin_set: boolean, 
 /**
+ * There is a settings PIN (or this home must have one: it has phones
+ * of people who live here) but this Hub cannot check it: its record
+ * is missing, damaged or from a newer version. Nothing that needs the
+ * PIN can be done, and no new one can be chosen from the panel, until
+ * the owner fixes it (`docs/architecture/pairing.md`). `pin_set` is
+ * `true` then.
+ */
+pin_unknown: boolean, 
+/**
  * Too many wrong PINs: no attempt is accepted before this time.
  */
 pin_retry_at?: string, 

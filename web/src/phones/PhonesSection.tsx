@@ -62,10 +62,11 @@ function RenameDialog({ phone, onClose }: { phone: Phone; onClose: () => void })
     event.preventDefault()
     if (!canSave) return
     setBusy(true)
-    void renamePhone(phone.id, name).then((ok) => {
+    void renamePhone(phone, name).then((outcome) => {
       setBusy(false)
-      if (ok) onClose()
-      else toast.error(t('phones.renameFailed'))
+      // `asking`: the PIN prompt takes it from here.
+      if (outcome === 'failed') toast.error(t('phones.renameFailed'))
+      else onClose()
     })
   }
 
@@ -239,10 +240,11 @@ export function PhonesSection() {
         icon="remove"
         onConfirm={() => {
           if (removing === null) return undefined
-          const { id, name } = removing
-          return removePhone(id).then((ok) => {
-            if (ok) toast.success(t('phones.removed', { name }))
-            else toast.error(t('phones.removeFailed', { name }))
+          const { name } = removing
+          // Someone who lives here: the PIN prompt opens once this closes, and reports itself.
+          return removePhone(removing).then((outcome) => {
+            if (outcome === 'done') toast.success(t('phones.removed', { name }))
+            else if (outcome === 'failed') toast.error(t('phones.removeFailed', { name }))
           })
         }}
       />

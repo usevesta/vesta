@@ -20,9 +20,9 @@ use tokio::io::DuplexStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use vesta_core::{
-    LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS,
-    PAIRING_SECRET_ROTATION_SECS, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole,
-    PhoneStream, Timestamp, async_trait,
+    LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, PAIRING_SECRET_ROTATION_SECS, PairingGrant,
+    PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream, Timestamp, async_trait,
+    clean_phone_name, typed_phone_name,
 };
 
 /// Reserved for exactly this (RFC 2606): it never resolves, so a camera
@@ -218,23 +218,21 @@ impl MemoryLink {
     }
 
     /// Plays a phone scanning the code now: the window stays open with a
-    /// new code, and the phone joins with what the window grants, under `name` (trimmed, cut to the longest allowed
-    /// name; "Phone" when empty), and the admins hear about it. `None`
-    /// when no window is open: nobody can join then.
+    /// new code, and the phone joins with what the window grants, under
+    /// `name` (cleaned like the real link does, see
+    /// [`vesta_core::clean_phone_name`]; "Phone" when nothing is left), and
+    /// the admins hear about it. `None` when no window is open: nobody can
+    /// join then.
     pub fn join(&self, name: &str) -> Option<Phone> {
         let mut state = self.shared.state();
         self.shared.current(&mut state)?;
         let grant = state.window.as_ref()?.grant;
-        let name: String = name.trim().chars().take(MAX_PHONE_NAME_CHARS).collect();
+        let name = clean_phone_name(name).unwrap_or_else(|| "Phone".to_owned());
         let now = Timestamp::now();
         state.next_phone += 1;
         let phone = Phone {
             id: format!("phone-{}", state.next_phone),
-            name: if name.is_empty() {
-                "Phone".to_owned()
-            } else {
-                name
-            },
+            name,
             role: grant.role,
             added_at: now,
             expires_at: grant.guest_until.filter(|_| grant.role == PhoneRole::Guest),
@@ -349,10 +347,7 @@ impl PhoneLink for MemoryLink {
     }
 
     async fn rename_phone(&self, id: &str, name: &str) -> Result<Phone, LinkError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_PHONE_NAME_CHARS {
-            return Err(LinkError::InvalidName);
-        }
+        let name = typed_phone_name(name).ok_or(LinkError::InvalidName)?;
         let now = Timestamp::now();
         let renamed = {
             let mut state = self.shared.state();
@@ -361,7 +356,7 @@ impl PhoneLink for MemoryLink {
                 .iter_mut()
                 .find(|phone| phone.id == id && listed(phone, now))
                 .ok_or(LinkError::UnknownPhone)?;
-            phone.name = name.to_owned();
+            phone.name = name;
             phone.clone()
         };
         self.shared.tell(LinkEvent::PhonesChanged);
@@ -483,7 +478,7 @@ mod tests {
         let until = later(now, Duration::from_secs(3600));
         link.open_window(guest(Some(until))).await.unwrap();
         let shown = link.window().await.unwrap().link;
-        let phone = link.join("  Visitor's phone  ").unwrap();
+        let phone = link.join("  Visitor's\u{202E} phone  ").unwrap();
         assert_ne!(
             link.window().await.unwrap().link,
             shown,
@@ -509,7 +504,12 @@ mod tests {
         let renamed = link.rename_phone(&phone.id, " Guest ").await.unwrap();
         assert_eq!(renamed.name, "Guest");
         assert_eq!(events.try_recv().unwrap(), LinkEvent::PhonesChanged);
-        for bad in ["", "   ", &"x".repeat(MAX_PHONE_NAME_CHARS + 1)] {
+        for bad in [
+            "",
+            "   ",
+            "Guest\u{200B}",
+            &"x".repeat(vesta_core::MAX_PHONE_NAME_CHARS + 1),
+        ] {
             assert_eq!(
                 link.rename_phone(&phone.id, bad).await.unwrap_err(),
                 LinkError::InvalidName
