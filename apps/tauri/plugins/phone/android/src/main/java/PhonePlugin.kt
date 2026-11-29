@@ -1,5 +1,5 @@
 // The phone's side of the app on Android. Called from Rust only
-// (`tauri-plugin-vesta-phone`); the plugin has no permissions, so the page
+// (`tauri-plugin-vesta-phone`); the plugin grants the page no permissions, so it
 // cannot reach these commands.
 //
 // - The link in the code on the wall panel when Android opens the app with
@@ -9,24 +9,37 @@
 //   the no-backup folder Rust keeps them and the list of homes in.
 // - A Wi-Fi multicast lock while VESTA is on screen, so the phone can find
 //   its home by name when the home's address changed.
+// - Reading the code on the wall panel with the app's own scanner
+//   (CodeScanner.kt, QrReader.kt: CameraX and ZXing, no Google services):
+//   the camera permission (`checkPermissions`, `requestPermissions`, built
+//   into every Tauri plugin), the app's page in the phone's settings, a
+//   scan and its cancel. The text read goes back to Rust only. And whether
+//   Google's scanner could read right now instead (SystemReader.kt).
+//
+// Tauri runs these commands on Android's main thread.
 
 package com.usevesta.phone
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
+import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.concurrent.Executors
 
 @InvokeArg
 class SealArgs {
@@ -40,7 +53,13 @@ class OpenArgs {
     lateinit var sealed: String
 }
 
-@TauriPlugin
+@InvokeArg
+class ScanArgs {
+    /** Numbers the scan, from Rust: a cancel names the last one it means. */
+    var ticket: Long = 0
+}
+
+@TauriPlugin(permissions = [Permission(strings = [Manifest.permission.CAMERA], alias = "camera")])
 class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private const val TAG = "VestaPhone"
@@ -50,6 +69,11 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private val context = activity.applicationContext
+
+    private val scanner = CodeScanner(activity)
+
+    /** Asking Play services waits: never on the main thread. */
+    private val asking = Executors.newSingleThreadExecutor()
 
     /** The last link Android opened the app with, until Rust takes it. */
     @Volatile
@@ -65,6 +89,11 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
         take(activity, activity.intent)
         // The plugin starts with the activity already on screen.
         holdMulticast(true)
+    }
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        scanner.attach(webView)
     }
 
     private fun take(activity: Activity, intent: Intent?) {
@@ -153,6 +182,53 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("gone")
         } catch (error: Exception) {
             Log.w(TAG, "could not open a key: ${error.javaClass.simpleName}")
+            invoke.reject("failed")
+        }
+    }
+
+    /**
+     * Reads one code with the app's own scanner: `{"result": "read", "text":
+     * …}` once one is read, or `cancelled`, `refused` (no camera permission)
+     * or `failed` (the camera did not start).
+     */
+    @Command
+    fun scan(invoke: Invoke) {
+        val args = invoke.parseArgs(ScanArgs::class.java)
+        scanner.scan(args.ticket, invoke)
+    }
+
+    /** Ends scan `ticket` (answered `cancelled`), even one still on its way. */
+    @Command
+    fun cancelScan(invoke: Invoke) {
+        val args = invoke.parseArgs(ScanArgs::class.java)
+        scanner.cancel(args.ticket)
+        invoke.resolve()
+    }
+
+    /** `{"state": "absent" | "unavailable" | "not_downloaded" | "ready"}`: see SystemReader.kt. */
+    @Command
+    fun systemReader(invoke: Invoke) {
+        asking.execute {
+            invoke.resolve(JSObject().put("state", SystemReader.state(context)))
+        }
+    }
+
+    /**
+     * This app's page in the phone's settings, after a "no" for good.
+     * Answers at once; the page looks again when the person is back.
+     */
+    @Command
+    fun openAppSettings(invoke: Invoke) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", activity.packageName, null),
+            )
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(intent)
+            invoke.resolve()
+        } catch (error: Exception) {
+            Log.w(TAG, "could not open the app's settings: ${error.javaClass.simpleName}")
             invoke.reject("failed")
         }
     }

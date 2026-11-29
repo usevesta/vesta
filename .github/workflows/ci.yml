@@ -47,6 +47,14 @@ jobs:
         run: |
           cargo clippy -p vesta-app --all-targets --locked -- -D warnings
           cargo test -p vesta-app --locked
+      # The phone's own code reader (`QrReader.kt`, ZXing) against codes made
+      # hard to read the way a screen at arm's length is: plain JVM, no
+      # Android SDK, with the Android project's Gradle wrapper and the
+      # runner's JDK 17.
+      - name: The phone's code reader (Kotlin, on the JVM)
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
+        run: apps/tauri/src-tauri/gen/android/gradlew --no-daemon -p apps/tauri/plugins/phone/reader-tests test
       - name: TypeScript bindings are up to date
         run: |
           if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
