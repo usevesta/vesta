@@ -7,6 +7,10 @@
 //!   start.
 //! - `link.json`: the port the link listened on, so the next start listens
 //!   on the same one and phones find the home where they left it.
+//! - `lookup.key`: the secret the home's name on the home network is
+//!   derived from (32 raw bytes), made on first start and given to each
+//!   phone when it is added, so phones find the home when its address
+//!   changes (`lookup`).
 //!
 //! All are written to a temporary file and renamed, with mode 0600 on
 //! unix. On Android the data dir is app-private storage; wrapping
@@ -22,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use vesta_core::pairing::{MAX_PHONE_NAME_CHARS, PairingGrant, Phone, PhoneRole};
 
 use crate::RandomError;
+use crate::lookup::{LookupSecret, SECRET_LEN};
 
 pub const CLIENTS_FILE: &str = "clients.json";
 pub const IDENTITY_FILE: &str = "identity.key";
@@ -29,6 +34,8 @@ pub const IDENTITY_FILE: &str = "identity.key";
 pub const LINK_FILE: &str = "link.json";
 /// Version of `link.json`.
 pub const LINK_SCHEMA_VERSION: u32 = 1;
+/// The secret the home's name on the home network is derived from.
+pub const LOOKUP_FILE: &str = "lookup.key";
 /// Held (an OS file lock) by the one hub that uses the data directory.
 pub const LOCK_FILE: &str = "clients.lock";
 /// Version of `clients.json`.
@@ -454,7 +461,7 @@ fn sweep_temp_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = [CLIENTS_FILE, IDENTITY_FILE, LINK_FILE]
+        let ours = [CLIENTS_FILE, IDENTITY_FILE, LINK_FILE, LOOKUP_FILE]
             .iter()
             .any(|file| name.starts_with(&format!(".{file}.")));
         if ours && name.ends_with(".tmp") {
@@ -546,15 +553,61 @@ pub fn load_or_create_identity(dir: &Path) -> Result<SecretKey, StoreError> {
     }
 }
 
-/// An identity file readable by others (copied by hand, restored from a
-/// backup) is made private again.
+/// The secret the home's name on the home network is derived from
+/// (`lookup.key` in `dir`), created on first start with the OS CSPRNG.
+///
+/// A file of the wrong size is replaced with a new secret, and the log says
+/// so: the link must not stop over it, and the old secret is unusable
+/// anyway. Phones added before then keep reaching the home at the
+/// addresses they know, but cannot find it by name if its address changes
+/// until they are added again. Any other read error is an error, as for
+/// `identity.key`.
+pub fn load_or_create_lookup_secret(dir: &Path) -> Result<LookupSecret, StoreError> {
+    let path = dir.join(LOOKUP_FILE);
+    match std::fs::read(&path) {
+        Ok(mut bytes) => {
+            let secret: Result<[u8; SECRET_LEN], _> = bytes.as_slice().try_into();
+            bytes.fill(0);
+            match secret {
+                Ok(mut secret) => {
+                    tighten(&path).map_err(|e| io(LOOKUP_FILE, e))?;
+                    let secret_key = LookupSecret::from_bytes(secret);
+                    secret.fill(0);
+                    Ok(secret_key)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "{LOOKUP_FILE} was damaged: made a new one. Phones added before cannot \
+                         find this home by name if its address changes, until they are added again"
+                    );
+                    create_lookup_secret(dir, &path)
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => create_lookup_secret(dir, &path),
+        Err(source) => Err(io(LOOKUP_FILE, source)),
+    }
+}
+
+fn create_lookup_secret(dir: &Path, path: &Path) -> Result<LookupSecret, StoreError> {
+    std::fs::create_dir_all(dir).map_err(|e| io(LOOKUP_FILE, e))?;
+    let secret = LookupSecret::generate()?;
+    crate::write_private(path, secret.expose()).map_err(|e| io(LOOKUP_FILE, e))?;
+    Ok(secret)
+}
+
+/// A key file readable by others (copied by hand, restored from a backup)
+/// is made private again.
 fn tighten(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path)?.permissions().mode();
         if mode & 0o077 != 0 {
-            tracing::warn!("the home's identity file was readable by others; made it private");
+            tracing::warn!(
+                file = %path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                "a key file of the home was readable by others; made it private"
+            );
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -693,6 +746,36 @@ mod tests {
             load_or_create_identity(&dir).unwrap();
             assert_eq!(mode(&path), 0o600);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_lookup_secret_is_created_once_private_and_apart_from_the_identity() {
+        let dir = temp_dir("lookup");
+        let first = load_or_create_lookup_secret(&dir).unwrap();
+        let again = load_or_create_lookup_secret(&dir).unwrap();
+        assert_eq!(
+            first, again,
+            "the same secret, so the same name, every start"
+        );
+        let path = dir.join(LOOKUP_FILE);
+        assert_eq!(std::fs::read(&path).unwrap(), first.expose());
+        let identity = load_or_create_identity(&dir).unwrap();
+        assert_ne!(&identity.to_bytes(), first.expose());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(mode(&path), 0o600);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            load_or_create_lookup_secret(&dir).unwrap();
+            assert_eq!(mode(&path), 0o600);
+        }
+
+        // A damaged file does not stop the home: a new secret replaces it.
+        std::fs::write(&path, b"short").unwrap();
+        let replaced = load_or_create_lookup_secret(&dir).unwrap();
+        assert_ne!(replaced, first);
+        assert_eq!(load_or_create_lookup_secret(&dir).unwrap(), replaced);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

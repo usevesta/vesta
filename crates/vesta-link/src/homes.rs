@@ -4,9 +4,11 @@
 //! - `homes.json` in the app's private data folder: per home its public key
 //!   (the hub's `EndpointId`), the opaque home id, the home's name and an
 //!   optional name given on this phone, the role, a guest's end time and
-//!   the addresses where it answered. Plus which home is active: one at a
-//!   time. Written to a temporary file and renamed, mode `0600` on unix,
-//!   with a `schema_version`.
+//!   the addresses where it answered, and the home's lookup secret (to find
+//!   it on the home network when those addresses stop working). Plus which
+//!   home is active: one at a time. Written to a temporary file and
+//!   renamed, mode `0600` on unix, with a `schema_version` (2; version 1
+//!   files, from before homes carried a lookup secret, are still read).
 //! - The phone's private key for each home goes to a [`KeyStore`], never to
 //!   this file. Today that is [`FileKeyStore`](crate::client::FileKeyStore)
 //!   (a `0600` file per home); OS keystores are a later, per-platform task.
@@ -25,13 +27,15 @@ use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
 use crate::client::{Home, Joined, KeyStore, KeyStoreError, MAX_HOME_NAME_CHARS};
+use crate::lookup::LookupSecret;
 use crate::payload::is_home_network;
 
 pub const HOMES_FILE: &str = "homes.json";
 /// Held while `homes.json` is being changed.
 pub const LOCK_FILE: &str = "homes.lock";
-/// Version of `homes.json`.
-pub const HOMES_SCHEMA_VERSION: u32 = 1;
+/// Version of `homes.json`. 2 added the lookup secret: an older version
+/// refuses the file instead of writing it back without the secrets.
+pub const HOMES_SCHEMA_VERSION: u32 = 2;
 /// Addresses remembered per home, newest first.
 pub const MAX_CACHED_ADDRS: usize = 8;
 
@@ -102,6 +106,8 @@ struct StoredHome {
     expires_at: Option<Timestamp>,
     addrs: Vec<SocketAddr>,
     added_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lookup: Option<LookupSecret>,
 }
 
 impl StoredHome {
@@ -114,6 +120,7 @@ impl StoredHome {
                 role: self.role,
                 expires_at: self.expires_at,
                 addrs: self.addrs.clone(),
+                lookup: self.lookup.clone(),
             },
             name: self.name.clone(),
             added_at: self.added_at,
@@ -200,6 +207,7 @@ impl Homes {
             expires_at: home.expires_at,
             addrs: home_addrs(home.addrs.iter().copied()),
             added_at: now,
+            lookup: home.lookup,
         };
         let entry = stored.entry();
         let saved = self.change(|file| {
@@ -416,6 +424,9 @@ fn sweep_temp_files(dir: &Path) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
     use super::*;
     use crate::client::FileKeyStore;
 
@@ -444,6 +455,7 @@ mod tests {
                     // Never kept: not a home-network address.
                     "203.0.113.7:4000".parse().unwrap(),
                 ],
+                lookup: Some(crate::lookup::LookupSecret::generate().unwrap()),
             },
             key: crate::new_secret_key().unwrap(),
         }
@@ -497,7 +509,7 @@ mod tests {
             }
         }
         let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
-        assert!(raw.contains("\"schema_version\": 1"));
+        assert!(raw.contains("\"schema_version\": 2"));
         assert!(!raw.contains("203.0.113.7"));
         #[cfg(unix)]
         {
@@ -541,6 +553,36 @@ mod tests {
         let err = homes.key(&home.home.hub).unwrap_err();
         assert!(matches!(err, HomesError::KeyMissing));
         assert!(err.needs_adding_again());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_lookup_secret_is_kept_and_version_1_files_are_still_read() {
+        let dir = temp_dir();
+        let homes = open(&dir);
+        let joined = joined("Home", PhoneRole::Member);
+        let secret = joined.home.lookup.clone().unwrap();
+        let hub = homes.add(joined).unwrap().home.hub;
+        drop(homes);
+        let homes = open(&dir);
+        assert_eq!(homes.get(&hub).unwrap().home.lookup, Some(secret.clone()));
+        let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
+        assert!(raw.contains(&URL_SAFE_NO_PAD.encode(secret.expose())));
+        drop(homes);
+
+        // A file from before homes carried a secret: read, and such a home
+        // is simply never looked up.
+        let old = format!(
+            r#"{{"schema_version": 1, "active": "{hub}", "homes": [{{"hub": "{hub}",
+            "home_id": "id", "home_name": "Home", "role": "member",
+            "addrs": ["192.168.1.20:4000"], "added_at": "2026-01-01T00:00:00Z"}}]}}"#
+        );
+        std::fs::write(dir.join(HOMES_FILE), old).unwrap();
+        let homes = open(&dir);
+        assert_eq!(homes.get(&hub).unwrap().home.lookup, None);
+        homes.rename(&hub, "Flat").unwrap();
+        let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
+        assert!(raw.contains("\"schema_version\": 2"), "written back as 2");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -605,11 +647,11 @@ mod tests {
         assert!(matches!(err, HomesError::Damaged));
         std::fs::write(
             dir.join(HOMES_FILE),
-            br#"{"schema_version": 2, "homes": [], "something_new": true}"#,
+            br#"{"schema_version": 3, "homes": [], "something_new": true}"#,
         )
         .unwrap();
         let err = Homes::open(&dir, FileKeyStore::new(dir.join("keys"))).unwrap_err();
-        assert!(matches!(err, HomesError::NewerSchema { found: 2 }));
+        assert!(matches!(err, HomesError::NewerSchema { found: 3 }));
         assert!(
             std::fs::read_to_string(dir.join(HOMES_FILE))
                 .unwrap()

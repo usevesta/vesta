@@ -153,9 +153,11 @@ curl -X POST localhost:8080/api/v1/dev/code-reused                        # "Som
 With `--data-dir DIR` phones are added for real through `crates/vesta-link`, on the home network
 only: the hub keeps its key, its phones, the hashed settings PIN and the port its link listens on
 (so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
-are gone. No app scans the code yet, so a small example joins in a
-phone's place. It reads the link the code holds from standard input (read the code with any QR
-reader; the link carries a secret, so keep it out of the shell history):
+are gone. It also announces itself on the home network with multicast DNS, under a name only its
+phones can work out, so they find it when its address or port changes (`--home DIR` does the same,
+with its folder). No app scans the code yet, so a small example joins in a phone's place. It
+reads the link the code holds from standard input (read the code with any QR reader; the link
+carries a secret, so keep it out of the shell history):
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
@@ -186,6 +188,8 @@ forwards only `/api` to the active home over the encrypted link:
 cargo run -p vesta-link --features client --example phone -- homes /tmp/vesta-phone      # * marks the active one
 cargo run -p vesta-link --features client --example phone -- use /tmp/vesta-phone 2      # switch homes
 cargo run -p vesta-link --features client --example phone -- run /tmp/vesta-phone --ui web/dist [--port 9100]
+# the same, and look the home up on the home network when nobody answers where it was
+cargo run -p vesta-link --features client,mdns --example phone -- run /tmp/vesta-phone --ui web/dist
 ```
 
 `run` prints a one-time sign-in URL (valid once, for 60 s; press Enter for another). Open it in a

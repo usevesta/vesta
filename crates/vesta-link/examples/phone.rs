@@ -11,6 +11,9 @@
 //! cargo run -p vesta-link --features client --example phone -- remove /tmp/vesta-phone 2
 //! # Serve the UI (a built web/dist) and the active home's API on 127.0.0.1
 //! cargo run -p vesta-link --features client --example phone -- run /tmp/vesta-phone --ui web/dist
+//! # The same, and look the home up on the home network (multicast DNS) when
+//! # nobody answers where it was: its address or port changed
+//! cargo run -p vesta-link --features client,mdns --example phone -- run /tmp/vesta-phone --ui web/dist
 //! ```
 //!
 //! `run` prints a one-time sign-in URL (valid once, for 60 s; press Enter
@@ -149,6 +152,11 @@ async fn run(homes: Homes, rest: &[String]) -> Result<()> {
     let mut options = ProxyOptions::new(Arc::new(files));
     options.port = port;
     options.extra_origins = extra_origins;
+    #[cfg(feature = "mdns")]
+    {
+        options.finder = Some(Arc::new(vesta_link::lookup::Mdns::new()));
+        eprintln!("Looks the home up on the home network when it moves");
+    }
     let homes = Arc::new(homes);
     let proxy = PhoneProxy::start(options, homes.clone()).await?;
     eprintln!("Listening on {}", proxy.origin());

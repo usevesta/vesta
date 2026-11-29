@@ -21,6 +21,7 @@ use jiff::Timestamp;
 use vesta_core::pairing::PhoneRole;
 
 use crate::RandomError;
+use crate::lookup::LookupSecret;
 use crate::payload::{PairingPayload, PayloadError, is_home_network};
 use crate::wire::{ALPN_API, ALPN_PAIR, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close};
 
@@ -32,8 +33,11 @@ pub const MAX_HOME_NAME_CHARS: usize = vesta_core::MAX_HOME_NAME_CHARS;
 /// [`connect_within`] for a different wait).
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What the app stores about a home after joining it. No secret in here:
-/// the key goes to the [`KeyStore`].
+/// What the app stores about a home after joining it. The phone's key is
+/// not in here: it goes to the [`KeyStore`]. The one secret kept here is
+/// the home's lookup secret (`pairing.md`, "Data at rest"), which opens
+/// nothing: it only lets this phone recognise the home's name on the home
+/// network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
     /// The home's public key: its address, and the only key this phone
@@ -48,6 +52,11 @@ pub struct Home {
     pub expires_at: Option<Timestamp>,
     /// Where the home answered last (from the QR code at first).
     pub addrs: Vec<SocketAddr>,
+    /// What the home's name on the home network is derived from, to find
+    /// it when its addresses stop working. `None` only for homes joined
+    /// before homes carried one (`homes.json` version 1): those are never
+    /// looked up.
+    pub lookup: Option<LookupSecret>,
 }
 
 /// The result of [`pair`]: the home, and this phone's key for it.
@@ -123,7 +132,7 @@ pub async fn pair(
         .map_err(|_| PairError::Unreachable)?;
     let result = pair_on(&endpoint, &payload, suggested_name, STEP_TIMEOUT).await;
     endpoint.close().await;
-    let (home_id, home_name, role, expires_at) = result?;
+    let (home_id, home_name, role, expires_at, lookup) = result?;
     Ok(Joined {
         home: Home {
             hub: payload.hub,
@@ -135,17 +144,21 @@ pub async fn pair(
             role,
             expires_at,
             addrs: payload.addrs,
+            lookup: Some(lookup),
         },
         key,
     })
 }
+
+/// What a home says when this phone joins it.
+type Paired = (String, String, PhoneRole, Option<Timestamp>, LookupSecret);
 
 async fn pair_on(
     endpoint: &Endpoint,
     payload: &PairingPayload,
     suggested_name: &str,
     timeout: Duration,
-) -> Result<(String, String, PhoneRole, Option<Timestamp>), PairError> {
+) -> Result<Paired, PairError> {
     // Only the key from the QR code: iroh's TLS refuses any other.
     let addr = hub_addr(payload.hub, &payload.addrs);
     let conn = step(timeout, endpoint.connect(addr, ALPN_PAIR))
@@ -176,13 +189,16 @@ async fn pair_on(
     };
     conn.close(VarInt::from_u32(close::DONE), b"");
 
+    // A home of an older version sends no lookup secret: refused here as
+    // something this version does not understand.
     match serde_json::from_slice(&bytes).map_err(|_| PairError::Protocol)? {
         PairResponse::Paired {
             home_id,
             home_name,
             role,
             expires_at,
-        } => Ok((home_id, home_name, role, expires_at)),
+            lookup,
+        } => Ok((home_id, home_name, role, expires_at, lookup)),
         PairResponse::AlreadyUsed => Err(PairError::AlreadyUsed),
         PairResponse::Refused => Err(PairError::Refused),
     }
@@ -223,10 +239,14 @@ impl HomeConnection {
     }
 
     /// Where the home answers on this connection: worth remembering for
-    /// the next one. Home-network addresses only, as everywhere else.
+    /// the next one. The path in use first (the cache is tried in this
+    /// order), home-network addresses only, as everywhere else.
     pub fn remote_addrs(&self) -> Vec<SocketAddr> {
         let mut addrs = Vec::new();
-        for path in self.conn.paths().iter() {
+        let paths = self.conn.paths();
+        let mut paths: Vec<_> = paths.iter().collect();
+        paths.sort_by_key(|path| !path.is_selected());
+        for path in paths {
             if let TransportAddr::Ip(addr) = path.remote_addr()
                 && is_home_network(addr.ip())
                 && !addrs.contains(addr)
@@ -469,9 +489,12 @@ mod tests {
                 role: PhoneRole::Member,
                 expires_at: None,
                 addrs: Vec::new(),
+                lookup: Some(LookupSecret::from_bytes([7; 32])),
             },
             key,
         };
-        assert!(format!("{joined:?}").contains("<redacted>"));
+        let shown = format!("{joined:?}");
+        assert!(shown.contains("key: \"<redacted>\""));
+        assert!(shown.contains("LookupSecret(<redacted>)"));
     }
 }

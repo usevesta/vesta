@@ -25,11 +25,22 @@ client = [
     "dep:percent-encoding",
     "tokio/net",
 ]
+# Announcing the home and looking it up with multicast DNS
+# (`lookup::Mdns`), for either side. Desktop and Android builds; not iOS,
+# where multicast needs Apple's entitlement and Bonjour goes through the
+# system (an app there supplies its own `lookup::Finder`).
+mdns = ["dep:mdns-sd"]
 
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 getrandom.workspace = true
+# The home's name on the network is an HMAC-SHA256 of a per-home secret
+# (`lookup`): standard primitives, RustCrypto, as elsewhere in the
+# workspace.
+hmac.workspace = true
+sha2.workspace = true
+mdns-sd = { workspace = true, optional = true }
 iroh.workspace = true
 jiff.workspace = true
 serde.workspace = true
@@ -73,6 +84,14 @@ required-features = ["hub", "client"]
 [[test]]
 name = "proxy"
 required-features = ["hub", "client"]
+
+[[test]]
+name = "lookup"
+required-features = ["hub", "client"]
+
+[[test]]
+name = "mdns"
+required-features = ["hub", "client", "mdns"]
 
 [lints]
 workspace = true

@@ -1,6 +1,15 @@
 //! The active home: one connection on `vesta/api/1`, kept up for as long as
 //! the home is active, and the plain outcomes the app shows.
+//!
+//! Each attempt tries the cached addresses first. Only when they fail
+//! (nobody answers there) and a [`Finder`] is set, the home is looked up by
+//! its name on the home network, and the addresses found are tried; the
+//! connection that works refreshes the cache. Lookups back off on their own
+//! ([`Settings::lookup_retry`]) and never change what the status says: a
+//! false answer can only make an attempt fail, as the home's key is checked
+//! on every connection.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -16,6 +25,7 @@ use vesta_core::pairing::PhoneRole;
 use crate::SecretKey;
 use crate::client::{self, ClientOptions, ConnectError, Home, HomeConnection};
 use crate::homes::Homes;
+use crate::lookup::{self, Finder, LookupSecret};
 
 /// What the app shows about the active home. Typed: nothing to parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +133,46 @@ pub(crate) struct Settings {
     pub connect_timeout: Duration,
     pub retry: Retry,
     pub now: Now,
+    /// Looks the home up when its cached addresses fail; `None`: never.
+    pub finder: Option<Arc<dyn Finder>>,
+    /// How long one lookup may take.
+    pub lookup_timeout: Duration,
+    /// How often lookups are made while they find nothing that answers.
+    pub lookup_retry: Retry,
+}
+
+/// When the home was last looked up, and how many lookups in a row found
+/// nothing that answered.
+#[derive(Debug, Default)]
+struct Lookups {
+    last: Option<Instant>,
+    failures: u32,
+}
+
+impl Lookups {
+    /// Another lookup may start now: the first after the cached addresses
+    /// fail, then with backoff (sooner, but never closer than `min_gap`,
+    /// while a request is waiting).
+    fn due(&self, retry: &Retry, waiting: bool) -> bool {
+        let Some(last) = self.last else {
+            return true;
+        };
+        let wait = if waiting {
+            retry.min_gap
+        } else {
+            retry.delay(self.failures).max(retry.min_gap)
+        };
+        last.elapsed() >= wait
+    }
+
+    fn done(&mut self, reached: bool) {
+        if reached {
+            *self = Self::default();
+        } else {
+            self.last = Some(Instant::now());
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
 }
 
 impl Upstream {
@@ -171,8 +221,14 @@ impl Upstream {
             connect_timeout,
             retry,
             now,
+            finder,
+            lookup_timeout,
+            lookup_retry,
         } = settings;
         let mut failures: u32 = 0;
+        let mut lookups = Lookups::default();
+        // A request is waiting for the home (it cut the last wait short).
+        let mut waiting = false;
         loop {
             if failures == 0 {
                 self.set(LinkState::Connecting);
@@ -185,11 +241,30 @@ impl Upstream {
                 .get(&home.hub)
                 .map(|entry| entry.home)
                 .unwrap_or_else(|| home.clone());
-            match client::connect_within(&current, key.clone(), &client, connect_timeout).await {
+            let mut result =
+                client::connect_within(&current, key.clone(), &client, connect_timeout).await;
+            // Nobody answered where the home used to be: look for it.
+            if matches!(result, Err(ConnectError::Unreachable))
+                && let (Some(finder), Some(secret)) = (&finder, &current.lookup)
+                && lookups.due(&lookup_retry, waiting)
+            {
+                let found = look_up(finder.as_ref(), secret, lookup_timeout).await;
+                if !found.is_empty() {
+                    result = connect_found(&current, found, &key, &client, connect_timeout).await;
+                }
+                // Reached means the home answered, even to refuse.
+                lookups.done(!matches!(result, Err(ConnectError::Unreachable)));
+            }
+            waiting = false;
+            match result {
                 Ok(conn) => {
                     failures = 0;
                     let conn = Arc::new(conn);
-                    remember_addrs(&homes, home.hub, conn.remote_addrs());
+                    // Where the home answered is saved before anyone hears
+                    // "connected": the next attempt, and whoever reads the
+                    // homes, finds it first, and two connections in a row
+                    // can never save their addresses out of order.
+                    remember_addrs(&homes, home.hub, conn.remote_addrs()).await;
                     // The connection first, then the status: whoever sees
                     // "connected" finds it.
                     *self.conn() = Some(conn.clone());
@@ -222,7 +297,7 @@ impl Upstream {
                         () = async {
                             self.nudge.notified().await;
                             tokio::time::sleep_until(earliest).await;
-                        } => {}
+                        } => waiting = true,
                     }
                 }
             }
@@ -283,6 +358,69 @@ impl Upstream {
     }
 }
 
+/// Where the home announced under `secret`'s name answers, as far as one
+/// bounded lookup can tell: home-network addresses only. Never trusted:
+/// the connection that follows checks the home's key.
+async fn look_up(finder: &dyn Finder, secret: &LookupSecret, timeout: Duration) -> Vec<SocketAddr> {
+    // The finder may be the app's own: bound it here too, with a little
+    // slack so a finder that keeps to `timeout` is never cut off.
+    let bound = timeout.saturating_add(Duration::from_secs(1));
+    let found = tokio::time::timeout(bound, finder.find(&secret.name(), timeout)).await;
+    match found {
+        Ok(Ok(found)) => lookup::usable(found),
+        Ok(Err(err)) => {
+            tracing::debug!("could not look the home up on the home network: {err}");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Tries every address a lookup found, each in its own attempt and all at
+/// once. One attempt over all of them would race: whichever endpoint
+/// answers first is the one the handshake is made with, so a false answer
+/// (another endpoint at one of the addresses) could fail the attempt that
+/// the home's own address would have won. Only the home can complete a
+/// handshake with its key, so the first attempt that gets anything but
+/// "nobody answers" speaks for the home.
+async fn connect_found(
+    home: &Home,
+    found: Vec<SocketAddr>,
+    key: &SecretKey,
+    client: &ClientOptions,
+    timeout: Duration,
+) -> Result<HomeConnection, ConnectError> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for addr in found {
+        let home = Home {
+            addrs: vec![addr],
+            ..home.clone()
+        };
+        let (key, client) = (key.clone(), client.clone());
+        attempts.spawn(async move { client::connect_within(&home, key, &client, timeout).await });
+    }
+    let mut outcome = Err(ConnectError::Unreachable);
+    while let Some(done) = attempts.join_next().await {
+        match done {
+            Ok(Err(ConnectError::Unreachable)) | Err(_) => {}
+            Ok(other) => {
+                outcome = other;
+                break;
+            }
+        }
+    }
+    // The others end on their own (within `timeout`); one that reaches the
+    // home as well is hung up on.
+    tokio::spawn(async move {
+        while let Some(done) = attempts.join_next().await {
+            if let Ok(Ok(extra)) = done {
+                extra.close().await;
+            }
+        }
+    });
+    outcome
+}
+
 /// The home refused this phone: a guest whose time is over (by this
 /// phone's clock: the home closes both cases the same way), or removed.
 fn refused(home: &Home, now: &Now) -> LinkState {
@@ -294,18 +432,22 @@ fn refused(home: &Home, now: &Now) -> LinkState {
     }
 }
 
-/// Where the home answered, for the next time. Off the async threads; a
-/// failure only costs a slower start next time.
-fn remember_addrs(homes: &Arc<Homes>, hub: EndpointId, addrs: Vec<std::net::SocketAddr>) {
+/// Where the home answered, for the next time, first in the cache. Off
+/// the async threads, but awaited: a save that is still pending would let
+/// the next attempt start from the old addresses. A failure only costs a
+/// slower start next time. Nothing is written when nothing changed (the
+/// usual case).
+async fn remember_addrs(homes: &Arc<Homes>, hub: EndpointId, addrs: Vec<std::net::SocketAddr>) {
     if addrs.is_empty() {
         return;
     }
     let homes = homes.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(err) = homes.remember_addrs(&hub, &addrs) {
-            tracing::debug!("could not remember where the home answered: {err}");
-        }
-    });
+    let saved = tokio::task::spawn_blocking(move || homes.remember_addrs(&hub, &addrs)).await;
+    match saved {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!("could not remember where the home answered: {err}"),
+        Err(err) => tracing::debug!("could not remember where the home answered: {err}"),
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +460,29 @@ mod tests {
         let waits: Vec<u64> = (1..=8).map(|n| retry.delay(n).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(retry.delay(u32::MAX), retry.max);
+    }
+
+    #[test]
+    fn lookups_back_off_unless_a_request_is_waiting() {
+        let retry = Retry {
+            first: Duration::from_secs(5),
+            max: Duration::from_secs(60),
+            min_gap: Duration::from_secs(5),
+        };
+        let mut lookups = Lookups::default();
+        assert!(lookups.due(&retry, false), "the first one at once");
+        lookups.done(false);
+        assert!(!lookups.due(&retry, false));
+        assert!(!lookups.due(&retry, true), "never closer than the gap");
+        lookups.last = Some(Instant::now() - Duration::from_secs(6));
+        assert!(lookups.due(&retry, true));
+        assert!(lookups.due(&retry, false), "5 s after the first");
+        lookups.done(false);
+        lookups.last = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!lookups.due(&retry, false), "10 s after the second");
+        assert!(lookups.due(&retry, true));
+        lookups.done(true);
+        assert!(lookups.due(&retry, false), "found: the next one at once");
     }
 
     #[test]

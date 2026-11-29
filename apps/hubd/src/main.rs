@@ -55,7 +55,9 @@
 //! in DIR (owner-only) and listens for phones on the home network over an
 //! encrypted, authenticated connection, on which it serves its API to them
 //! with each phone's role (admin, member or guest; never a session, so
-//! `--dev` does not open it up). Together with `--dev` it replaces the
+//! `--dev` does not open it up). It also announces itself there with
+//! multicast DNS, under a name only its phones can work out, so they find
+//! it when its address changes. Together with `--dev` it replaces the
 //! simulated phones (and their two routes):
 //!
 //! ```sh
@@ -93,6 +95,7 @@ use vesta_hub::{
     UiFiles, bind_loopback,
 };
 use vesta_hub::{JsonPinFile, MemoryPinStore, PinRecord, PinStore};
+use vesta_link::lookup::{Announcer, Mdns};
 use vesta_link::{LinkHost, LinkOptions};
 
 /// The simulated home used by `--dev`. No secrets: every device uses the
@@ -416,10 +419,20 @@ fn clear_settings_pin(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Starts the home's side of the link (`vesta-link`): its key and its list
-/// of phones live in `dir`.
-async fn start_link(dir: &Path, home_name: &str, dev: bool) -> anyhow::Result<Arc<LinkHost>> {
+/// of phones live in `dir`. `announcer` announces the home on the home
+/// network, so phones find it by name when its address changes (a new
+/// lease after a power cut): multicast DNS in a real run, whichever way the
+/// home is run. Without multicast the link runs anyway.
+async fn start_link(
+    dir: &Path,
+    home_name: &str,
+    dev: bool,
+    announcer: Arc<dyn Announcer>,
+) -> anyhow::Result<Arc<LinkHost>> {
     prepare_data_dir(dir, dev)?;
-    let host = LinkHost::start(LinkOptions::new(dir, home_name))
+    let mut options = LinkOptions::new(dir, home_name);
+    options.announcer = Some(announcer);
+    let host = LinkHost::start(options)
         .await
         .context("could not start the link for phones")?;
     tracing::info!(
@@ -485,8 +498,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (hub, addr, link) = match &args.home {
-        Some(dir) => start_home(&args, dir).await?,
-        None => start_from_files(&args).await?,
+        Some(dir) => start_home(&args, dir, announcer()).await?,
+        None => start_from_files(&args, announcer()).await?,
     };
     // Real apps are offered only where what they add is saved: the hub
     // hides them while devices live in memory, as with `--dev`.
@@ -522,10 +535,16 @@ async fn main() -> anyhow::Result<()> {
     served
 }
 
+/// How a real run announces the home on the home network.
+fn announcer() -> Arc<dyn Announcer> {
+    Arc::new(Mdns::new())
+}
+
 /// `--home DIR`: the home kept in one folder, new or not, with phones.
 async fn start_home(
     args: &Args,
     dir: &Path,
+    announcer: Arc<dyn Announcer>,
 ) -> anyhow::Result<(Hub, SocketAddr, Option<Arc<LinkHost>>)> {
     // Owner-only, and never a folder used with sign-in off.
     prepare_data_dir(dir, false)?;
@@ -536,7 +555,7 @@ async fn start_home(
         args.port.unwrap_or(hub_settings.port),
     );
     let name = folder.config().name().unwrap_or(UNNAMED_HOME).to_owned();
-    let link = start_link(dir, &name, false).await?;
+    let link = start_link(dir, &name, false, announcer).await?;
     let mut options = options(args)?;
     options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
     tracing::info!(dir = %dir.display(), "the home's files and the devices' state are kept here");
@@ -545,7 +564,10 @@ async fn start_home(
 }
 
 /// `--dev`, or `--config` and `--dashboard`: as before `--home` existed.
-async fn start_from_files(args: &Args) -> anyhow::Result<(Hub, SocketAddr, Option<Arc<LinkHost>>)> {
+async fn start_from_files(
+    args: &Args,
+    announcer: Arc<dyn Announcer>,
+) -> anyhow::Result<(Hub, SocketAddr, Option<Arc<LinkHost>>)> {
     let (mut config, dashboard) = load(args)?;
     if let Some(port) = args.port {
         config.hub.port = port;
@@ -564,7 +586,7 @@ async fn start_from_files(args: &Args) -> anyhow::Result<(Hub, SocketAddr, Optio
 
     let link = match &args.data_dir {
         Some(dir) => {
-            let link = start_link(dir, &args.home_name, args.dev).await?;
+            let link = start_link(dir, &args.home_name, args.dev, announcer).await?;
             if args.dev {
                 // Sign-in is off, so any program on this machine can add a
                 // phone (even one that can change settings) to this
@@ -796,7 +818,8 @@ mod tests {
     async fn a_new_home_folder_is_a_real_empty_home_that_is_not_set_up() {
         let dir = temp_dir("new-home");
         let args = Args::try_parse_from(["vesta-hubd", "--home", "unused"]).unwrap();
-        let (hub, addr, link) = start_home(&args, &dir).await.unwrap();
+        let network = Arc::new(vesta_link::lookup::MemoryNetwork::new());
+        let (hub, addr, link) = start_home(&args, &dir, network.clone()).await.unwrap();
         assert!(addr.ip().is_loopback());
         assert!(hub.login_codes().is_some(), "sign-in is on: a real home");
         let folder = HomeFolder::load(&dir).unwrap();
@@ -821,13 +844,82 @@ mod tests {
             link.shutdown().await;
         }
         // Started again on that folder: the link's files are not a home.
-        let (hub, _, link) = start_home(&args, &dir).await.unwrap();
+        let (hub, _, link) = start_home(&args, &dir, network).await.unwrap();
         assert!(HomeFolder::load(&dir).unwrap().is_new());
         drop(hub);
         if let Some(link) = link {
             link.shutdown().await;
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the home is announced under, from the secret in its folder.
+    fn lookup_name(dir: &Path) -> vesta_link::lookup::LookupName {
+        let bytes: [u8; 32] = std::fs::read(dir.join(vesta_link::store::LOOKUP_FILE))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        vesta_link::lookup::LookupSecret::from_bytes(bytes).name()
+    }
+
+    /// `--home` (the simple way) and `--data-dir` announce the home the
+    /// same way: on the link's port, under the name derived from the
+    /// folder's lookup secret, and never under anything the home is called.
+    #[tokio::test]
+    async fn both_ways_of_running_a_home_announce_it_on_the_home_network() {
+        use vesta_link::lookup::MemoryNetwork;
+
+        let network = MemoryNetwork::new();
+        let home_dir = temp_dir("announced-home");
+        let args = Args::try_parse_from(["vesta-hubd", "--home", "unused"]).unwrap();
+        let (hub, _, link) = start_home(&args, &home_dir, Arc::new(network.clone()))
+            .await
+            .unwrap();
+        let link = link.unwrap();
+        let name = lookup_name(&home_dir);
+        let port = vesta_link::store::load_link_port(&home_dir)
+            .unwrap()
+            .unwrap();
+        let announced = network.announced(&name);
+        assert!(!announced.is_empty(), "--home announces the home");
+        assert!(announced.iter().all(|addr| addr.port() == port));
+
+        // The first run names the home: the link hears it, the announcement
+        // does not change, and no label carries the name.
+        link.set_home_name("Beach house");
+        assert_eq!(network.announced(&name), announced);
+        for labels in network.names() {
+            for label in [labels.service_type(), labels.instance(), labels.host()] {
+                assert!(
+                    !label.contains("beach") && !label.contains("house"),
+                    "{label}"
+                );
+            }
+        }
+
+        let data_dir = temp_dir("announced-data-dir");
+        let args = Args::try_parse_from([
+            "vesta-hubd",
+            "--dev",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (other, _, other_link) = start_from_files(&args, Arc::new(network.clone()))
+            .await
+            .unwrap();
+        let other_link = other_link.unwrap();
+        let other_name = lookup_name(&data_dir);
+        assert_ne!(other_name, name, "each home its own name");
+        assert!(!network.announced(&other_name).is_empty(), "--data-dir too");
+
+        // Stopping says goodbye, either way.
+        drop((hub, other));
+        link.shutdown().await;
+        other_link.shutdown().await;
+        assert!(network.names().is_empty());
+        std::fs::remove_dir_all(home_dir).unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
