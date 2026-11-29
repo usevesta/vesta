@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode, type SubmitEvent } from 'react'
+import { useId, useRef, useState, type ReactNode, type SubmitEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import type { IconName } from '@/lib/icons'
 import { useNow } from '@/lib/use-now'
+import { useStepFocus } from '@/lib/use-step-focus'
 import { cn } from '@/lib/utils'
 import { formatWhen } from '@/phones/format'
 import { GUEST_STAYS, guestUntil, MAX_PHONE_NAME_CHARS, minutesUntil, type GuestStay } from '@/phones/logic'
@@ -57,7 +58,9 @@ function Message({
         <Icon name={icon} className="size-10" />
       </span>
       <div className="flex flex-col gap-2">
-        <h3 className="text-3xl font-semibold text-balance">{title}</h3>
+        <h3 data-step-heading tabIndex={-1} className="text-3xl font-semibold text-balance outline-none">
+          {title}
+        </h3>
         {body !== undefined && <p className="text-lg text-pretty text-muted-foreground">{body}</p>}
       </div>
       {children}
@@ -113,7 +116,9 @@ function WhoStep({ busy, failed }: { busy: boolean; failed: boolean }) {
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      <h3 className="text-center text-3xl font-semibold">{t('phones.who.title')}</h3>
+      <h3 data-step-heading tabIndex={-1} className="text-center text-3xl font-semibold outline-none">
+        {t('phones.who.title')}
+      </h3>
       <div role="group" aria-label={t('phones.who.title')} className="flex flex-col gap-3 md:flex-row">
         <BigChoice
           icon="household"
@@ -206,7 +211,9 @@ function CodeStep({ grant, window }: { grant: Grant; window: PairingWindow }) {
         className="w-[min(80vw,48dvh)] shrink-0 md:w-[min(44vw,62dvh)]"
       />
       <div className="flex max-w-md flex-col gap-6">
-        <h3 className="text-3xl font-semibold text-balance">{t('phones.code.title')}</h3>
+        <h3 data-step-heading tabIndex={-1} className="text-3xl font-semibold text-balance outline-none">
+          {t('phones.code.title')}
+        </h3>
         <ol className="flex flex-col gap-4">
           {(['step1', 'step2', 'step3'] as const).map((step, index) => (
             <li key={step} className="flex items-center gap-4 text-xl">
@@ -444,6 +451,25 @@ function phoneKey(phone: Phone): string {
 }
 
 /**
+ * Which step is on screen, for moving the focus to its heading. Changes
+ * only when the step does (a code that rotates is still the same step).
+ * null: no heading to go to; the PIN pad takes the focus itself, and
+ * "One moment…" is said by its own status line.
+ */
+function focusKey(flow: AddFlow | null): string | null {
+  if (flow === null) return null
+  switch (flow.step) {
+    case 'loading':
+    case 'pin':
+      return null
+    case 'added':
+      return `added:${phoneKey(flow.phone)}`
+    default:
+      return flow.step
+  }
+}
+
+/**
  * The "Add a phone" screen: who it is for, the settings PIN, the code to
  * scan, and what happened. Full screen, readable from arm's length. It is
  * always mounted, so the home's warnings show even with settings closed.
@@ -453,6 +479,8 @@ function phoneKey(phone: Phone): string {
 export function AddPhoneFlow() {
   const { t } = useTranslation()
   const flow = usePhonesStore((state) => state.flow)
+  const stepArea = useRef<HTMLDivElement>(null)
+  useStepFocus(stepArea, focusKey(flow))
   const canGoBack =
     flow !== null && (flow.step === 'pin' || flow.step === 'pin_unknown' || flow.step === 'code' || flow.step === 'closed')
 
@@ -467,9 +495,10 @@ export function AddPhoneFlow() {
         <DialogContent
           showCloseButton={false}
           // Solid, also in see-through themes: nothing behind may show through the code.
-          className="top-0 left-0 flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none bg-background p-0 text-foreground ring-0 sm:max-w-none"
+          // Clear of the notch, the rounded corners and the home bar on a phone.
+          className="top-0 left-0 flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none bg-background p-0 pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-foreground ring-0 sm:max-w-none"
         >
-          <header className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border p-3">
+          <header className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border p-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
             <div className="flex justify-start">
               {canGoBack && (
                 <Button
@@ -491,8 +520,10 @@ export function AddPhoneFlow() {
               </Button>
             </div>
           </header>
-          <div className="flex flex-1 flex-col overflow-y-auto p-4 sm:p-8">
-            <div className="my-auto">{flow !== null && <Step flow={flow} />}</div>
+          <div className="flex flex-1 flex-col overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-8 sm:pb-[max(2rem,env(safe-area-inset-bottom))]">
+            <div ref={stepArea} className="my-auto">
+              {flow !== null && <Step flow={flow} />}
+            </div>
           </div>
         </DialogContent>
       </Dialog>
