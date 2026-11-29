@@ -419,9 +419,9 @@ export const es: Translation = {
       limit: 'Tu casa ya tiene todas las escenas que puede guardar.',
       failed: 'No se ha podido guardar. Inténtalo de nuevo.',
       badName: 'Este nombre tiene caracteres que no se pueden mostrar, o es demasiado largo. Escríbelo de nuevo.',
-      saved: '{{name}} guardada',
-      savedOneSkipped: '{{name}} guardada. Se ha dejado fuera 1 cosa porque ahora no se puede cambiar.',
-      savedSomeSkipped: '{{name}} guardada. Se han dejado fuera {{n}} cosas porque ahora no se pueden cambiar.',
+      saved: 'Se ha guardado {{name}}',
+      savedOneSkipped: 'Se ha guardado {{name}}. Se ha dejado fuera 1 cosa porque ahora no se puede cambiar.',
+      savedSomeSkipped: 'Se ha guardado {{name}}. Se han dejado fuera {{n}} cosas porque ahora no se pueden cambiar.',
       remove: 'Quitar la escena {{name}}',
       removeTitle: '¿Quitar la escena «{{name}}»?',
       removeBody:
