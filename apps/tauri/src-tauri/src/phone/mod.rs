@@ -48,7 +48,7 @@ use tauri::{AppHandle, Manager, Runtime, State, Url};
 use tokio::sync::watch;
 use vesta_link::EndpointId;
 use vesta_link::client::{self, ClientOptions};
-use vesta_link::homes::Homes;
+use vesta_link::homes::{Homes, HomesError};
 use vesta_link::proxy::{LinkState, PhoneProxy, ProxyError, ProxyOptions};
 
 use crate::panel::{self, Panel};
@@ -238,38 +238,65 @@ impl Phone {
     pub async fn join(&self, link: String) -> JoinOutcome {
         let _one = self.joining.lock().await;
         self.set_join(JoinStatus::Joining);
-        let paired = client::pair(link.trim(), &self.settings.name, &self.settings.client).await;
+        let outcome = self.join_with(link.trim()).await;
         // The single-use secret is spent or refused by now; nothing keeps it.
         drop(link);
-        let outcome = match paired {
-            Ok(joined) => {
-                let hub = joined.home.hub;
-                let homes = self.proxy.homes().clone();
-                match tokio::task::spawn_blocking(move || homes.add(joined)).await {
-                    Ok(Ok(entry)) => JoinOutcome::Joined {
-                        home: self.handles.of(&hub),
-                        name: entry.display_name().to_owned(),
-                    },
-                    Ok(Err(error)) => {
-                        tracing::warn!("could not keep the new home on this phone: {error}");
-                        JoinOutcome::Failed
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not keep the new home on this phone");
-                        JoinOutcome::Failed
-                    }
-                }
-            }
-            Err(error) => {
-                // The error's own words never carry the link or its secret.
-                tracing::info!("joining a home did not work: {error}");
-                state::outcome_of(&error)
-            }
-        };
         self.set_join(JoinStatus::Done {
             outcome: outcome.clone(),
         });
         outcome
+    }
+
+    /// The home lists a phone as soon as it accepts it, and a phone cannot
+    /// withdraw (`pairing.md`). So this phone's key is kept in its keystore
+    /// first, before the home is asked: a keystore that refuses leaves
+    /// nothing on the home. Only the list of homes is saved after the home
+    /// accepted; if even that fails, the page says to remove the phone from
+    /// the panel's list.
+    async fn join_with(&self, link: &str) -> JoinOutcome {
+        let pending = match client::prepare(link) {
+            Ok(pending) => pending,
+            Err(error) => return failed_join(&error),
+        };
+        let hub = pending.hub();
+        let homes = self.proxy.homes().clone();
+        let key = pending.key().clone();
+        let kept = match blocking(move || homes.keep_key_first(&hub, &key)).await {
+            Ok(kept) => kept,
+            Err(error) => {
+                tracing::warn!("could not keep this phone's key for the home: {error}");
+                return JoinOutcome::NotKept;
+            }
+        };
+        let joined = match client::pair_prepared(
+            pending,
+            &self.settings.name,
+            &self.settings.client,
+        )
+        .await
+        {
+            Ok(joined) => joined,
+            Err(error) => {
+                let homes = self.proxy.homes().clone();
+                if let Err(error) = blocking(move || homes.restore_key(kept)).await {
+                    tracing::warn!("could not put this phone's key back as it was: {error}");
+                }
+                return failed_join(&error);
+            }
+        };
+        let homes = self.proxy.homes().clone();
+        match blocking(move || homes.add_kept(joined, kept)).await {
+            Ok(entry) => JoinOutcome::Joined {
+                home: self.handles.of(&hub),
+                name: entry.display_name().to_owned(),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    "the home accepted this phone, but it could not keep the home: {error}"
+                );
+                JoinOutcome::NotKeptListed
+            }
+        }
     }
 
     fn hub(&self, id: &str) -> Result<EndpointId, PhoneError> {
@@ -342,6 +369,22 @@ impl Phone {
     pub fn proxy(&self) -> &PhoneProxy {
         &self.proxy
     }
+}
+
+/// What the page is told when joining failed, said once in the log.
+fn failed_join(error: &client::PairError) -> JoinOutcome {
+    // The error's own words never carry the link or its secret.
+    tracing::info!("joining a home did not work: {error}");
+    state::outcome_of(error)
+}
+
+/// Runs a store operation (the keystore may block) off the async threads.
+async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, HomesError> + Send + 'static,
+) -> Result<T, HomesError> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .unwrap_or_else(|error| Err(HomesError::Io(std::io::Error::other(error))))
 }
 
 fn failed(what: &'static str) -> impl Fn(ProxyError) -> PhoneError {

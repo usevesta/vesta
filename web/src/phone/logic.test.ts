@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 
 import type { PhoneHome, PhoneState } from '@/api/generated/phone-shell'
 import { canChangeSettings } from '@/app/viewer'
+import { en } from '@/i18n/locales/en'
+import { es } from '@/i18n/locales/es'
 import {
   canScanAgain,
   homeName,
   notAnsweringSince,
+  type FailedJoin,
   QUIET_MS,
   sayNotAnswering,
   screenOf,
@@ -101,7 +104,34 @@ describe('words', () => {
   it('offer to scan again unless an update is needed first', () => {
     expect(canScanAgain('code_gone')).toBe(true)
     expect(canScanAgain('not_at_home')).toBe(true)
+    // The keystore refused, or the phone could not keep the home: try again.
+    expect(canScanAgain('not_kept')).toBe(true)
+    expect(canScanAgain('not_kept_listed')).toBe(true)
     expect(canScanAgain('outdated')).toBe(false)
+  })
+
+  it('say every way joining can fail, in English and Spanish', () => {
+    // Exhaustive: a new outcome from the shell fails to compile until it is listed.
+    const failures = {
+      code_used: true,
+      code_gone: true,
+      not_vesta: true,
+      not_at_home: true,
+      busy: true,
+      outdated: true,
+      not_kept: true,
+      not_kept_listed: true,
+      failed: true,
+    } satisfies Record<FailedJoin, true>
+    for (const outcome of Object.keys(failures) as FailedJoin[]) {
+      for (const words of [en.phone.join[outcome], es.phone.join[outcome]]) {
+        expect(words.title.length, outcome).toBeGreaterThan(0)
+        expect(words.body.length, outcome).toBeGreaterThan(0)
+      }
+    }
+    // A phone the home may still list: the words say where to remove it.
+    expect(en.phone.join.not_kept_listed.body).toContain('Settings → Phones')
+    expect(es.phone.join.not_kept_listed.body).toContain('Ajustes → Móviles')
   })
 })
 

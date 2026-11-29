@@ -116,11 +116,51 @@ pub struct ClientOptions {
 /// Joins the home in `link` (the text of the QR code) and returns what the
 /// app must store. A new key is made for this home; if anything fails it
 /// is simply dropped.
+///
+/// The home keeps the phone as soon as it accepts the request: there is no
+/// later step in which the phone could withdraw. An app that may fail to
+/// keep the key (an OS keystore) uses [`prepare`] and [`pair_prepared`]
+/// instead and keeps the key in between, before the home hears of it.
 pub async fn pair(
     link: &str,
     suggested_name: &str,
     options: &ClientOptions,
 ) -> Result<Joined, PairError> {
+    pair_prepared(prepare(link)?, suggested_name, options).await
+}
+
+/// A pairing link read, and this phone's new key for that home, before the
+/// home is asked anything ([`prepare`]).
+pub struct Pending {
+    payload: PairingPayload,
+    key: SecretKey,
+}
+
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending")
+            .field("hub", &self.payload.hub)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pending {
+    /// The home's public key, from the code.
+    pub fn hub(&self) -> EndpointId {
+        self.payload.hub
+    }
+
+    /// This phone's new key for that home: keep it before
+    /// [`pair_prepared`] asks the home to accept it.
+    pub fn key(&self) -> &SecretKey {
+        &self.key
+    }
+}
+
+/// Reads the link in the code and makes this phone's key for that home,
+/// without talking to it. A link that is not a VESTA code, or that points
+/// nowhere on a home network, fails here.
+pub fn prepare(link: &str) -> Result<Pending, PairError> {
     let mut payload = PairingPayload::from_link(link)?;
     // Only addresses of a home network are ever dialled or remembered: a
     // code that points somewhere on the internet is not a home.
@@ -129,6 +169,17 @@ pub async fn pair(
         return Err(PairError::NotDirect);
     }
     let key = crate::new_secret_key()?;
+    Ok(Pending { payload, key })
+}
+
+/// Asks the home in `pending` to accept this phone with its key. Once this
+/// returns [`Joined`], the home lists the phone.
+pub async fn pair_prepared(
+    pending: Pending,
+    suggested_name: &str,
+    options: &ClientOptions,
+) -> Result<Joined, PairError> {
+    let Pending { payload, key } = pending;
     let endpoint = endpoint(key.clone(), options)
         .await
         .map_err(|_| PairError::Unreachable)?;

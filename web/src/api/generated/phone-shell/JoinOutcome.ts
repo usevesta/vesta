@@ -3,4 +3,4 @@
 /**
  * How joining a home from the code went, in the words the page uses.
  */
-export type JoinOutcome = { "outcome": "joined", home: string, name: string, } | { "outcome": "code_used" } | { "outcome": "code_gone" } | { "outcome": "not_vesta" } | { "outcome": "not_at_home" } | { "outcome": "busy" } | { "outcome": "outdated" } | { "outcome": "failed" };
+export type JoinOutcome = { "outcome": "joined", home: string, name: string, } | { "outcome": "code_used" } | { "outcome": "code_gone" } | { "outcome": "not_vesta" } | { "outcome": "not_at_home" } | { "outcome": "busy" } | { "outcome": "outdated" } | { "outcome": "not_kept" } | { "outcome": "not_kept_listed" } | { "outcome": "failed" };
