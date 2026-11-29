@@ -4,12 +4,12 @@
 //!
 //! | | Admin | Member | Guest |
 //! |---|---|---|---|
-//! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, the WebSocket's updates | yes | yes | yes |
+//! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, `GET /api/v1/home` (its name, whether it is set up), the WebSocket's updates | yes | yes | yes |
 //! | Everyday commands (lights, blinds, fans, the charger's hours…) | yes | yes | yes |
 //! | Sensitive commands (unlock, open a door, gate or garage; see [`Command::is_sensitive`]) | yes | yes | **no** |
 //! | See the scenes: `GET /api/v1/scenes` | yes | yes | yes |
 //! | Activate a scene: `POST /api/v1/scenes/{id}/activate` | yes | yes | **no** |
-//! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`) | yes | no | no |
+//! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`, naming the home and finishing its first run: `PATCH /api/v1/home`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
 //!
 //! - Sensitive commands also need `"confirmed": true` from everyone
@@ -51,11 +51,12 @@ const PUBLIC: [&str; 2] = ["/api/v1/health", LOGIN_PATH];
 
 /// Routes every member of the household (guests included) may read. Only
 /// `GET` (and `HEAD`): writing to any of them is a setting.
-const HOME: [&str; 4] = [
+const HOME: [&str; 5] = [
     "/api/v1/devices",
     "/api/v1/dashboard",
     "/api/v1/ws",
     "/api/v1/scenes",
+    "/api/v1/home",
 ];
 
 /// Routes for the household, admins and members but not guests: using
@@ -248,6 +249,13 @@ mod tests {
                 "{method}"
             );
         }
+        // Everyone may read the home's name; naming it and finishing its
+        // first run are settings.
+        assert_eq!(route_access(&get, "/api/v1/home"), Access::Home);
+        assert_eq!(
+            route_access(&Method::PATCH, "/api/v1/home"),
+            Access::Settings
+        );
     }
 
     #[test]

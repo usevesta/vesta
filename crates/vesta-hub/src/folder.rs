@@ -1,0 +1,158 @@
+//! A home kept in one folder: what `vesta-hubd --home DIR` and the app (its
+//! data folder) run.
+//!
+//! | In the folder | What | Written |
+//! |---|---|---|
+//! | `config.json` | The home's name, whether it is set up, its things and rooms. Holds device keys | When first saved; owner-only (`0600` on unix) |
+//! | `dashboard.json` | The screen: pages and tiles | When first saved |
+//! | `state/` | What devices remember across restarts (never secrets) | By the devices |
+//! | `settings-pin.json` | The settings PIN, hashed | When one is chosen; owner-only |
+//!
+//! (`vesta-hubd --home` also keeps the link's files there: the hub's key and
+//! the phones of the home.)
+//!
+//! A folder with none of these is a **new home**: no name, no things, an
+//! empty screen, and not set up, so the panel shows the first run. Nothing
+//! is written until something is saved. Each file that is missing is read
+//! as a new home's (no `dashboard.json` yet: an empty screen), and a file
+//! that is there but cannot be read or is not valid stops the hub, as
+//! before: it is never replaced by a new one.
+//!
+//! A `config.json` without `setup` (every one written before the first run
+//! existed) is a home that is set up, and nothing in it is changed by
+//! starting.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use vesta_core::{Dashboard, HubConfig};
+
+use crate::{Hub, HubOptions, JsonConfigStore, JsonFileStore, JsonPinFile, Registry, StateStorage};
+
+/// A home kept in one folder (see the module docs).
+#[derive(Debug, Clone)]
+pub struct HomeFolder {
+    dir: PathBuf,
+    config: HubConfig,
+    dashboard: Dashboard,
+    /// `config.json` was there when the folder was read.
+    config_found: bool,
+}
+
+impl HomeFolder {
+    pub const CONFIG_FILE: &'static str = "config.json";
+    pub const DASHBOARD_FILE: &'static str = "dashboard.json";
+    pub const STATE_DIR: &'static str = "state";
+    pub const SETTINGS_PIN_FILE: &'static str = "settings-pin.json";
+
+    /// Reads the home in `dir` (which need not exist yet). Missing files
+    /// are a new home's; files that are there must be valid.
+    pub fn load(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let dir = dir.into();
+        let config_text = read_if_there(&dir.join(Self::CONFIG_FILE))?;
+        let dashboard_text = read_if_there(&dir.join(Self::DASHBOARD_FILE))?;
+        let config_found = config_text.is_some();
+        let config = match config_text {
+            Some(text) => HubConfig::from_json(&text)
+                .with_context(|| format!("invalid {}", dir.join(Self::CONFIG_FILE).display()))?,
+            None => HubConfig::new_home(),
+        };
+        let dashboard = match dashboard_text {
+            Some(text) => Dashboard::from_json(&text)
+                .with_context(|| format!("invalid {}", dir.join(Self::DASHBOARD_FILE).display()))?,
+            None => Dashboard::new_home(),
+        };
+        Ok(Self {
+            dir,
+            config,
+            dashboard,
+            config_found,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
+    pub fn dashboard(&self) -> &Dashboard {
+        &self.dashboard
+    }
+
+    /// Nothing of the home has been saved yet: no `config.json`.
+    pub fn is_new(&self) -> bool {
+        !self.config_found
+    }
+
+    /// Where its devices keep their state: `state/`.
+    pub fn driver_state(&self) -> StateStorage {
+        StateStorage::Dir(self.dir.join(Self::STATE_DIR))
+    }
+
+    /// Where its devices, rooms, name and setup are saved: `config.json`,
+    /// created by the first save when it is not there yet.
+    pub fn config_store(&self) -> anyhow::Result<JsonConfigStore> {
+        let store = JsonConfigStore::new(self.dir.join(Self::CONFIG_FILE));
+        if self.config_found {
+            Ok(store)
+        } else {
+            store.or_new(&self.config)
+        }
+    }
+
+    /// Where its screen is saved: `dashboard.json`.
+    pub fn dashboard_store(&self) -> JsonFileStore {
+        JsonFileStore::new(self.dir.join(Self::DASHBOARD_FILE))
+    }
+
+    /// Where its settings PIN is kept: `settings-pin.json`.
+    pub fn pin_store(&self) -> JsonPinFile {
+        JsonPinFile::new(self.dir.join(Self::SETTINGS_PIN_FILE))
+    }
+
+    /// Starts the Hub for this home with everything saved in the folder
+    /// (`options.driver_state` is replaced by [`Self::driver_state`]). Creates
+    /// the folder if it is not there (empty: the files come with the first
+    /// saves).
+    /// The rest (apps to connect, the UI, the link to phones) is up to the
+    /// caller, as with [`Hub::start`].
+    pub async fn start(self, registry: &Registry, options: HubOptions) -> anyhow::Result<Hub> {
+        let options = HubOptions {
+            driver_state: self.driver_state(),
+            ..options
+        };
+        // The stores write next to their files: the folder must exist.
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("could not create {}", self.dir.display()))?;
+        let config_store = self.config_store()?;
+        let dashboard_store = self.dashboard_store();
+        let pin_store = self.pin_store();
+        if self.is_new() {
+            tracing::info!(
+                dir = %self.dir.display(),
+                "no home set up here yet: the panel walks you through it"
+            );
+        } else if !self.config.setup.is_done() {
+            tracing::info!(dir = %self.dir.display(), "the home is not set up yet: the panel walks you through it");
+        } else {
+            tracing::info!(dir = %self.dir.display(), "loading the home");
+        }
+        let hub = Hub::start(&self.config, self.dashboard, registry, options).await?;
+        Ok(hub
+            .with_dashboard_store(dashboard_store)
+            .with_config_store(config_store)
+            .with_pin_store(pin_store))
+    }
+}
+
+/// The file's text; `None` when there is no such file.
+fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}

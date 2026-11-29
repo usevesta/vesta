@@ -22,6 +22,7 @@ pub mod device;
 pub mod driver;
 pub mod driver_state;
 pub mod event;
+pub mod home;
 pub mod id;
 pub mod message;
 pub mod pairing;
@@ -76,6 +77,7 @@ pub use driver_state::{
     check_no_secrets,
 };
 pub use event::{EndpointEvent, EventKind};
+pub use home::{HomeInfo, HomeUpdate, MAX_HOME_NAME_CHARS, SetupState, typed_home_name};
 pub use id::{DeviceId, EndpointId, IdError, RoomId, SceneId, Target};
 pub use message::{
     AvailabilityChange, ClientMessage, DashboardChanged, ServerMessage, Snapshot, StateChange,

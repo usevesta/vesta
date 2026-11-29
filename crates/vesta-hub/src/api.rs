@@ -23,6 +23,7 @@ use crate::access::Roles;
 use crate::accounts::{self, Accounts};
 use crate::dashboard::{self, Dashboards};
 use crate::devices;
+use crate::home::{self, HomeState};
 use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
 use crate::scenes::{self, SceneBook};
@@ -63,6 +64,10 @@ pub(crate) fn router(state: AppState) -> Router {
             Arc::clone(&state.scenes),
             Arc::clone(&state.runtime),
         ))
+        .merge(home::routes(HomeState {
+            runtime: Arc::clone(&state.runtime),
+            phones: Arc::clone(&state.phones),
+        }))
         .with_state(state)
 }
 
