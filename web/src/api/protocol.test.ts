@@ -114,6 +114,17 @@ describe('decodeServerMessage', () => {
     expect(decoded).toEqual({ type: 'snapshot', devices: [{ id: 'fan', name: 'Fan', online: true, endpoints: [] }] })
   })
 
+  it('keeps the names of rooms, and skips rooms it cannot read', () => {
+    const decoded = decodeServerMessage({
+      type: 'snapshot',
+      devices: [],
+      rooms: [{ id: 'guest_room', name: 'Habitación de invitados' }, { id: 3 }, 'kitchen'],
+    })
+    expect(decoded).toEqual({ type: 'snapshot', devices: [], rooms: [{ id: 'guest_room', name: 'Habitación de invitados' }] })
+    // An older home sends none.
+    expect(decodeServerMessage({ type: 'snapshot', devices: [] })).toEqual({ type: 'snapshot', devices: [] })
+  })
+
   it('turns unknown failures into a generic device error and never keeps raw messages', () => {
     expect(
       decodeServerMessage({ type: 'command_result', request_id: 'c-3', ok: false, error: { code: 'meltdown' } }),

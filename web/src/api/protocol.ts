@@ -30,6 +30,7 @@ import type {
   PhoneRole,
   QrMatrix,
   RejectReason,
+  Room,
   ServerMessage,
   Snapshot,
   StateChange,
@@ -199,9 +200,18 @@ export function decodeDevice(value: unknown): Device | null {
   }
 }
 
+function decodeRoom(value: unknown): Room | null {
+  if (!isRecord(value)) return null
+  const { id, name } = value
+  return isString(id) && isString(name) ? { id, name } : null
+}
+
 export function decodeSnapshot(value: unknown): Snapshot | null {
   if (!isRecord(value) || !Array.isArray(value.devices)) return null
-  return { devices: value.devices.map(decodeDevice).filter((device) => device !== null) }
+  const devices = value.devices.map(decodeDevice).filter((device) => device !== null)
+  // Older homes send no rooms: their names then come from the ids.
+  const rooms = Array.isArray(value.rooms) ? value.rooms.map(decodeRoom).filter((room) => room !== null) : []
+  return rooms.length === 0 ? { devices } : { devices, rooms }
 }
 
 function decodeStateChange(value: UnknownRecord): StateChange | null {

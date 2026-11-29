@@ -19,6 +19,7 @@ import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
 import type { IconName } from '@/lib/icons'
 import { AddPhoneFlow } from '@/phones/AddPhoneFlow'
 import { PhonesSection } from '@/phones/PhonesSection'
+import { ThingsSection } from '@/things/ThingsSection'
 import { COLOR_SCHEME_PREFERENCES, presetSupportsSchemeChoice, THEME_PRESETS } from '@/theme/theme'
 import { selectPreset, useThemeStore } from '@/theme/theme-store'
 
@@ -143,8 +144,9 @@ function DisplaySection() {
 }
 
 /**
- * Settings, behind the gear button: apps the home is connected to and the
- * phones that can use it on one side, how this screen looks on the other.
+ * Settings, behind the gear button: apps the home is connected to, the
+ * things in it and the phones that can use it on one side, how this
+ * screen looks on the other.
  * One column that scrolls on a phone. (The name is historic: it started as
  * the display settings.)
  */
@@ -178,6 +180,7 @@ export function DisplaySettings() {
           <div className="grid grid-cols-1 gap-x-10 gap-y-8 overflow-x-hidden overflow-y-auto p-4 sm:p-6 lg:grid-cols-2 [&>*]:min-w-0">
             <div className="flex flex-col gap-8 [&>*]:min-w-0">
               <AccountsSection />
+              <ThingsSection />
               <PhonesSection />
             </div>
             <DisplaySection />
