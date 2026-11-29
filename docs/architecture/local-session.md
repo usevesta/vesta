@@ -63,9 +63,9 @@ with none of the loopback parts above:
 
 | Route | Admin | Member | Guest |
 |---|---|---|---|
-| `GET /api/v1/health`, `/devices`, `/dashboard`, `/ws` | yes | yes | yes |
+| `GET /api/v1/health`, `/devices`, `/dashboard`, `/ws`, `/home` | yes | yes | yes |
 | WebSocket commands | all | all (sensitive ones with `confirmed: true`) | everyday ones only |
-| Every other route (dashboard edits, phones, pairing, PIN, "connect an app") | yes | `403 not_allowed` | `403 not_allowed` |
+| Every other route (dashboard edits, phones, pairing, PIN, "connect an app", naming the home and finishing its first run) | yes | `403 not_allowed` | `403 not_allowed` |
 
 Sessions live in memory (at most 32; the oldest is dropped). A restart signs everyone out and
 the shell signs the panel in again on launch. No secret ever reaches JavaScript: the cookie is
