@@ -29,21 +29,11 @@ pub const MAX_PHONE_NAME_CHARS: usize = 40;
 /// and the one the household types (the Hub refuses a typed name that this
 /// would change, see [`typed_phone_name`]).
 ///
-/// Names are shown to the household ("(name) was added", the list with
-/// "Remove"), so characters nobody can see are dropped too: the ones that
-/// reorder the text around them (bidirectional marks, embeddings,
-/// overrides, isolates) and the zero-width and other format characters.
-/// Otherwise one phone could be made to look like another. (This also
-/// removes the zero-width joiners inside some emoji.)
+/// Characters nobody can see are dropped too, so one phone cannot be made
+/// to look like another: the rule of [`crate::text::clean_name`], which
+/// the names of things and rooms follow as well.
 pub fn clean_phone_name(name: &str) -> Option<String> {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !is_invisible(*c))
-        .take(MAX_PHONE_NAME_CHARS)
-        .collect();
-    let cleaned = cleaned.trim().to_owned();
-    (!cleaned.is_empty()).then_some(cleaned)
+    crate::text::clean_name(name, MAX_PHONE_NAME_CHARS)
 }
 
 /// A name the household typed, trimmed; `None` when [`clean_phone_name`]
@@ -51,30 +41,7 @@ pub fn clean_phone_name(name: &str) -> Option<String> {
 /// text-reordering character, a control character, too long) or nothing
 /// is left. Refused rather than cleaned: what is saved is what was typed.
 pub fn typed_phone_name(name: &str) -> Option<String> {
-    clean_phone_name(name).filter(|cleaned| cleaned.chars().count() == name.trim().chars().count())
-}
-
-/// Unicode format characters (category Cf) and other invisible ones.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
+    crate::text::typed_name(name, MAX_PHONE_NAME_CHARS)
 }
 
 /// A pairing window never stays open longer than this.

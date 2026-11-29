@@ -15,6 +15,7 @@ import { startScreenControl } from '@/live/kiosk/screen'
 import { liveClient, startLive } from '@/live/live'
 import { LiveWidget } from '@/live/LiveWidget'
 import { startLivePhones } from '@/live/phones'
+import { startLiveThings } from '@/live/things'
 import { useConnectionStore } from '@/lib/ws/connection-store'
 import { platform } from '@/platform'
 
@@ -51,6 +52,7 @@ export function LiveApp() {
   useEffect(() => startLive(), [])
   useEffect(() => startLivePhones(), [])
   useEffect(() => startLiveAccounts(), [])
+  useEffect(() => startLiveThings(), [])
 
   const placeholder = failed ? (
     <EmptyState icon="warning" title={t('dashboard.loadFailedTitle')} body={t('dashboard.loadFailedBody')} />

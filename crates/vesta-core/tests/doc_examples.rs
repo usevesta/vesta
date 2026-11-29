@@ -5,15 +5,23 @@
 // Integration-test crate: helpers outside #[test] fns may panic too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use serde::Serialize;
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vesta_core::{
     CapabilityState, ClientMessage, Command, CommandError, Device, DeviceConfig, EndpointType,
     EvChargeMode, EvChargerCommand, EvChargerStatus, EvChargerWaitReason, EventKind, LevelCommand,
-    MeterRole, OnOffCommand, RejectReason, RobotVacuumCommand, RobotVacuumStatus, ServerMessage,
-    Weekday,
+    MeterRole, OnOffCommand, RejectReason, RobotVacuumCommand, RobotVacuumStatus, RoomConfig,
+    RoomId, ServerMessage, Weekday,
 };
+
+/// The `rooms` part of `config.json`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Rooms {
+    rooms: BTreeMap<RoomId, RoomConfig>,
+}
 
 const CAPABILITIES_DOC: &str = include_str!("../../../docs/architecture/capabilities.md");
 
@@ -56,6 +64,7 @@ struct Seen {
     availability: usize,
     dashboard_changed: usize,
     device_config: usize,
+    rooms: usize,
 }
 
 #[test]
@@ -152,6 +161,12 @@ fn every_capabilities_md_json_example_round_trips() {
                 assert_eq!(device.endpoints.len(), 1);
                 seen.device_config += 1;
             }
+            None if value.get("rooms").is_some() => {
+                let rooms = round_trip::<Rooms>(&value);
+                let guest_room = RoomId::new("habitacion_de_invitados").unwrap();
+                assert_eq!(rooms.rooms[&guest_room].name, "Habitación de invitados");
+                seen.rooms += 1;
+            }
             None if value.get("online").is_some() => {
                 let device = round_trip::<Device>(&value);
                 match device.id.as_str() {
@@ -175,9 +190,10 @@ fn every_capabilities_md_json_example_round_trips() {
     assert_eq!(seen.availability, 1, "{seen:?}");
     assert_eq!(seen.dashboard_changed, 1, "{seen:?}");
     assert_eq!(seen.device_config, 1, "{seen:?}");
+    assert_eq!(seen.rooms, 1, "{seen:?}");
     assert_eq!(
         blocks.len(),
-        15,
+        16,
         "new JSON example in capabilities.md: classify it here"
     );
 }

@@ -15,8 +15,15 @@
 //! every driver is built first, the new entries are saved through the
 //! [`ConfigStore`], and only then do they go live (cache, then a resync for
 //! every session, then their loops). A failure at any point adds nothing.
+//!
+//! The household can also rename a device, move it to another room or
+//! show a plain on/off part as another kind ([`Runtime::update_device`]),
+//! and remove it from the home ([`Runtime::remove_device`]). The same
+//! rule holds: saved first, then live, and a failed save changes nothing.
+//! Removing stops the device's loop; nothing is ever sent to the device.
+//! One change of any kind at a time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -24,18 +31,22 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
+use vesta_core::config::room_name;
 use vesta_core::{
     AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, DeviceConfig,
-    DeviceDescriptor, DeviceDriver, DeviceId, DriverContext, DriverError, Endpoint, EventBus,
-    EventSink, HubConfig, RejectReason, Snapshot, Subscription, Target, Timestamp,
+    DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
+    EndpointOverride, EventBus, EventSink, HubConfig, MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS,
+    RejectReason, Room, RoomChoice, RoomConfig, RoomId, Snapshot, Subscription, Target, Timestamp,
+    typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
 use crate::HubOptions;
 use crate::access::CommandRights;
 use crate::dashboard::write_private;
+use crate::json_text::{self, Place, Splice, root_list};
 
 /// Updates buffered between drivers and the cache. Bounded so a runaway
 /// driver applies backpressure instead of growing memory; never lossy.
@@ -56,18 +67,24 @@ pub(crate) struct Runtime {
     /// secrets and never reach a client or a log. Never held across an
     /// `.await`.
     configs: RwLock<Vec<DeviceConfig>>,
+    /// Names the household gave its rooms (`config.json`'s `rooms`). Never
+    /// held across an `.await`.
+    rooms: RwLock<BTreeMap<RoomId, RoomConfig>>,
     /// Builds the drivers of devices added later.
     registry: Registry,
-    /// Where added devices are saved.
+    /// Where added, changed and removed devices are saved.
     store: RwLock<Arc<dyn ConfigStore>>,
     /// Where each device keeps its own durable state, for the devices
     /// added after start too.
     driver_state: crate::StateStorage,
-    /// One addition at a time: checking ids, saving and going live are one
-    /// step.
-    adding: tokio::sync::Mutex<()>,
+    /// One change at a time (adding, changing, removing): checking,
+    /// saving and going live are one step.
+    changing: tokio::sync::Mutex<()>,
     /// The loops of devices added after start.
     added: Mutex<JoinSet<()>>,
+    /// Every device loop, by device, wherever it was spawned: removing a
+    /// device stops its loop.
+    loops: Mutex<HashMap<DeviceId, AbortHandle>>,
     /// Feeds `record_updates`.
     updates: mpsc::Sender<BusEvent>,
     /// Bumped when the set of devices changes: every session resyncs.
@@ -105,19 +122,23 @@ impl Runtime {
         tracing::info!(devices = devices.len(), "device runtime starting");
 
         let (tx, rx) = mpsc::channel(UPDATE_BUFFER);
+        let mut loops = HashMap::new();
         for (id, driver) in &drivers {
-            tasks.spawn(supervise(id.clone(), Arc::clone(driver), tx.clone()));
+            let handle = tasks.spawn(supervise(id.clone(), Arc::clone(driver), tx.clone()));
+            loops.insert(id.clone(), handle);
         }
         let (changed, _) = watch::channel(0);
         let runtime = Arc::new(Self {
             devices: RwLock::new(devices),
             drivers: RwLock::new(drivers),
             configs: RwLock::new(config.devices.clone()),
+            rooms: RwLock::new(config.rooms.clone()),
             registry: registry.clone(),
             store: RwLock::new(Arc::new(MemoryConfigStore)),
             driver_state: options.driver_state.clone(),
-            adding: tokio::sync::Mutex::new(()),
+            changing: tokio::sync::Mutex::new(()),
             added: Mutex::new(JoinSet::new()),
+            loops: Mutex::new(loops),
             updates: tx,
             changed,
             bus: EventBus::new(options.bus_capacity),
@@ -159,7 +180,7 @@ impl Runtime {
     /// Not cancel safe between saving and going live: callers run it in a
     /// task of its own.
     pub(crate) async fn add_devices(&self, mut new: Vec<DeviceConfig>) -> Result<usize, AddError> {
-        let _adding = self.adding.lock().await;
+        let _changing = self.changing.lock().await;
         {
             let configs = self.configs.read().unwrap_or_else(PoisonError::into_inner);
             // An entry identical to one already here (same driver, same
@@ -226,11 +247,250 @@ impl Runtime {
         self.changed
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         let mut loops = self.added.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut handles = self.loops.lock().unwrap_or_else(PoisonError::into_inner);
         for (device, driver) in built {
-            loops.spawn(supervise(device.id, driver, self.updates.clone()));
+            let handle = loops.spawn(supervise(device.id.clone(), driver, self.updates.clone()));
+            handles.insert(device.id, handle);
         }
         tracing::info!(devices = added, "devices added");
         Ok(added)
+    }
+
+    /// Changes what the household sees of one device: its name, its room,
+    /// the names of its parts and, for plain on/off parts, the kind they
+    /// are shown as. Checked, saved, then live (the cache changes in place,
+    /// keeping the device's state, and every session resyncs). A device
+    /// with one part *is* that part: its name and room are the part's too.
+    /// Choosing a room moves the device and all its parts there. Returns
+    /// the device as clients now see it; nothing is saved when nothing
+    /// changes.
+    ///
+    /// Not cancel safe between saving and going live: callers run it in a
+    /// task of its own.
+    pub(crate) async fn update_device(
+        &self,
+        id: &DeviceId,
+        update: DeviceUpdate,
+    ) -> Result<vesta_core::Device, ChangeError> {
+        let _changing = self.changing.lock().await;
+        let config = self
+            .configs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|config| &config.id == id)
+            .cloned()
+            .ok_or(ChangeError::UnknownDevice)?;
+        let current = self
+            .read()
+            .iter()
+            .find(|device| &device.id == id)
+            .cloned()
+            .ok_or(ChangeError::UnknownDevice)?;
+        let driver = self
+            .drivers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .ok_or(ChangeError::UnknownDevice)?;
+        // What the driver itself says, before any of the household's names.
+        let reported = driver.describe();
+        let single = match current.endpoints.as_slice() {
+            [only] => Some(only.id.clone()),
+            _ => None,
+        };
+
+        let mut next = config.clone();
+        let mut new_rooms = BTreeMap::new();
+        if let Some(name) = update.name {
+            next.name = typed_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?;
+            // Otherwise an older name on the one part would still show.
+            if let Some(only) = &single
+                && let Some(presentation) = next.endpoints.get_mut(only)
+            {
+                presentation.name = None;
+            }
+        }
+        if let Some(choice) = update.room {
+            next.room = self.choose_room(choice, &mut new_rooms)?;
+            for presentation in next.endpoints.values_mut() {
+                presentation.room = None;
+            }
+        }
+        for (endpoint_id, change) in update.endpoints.unwrap_or_default() {
+            let live = current
+                .endpoint(&endpoint_id)
+                .ok_or(ChangeError::UnknownEndpoint)?;
+            let presentation = next.endpoints.entry(endpoint_id.clone()).or_default();
+            if let Some(name) = change.name {
+                presentation.name =
+                    Some(typed_name(&name, MAX_DEVICE_NAME_CHARS).ok_or(ChangeError::InvalidName)?);
+            }
+            if let Some(kind) = change.endpoint_type {
+                let default = reported
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.id == endpoint_id)
+                    .map(|endpoint| endpoint.endpoint_type);
+                // Only between plain on/off kinds, as shown and as the
+                // driver reports it: never into or out of a door, gate or
+                // lock (an installer's choice), never for a fan or a cover.
+                let allowed = kind == live.endpoint_type
+                    || (kind.is_plain_on_off()
+                        && live.endpoint_type.is_plain_on_off()
+                        && default.is_some_and(|default| default.is_plain_on_off()));
+                if !allowed {
+                    return Err(ChangeError::KindNotAllowed);
+                }
+                presentation.endpoint_type = (Some(kind) != default).then_some(kind);
+            }
+        }
+        next.endpoints
+            .retain(|_, presentation| *presentation != EndpointOverride::default());
+        if next == config && new_rooms.is_empty() {
+            return Ok(current);
+        }
+
+        let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
+        let (to_store, rooms_to_store) = (next.clone(), new_rooms.clone());
+        tokio::task::spawn_blocking(move || store.update_device(&to_store, &rooms_to_store))
+            .await
+            .context("config store task failed")
+            .and_then(|stored| stored)
+            .map_err(ChangeError::Store)?;
+
+        // Saved: from here on nothing can fail and nothing awaits.
+        let presented = assemble(&next, reported);
+        let device = {
+            let mut devices = self.write();
+            let Some(device) = devices.iter_mut().find(|device| &device.id == id) else {
+                // Only `changing` removes devices, and it is held.
+                return Err(ChangeError::UnknownDevice);
+            };
+            device.name.clone_from(&presented.name);
+            device.room.clone_from(&presented.room);
+            for endpoint in &mut device.endpoints {
+                if let Some(shown) = presented.endpoint(&endpoint.id) {
+                    endpoint.name.clone_from(&shown.name);
+                    endpoint.endpoint_type = shown.endpoint_type;
+                    endpoint.room.clone_from(&shown.room);
+                }
+            }
+            device.clone()
+        };
+        if let Some(config) = self
+            .configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .find(|config| &config.id == id)
+        {
+            *config = next;
+        }
+        self.rooms
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(new_rooms);
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        tracing::info!(device = %id, "device changed");
+        Ok(device)
+    }
+
+    /// The room `choice` names. A new room whose name the home already has
+    /// is that room; a really new one is added to `new_rooms`.
+    fn choose_room(
+        &self,
+        choice: RoomChoice,
+        new_rooms: &mut BTreeMap<RoomId, RoomConfig>,
+    ) -> Result<Option<RoomId>, ChangeError> {
+        let named = self.rooms.read().unwrap_or_else(PoisonError::into_inner);
+        let shown = rooms_of(&self.read(), &named);
+        match choice {
+            RoomChoice::None => Ok(None),
+            RoomChoice::Existing { id } => {
+                let known = named.contains_key(&id) || shown.iter().any(|room| room.id == id);
+                known.then_some(Some(id)).ok_or(ChangeError::UnknownRoom)
+            }
+            RoomChoice::New { name } => {
+                let name =
+                    typed_name(&name, MAX_ROOM_NAME_CHARS).ok_or(ChangeError::InvalidRoom)?;
+                let same = |other: &str| vesta_core::room::same_name(other, &name);
+                if let Some(room) = shown.iter().find(|room| same(&room.name)) {
+                    return Ok(Some(room.id.clone()));
+                }
+                if let Some((id, _)) = named.iter().find(|(id, _)| same(&room_name(&named, id))) {
+                    return Ok(Some(id.clone()));
+                }
+                let configs = self.configs.read().unwrap_or_else(PoisonError::into_inner);
+                let taken = |id: &RoomId| {
+                    named.contains_key(id)
+                        || shown.iter().any(|room| &room.id == id)
+                        || configs.iter().any(|config| {
+                            config.room.as_ref() == Some(id)
+                                || config
+                                    .endpoints
+                                    .values()
+                                    .any(|o| o.room.as_ref() == Some(id))
+                        })
+                };
+                let id =
+                    vesta_core::room::id_for_name(&name, taken).ok_or(ChangeError::InvalidRoom)?;
+                new_rooms.insert(id.clone(), RoomConfig { name });
+                Ok(Some(id))
+            }
+        }
+    }
+
+    /// Removes a device from the home, everywhere: saved first, then its
+    /// loop stops and it leaves the cache (every session resyncs). Nothing
+    /// is sent to the device: it keeps working on its own. Screens that
+    /// show it are left as they are; their tiles show it as missing.
+    ///
+    /// Not cancel safe between saving and going live: callers run it in a
+    /// task of its own.
+    pub(crate) async fn remove_device(&self, id: &DeviceId) -> Result<(), ChangeError> {
+        let _changing = self.changing.lock().await;
+        let known = self
+            .configs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|config| &config.id == id);
+        if !known {
+            return Err(ChangeError::UnknownDevice);
+        }
+        let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
+        let to_remove = id.clone();
+        tokio::task::spawn_blocking(move || store.remove_device(&to_remove))
+            .await
+            .context("config store task failed")
+            .and_then(|stored| stored)
+            .map_err(ChangeError::Store)?;
+
+        // Saved: from here on nothing can fail and nothing awaits.
+        if let Some(handle) = self
+            .loops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+        {
+            handle.abort();
+        }
+        self.drivers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        self.write().retain(|device| &device.id != id);
+        self.configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|config| &config.id != id);
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        tracing::info!(device = %id, "device removed from the home");
+        Ok(())
     }
 
     /// Stops the loops of devices added after start (the others belong to
@@ -249,11 +509,14 @@ impl Runtime {
         self.devices.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every device with its current state.
+    /// Every device with its current state, and the rooms they are in.
     pub(crate) fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            devices: self.read().clone(),
-        }
+        let devices = self.read().clone();
+        let rooms = rooms_of(
+            &devices,
+            &self.rooms.read().unwrap_or_else(PoisonError::into_inner),
+        );
+        Snapshot { devices, rooms }
     }
 
     /// Subscribe *before* taking a snapshot (see the module docs).
@@ -433,6 +696,48 @@ impl Updates {
     }
 }
 
+/// Every room a device or endpoint is in, named, in the order they first
+/// appear.
+fn rooms_of(devices: &[vesta_core::Device], named: &BTreeMap<RoomId, RoomConfig>) -> Vec<Room> {
+    let mut rooms: Vec<Room> = Vec::new();
+    let used = devices.iter().flat_map(|device| {
+        device.room.iter().chain(
+            device
+                .endpoints
+                .iter()
+                .filter_map(|endpoint| endpoint.room.as_ref()),
+        )
+    });
+    for id in used {
+        if !rooms.iter().any(|room| &room.id == id) {
+            rooms.push(Room {
+                id: id.clone(),
+                name: room_name(named, id),
+            });
+        }
+    }
+    rooms
+}
+
+/// Why a device was not changed or removed. Nothing changed.
+#[derive(Debug)]
+pub(crate) enum ChangeError {
+    /// No such device in the home.
+    UnknownDevice,
+    /// The device has no such part.
+    UnknownEndpoint,
+    /// A name that is empty, too long or has control characters.
+    InvalidName,
+    /// The same for a new room's name.
+    InvalidRoom,
+    /// The home has no such room.
+    UnknownRoom,
+    /// That part cannot be shown as that kind.
+    KindNotAllowed,
+    /// The store failed. Hub-side only: the message may name paths.
+    Store(anyhow::Error),
+}
+
 /// Why devices were not added. Hub-side only: the messages may name driver
 /// keys and must never reach a client.
 #[derive(Debug)]
@@ -458,13 +763,34 @@ fn free_id(wanted: &DeviceId, taken: impl Fn(&DeviceId) -> bool) -> Option<Devic
     })
 }
 
-/// Durable storage for the devices of the home (`config.json`).
+/// Durable storage for the devices of the home (`config.json`). Every
+/// method is called on a blocking thread, one at a time; on error nothing
+/// may have changed. Entries hold device secrets: never log them.
 pub trait ConfigStore: Send + Sync + 'static {
     /// Adds `devices` to the saved config so they survive a restart,
-    /// leaving everything else in it as it is. Called on a blocking thread,
-    /// one save at a time. On error nothing may have changed. The entries
-    /// hold device secrets: never log them.
+    /// leaving everything else in it as it is.
     fn add_devices(&self, devices: &[DeviceConfig]) -> anyhow::Result<()>;
+
+    /// Saves what the household sees of a device that is already saved:
+    /// its `name`, `room` and the names, kinds and rooms of its parts
+    /// (`endpoints`). Its driver, its settings and anything else in its
+    /// entry stay as they are. `rooms` are room names to add (or replace)
+    /// in `config.json`'s `rooms`; the other rooms stay. A store that only
+    /// adds devices refuses, so nothing changes.
+    fn update_device(
+        &self,
+        _device: &DeviceConfig,
+        _rooms: &BTreeMap<RoomId, RoomConfig>,
+    ) -> anyhow::Result<()> {
+        bail!("this config store cannot change devices")
+    }
+
+    /// Removes a device's entry from the saved config, leaving everything
+    /// else in it as it is. A device that is not there is already removed.
+    /// A store that only adds devices refuses, so nothing changes.
+    fn remove_device(&self, _id: &DeviceId) -> anyhow::Result<()> {
+        bail!("this config store cannot remove devices")
+    }
 
     /// Whether what is added survives a restart. Apps that bring in real
     /// devices are only offered when it does: otherwise the household would
@@ -481,6 +807,18 @@ pub struct MemoryConfigStore;
 
 impl ConfigStore for MemoryConfigStore {
     fn add_devices(&self, _devices: &[DeviceConfig]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn update_device(
+        &self,
+        _device: &DeviceConfig,
+        _rooms: &BTreeMap<RoomId, RoomConfig>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn remove_device(&self, _id: &DeviceId) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -514,13 +852,70 @@ impl JsonConfigStore {
     }
 }
 
-impl ConfigStore for JsonConfigStore {
-    fn add_devices(&self, devices: &[DeviceConfig]) -> anyhow::Result<()> {
+impl JsonConfigStore {
+    /// The file's text and what it says, checked to be a config object
+    /// with a `devices` list.
+    fn load(&self) -> anyhow::Result<(String, serde_json::Value)> {
         let shown = self.path.display();
         let text =
             fs::read_to_string(&self.path).with_context(|| format!("could not read {shown}"))?;
-        let mut document: serde_json::Value =
+        let document: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("{shown} is not valid JSON"))?;
+        if !document.is_object() {
+            bail!("{shown} is not a JSON object");
+        }
+        if document.get("devices").is_some_and(|list| !list.is_array()) {
+            bail!("`devices` in {shown} is not a list");
+        }
+        Ok((text, document))
+    }
+
+    /// Where device `id` is in the file's `devices` list. `None` when it is
+    /// not there; an error when it is there twice (the file was changed by
+    /// hand and is no longer a valid config).
+    fn position(
+        &self,
+        document: &serde_json::Value,
+        id: &DeviceId,
+    ) -> anyhow::Result<Option<usize>> {
+        let list = document
+            .get("devices")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let mut found = list.iter().enumerate().filter(|(_, entry)| {
+            entry.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+        });
+        let first = found.next().map(|(index, _)| index);
+        if found.next().is_some() {
+            bail!("device `{id}` is in {} more than once", self.path.display());
+        }
+        Ok(first)
+    }
+
+    /// Writes `spliced` if it reads back as exactly `document`, else the
+    /// whole document again.
+    fn save(&self, spliced: Option<String>, document: &serde_json::Value) -> anyhow::Result<()> {
+        let spliced = spliced.filter(|spliced| {
+            serde_json::from_str::<serde_json::Value>(spliced).is_ok_and(|read| &read == document)
+        });
+        let json = match spliced {
+            Some(spliced) => spliced.into_bytes(),
+            None => {
+                let mut json =
+                    serde_json::to_vec_pretty(document).context("could not encode config")?;
+                json.push(b'\n');
+                json
+            }
+        };
+        write_private(&self.path, &json)
+            .with_context(|| format!("could not write {}", self.path.display()))
+    }
+}
+
+impl ConfigStore for JsonConfigStore {
+    fn add_devices(&self, devices: &[DeviceConfig]) -> anyhow::Result<()> {
+        let shown = self.path.display();
+        let (text, mut document) = self.load()?;
         let list = document
             .as_object_mut()
             .with_context(|| format!("{shown} is not a JSON object"))?
@@ -543,21 +938,200 @@ impl ConfigStore for JsonConfigStore {
             .map(serde_json::to_string_pretty)
             .collect::<Result<Vec<_>, _>>()
             .context("could not encode a device")?;
-        // Only trusted when it reads back as exactly the intended document.
-        let spliced = splice_devices(&text, &entries).filter(|spliced| {
-            serde_json::from_str::<serde_json::Value>(spliced).is_ok_and(|read| read == document)
+        self.save(splice_devices(&text, &entries), &document)
+    }
+
+    /// Edits the device's entry in place: `name`, `room` and, per part,
+    /// `name`, `type` and `room` under `endpoints` (an endpoint's other
+    /// settings, such as a meter's `role`, stay). Room names go into
+    /// `rooms`. Every other byte of the file stays as it is when the file
+    /// is laid out the usual way (one device per line or more).
+    fn update_device(
+        &self,
+        device: &DeviceConfig,
+        rooms: &BTreeMap<RoomId, RoomConfig>,
+    ) -> anyhow::Result<()> {
+        let shown = self.path.display();
+        let (text, mut document) = self.load()?;
+        let index = self
+            .position(&document, &device.id)?
+            .with_context(|| format!("device `{}` is not in {shown}", device.id))?;
+        let entry = document
+            .get_mut("devices")
+            .and_then(|list| list.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut)
+            .with_context(|| format!("device `{}` in {shown} is not an object", device.id))?;
+        let edits = presentation_of(entry, device)?;
+        let mut named_rooms = None;
+        if !rooms.is_empty() {
+            let root = document
+                .as_object_mut()
+                .with_context(|| format!("{shown} is not a JSON object"))?;
+            let list = root
+                .entry("rooms")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .with_context(|| format!("`rooms` in {shown} is not an object"))?;
+            for (id, room) in rooms {
+                let entry = list
+                    .entry(id.as_str())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                match entry.as_object_mut() {
+                    Some(entry) => {
+                        entry.insert("name".to_owned(), room.name.clone().into());
+                    }
+                    None => {
+                        *entry = serde_json::to_value(room).context("could not encode a room")?
+                    }
+                }
+            }
+            named_rooms = Some(serde_json::Value::Object(list.clone()));
+        }
+        let spliced = splice_entry(&text, index, &edits).and_then(|text| match &named_rooms {
+            Some(rooms) => {
+                let root = json_text::skip_space(text.as_bytes(), 0);
+                let splices = json_text::set_member(
+                    &text,
+                    root,
+                    "rooms",
+                    Some(rooms),
+                    Place::Before("devices"),
+                )?;
+                json_text::apply(&text, splices)
+            }
+            None => Some(text),
         });
-        let json = match spliced {
-            Some(spliced) => spliced.into_bytes(),
-            None => {
-                let mut json =
-                    serde_json::to_vec_pretty(&document).context("could not encode config")?;
-                json.push(b'\n');
-                json
+        self.save(spliced, &document)
+    }
+
+    fn remove_device(&self, id: &DeviceId) -> anyhow::Result<()> {
+        let (text, mut document) = self.load()?;
+        let Some(index) = self.position(&document, id)? else {
+            return Ok(());
+        };
+        if let Some(list) = document
+            .get_mut("devices")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            list.remove(index);
+        }
+        let spliced = root_list(&text, "devices")
+            .and_then(|(open, _)| json_text::remove_element(&text, open, index))
+            .and_then(|splice| json_text::apply(&text, vec![splice]));
+        self.save(spliced, &document)
+    }
+}
+
+/// One edit of a device entry's member: its new value, or `None` to drop it.
+type Edit = (&'static str, Option<serde_json::Value>, Place<'static>);
+
+/// Applies `device`'s presentation to its entry from the file (`entry`,
+/// changed in place) and returns the member edits that do the same to the
+/// file's text. Only `name`, `room` and `endpoints` change; within
+/// `endpoints`, only each part's `name`, `type` and `room`.
+fn presentation_of(
+    entry: &mut serde_json::Map<String, serde_json::Value>,
+    device: &DeviceConfig,
+) -> anyhow::Result<Vec<Edit>> {
+    let name = serde_json::Value::from(device.name.clone());
+    let room = device
+        .room
+        .as_ref()
+        .map(|room| serde_json::Value::from(room.as_str()));
+    let mut endpoints = entry
+        .get("endpoints")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut ids: Vec<String> = endpoints.keys().cloned().collect();
+    ids.extend(device.endpoints.keys().map(|id| id.as_str().to_owned()));
+    for id in ids {
+        let presentation = vesta_core::EndpointId::new(id.as_str())
+            .ok()
+            .and_then(|endpoint| device.endpoints.get(&endpoint));
+        let part = endpoints
+            .entry(id.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(part) = part.as_object_mut() else {
+            bail!("endpoint `{id}` of device `{}` is not an object", device.id);
+        };
+        let set = |part: &mut serde_json::Map<String, serde_json::Value>,
+                   key: &str,
+                   value: Option<serde_json::Value>| {
+            match value {
+                Some(value) => {
+                    part.insert(key.to_owned(), value);
+                }
+                None => {
+                    part.remove(key);
+                }
             }
         };
-        write_private(&self.path, &json).with_context(|| format!("could not write {shown}"))
+        set(
+            part,
+            "name",
+            presentation.and_then(|p| p.name.clone()).map(Into::into),
+        );
+        set(
+            part,
+            "type",
+            presentation
+                .and_then(|p| p.endpoint_type)
+                .map(serde_json::to_value)
+                .transpose()
+                .context("could not encode an endpoint type")?,
+        );
+        set(
+            part,
+            "room",
+            presentation
+                .and_then(|p| p.room.as_ref())
+                .map(|room| room.as_str().into()),
+        );
+        if part.is_empty() {
+            endpoints.remove(&id);
+        }
     }
+    let endpoints = (!endpoints.is_empty()).then_some(serde_json::Value::Object(endpoints));
+
+    let mut edits: Vec<Edit> = Vec::new();
+    for (key, value, place) in [
+        ("name", Some(name), Place::After("id")),
+        ("room", room, Place::After("name")),
+        ("endpoints", endpoints, Place::Last),
+    ] {
+        if entry.get(key) == value.as_ref() {
+            continue;
+        }
+        match &value {
+            Some(value) => {
+                entry.insert(key.to_owned(), value.clone());
+            }
+            None => {
+                entry.remove(key);
+            }
+        }
+        edits.push((key, value, place));
+    }
+    Ok(edits)
+}
+
+/// `text` with `edits` applied to element `index` of its root `devices`
+/// list, every other byte left as it is.
+fn splice_entry(text: &str, index: usize, edits: &[Edit]) -> Option<String> {
+    let (open, _) = root_list(text, "devices")?;
+    let entry = json_text::elements(text, open)?.get(index)?.start;
+    let mut splices: Vec<Splice> = Vec::new();
+    for (key, value, place) in edits {
+        splices.extend(json_text::set_member(
+            text,
+            entry,
+            key,
+            value.as_ref(),
+            *place,
+        )?);
+    }
+    json_text::apply(text, splices)
 }
 
 /// `text` (a JSON object) with `entries` (JSON, already encoded) appended to
@@ -588,77 +1162,6 @@ fn splice_devices(text: &str, entries: &[String]) -> Option<String> {
     }
     spliced.push_str(text.get(end..)?);
     Some(spliced)
-}
-
-/// Where the list under `key` of the root object opens and closes (byte
-/// indexes of `[` and its `]`).
-fn root_list(text: &str, key: &str) -> Option<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut depth = 0_usize;
-    let mut at = 0;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'"' => {
-                let end = string_end(bytes, at)?;
-                if depth == 1 && text.get(at + 1..end) == Some(key) {
-                    // A key (a value is never followed by a colon).
-                    let colon = skip_space(bytes, end + 1);
-                    if bytes.get(colon) == Some(&b':') {
-                        let open = skip_space(bytes, colon + 1);
-                        return (bytes.get(open) == Some(&b'['))
-                            .then(|| list_end(bytes, open))
-                            .flatten()
-                            .map(|close| (open, close));
-                    }
-                }
-                at = end;
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-        at += 1;
-    }
-    None
-}
-
-fn skip_space(bytes: &[u8], mut at: usize) -> usize {
-    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-        at += 1;
-    }
-    at
-}
-
-/// The closing quote of the string that opens at `open`.
-fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut at = open + 1;
-    loop {
-        match bytes.get(at)? {
-            b'\\' => at += 2,
-            b'"' => return Some(at),
-            _ => at += 1,
-        }
-    }
-}
-
-/// The `]` that closes the list opening at `open`.
-fn list_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    let mut at = open;
-    loop {
-        match bytes.get(at)? {
-            b'"' => at = string_end(bytes, at)?,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
 }
 
 /// Combines the driver's description with the device's config: id, name,
@@ -1107,5 +1610,789 @@ mod tests {
             descriptor,
         );
         assert_eq!(renamed.endpoints[0].name, "Reading light");
+    }
+
+    /// Remembers what it was asked to save, and fails when told to.
+    #[derive(Default)]
+    struct Saved {
+        fail: std::sync::atomic::AtomicBool,
+        updated: Mutex<Vec<(DeviceConfig, BTreeMap<RoomId, RoomConfig>)>>,
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl Saved {
+        fn check(&self) -> anyhow::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("the disk is full");
+            }
+            Ok(())
+        }
+    }
+
+    impl ConfigStore for Arc<Saved> {
+        fn add_devices(&self, _devices: &[DeviceConfig]) -> anyhow::Result<()> {
+            self.check()
+        }
+
+        fn update_device(
+            &self,
+            device: &DeviceConfig,
+            rooms: &BTreeMap<RoomId, RoomConfig>,
+        ) -> anyhow::Result<()> {
+            self.check()?;
+            self.updated
+                .lock()
+                .unwrap()
+                .push((device.clone(), rooms.clone()));
+            Ok(())
+        }
+
+        fn remove_device(&self, id: &DeviceId) -> anyhow::Result<()> {
+            self.check()?;
+            self.removed.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+    }
+
+    const THINGS: &str = r#"{
+        "schema_version": 1,
+        "home_name": "Test Home",
+        "rooms": { "salon": { "name": "Salón" } },
+        "devices": [
+            { "id": "desk_lamp", "name": "Desk lamp", "room": "study", "driver": "sim",
+              "config": { "model": "light", "latency_ms": 0 },
+              "endpoints": { "main": { "name": "Old name" } } },
+            { "id": "ceiling_fan", "name": "Ceiling fan", "room": "salon", "driver": "sim",
+              "config": { "model": "ceiling_fan", "latency_ms": 0 },
+              "endpoints": { "light": { "name": "Fan light", "room": "study" } } },
+            { "id": "hall_plug", "name": "Hall plug", "driver": "sim",
+              "config": { "model": "smart_plug", "latency_ms": 0 } },
+            { "id": "bedroom_blind", "name": "Blind", "driver": "sim",
+              "config": { "model": "blind", "latency_ms": 0 } }
+        ]
+    }"#;
+
+    fn things(tasks: &mut JoinSet<()>) -> (Arc<Runtime>, Arc<Saved>) {
+        let runtime = Runtime::start(
+            &HubConfig::from_json(THINGS).unwrap(),
+            &Registry::builtin(),
+            &HubOptions::default(),
+            tasks,
+        );
+        let saved = Arc::new(Saved::default());
+        runtime.set_store(Arc::new(Arc::clone(&saved)));
+        (runtime, saved)
+    }
+
+    fn update(value: serde_json::Value) -> DeviceUpdate {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn device_id(raw: &str) -> DeviceId {
+        DeviceId::new(raw).unwrap()
+    }
+
+    fn rooms(runtime: &Runtime) -> Vec<(String, String)> {
+        runtime
+            .snapshot()
+            .rooms
+            .into_iter()
+            .map(|room| (room.id.to_string(), room.name))
+            .collect()
+    }
+
+    /// What the household sees of the home: names, kinds and rooms (not
+    /// whether things are online, which changes by itself).
+    fn shown(runtime: &Runtime) -> serde_json::Value {
+        let mut snapshot = serde_json::to_value(runtime.snapshot()).unwrap();
+        for device in snapshot["devices"].as_array_mut().unwrap() {
+            let device = device.as_object_mut().unwrap();
+            device.remove("online");
+            device.remove("last_seen");
+            for endpoint in device["endpoints"].as_array_mut().unwrap() {
+                endpoint.as_object_mut().unwrap().remove("capabilities");
+            }
+        }
+        snapshot
+    }
+
+    fn device(runtime: &Runtime, id: &str) -> vesta_core::Device {
+        runtime
+            .snapshot()
+            .devices
+            .into_iter()
+            .find(|device| device.id == id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rooms_have_names_in_the_snapshot() {
+        let mut tasks = JoinSet::new();
+        let (runtime, _) = things(&mut tasks);
+        assert_eq!(
+            rooms(&runtime),
+            [
+                ("study".to_owned(), "Study".to_owned()),
+                ("salon".to_owned(), "Salón".to_owned()),
+            ]
+        );
+        let json = serde_json::to_value(runtime.snapshot()).unwrap();
+        assert_eq!(json["rooms"][1], json!({ "id": "salon", "name": "Salón" }));
+        tasks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_thing_is_renamed_and_moved_saved_first() {
+        let mut tasks = JoinSet::new();
+        let (runtime, saved) = things(&mut tasks);
+        let updates = runtime.subscribe();
+        let lamp = device_id("desk_lamp");
+
+        // A single-part thing *is* its part: the new name shows on it,
+        // also over the older name the part had.
+        let changed = runtime
+            .update_device(
+                &lamp,
+                update(json!({
+                    "name": "  Reading lamp ",
+                    "room": { "kind": "new", "name": "Habitación de invitados" }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.name, "Reading lamp");
+        assert_eq!(changed.endpoints[0].name, "Reading lamp");
+        assert_eq!(changed.room.as_ref().unwrap(), "habitacion_de_invitados");
+        assert_eq!(device(&runtime, "desk_lamp"), changed);
+        assert!(
+            rooms(&runtime).contains(&(
+                "habitacion_de_invitados".to_owned(),
+                "Habitación de invitados".to_owned()
+            )),
+            "{:?}",
+            rooms(&runtime)
+        );
+        assert!(updates.devices.has_changed().unwrap(), "sessions resync");
+        {
+            let updated = saved.updated.lock().unwrap();
+            let (config, new_rooms) = &updated[0];
+            assert_eq!(config.name, "Reading lamp");
+            assert!(config.endpoints.is_empty(), "the old part name is dropped");
+            assert_eq!(config.driver, "sim", "the rest of the entry is the same");
+            assert_eq!(
+                new_rooms[&RoomId::new("habitacion_de_invitados").unwrap()].name,
+                "Habitación de invitados"
+            );
+        }
+
+        // Typing a room the home has (in other words of case) is that room;
+        // so is picking one. Choosing a room moves every part.
+        let fan = device_id("ceiling_fan");
+        let moved = runtime
+            .update_device(
+                &fan,
+                update(json!({ "room": { "kind": "new", "name": "habitación de INVITADOS" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.room.as_ref().unwrap(), "habitacion_de_invitados");
+        assert!(
+            moved
+                .endpoints
+                .iter()
+                .all(|endpoint| endpoint.room.is_none())
+        );
+        assert!(saved.updated.lock().unwrap()[1].1.is_empty(), "no new room");
+        let moved = runtime
+            .update_device(
+                &fan,
+                update(json!({ "room": { "kind": "existing", "id": "salon" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.room.as_ref().unwrap(), "salon");
+        let unplaced = runtime
+            .update_device(&fan, update(json!({ "room": { "kind": "none" } })))
+            .await
+            .unwrap();
+        assert_eq!(unplaced.room, None);
+        // A room nothing is in any more keeps its name: typed again, it is
+        // the same room.
+        let back = runtime
+            .update_device(
+                &fan,
+                update(json!({ "room": { "kind": "new", "name": "Salón" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(back.room.as_ref().unwrap(), "salon");
+
+        // Parts are renamed one by one; the fan keeps its state.
+        let renamed = runtime
+            .update_device(
+                &fan,
+                update(json!({ "endpoints": { "light": { "name": "Luz del ventilador" } } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            renamed.endpoint(&"light".parse().unwrap()).unwrap().name,
+            "Luz del ventilador"
+        );
+        assert_eq!(renamed.name, "Ceiling fan");
+        assert_eq!(saved.updated.lock().unwrap().len(), 6);
+
+        // Nothing new: nothing saved, nobody resyncs.
+        let quiet = runtime.subscribe();
+        runtime
+            .update_device(&fan, update(json!({ "name": "Ceiling fan" })))
+            .await
+            .unwrap();
+        runtime
+            .update_device(&fan, DeviceUpdate::default())
+            .await
+            .unwrap();
+        assert_eq!(saved.updated.lock().unwrap().len(), 6);
+        assert!(!quiet.devices.has_changed().unwrap());
+        tasks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_plain_on_off_parts_change_kind() {
+        let mut tasks = JoinSet::new();
+        let (runtime, saved) = things(&mut tasks);
+        let plug = device_id("hall_plug");
+        let shown = runtime
+            .update_device(
+                &plug,
+                update(json!({ "endpoints": { "main": { "type": "light" } } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shown.endpoints[0].endpoint_type, EndpointType::Light);
+        assert_eq!(
+            saved.updated.lock().unwrap()[0].0.endpoints[&EndpointId::main()].endpoint_type,
+            Some(EndpointType::Light)
+        );
+        // Back to what the plug says it is: no override left.
+        let shown = runtime
+            .update_device(
+                &plug,
+                update(json!({ "endpoints": { "main": { "type": "outlet" } } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shown.endpoints[0].endpoint_type, EndpointType::Outlet);
+        assert!(saved.updated.lock().unwrap()[1].0.endpoints.is_empty());
+
+        // Never into or out of anything else: a door, a lock, a blind.
+        let blind = device_id("bedroom_blind");
+        for (id, kind) in [
+            (&plug, "door"),
+            (&plug, "lock"),
+            (&plug, "fan"),
+            (&blind, "light"),
+            (&blind, "garage_door"),
+        ] {
+            let refused = runtime
+                .update_device(
+                    id,
+                    update(json!({ "endpoints": { "main": { "type": kind } } })),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, ChangeError::KindNotAllowed),
+                "{id} {kind}"
+            );
+        }
+        // Saying what it already is, is fine.
+        runtime
+            .update_device(
+                &blind,
+                update(json!({ "endpoints": { "main": { "type": "window_covering" } } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.updated.lock().unwrap().len(), 2);
+        tasks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn refused_changes_change_nothing() {
+        let mut tasks = JoinSet::new();
+        let (runtime, saved) = things(&mut tasks);
+        let quiet = runtime.subscribe();
+        let before = shown(&runtime);
+        let lamp = device_id("desk_lamp");
+        let long = "x".repeat(MAX_DEVICE_NAME_CHARS + 1);
+        let long_room = "x".repeat(MAX_ROOM_NAME_CHARS + 1);
+        for (id, change) in [
+            ("nope", json!({ "name": "X" })),
+            ("desk_lamp", json!({ "name": "" })),
+            ("desk_lamp", json!({ "name": long })),
+            ("desk_lamp", json!({ "name": "two\nlines" })),
+            // What nobody can see is refused, not cleaned (the rule
+            // phones follow too: `vesta_core::text`).
+            ("desk_lamp", json!({ "name": "Desk lamp\u{200B}" })),
+            (
+                "desk_lamp",
+                json!({ "room": { "kind": "new", "name": "\u{202E}cittA" } }),
+            ),
+            (
+                "ceiling_fan",
+                json!({ "endpoints": { "light": { "name": "Fan\u{2066} light" } } }),
+            ),
+            (
+                "desk_lamp",
+                json!({ "room": { "kind": "new", "name": " " } }),
+            ),
+            (
+                "desk_lamp",
+                json!({ "room": { "kind": "new", "name": long_room } }),
+            ),
+            (
+                "desk_lamp",
+                json!({ "room": { "kind": "existing", "id": "attic" } }),
+            ),
+            (
+                "desk_lamp",
+                json!({ "endpoints": { "light": { "name": "X" } } }),
+            ),
+            (
+                "ceiling_fan",
+                json!({ "endpoints": { "light": { "name": "" } } }),
+            ),
+            // Valid first, refused after: nothing of it happens.
+            (
+                "ceiling_fan",
+                json!({ "name": "Fan", "endpoints": { "motor": { "name": "X" } } }),
+            ),
+        ] {
+            let error = runtime
+                .update_device(&device_id(id), update(change.clone()))
+                .await
+                .unwrap_err();
+            assert!(!matches!(error, ChangeError::Store(_)), "{change}");
+        }
+        assert!(matches!(
+            runtime.remove_device(&device_id("nope")).await,
+            Err(ChangeError::UnknownDevice)
+        ));
+
+        // A store that fails: nothing is changed, removed or announced.
+        saved.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = runtime
+            .update_device(
+                &lamp,
+                update(
+                    json!({ "name": "Reading lamp", "room": { "kind": "new", "name": "Attic" } }),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(failed, ChangeError::Store(_)));
+        assert!(matches!(
+            runtime.remove_device(&lamp).await,
+            Err(ChangeError::Store(_))
+        ));
+        assert_eq!(shown(&runtime), before);
+        assert_eq!(runtime.device_configs().len(), 4);
+        assert!(saved.updated.lock().unwrap().is_empty());
+        assert!(saved.removed.lock().unwrap().is_empty());
+        assert!(!quiet.devices.has_changed().unwrap());
+
+        // And the room it would have made is still free.
+        saved.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let changed = runtime
+            .update_device(
+                &lamp,
+                update(json!({ "room": { "kind": "new", "name": "Attic" } })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.room.as_ref().unwrap(), "attic");
+        tasks.shutdown().await;
+    }
+
+    /// A driver whose loop says whether it is running.
+    struct Probe {
+        running: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// Clears the flag when the loop's future is dropped (stopped).
+    struct Running(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl DeviceDriver for Probe {
+        fn describe(&self) -> DeviceDescriptor {
+            DeviceDescriptor {
+                endpoints: vec![endpoint("main", EndpointType::Switch)],
+            }
+        }
+
+        async fn execute(
+            &self,
+            _endpoint: &EndpointId,
+            _command: vesta_core::Command,
+        ) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn run(&self, sink: EventSink) -> Result<(), DriverError> {
+            self.running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _running = Running(Arc::clone(&self.running));
+            sink.availability(true).await?;
+            std::future::pending().await
+        }
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        timeout(Duration::from_secs(5), async {
+            while !check() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    #[tokio::test]
+    async fn a_removed_device_stops_and_is_gone() {
+        let probes: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
+            Arc::default();
+        let mut registry = Registry::builtin();
+        let made = Arc::clone(&probes);
+        registry.register("probe", move |config, _context| {
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let name = config["name"].as_str().unwrap_or("").to_owned();
+            made.lock().unwrap().insert(name, Arc::clone(&running));
+            Ok(Arc::new(Probe { running }) as Arc<dyn DeviceDriver>)
+        });
+        let home: HubConfig = serde_json::from_value(json!({
+            "schema_version": 1,
+            "home_name": "Test Home",
+            "devices": [
+                { "id": "old_plug", "name": "Old plug", "driver": "probe", "config": { "name": "old" } },
+                { "id": "desk_lamp", "name": "Desk lamp", "driver": "sim",
+                  "config": { "model": "light", "latency_ms": 0 } }
+            ]
+        }))
+        .unwrap();
+        let mut tasks = JoinSet::new();
+        let runtime = Runtime::start(&home, &registry, &HubOptions::default(), &mut tasks);
+        let saved = Arc::new(Saved::default());
+        runtime.set_store(Arc::new(Arc::clone(&saved)));
+        // One more, added while the Hub runs: its loop is elsewhere.
+        runtime
+            .add_devices(vec![config(json!({
+                "id": "new_plug", "name": "New plug", "driver": "probe", "config": { "name": "new" }
+            }))])
+            .await
+            .unwrap();
+        let probe = |name: &str| Arc::clone(&probes.lock().unwrap()[name]);
+        let (old, new) = (probe("old"), probe("new"));
+        until("both loops run", || {
+            old.load(std::sync::atomic::Ordering::SeqCst)
+                && new.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+
+        // A failed save: the loop keeps running.
+        saved.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.remove_device(&device_id("old_plug")).await.is_err());
+        sleep(Duration::from_millis(20)).await;
+        assert!(old.load(std::sync::atomic::Ordering::SeqCst));
+        saved.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let mut updates = runtime.subscribe();
+        for (id, running) in [("old_plug", &old), ("new_plug", &new)] {
+            runtime.remove_device(&device_id(id)).await.unwrap();
+            until("the loop stops", || {
+                !running.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        }
+        assert_eq!(*saved.removed.lock().unwrap(), ["old_plug", "new_plug"]);
+        assert_eq!(ids(&runtime), ["desk_lamp"]);
+        assert_eq!(runtime.device_configs().len(), 1);
+        assert!(matches!(updates.recv().await, Some(BusRecv::Resync)));
+        // Its commands are not routed any more, and its id is free again.
+        let request: CommandRequest = serde_json::from_value(json!({
+            "request_id": "c-1",
+            "target": "old_plug/main",
+            "command": { "capability": "on_off", "action": "on" }
+        }))
+        .unwrap();
+        assert_eq!(
+            runtime.execute(&request, CommandRights::All).await,
+            Err(CommandError::Unsupported)
+        );
+        assert!(!runtime.has_target(&"old_plug/main".parse().unwrap()));
+        assert!(matches!(
+            runtime.remove_device(&device_id("old_plug")).await,
+            Err(ChangeError::UnknownDevice)
+        ));
+        let added = runtime
+            .add_devices(vec![config(json!({
+                "id": "old_plug", "name": "Old plug", "driver": "probe", "config": { "name": "old" }
+            }))])
+            .await
+            .unwrap();
+        assert_eq!(added, 1, "a removed thing can be brought back");
+        assert_eq!(ids(&runtime), ["desk_lamp", "old_plug"]);
+
+        runtime.stop().await;
+        tasks.shutdown().await;
+    }
+
+    const FILE: &str = r#"{
+  "schema_version": 1,
+  "home_name": "Test Home",
+  "installer_note": "kept as it is",
+  "devices": [
+    {
+      "id": "desk_lamp",
+      "name": "Desk lamp",
+      "driver": "sim",
+      "config": { "model": "light", "latency_ms": 10 }
+    },
+    {
+      "id": "car_charger",
+      "name": "Car charger",
+      "room": "garage",
+      "driver": "sim",
+      "config": { "model": "ev_charger" },
+      "wiring": "circuit 4",
+      "endpoints": {
+        "charger": { "name": "Charger" },
+        "grid": { "role": "grid", "name": "Grid", "note": "kept" }
+      }
+    },
+    {
+      "id": "hall_plug",
+      "name": "Hall plug",
+      "driver": "sim",
+      "config": { "model": "smart_plug" }
+    }
+  ]
+}
+"#;
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, contents: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "vesta-hub-things-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            Self(path)
+        }
+
+        fn text(&self) -> String {
+            fs::read_to_string(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// `FILE`'s entry for `id`, exactly as written.
+    fn entry_text(text: &str, id: &str) -> String {
+        let (open, _) = root_list(text, "devices").unwrap();
+        json_text::elements(text, open)
+            .unwrap()
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .find(|entry| entry.contains(&format!("\"id\": \"{id}\"")))
+            .unwrap()
+    }
+
+    fn saved_config(file: &TempFile) -> HubConfig {
+        HubConfig::from_json(&file.text()).unwrap()
+    }
+
+    #[test]
+    fn the_config_file_store_changes_one_entry_in_place() {
+        let file = TempFile::new("config.json", FILE);
+        let store = JsonConfigStore::new(&file.0);
+        let before = saved_config(&file);
+
+        // Renamed and moved to a new room: that entry changes, and `rooms`
+        // appears before `devices`; every other byte stays.
+        let mut lamp = before.device(&device_id("desk_lamp")).unwrap().clone();
+        lamp.name = "Lámpara de lectura".to_owned();
+        lamp.room = Some(RoomId::new("estudio").unwrap());
+        let new_room = BTreeMap::from([(
+            RoomId::new("estudio").unwrap(),
+            RoomConfig {
+                name: "Estudio".to_owned(),
+            },
+        )]);
+        store.update_device(&lamp, &new_room).unwrap();
+        let text = file.text();
+        assert_eq!(
+            text,
+            FILE.replace(
+                "  \"devices\": [",
+                "  \"rooms\": {\n    \"estudio\": {\n      \"name\": \"Estudio\"\n    }\n  },\n  \"devices\": ["
+            )
+            .replace(
+                "\"name\": \"Desk lamp\",",
+                "\"name\": \"Lámpara de lectura\",\n      \"room\": \"estudio\","
+            )
+        );
+        let saved = saved_config(&file);
+        assert_eq!(saved.device(&lamp.id), Some(&lamp));
+        assert_eq!(saved.room_name(&RoomId::new("estudio").unwrap()), "Estudio");
+
+        // Parts: only their names, kinds and rooms change; a meter's role,
+        // a field this build does not know, the other entries: as they were.
+        let mut charger = saved.device(&device_id("car_charger")).unwrap().clone();
+        charger.room = None;
+        charger
+            .endpoints
+            .remove(&EndpointId::new("charger").unwrap());
+        let grid = charger
+            .endpoints
+            .get_mut(&EndpointId::new("grid").unwrap())
+            .unwrap();
+        grid.name = Some("Red".to_owned());
+        grid.room = Some(RoomId::new("garage").unwrap());
+        let other_rooms = BTreeMap::from([(
+            RoomId::new("garage").unwrap(),
+            RoomConfig {
+                name: "Garaje".to_owned(),
+            },
+        )]);
+        let others = [
+            entry_text(&text, "desk_lamp"),
+            entry_text(&text, "hall_plug"),
+        ];
+        store.update_device(&charger, &other_rooms).unwrap();
+        let text = file.text();
+        assert_eq!(
+            entry_text(&text, "car_charger"),
+            "{\n      \"id\": \"car_charger\",\n      \"name\": \"Car charger\",\n      \"driver\": \"sim\",\n      \"config\": { \"model\": \"ev_charger\" },\n      \"wiring\": \"circuit 4\",\n      \"endpoints\": {\n        \"grid\": {\n          \"name\": \"Red\",\n          \"note\": \"kept\",\n          \"role\": \"grid\",\n          \"room\": \"garage\"\n        }\n      }\n    }"
+        );
+        assert_eq!(
+            [
+                entry_text(&text, "desk_lamp"),
+                entry_text(&text, "hall_plug")
+            ],
+            others
+        );
+        assert!(text.contains("  \"installer_note\": \"kept as it is\",\n"));
+        assert!(text.contains("\"rooms\": {\n    \"estudio\": {\n      \"name\": \"Estudio\"\n    },\n    \"garage\": {\n      \"name\": \"Garaje\"\n    }\n  },"));
+        let saved = saved_config(&file);
+        assert_eq!(saved.device(&charger.id), Some(&charger));
+        assert_eq!(saved.rooms.len(), 2);
+
+        // Removing: the entry and its comma go, nothing else.
+        for (id, left) in [
+            ("car_charger", vec!["desk_lamp", "hall_plug"]),
+            ("desk_lamp", vec!["hall_plug"]),
+            ("hall_plug", vec![]),
+        ] {
+            let before = file.text();
+            let kept: Vec<String> = left
+                .iter()
+                .map(|other| entry_text(&before, other))
+                .collect();
+            store.remove_device(&device_id(id)).unwrap();
+            let text = file.text();
+            let saved = saved_config(&file);
+            let ids: Vec<&str> = saved
+                .devices
+                .iter()
+                .map(|device| device.id.as_str())
+                .collect();
+            assert_eq!(ids, left);
+            let now: Vec<String> = left.iter().map(|other| entry_text(&text, other)).collect();
+            assert_eq!(now, kept);
+            assert!(text.starts_with(&before[..before.find("\"devices\"").unwrap()]));
+        }
+        assert!(
+            file.text().ends_with("\"devices\": []\n}\n"),
+            "{}",
+            file.text()
+        );
+
+        // Already gone: nothing to do, the file is not touched.
+        let before = file.text();
+        store.remove_device(&device_id("hall_plug")).unwrap();
+        assert_eq!(file.text(), before);
+        // Not there to change, or there twice: an error, and the file stays.
+        assert!(store.update_device(&lamp, &BTreeMap::new()).is_err());
+        assert_eq!(file.text(), before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&file.0).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn the_config_file_store_refuses_what_it_cannot_read() {
+        let twice = r#"{ "schema_version": 1, "home_name": "T", "devices": [
+            { "id": "a", "name": "A", "driver": "sim" },
+            { "id": "a", "name": "A again", "driver": "sim" }
+        ] }"#;
+        let lamp = sim("a", "light");
+        for broken in [twice, "[]", "{ \"devices\": 3 }", "not json"] {
+            let file = TempFile::new("config.json", broken);
+            let store = JsonConfigStore::new(&file.0);
+            assert!(
+                store.update_device(&lamp, &BTreeMap::new()).is_err(),
+                "{broken}"
+            );
+            if broken != twice {
+                assert!(store.remove_device(&lamp.id).is_err(), "{broken}");
+            }
+            assert_eq!(file.text(), broken);
+        }
+        let file = TempFile::new("config.json", twice);
+        assert!(
+            JsonConfigStore::new(&file.0)
+                .remove_device(&lamp.id)
+                .is_err()
+        );
+        assert_eq!(file.text(), twice);
+
+        // A layout it does not take on (one line): the document is written
+        // again, with the same content.
+        let line = r#"{ "schema_version": 1, "home_name": "T", "devices": [{ "id": "a", "name": "A", "driver": "sim" }, { "id": "b", "name": "B", "driver": "sim" }] }"#;
+        let file = TempFile::new("config.json", line);
+        let store = JsonConfigStore::new(&file.0);
+        let mut renamed = config(json!({ "id": "a", "name": "Lamp", "driver": "sim" }));
+        store.update_device(&renamed, &BTreeMap::new()).unwrap();
+        assert_eq!(saved_config(&file).devices[0], renamed);
+        renamed.room = Some(RoomId::new("hall").unwrap());
+        store.update_device(&renamed, &BTreeMap::new()).unwrap();
+        store.remove_device(&device_id("b")).unwrap();
+        let saved = saved_config(&file);
+        assert_eq!(saved.devices, [renamed]);
     }
 }

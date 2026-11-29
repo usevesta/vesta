@@ -36,4 +36,11 @@ describe('homeItems', () => {
     // The doorbell has no camera yet but still gets a (placeholder) camera tile.
     expect(groups.flatMap((group) => group.items).map((item) => item.target)).toContain('front_doorbell/main')
   })
+
+  it('names rooms the way the household named them', () => {
+    const named = homeItems(
+      applySnapshot(EMPTY_DEVICE_DATA, { ...sampleSnapshot(), rooms: [{ id: 'living_room', name: 'Salón' }] }),
+    )
+    expect(named[0]?.room).toEqual({ id: 'living_room', name: 'Salón' })
+  })
 })

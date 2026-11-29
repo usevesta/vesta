@@ -232,8 +232,10 @@ mock on loopback (its README).
   devices from an account of theirs.
 - **Nothing announces an addition.** Other screens receive the new snapshot; no message tells
   the admins that devices were added, or by which sign-in.
-- **No way back from the panel.** There is no route to remove a device. Taking one out again
-  means editing `config.json`, which is exactly what the household should never have to do.
+- **Taking a thing out again** is "Things in your home" in the settings (`DELETE
+  /api/v1/devices/{id}`, see "What the household can change" in
+  [`capabilities.md`](capabilities.md)). A removed thing can be brought in again by a later
+  sign-in.
 - **Placing is one tap away, not automatic.** Added things are in the home but on no screen;
   the last step offers "Put them on a screen", which opens the editor with its "Add" list.
 - **A provider that bypasses the composition root sees the whole home.** The filter that limits

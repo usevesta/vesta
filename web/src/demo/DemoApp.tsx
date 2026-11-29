@@ -37,8 +37,10 @@ import {
 } from '@/demo/demo-charger'
 import { startDemoAccounts } from '@/demo/demo-accounts'
 import { startDemoPhones } from '@/demo/demo-phones'
+import { demoItemsNow, demoPartName, startDemoThings, useDemoThingsStore } from '@/demo/demo-things'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
 import { widgetLabel } from '@/editor/model'
+import { MissingThing } from '@/things/MissingThing'
 import { isWidgetType, type AnyWidgetSpec, type WidgetSpec } from '@/widgets/registry'
 import { UnknownWidget } from '@/widgets/UnknownWidget'
 import { WidgetView } from '@/widgets/WidgetView'
@@ -222,6 +224,8 @@ function DemoWidget({ widget }: { widget: Widget }) {
   const demo = useDemoStore()
   const charger = useDemoCharger()
   const appliances = useDemoAppliances()
+  // Renamed or removed from the settings ("Things in your home").
+  const partName = demoPartName(useDemoThingsStore((s) => s.things), widget.target)
 
   if (!isWidgetType(widget.type)) {
     const unknown: AnyWidgetSpec = { type: widget.type, props: widget.props }
@@ -232,8 +236,9 @@ function DemoWidget({ widget }: { widget: Widget }) {
   }
   const entry = widget.target === undefined ? undefined : DEMO_ENTRY_BY_TARGET.get(widget.target)
   if (entry === undefined) return <UnknownWidget type={widget.type} />
+  if (partName === null) return <MissingThing label={widgetLabel(widget)} />
 
-  const label = widgetLabel(widget) ?? demoName(entry, t)
+  const label = widgetLabel(widget) ?? partName ?? demoName(entry, t)
   const spec = demoSpec(
     entry.thing,
     label,
@@ -262,13 +267,15 @@ export function DemoApp() {
   const { t } = useTranslation()
   const dashboard = useDemoDashboardStore((s) => s.dashboard)
   const revision = useDemoDashboardStore((s) => s.revision)
-  const items = useMemo(() => demoItems(t), [t])
+  const things = useDemoThingsStore((s) => s.things)
+  const items = useMemo(() => demoItemsNow(demoItems(t), things), [t, things])
 
   // The sample charger, plugs and robot run while the demo is on screen.
   useEffect(() => startDemoCharger(), [])
   useEffect(() => startDemoAppliances(), [])
   useEffect(() => startDemoPhones(), [])
   useEffect(() => startDemoAccounts(), [])
+  useEffect(() => startDemoThings(t), [t])
 
   useEffect(() => {
     // Built once, in the language the screen starts in (like a real home).

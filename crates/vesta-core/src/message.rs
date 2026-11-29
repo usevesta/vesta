@@ -12,6 +12,7 @@ use crate::device::Device;
 use crate::event::EndpointEvent;
 use crate::id::{DeviceId, Target};
 use crate::pairing::{PairingAlert, PhonesChanged};
+use crate::room::Room;
 
 /// Hub → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -36,10 +37,16 @@ pub enum ClientMessage {
     Command(CommandRequest),
 }
 
-/// Every device with its full current state.
+/// Every device with its full current state, and the rooms they are in.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
 pub struct Snapshot {
     pub devices: Vec<Device>,
+    /// Every room a device or endpoint is in, with its name, in the order
+    /// they first appear in `devices`. Absent when no device has a room
+    /// (and from a Hub older than rooms with names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<Room>>", optional)]
+    pub rooms: Vec<Room>,
 }
 
 /// New full state of one capability of one endpoint:

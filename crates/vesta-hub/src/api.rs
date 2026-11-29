@@ -22,6 +22,7 @@ use vesta_core::Snapshot;
 use crate::access::Roles;
 use crate::accounts::{self, Accounts};
 use crate::dashboard::{self, Dashboards};
+use crate::devices;
 use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
 use crate::ws;
@@ -54,6 +55,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/ws", get(ws::upgrade))
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
+        .merge(devices::routes(Arc::clone(&state.runtime)))
         .with_state(state)
 }
 

@@ -29,8 +29,12 @@ export const saveLiveDashboard: SaveDashboard = async (dashboard, baseRevision) 
   }
 }
 
-/** Every endpoint as something a tile can show, in the home's order. */
-export function homeItems(data: Pick<DeviceData, 'devices' | 'endpoints'>): HomeItem[] {
+/**
+ * Every endpoint as something a tile can show, in the home's order. Rooms
+ * carry the names the household gave them (from an older home: the id in
+ * words).
+ */
+export function homeItems(data: Pick<DeviceData, 'devices' | 'endpoints'> & Partial<Pick<DeviceData, 'rooms'>>): HomeItem[] {
   const parts = new Map<string, number>()
   const parsed = Object.keys(data.endpoints).map((target) => {
     const deviceId = parseTarget(target)?.deviceId
@@ -52,7 +56,7 @@ export function homeItems(data: Pick<DeviceData, 'devices' | 'endpoints'>): Home
       // The protocol guard only keeps capabilities this version knows.
       capabilities: Object.keys(endpoint.capabilities) as CapabilityKind[],
       ...(partOf === undefined ? {} : { partOf }),
-      ...(roomId === undefined ? {} : { room: { id: roomId, name: roomNameFromId(roomId) } }),
+      ...(roomId === undefined ? {} : { room: { id: roomId, name: data.rooms?.[roomId] ?? roomNameFromId(roomId) } }),
     })
   }
   return items
@@ -62,8 +66,9 @@ export function homeItems(data: Pick<DeviceData, 'devices' | 'endpoints'>): Home
 export function useHomeItems(): { items: HomeItem[]; ready: boolean } {
   const devices = useDeviceStore((s) => s.devices)
   const endpoints = useDeviceStore((s) => s.endpoints)
+  const rooms = useDeviceStore((s) => s.rooms)
   const synced = useDeviceStore((s) => s.synced)
-  const items = useMemo(() => homeItems({ devices, endpoints }), [devices, endpoints])
+  const items = useMemo(() => homeItems({ devices, endpoints, rooms }), [devices, endpoints, rooms])
   // Once a snapshot arrived, the list stays usable while reconnecting.
   return { items, ready: synced || Object.keys(devices).length > 0 }
 }

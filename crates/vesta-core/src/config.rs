@@ -54,6 +54,11 @@ pub struct HubConfig {
     pub hub: HubSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<NotificationsConfig>,
+    /// Names the household gave its rooms, by id. Optional (added within
+    /// `schema_version` 1): a room without an entry is named after its id.
+    /// See [`crate::room`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rooms: BTreeMap<RoomId, RoomConfig>,
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
 }
@@ -100,6 +105,29 @@ impl HubConfig {
     pub fn device(&self, id: &DeviceId) -> Option<&DeviceConfig> {
         self.devices.iter().find(|device| &device.id == id)
     }
+
+    /// What the household calls room `id`: its own name, else its id in
+    /// words.
+    pub fn room_name(&self, id: &RoomId) -> String {
+        room_name(&self.rooms, id)
+    }
+}
+
+/// One room's entry in `rooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomConfig {
+    /// What the household calls it, in its own words and language.
+    pub name: String,
+}
+
+/// What the household calls room `id`, given the named rooms: its own name,
+/// else its id in words ([`crate::room::name_from_id`]).
+pub fn room_name(rooms: &BTreeMap<RoomId, RoomConfig>, id: &RoomId) -> String {
+    rooms
+        .get(id)
+        .map(|room| room.name.trim())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| crate::room::name_from_id(id), str::to_owned)
 }
 
 /// Local listener settings. Every field has a default.

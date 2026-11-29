@@ -7,7 +7,7 @@
 //! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, the WebSocket's updates | yes | yes | yes |
 //! | Everyday commands (lights, blinds, fans, the charger's hours…) | yes | yes | yes |
 //! | Sensitive commands (unlock, open a door, gate or garage; see [`Command::is_sensitive`]) | yes | yes | **no** |
-//! | Settings: every other route (dashboard edits, phones and pairing, the settings PIN, "connect an app") | yes | no | no |
+//! | Settings: every other route (dashboard edits, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
 //!
 //! - Sensitive commands also need `"confirmed": true` from everyone
@@ -25,8 +25,9 @@
 //!   ([`Roles::current`]); WebSocket commands and admin messages look it up
 //!   again each time, so a socket never outlives a change of role.
 //!
-//! The phone and sign-in routes keep their own admin check as well
-//! (`phones.rs`, `accounts.rs`): a second lock on the same door.
+//! The phone, sign-in and things routes keep their own admin check as well
+//! (`phones.rs`, `accounts.rs`, `devices.rs`): a second lock on the same
+//! door.
 
 use std::sync::Arc;
 
@@ -188,9 +189,18 @@ mod tests {
             "/api/v1/settings-pin",
             "/api/v1/accounts",
             "/api/v1/account-sessions/{id}",
+            "/api/v1/devices/{id}",
             "/api/v1/some-route-added-later",
         ] {
             assert_eq!(route_access(&get, path), Access::Settings, "{path}");
+        }
+        // Changing what is in the home: settings, whoever may see it.
+        for method in [Method::PATCH, Method::DELETE] {
+            assert_eq!(
+                route_access(&method, "/api/v1/devices/{id}"),
+                Access::Settings,
+                "{method}"
+            );
         }
     }
 

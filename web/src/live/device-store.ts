@@ -13,6 +13,7 @@ import type {
   Device,
   DeviceId,
   Endpoint,
+  RoomId,
   Snapshot,
   StateChange,
   Target,
@@ -48,6 +49,8 @@ export interface DeviceData {
   readonly devices: Readonly<Record<DeviceId, DeviceSummary>>
   /** Confirmed state, as last reported by the home. */
   readonly endpoints: Readonly<Record<Target, Endpoint>>
+  /** What the household calls each room something is in. */
+  readonly rooms: Readonly<Record<RoomId, string>>
   /** Optimistic commands per target, oldest first. */
   readonly pending: Readonly<Record<Target, readonly PendingCommand[]>>
 }
@@ -56,6 +59,7 @@ export const EMPTY_DEVICE_DATA: DeviceData = Object.freeze({
   synced: false,
   devices: {},
   endpoints: {},
+  rooms: {},
   pending: {},
 })
 
@@ -105,11 +109,13 @@ export function applySnapshot(data: DeviceData, snapshot: Snapshot): DeviceData 
     devices[device.id] = device
     for (const endpoint of deviceEndpoints) endpoints[makeTarget(device.id, endpoint.id)] = endpoint
   }
+  const rooms: Record<RoomId, string> = {}
+  for (const room of snapshot.rooms ?? []) rooms[room.id] = room.name
   let pending = data.pending
   for (const target of Object.keys(pending)) {
     pending = settleTarget(pending, target, endpoints[target], (entry) => ({ ...entry, observed: true }))
   }
-  return { synced: true, devices, endpoints, pending }
+  return { synced: true, devices, endpoints, rooms, pending }
 }
 
 /** New full state of one capability. */
@@ -206,7 +212,10 @@ export function endpointView(
   }
 }
 
-export function selectEndpointView(data: DeviceData, target: Target): EndpointView | undefined {
+/** What one endpoint's view is made of. */
+type ViewData = Pick<DeviceData, 'synced' | 'devices' | 'endpoints' | 'pending'>
+
+export function selectEndpointView(data: ViewData, target: Target): EndpointView | undefined {
   const deviceId = parseTarget(target)?.deviceId
   return endpointView(
     target,
@@ -243,7 +252,7 @@ const NO_VIEWS: readonly EndpointView[] = Object.freeze([])
  * The other endpoints of `target`'s device, e.g. the meters next to a
  * charger. Empty while unknown.
  */
-export function selectRelatedEndpointViews(data: DeviceData, target: Target): readonly EndpointView[] {
+export function selectRelatedEndpointViews(data: ViewData, target: Target): readonly EndpointView[] {
   const deviceId = parseTarget(target)?.deviceId
   if (deviceId === undefined) return NO_VIEWS
   const prefix = `${deviceId}/`

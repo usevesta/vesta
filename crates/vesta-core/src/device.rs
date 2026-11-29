@@ -39,6 +39,14 @@ impl EndpointType {
             Self::GarageDoor | Self::Gate | Self::Door | Self::Lock
         )
     }
+
+    /// The kinds a household may swap a part between from the panel ("this
+    /// plug powers a lamp"): plain on/off things. None of them guards
+    /// access, so the choice never changes which commands need confirming;
+    /// a door, gate or lock is only ever set by the installer.
+    pub const fn is_plain_on_off(self) -> bool {
+        matches!(self, Self::Light | Self::Outlet | Self::Switch)
+    }
 }
 
 /// A physical unit known to one driver, with one or more endpoints.
