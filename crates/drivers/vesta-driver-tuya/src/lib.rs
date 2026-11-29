@@ -16,8 +16,15 @@
 //! With `read_only`, nothing but status queries and heartbeats is ever
 //! sent. See `README.md` for the protocol notes and their sources.
 //!
+//! The one thing that is not local is optional and happens once:
+//! [`account`] lets a household sign in to the Smart Life / Tuya Smart app
+//! from the wall panel to bring its devices (and their local keys) in. It
+//! is offered only when a client registration with Tuya is configured
+//! (environment variables `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA`);
+//! VESTA ships none yet. See the module docs.
+//!
 //! Config (`devices[].config` in `config.json`; written by
-//! `vesta-hubd tuya-import`):
+//! `vesta-hubd tuya-import` or by that sign-in):
 //!
 //! ```json
 //! { "device_id": "bf00000000000000000000", "local_key": "0123456789abcdef",
@@ -25,6 +32,7 @@
 //!   "mapping": { "1": { "code": "switch_1", "type": "Boolean" } } }
 //! ```
 
+pub mod account;
 mod config;
 mod crypto;
 pub mod discovery;

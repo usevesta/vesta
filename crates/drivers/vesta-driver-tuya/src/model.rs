@@ -138,6 +138,21 @@ fn channel_number(code: &str) -> Option<u32> {
 }
 
 impl Model {
+    /// Whether VESTA knows what devices of this Tuya category do (the
+    /// categories [`Model::new`] reads).
+    pub(crate) fn supports(category: &str) -> bool {
+        matches!(category, "cz" | "kg" | "tdq" | "sd")
+    }
+
+    /// What the device mainly is, for an icon. `None`: nothing is shown.
+    pub(crate) fn kind(&self) -> Option<EndpointType> {
+        match self {
+            Self::Switches(switches) => Some(switches.endpoint_type),
+            Self::Vacuum(_) => Some(EndpointType::RobotVacuum),
+            Self::Unsupported => None,
+        }
+    }
+
     /// Reads the category and data points of a device.
     pub fn new(
         category: &str,

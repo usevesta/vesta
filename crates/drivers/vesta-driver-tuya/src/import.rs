@@ -16,7 +16,7 @@ use std::net::Ipv4Addr;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vesta_core::{CONFIG_SCHEMA_VERSION, HubConfig};
+use vesta_core::{CONFIG_SCHEMA_VERSION, DeviceConfig, HubConfig};
 
 use crate::config::{DataPoint, TuyaConfig};
 use crate::model::Model;
@@ -60,22 +60,28 @@ pub struct Options {
     pub only: Vec<String>,
 }
 
-/// One device of the tinytuya list.
-#[derive(Clone, Deserialize)]
-struct ListedDevice {
+/// One device to bring in: an entry of the tinytuya list, or a device of
+/// the household's app account (`crate::account`). No `Debug`: it holds
+/// the local key.
+#[derive(Clone, Default, Deserialize)]
+pub struct ListedDevice {
     #[serde(default)]
-    name: String,
-    id: String,
+    pub name: String,
+    /// The Tuya device ID.
+    pub id: String,
+    /// The local key.
     #[serde(default)]
-    key: String,
+    pub key: String,
     #[serde(default)]
-    category: String,
+    pub category: String,
+    /// Data points by DP number.
     #[serde(default)]
-    mapping: BTreeMap<String, DataPoint>,
+    pub mapping: BTreeMap<String, DataPoint>,
+    /// Address on the home network, when the list knows it.
     #[serde(default)]
-    ip: Option<String>,
+    pub ip: Option<String>,
     #[serde(default)]
-    version: Option<Value>,
+    pub version: Option<Value>,
 }
 
 /// Why a device was left out.
@@ -221,6 +227,19 @@ pub fn import(
         // serde quotes offending values; only its position is passed on.
         ImportError::NotADeviceList(format!("line {}, column {}", error.line(), error.column()))
     })?;
+    Ok(import_listed(devices, heard, snapshot, existing, options))
+}
+
+/// [`import`] for devices that are already read: the one mapping from a
+/// Tuya device (category, data points, key) to a `config.json` entry,
+/// shared by the tinytuya list and the app account sign-in.
+pub fn import_listed(
+    devices: Vec<ListedDevice>,
+    heard: &HashMap<String, Hint>,
+    snapshot: &HashMap<String, Hint>,
+    existing: &Existing,
+    options: &Options,
+) -> Imported {
     let wanted: Vec<String> = options
         .only
         .iter()
@@ -314,7 +333,7 @@ pub fn import(
             has_address: hint.ip.is_some(),
         });
     }
-    Ok(imported)
+    imported
 }
 
 /// The devices of a `config.json` (none when there is no file yet).
@@ -324,18 +343,25 @@ pub fn existing(config_json: Option<&str>) -> Result<Existing, ImportError> {
     };
     let config =
         HubConfig::from_json(text).map_err(|error| ImportError::BadConfig(error.to_string()))?;
-    let mut existing = Existing::default();
-    for device in &config.devices {
-        existing.ids.insert(device.id.to_string());
-        if device.driver == DRIVER
-            && let Some(tuya_id) = device.config.get("device_id").and_then(Value::as_str)
-        {
-            existing
-                .tuya
-                .insert(tuya_id.to_owned(), device.id.to_string());
+    Ok(Existing::from_devices(&config.devices))
+}
+
+impl Existing {
+    /// The devices a home already has.
+    pub fn from_devices(devices: &[DeviceConfig]) -> Self {
+        let mut existing = Self::default();
+        for device in devices {
+            existing.ids.insert(device.id.to_string());
+            if device.driver == DRIVER
+                && let Some(tuya_id) = device.config.get("device_id").and_then(Value::as_str)
+            {
+                existing
+                    .tuya
+                    .insert(tuya_id.to_owned(), device.id.to_string());
+            }
         }
+        existing
     }
-    Ok(existing)
 }
 
 /// Adds `entries` to a `config.json` (a new one when `config_json` is
@@ -601,6 +627,81 @@ mod tests {
         assert_eq!(fresh["schema_version"], json!(1));
         assert_eq!(fresh["devices"].as_array().unwrap().len(), 3);
         assert!(HubConfig::from_json(&fresh.to_string()).is_ok());
+    }
+
+    /// The other way in: devices that are already read (an app account,
+    /// `crate::account`) and the home's devices as the Hub holds them.
+    #[test]
+    fn devices_already_read_map_the_same_way() {
+        let listed: Vec<ListedDevice> = serde_json::from_str(&devices()).unwrap();
+        let from_text = import(
+            &devices(),
+            &heard(),
+            &snapshot(),
+            &Existing::default(),
+            &Options::default(),
+        )
+        .unwrap();
+        let from_list = import_listed(
+            listed,
+            &heard(),
+            &snapshot(),
+            &Existing::default(),
+            &Options::default(),
+        );
+        assert_eq!(from_list.entries, from_text.entries);
+        assert_eq!(from_list.skipped, from_text.skipped);
+
+        // An account knows no address and no version: only what the
+        // device says on the network counts, and names never collide.
+        let home: Vec<DeviceConfig> = serde_json::from_value(json!([
+            { "id": "plug", "name": "Something else", "driver": "v2c", "config": {} },
+            { "id": "old", "name": "Old", "driver": "tuya",
+              "config": { "device_id": "bf00000000000000000009", "local_key": "x" } }
+        ]))
+        .unwrap();
+        let existing = Existing::from_devices(&home);
+        assert_eq!(
+            existing.ids,
+            HashSet::from(["plug".to_owned(), "old".to_owned()])
+        );
+        assert_eq!(existing.tuya["bf00000000000000000009"], "old");
+        let device = |id: &str| ListedDevice {
+            name: "Plug".to_owned(),
+            id: id.to_owned(),
+            key: "0123456789abcdef".to_owned(),
+            category: "cz".to_owned(),
+            mapping: BTreeMap::from([(
+                "1".to_owned(),
+                DataPoint {
+                    code: "switch_1".to_owned(),
+                    kind: "Boolean".to_owned(),
+                    values: json!({}),
+                },
+            )]),
+            ..ListedDevice::default()
+        };
+        let imported = import_listed(
+            vec![
+                device("bf00000000000000000001"),
+                device("bf00000000000000000004"),
+            ],
+            &heard(),
+            &HashMap::new(),
+            &existing,
+            &Options::default(),
+        );
+        assert_eq!(imported.entries.len(), 1);
+        assert_eq!(imported.entries[0].id, "plug_2");
+        assert_eq!(
+            imported.entries[0].json["config"]["protocol_version"],
+            json!("3.5")
+        );
+        assert!(
+            serde_json::from_value::<DeviceConfig>(imported.entries[0].json.clone()).is_ok(),
+            "an entry is a device of the home as it is"
+        );
+        assert_eq!(imported.skipped[0].reason, SkipReason::VersionUnknown);
     }
 
     #[test]
