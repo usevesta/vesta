@@ -1,0 +1,28 @@
+[package]
+name = "tauri-plugin-vesta-phone"
+description = "Native side of the VESTA app on a phone: the link from the system camera, per-home keys sealed by the OS keystore, finding the home on the Wi-Fi (Android today)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# Tauri plugins must declare `links` with their own name: the app's build
+# script reads the Android library path from it.
+links = "tauri-plugin-vesta-phone"
+
+[build-dependencies]
+tauri-plugin = { workspace = true, features = ["build"] }
+
+[dependencies]
+serde.workspace = true
+tauri.workspace = true
+# Reports an unexpected answer from the Kotlin side, like the rest of the
+# app (already in the workspace).
+tracing.workspace = true
+
+[dev-dependencies]
+# Checks the JSON the Kotlin side sends (already in the workspace).
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -4,8 +4,9 @@
 //!   in-process and shows the wall panel served by it (see [`hub`]). On
 //!   Android the Hub outlives the panel's window and keeps running with the
 //!   screen off (see `android_home`).
-//! - Without it, it is a client. Pairing and the `vesta-link` proxy come
-//!   later; for now it shows the bundled UI.
+//! - Without it, it is the phone's app (a thin client of the homes this
+//!   device was added to): `vesta-link`'s local proxy serves the same UI
+//!   and reaches the home over the encrypted link (see [`phone`]).
 //!
 //! Platform specifics stay behind `cfg` gates and the [`kiosk::KioskHost`]
 //! trait (AGENTS.md rule 4).
@@ -26,6 +27,8 @@ mod android_home;
 mod hub;
 mod kiosk;
 mod panel;
+#[cfg(not(feature = "hub"))]
+mod phone;
 
 use tauri::{App, Manager, RunEvent};
 use tracing_subscriber::EnvFilter;
@@ -52,19 +55,47 @@ fn try_run() -> anyhow::Result<()> {
     // Native side of the panel window (see `kiosk/android.rs`).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_vesta_panel::init());
+    // The phone's: the scanner for the code on the wall panel, and on
+    // Android the link from the camera app and the Keystore (`phone`).
+    #[cfg(all(mobile, not(feature = "hub")))]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    #[cfg(all(target_os = "android", not(feature = "hub")))]
+    let builder = builder.plugin(tauri_plugin_vesta_phone::init());
+    #[cfg(feature = "hub")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        kiosk::kiosk_capabilities,
+        kiosk::kiosk_set_keep_awake,
+        kiosk::kiosk_set_brightness,
+        kiosk::kiosk_restore_brightness,
+        kiosk::kiosk_enter,
+        kiosk::kiosk_exit,
+        kiosk::kiosk_keep_running,
+        kiosk::kiosk_allow_notice,
+        kiosk::kiosk_allow_battery,
+        kiosk::kiosk_set_open_on_start,
+    ]);
+    // The phone's app has the kiosk commands too (an iPad may be a wall
+    // panel some day), but its page is granted the phone commands only
+    // (`phone::permissions`).
+    #[cfg(not(feature = "hub"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        kiosk::kiosk_capabilities,
+        kiosk::kiosk_set_keep_awake,
+        kiosk::kiosk_set_brightness,
+        kiosk::kiosk_restore_brightness,
+        kiosk::kiosk_enter,
+        kiosk::kiosk_exit,
+        kiosk::kiosk_keep_running,
+        kiosk::kiosk_allow_notice,
+        kiosk::kiosk_allow_battery,
+        kiosk::kiosk_set_open_on_start,
+        phone::phone_state,
+        phone::phone_join,
+        phone::phone_show,
+        phone::phone_remove,
+        phone::phone_dismiss,
+    ]);
     let app = builder
-        .invoke_handler(tauri::generate_handler![
-            kiosk::kiosk_capabilities,
-            kiosk::kiosk_set_keep_awake,
-            kiosk::kiosk_set_brightness,
-            kiosk::kiosk_restore_brightness,
-            kiosk::kiosk_enter,
-            kiosk::kiosk_exit,
-            kiosk::kiosk_keep_running,
-            kiosk::kiosk_allow_notice,
-            kiosk::kiosk_allow_battery,
-            kiosk::kiosk_set_open_on_start,
-        ])
         .setup(|app| setup(app).map_err(Into::into))
         .build(tauri::generate_context!())?;
     app.run(|_app, event| match event {
@@ -93,6 +124,10 @@ fn try_run() -> anyhow::Result<()> {
 fn setup(app: &mut App) -> anyhow::Result<()> {
     let handle = app.handle().clone();
     app.manage(kiosk::Kiosk::for_platform(&handle));
+    // The phone's app: its own shell (`phone`), none of the panel's below.
+    #[cfg(not(feature = "hub"))]
+    #[allow(clippy::needless_return)]
+    return phone::start(&handle);
 
     #[cfg(feature = "hub")]
     let panel = {
@@ -108,11 +143,10 @@ fn setup(app: &mut App) -> anyhow::Result<()> {
         app.manage(hub);
         panel
     };
-    #[cfg(not(feature = "hub"))]
-    let panel = panel::Panel::Bundled;
-
+    #[cfg(feature = "hub")]
     panel::open(&handle, panel)?;
     #[cfg(all(feature = "hub", target_os = "android"))]
     android_home::start(&handle);
+    #[cfg(feature = "hub")]
     Ok(())
 }

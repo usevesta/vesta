@@ -12,6 +12,7 @@ members = [
     "apps/hubd",
     "apps/tauri/src-tauri",
     "apps/tauri/plugins/panel",
+    "apps/tauri/plugins/phone",
 ]
 
 [workspace.package]
@@ -34,6 +35,7 @@ vesta-driver-tuya = { path = "crates/drivers/vesta-driver-tuya" }
 vesta-driver-shelly = { path = "crates/drivers/vesta-driver-shelly" }
 # The app's own Tauri plugin: native Android/iOS code for the panel window.
 tauri-plugin-vesta-panel = { path = "apps/tauri/plugins/panel" }
+tauri-plugin-vesta-phone = { path = "apps/tauri/plugins/phone" }
 
 # Shared third-party crates. Members opt into extra features as needed.
 # RustCrypto primitives for the Tuya local protocol (AES-128-ECB/GCM,
@@ -120,6 +122,12 @@ tauri-build = { version = "2.7", features = [] }
 tauri-plugin = { version = "2.7", features = [] }
 # Desktop keep-awake for the panel (IOKit / SetThreadExecutionState / D-Bus).
 keepawake = "0.6"
+# Tauri's own QR scanner for the phone's app (Android and iOS only). The 2.x
+# line, for tauri 2.12; Apache-2.0 OR MIT.
+tauri-plugin-barcode-scanner = "2.5"
+# The macOS keychain for the phone's app on a Mac (already in the build
+# through rustls' platform verifier).
+security-framework = { version = "3.7", default-features = false }
 thiserror = "2.0"
 tokio = { version = "1.52", default-features = false }
 # WebSocket client: in tests, and for Shelly devices' push channel
