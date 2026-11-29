@@ -1,5 +1,7 @@
 # The Xcode project's XcodeGen spec, read by `tauri ios init`
-# (`bundle.iOS.template` in tauri.conf.json). A copy of Tauri's own template
+# (`bundle.iOS.template` in tauri.conf.json; Tauri reads that path from the
+# folder the command runs in, so it is `src-tauri/ios-project.yml`, for
+# `pnpm tauri ios init` in apps/tauri). A copy of Tauri's own template
 # (tauri-cli 2.12.6, crates/tauri-cli/templates/mobile/ios/project.yml) with
 # two additions, marked VESTA below:
 # - the app's localized texts (`ios/<language>.lproj/InfoPlist.strings`),
