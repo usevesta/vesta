@@ -103,6 +103,10 @@ describe('connect an app (vesta-hubd --dev)', () => {
     // The list is honest about what cannot be added.
     expect(review.step.found.some((thing) => thing.status !== 'ready')).toBe(true)
 
+    // What the home will never take is a refusal, not "did not answer": sending it again cannot help.
+    expect(await home().add(asked.id, { things: [] })).toEqual({ ok: false, problem: 'refused' })
+    expect(await home().add(asked.id, { things: ['no-such-thing'] })).toEqual({ ok: false, problem: 'refused' })
+
     const done = sessionOf(await home().add(asked.id, { things: ready.map((thing) => thing.id) }))
     expect(done.step).toEqual({ step: 'done', added: ready.length })
 
@@ -136,7 +140,8 @@ describe('connect an app (vesta-hubd --dev)', () => {
   })
 
   it('answers an unknown app and an unknown sign-in plainly', async () => {
-    expect(await home().start('no_such_app')).toEqual({ ok: false, problem: 'gone' })
+    // An app this home does not offer is "not offered", not "took too long".
+    expect(await home().start('no_such_app')).toEqual({ ok: false, problem: 'not_offered' })
     expect(await home().read('no-such-sign-in')).toEqual({ ok: false, problem: 'gone' })
   })
 })
