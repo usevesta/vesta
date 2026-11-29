@@ -31,7 +31,9 @@ function QuietNotice({ name }: { name: string }) {
           <Icon name="connection_lost" className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="text-lg leading-snug font-medium text-balance">{t('phone.unreachable.title', { name })}</span>
+          <span className="text-lg leading-snug font-medium text-balance break-words">
+            {t('phone.unreachable.title', { name })}
+          </span>
           <span className="text-base text-muted-foreground">{t('phone.unreachable.body')}</span>
         </div>
       </div>

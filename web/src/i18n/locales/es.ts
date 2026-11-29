@@ -801,6 +801,14 @@ export const es: Translation = {
         title: 'Hace falta una actualización',
         body: 'Esta app o la pantalla de tu casa no están al día. Actualiza las dos y vuelve a escanear el código.',
       },
+      not_kept: {
+        title: 'No se ha podido añadir este móvil',
+        body: 'No ha cambiado nada en la pantalla. Vuelve a escanear el código.',
+      },
+      not_kept_listed: {
+        title: 'No se ha podido añadir este móvil',
+        body: 'Puede que la pantalla ya lo muestre en Ajustes → Móviles: quítalo allí y escanea un código nuevo.',
+      },
       failed: {
         title: 'No ha funcionado',
         body: 'Vuelve a escanear el código. Si sigue pasando, cierra VESTA y ábrela de nuevo.',

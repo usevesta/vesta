@@ -801,6 +801,14 @@ export const en = {
         title: 'Something needs an update',
         body: 'This app or your wall panel is out of date. Update both, then scan the code again.',
       },
+      not_kept: {
+        title: 'This phone could not be added',
+        body: 'Nothing changed on your wall panel. Scan the code again.',
+      },
+      not_kept_listed: {
+        title: 'This phone could not be added',
+        body: 'Your wall panel may already list it in Settings → Phones: remove it there, then scan a new code.',
+      },
       failed: {
         title: "That didn't work",
         body: 'Scan the code again. If it keeps happening, close VESTA and open it again.',

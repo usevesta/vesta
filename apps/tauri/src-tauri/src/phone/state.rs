@@ -134,7 +134,17 @@ pub enum JoinOutcome {
     /// The wall panel and this app do not understand each other: one of
     /// them needs an update.
     Outdated,
-    /// Anything else (this phone could not keep the home).
+    /// "This phone could not be added": it could not keep its key for the
+    /// home (a keystore that refused). The home was never asked, so nothing
+    /// is left on it; scanning again may work.
+    NotKept,
+    /// "This phone could not be added", after the home had accepted it:
+    /// the phone could not keep the home (its list could not be saved).
+    /// The home lists a phone that will never connect, which only the
+    /// home's side can remove (the protocol has no way for a phone to
+    /// withdraw), so the page says to remove it from the panel's list.
+    NotKeptListed,
+    /// Anything else.
     Failed,
 }
 
@@ -282,6 +292,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(JoinOutcome::CodeUsed).unwrap(),
             serde_json::json!({ "outcome": "code_used" })
+        );
+        assert_eq!(
+            serde_json::to_value(JoinOutcome::NotKeptListed).unwrap(),
+            serde_json::json!({ "outcome": "not_kept_listed" })
         );
     }
 

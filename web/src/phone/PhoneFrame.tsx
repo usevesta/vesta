@@ -67,14 +67,15 @@ export function PhoneFrame({
             </span>
           )}
           <div className="flex flex-col gap-3">
+            {/* A home's name may be long, or one long word: it wraps, as names do across the app. */}
             <h1
               data-step-heading
               tabIndex={-1}
-              className="text-3xl leading-tight font-semibold tracking-tight text-balance outline-none md:text-4xl"
+              className="text-3xl leading-tight font-semibold tracking-tight text-balance break-words outline-none md:text-4xl"
             >
               {title}
             </h1>
-            {body !== undefined && <p className="text-xl text-pretty text-muted-foreground">{body}</p>}
+            {body !== undefined && <p className="text-xl text-pretty break-words text-muted-foreground">{body}</p>}
           </div>
           {children}
         </div>
@@ -86,6 +87,21 @@ export function PhoneFrame({
       )}
     </div>
   )
+}
+
+/**
+ * The way-on buttons: a big touch target that grows instead of overflowing
+ * when its words carry a long home name ("Remove <home> from this phone").
+ */
+const WRAPPING = 'h-auto min-h-16 w-full gap-3 px-4 py-3 text-xl whitespace-normal'
+
+/**
+ * Up to three lines (on a 320-wide phone, "Remove <a 30-letter home> from
+ * this phone" needs them all), then cut with an ellipsis; one long word
+ * breaks.
+ */
+function Label({ children }: { children: ReactNode }) {
+  return <span className="line-clamp-3 min-w-0 text-balance wrap-anywhere">{children}</span>
 }
 
 export function PrimaryButton({
@@ -103,13 +119,13 @@ export function PrimaryButton({
 }) {
   return (
     <Button
-      className="h-auto min-h-16 w-full gap-3 text-xl aria-busy:opacity-100"
+      className={cn(WRAPPING, 'aria-busy:opacity-100')}
       disabled={busy || disabled}
       aria-busy={busy || undefined}
       onClick={onClick}
     >
       <BusyIcon busy={busy} name={icon} className="size-6" />
-      {children}
+      <Label>{children}</Label>
     </Button>
   )
 }
@@ -128,9 +144,9 @@ export function SecondaryButton({
   children: ReactNode
 }) {
   return (
-    <Button variant={variant} className="h-auto min-h-16 w-full gap-3 text-xl" disabled={disabled} onClick={onClick}>
+    <Button variant={variant} className={WRAPPING} disabled={disabled} onClick={onClick}>
       {icon !== undefined && <Icon name={icon} className="size-6" />}
-      {children}
+      <Label>{children}</Label>
     </Button>
   )
 }

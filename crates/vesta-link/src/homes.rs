@@ -69,6 +69,24 @@ impl HomesError {
     }
 }
 
+/// A key [`Homes::keep_key_first`] kept before the home accepted it, and
+/// the one it replaced. Hand it to [`Homes::add_kept`] once the home
+/// accepted, or to [`Homes::restore_key`] if it did not; dropped, the new
+/// key simply stays.
+pub struct KeptKey {
+    hub: EndpointId,
+    previous: Option<SecretKey>,
+}
+
+impl std::fmt::Debug for KeptKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptKey")
+            .field("hub", &self.hub)
+            .field("previous", &self.previous.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// One home as this phone knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeEntry {
@@ -198,6 +216,17 @@ impl Homes {
         let Joined { home, key } = joined;
         self.keys.save(&home.hub, &key)?;
         drop(key);
+        let hub = home.hub;
+        let added = self.add_entry(home);
+        if added.is_err() {
+            // Not kept: no key without an entry.
+            let _ = self.keys.remove(&hub);
+        }
+        added
+    }
+
+    /// The entry for a home whose key is saved already.
+    fn add_entry(&self, home: Home) -> Result<HomeEntry, HomesError> {
         let now = Timestamp::now();
         let stored = StoredHome {
             hub: home.hub,
@@ -212,7 +241,7 @@ impl Homes {
             lookup: home.lookup,
         };
         let entry = stored.entry();
-        let saved = self.change(|file| {
+        self.change(|file| {
             if let Some(old) = file.homes.iter_mut().find(|h| h.hub == stored.hub) {
                 *old = stored;
             } else {
@@ -222,13 +251,56 @@ impl Homes {
                 file.active = Some(entry.home.hub);
             }
             Ok(())
-        });
-        if let Err(err) = saved {
-            // Not kept: no key without an entry.
-            let _ = self.keys.remove(&entry.home.hub);
-            return Err(err);
-        }
+        })?;
         Ok(entry)
+    }
+
+    /// Keeps this phone's new key for `hub` **before** the home is asked to
+    /// accept it ([`client::prepare`](crate::client::prepare)), since the
+    /// home lists a phone as soon as it accepts and the phone cannot
+    /// withdraw: a key that cannot be kept then leaves nothing on the home.
+    /// The key this phone had for `hub` (joining a home again) is kept in
+    /// memory until [`Homes::add_kept`] or [`Homes::restore_key`].
+    pub fn keep_key_first(&self, hub: &EndpointId, key: &SecretKey) -> Result<KeptKey, HomesError> {
+        let previous = match self.keys.load(hub) {
+            Ok(previous) => previous,
+            // Unusable anyway: nothing to put back.
+            Err(KeyStoreError::Damaged) => None,
+            Err(err) => return Err(err.into()),
+        };
+        self.keys.save(hub, key)?;
+        Ok(KeptKey {
+            hub: *hub,
+            previous,
+        })
+    }
+
+    /// Joining did not go through: the key this phone had for that home is
+    /// back, or the new one is gone.
+    pub fn restore_key(&self, kept: KeptKey) -> Result<(), HomesError> {
+        let KeptKey { hub, previous } = kept;
+        match previous {
+            Some(previous) => self.keys.save(&hub, &previous)?,
+            None => self.keys.remove(&hub)?,
+        }
+        Ok(())
+    }
+
+    /// Keeps a home this phone just joined, whose key
+    /// [`Homes::keep_key_first`] already kept. If the entry cannot be saved
+    /// the key is put back as it was ([`Homes::restore_key`]); the home lists
+    /// the phone by then, and only the home's side can remove it.
+    pub fn add_kept(&self, joined: Joined, kept: KeptKey) -> Result<HomeEntry, HomesError> {
+        let Joined { home, key } = joined;
+        debug_assert_eq!(home.hub, kept.hub);
+        drop(key);
+        match self.add_entry(home) {
+            Ok(entry) => Ok(entry),
+            Err(err) => {
+                let _ = self.restore_key(kept);
+                Err(err)
+            }
+        }
     }
 
     /// Names a home on this phone only, as typed (trimmed), or refuses the
@@ -585,6 +657,94 @@ mod tests {
         homes.rename(&hub, "Flat").unwrap();
         let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
         assert!(raw.contains("\"schema_version\": 2"), "written back as 2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A key store whose writes fail while `fail` is set (an OS keystore
+    /// that refuses: a locked device, a denied prompt).
+    struct Flaky {
+        files: FileKeyStore,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl KeyStore for Flaky {
+        fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeyStoreError::Io(std::io::Error::other("refused")));
+            }
+            self.files.save(hub, key)
+        }
+        fn load(&self, hub: &EndpointId) -> Result<Option<SecretKey>, KeyStoreError> {
+            self.files.load(hub)
+        }
+        fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError> {
+            self.files.remove(hub)
+        }
+    }
+
+    #[test]
+    fn the_key_is_kept_before_the_home_is_asked() {
+        let dir = temp_dir();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let homes = Homes::open(
+            &dir,
+            Flaky {
+                files: FileKeyStore::new(dir.join("keys")),
+                fail: fail.clone(),
+            },
+        )
+        .unwrap();
+
+        // A key the keystore refuses: refused before anything else happens.
+        let first = joined("Home", PhoneRole::Member);
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            homes.keep_key_first(&first.home.hub, &first.key),
+            Err(HomesError::Key(KeyStoreError::Io(_)))
+        ));
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Kept, then the home accepted: the entry follows, the key stays.
+        let hub = first.home.hub;
+        let key = first.key.public();
+        let kept = homes.keep_key_first(&hub, &first.key).unwrap();
+        assert_eq!(homes.keys.load(&hub).unwrap().unwrap().public(), key);
+        let entry = homes.add_kept(first, kept).unwrap();
+        assert_eq!(entry.home.hub, hub);
+        assert_eq!(homes.key(&hub).unwrap().public(), key);
+
+        // Joining the same home again, and the home said no: the key that
+        // works is back, and the home stays as it was.
+        let again = crate::new_secret_key().unwrap();
+        let kept = homes.keep_key_first(&hub, &again).unwrap();
+        assert_eq!(
+            homes.keys.load(&hub).unwrap().unwrap().public(),
+            again.public()
+        );
+        homes.restore_key(kept).unwrap();
+        assert_eq!(homes.key(&hub).unwrap().public(), key);
+
+        // A home this phone never had, and the home said no: no key left.
+        let other = joined("Other", PhoneRole::Guest);
+        let kept = homes.keep_key_first(&other.home.hub, &other.key).unwrap();
+        homes.restore_key(kept).unwrap();
+        assert!(homes.keys.load(&other.home.hub).unwrap().is_none());
+
+        // Accepted, but the list cannot be saved: the key goes back as it
+        // was, so nothing is left half kept on this phone.
+        let third = joined("Third", PhoneRole::Member);
+        let third_hub = third.home.hub;
+        let kept = homes.keep_key_first(&third_hub, &third.key).unwrap();
+        std::fs::write(dir.join(HOMES_FILE), b"{ damaged").unwrap();
+        assert!(matches!(
+            homes.add_kept(third, kept),
+            Err(HomesError::Damaged)
+        ));
+        assert!(homes.keys.load(&third_hub).unwrap().is_none());
+        assert!(homes.get(&third_hub).is_none());
+        // What is kept in memory never shows the key that was replaced.
+        let kept = homes.keep_key_first(&hub, &again).unwrap();
+        assert!(format!("{kept:?}").contains("<redacted>"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

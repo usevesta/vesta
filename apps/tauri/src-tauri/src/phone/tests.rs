@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use vesta_core::pairing::PhoneLink;
 use vesta_core::pairing::{PairingGrant, PhoneRole};
-use vesta_link::client::{ClientOptions, FileKeyStore};
+use vesta_link::client::{ClientOptions, FileKeyStore, KeyStore, KeyStoreError};
 use vesta_link::homes::Homes;
 use vesta_link::proxy::{PhoneProxy, ProxyOptions, Retry, UiFiles};
+use vesta_link::{EndpointId, SecretKey};
 use vesta_link::{LinkHost, LinkOptions};
 
 use super::state::{HomeLink, JoinOutcome, JoinStatus, PhoneState};
@@ -69,7 +70,11 @@ impl TestHome {
 }
 
 async fn phone(dir: &std::path::Path) -> Arc<Phone> {
-    let homes = Arc::new(Homes::open(dir, FileKeyStore::new(dir.join("keys"))).unwrap());
+    phone_with(dir, FileKeyStore::new(dir.join("keys"))).await
+}
+
+async fn phone_with(dir: &std::path::Path, keys: impl KeyStore + 'static) -> Arc<Phone> {
+    let homes = Arc::new(Homes::open(dir, keys).unwrap());
     let mut ui = UiFiles::new();
     ui.insert("index.html", "<!doctype html><title>VESTA</title>");
     let mut options = ProxyOptions::new(Arc::new(ui));
@@ -309,4 +314,83 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         assert_ne!(permission, "barcode-scanner:allow-vibrate");
     }
     assert_eq!(permissions.len(), if cfg!(mobile) { 10 } else { 5 });
+}
+
+/// An OS keystore that refuses to keep keys while `refuse` is set (a locked
+/// device, a denied prompt).
+struct Refusing {
+    files: FileKeyStore,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl KeyStore for Refusing {
+    fn save(&self, hub: &EndpointId, key: &SecretKey) -> Result<(), KeyStoreError> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyStoreError::Io(std::io::Error::other("refused")));
+        }
+        self.files.save(hub, key)
+    }
+    fn load(&self, hub: &EndpointId) -> Result<Option<SecretKey>, KeyStoreError> {
+        self.files.load(hub)
+    }
+    fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError> {
+        self.files.remove(hub)
+    }
+}
+
+#[tokio::test]
+async fn a_key_the_phone_cannot_keep_leaves_nothing_on_the_home() {
+    let home = TestHome::start("Casa").await;
+    let dir = temp_dir("phone");
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let phone = phone_with(
+        &dir,
+        Refusing {
+            files: FileKeyStore::new(dir.join("keys")),
+            refuse: refuse.clone(),
+        },
+    )
+    .await;
+
+    // The keystore refuses: the home is never asked.
+    let code = home.code(PhoneRole::Member).await;
+    assert_eq!(phone.join(code.clone()).await, JoinOutcome::NotKept);
+    assert!(
+        home.host.phones().await.is_empty(),
+        "no phone left on the home"
+    );
+    assert!(phone.state().homes.is_empty());
+
+    // So the code is still unused: the same one works once the keystore does.
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = phone.join(code).await;
+    assert!(matches!(outcome, JoinOutcome::Joined { .. }), "{outcome:?}");
+    assert_eq!(home.host.phones().await.len(), 1);
+
+    home.stop().await;
+    drop(phone);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_list_the_phone_cannot_save_after_the_home_accepted_is_said_plainly() {
+    let home = TestHome::start("Casa").await;
+    let dir = temp_dir("phone");
+    let phone = phone(&dir).await;
+
+    // The list of homes cannot be saved (here: damaged on disk).
+    std::fs::write(dir.join(vesta_link::homes::HOMES_FILE), b"{ damaged").unwrap();
+    let code = home.code(PhoneRole::Member).await;
+    assert_eq!(phone.join(code).await, JoinOutcome::NotKeptListed);
+    // This phone keeps nothing of it, no key either...
+    assert!(phone.state().homes.is_empty());
+    let keys = std::fs::read_dir(dir.join("keys")).map_or(0, |entries| entries.count());
+    assert_eq!(keys, 0);
+    // ...but the home accepted it and lists it, which only the home's side
+    // can undo (the page says to remove it from the panel's list).
+    assert_eq!(home.host.phones().await.len(), 1);
+
+    home.stop().await;
+    drop(phone);
+    let _ = std::fs::remove_dir_all(dir);
 }
