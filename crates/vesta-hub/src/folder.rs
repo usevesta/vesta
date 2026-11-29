@@ -33,10 +33,17 @@
 //! A `config.json` without `setup` (every one written before the first run
 //! existed) is a home that is set up, and nothing in it is changed by
 //! starting.
+//!
+//! **Before the link to phones starts in a folder**, [`HomeFolder::prepare`]
+//! makes it readable by its owner only (it will hold the home's key) and
+//! refuses one that `vesta-hubd --dev --data-dir` used with sign-in off.
+//! `vesta-hubd --home` and the app both call it; what they do when it
+//! refuses differs (`vesta-hubd` stops, the app runs the home without
+//! phones).
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use vesta_core::{Dashboard, HubConfig};
 
 use crate::{Hub, HubOptions, JsonConfigStore, JsonFileStore, JsonPinFile, Registry, StateStorage};
@@ -66,6 +73,35 @@ impl HomeFolder {
         Self::SCENES_FILE,
         Self::STATE_DIR,
     ];
+    /// Left in a folder by `vesta-hubd --dev --data-dir`, where sign-in is
+    /// off: any program on that machine could add phones to it, even ones
+    /// that can change settings. [`HomeFolder::prepare`] refuses such a
+    /// folder.
+    pub const DEVELOPMENT_ONLY_FILE: &'static str = "DEVELOPMENT-ONLY";
+    /// What phones are told the home is called while it has no name yet
+    /// (a new home, before the first run names it).
+    pub const UNNAMED_HOME: &'static str = "Home";
+
+    /// Gets `dir` ready to hold the home's link to phones: creates it if
+    /// missing, readable by its owner only (it will hold the home's key),
+    /// and refuses a folder marked [`Self::DEVELOPMENT_ONLY_FILE`].
+    pub fn prepare(dir: &Path) -> anyhow::Result<()> {
+        create_private_dir(dir)?;
+        let marked = dir
+            .join(Self::DEVELOPMENT_ONLY_FILE)
+            .try_exists()
+            .with_context(|| format!("could not read {}", dir.display()))?;
+        if marked {
+            bail!(
+                "{} was used by `vesta-hubd --dev`, where sign-in is off: any program on that \
+                 machine could have added phones to it, even ones that can change settings. A \
+                 hub with sign-in on does not trust it. Use another folder for a real home (its \
+                 phones are added again there), or delete this folder",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
 
     /// Reads the home in `dir` (which need not exist yet). Missing files
     /// are a new home's; files that are there must be valid.
@@ -102,6 +138,13 @@ impl HomeFolder {
 
     pub fn dashboard(&self) -> &Dashboard {
         &self.dashboard
+    }
+
+    /// What the link tells phones that join the home is called when it
+    /// starts: its name, or [`Self::UNNAMED_HOME`] while it has none. (A
+    /// name chosen later reaches the link from the Hub.)
+    pub fn name_for_phones(&self) -> &str {
+        self.config.name().unwrap_or(Self::UNNAMED_HOME)
     }
 
     /// Nothing of the home has been saved yet: no `config.json`. The hub's
@@ -179,11 +222,80 @@ impl HomeFolder {
     }
 }
 
+/// Creates `dir` (and its parents) if missing and makes it readable by its
+/// owner only (mode 0700 on unix), also when it was there already.
+fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not protect {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// The file's text; `None` when there is no such file.
 fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vesta-folder-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Before the link starts in a folder: there, for its owner only, and
+    /// never one used with sign-in off.
+    #[test]
+    fn a_folder_for_the_link_is_private_and_never_a_development_one() {
+        let root = temp_dir("prepare");
+        let dir = root.join("nested");
+        HomeFolder::prepare(&dir).unwrap();
+        assert!(dir.is_dir(), "created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            HomeFolder::prepare(&dir).unwrap();
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "made private again");
+        }
+        std::fs::write(dir.join(HomeFolder::DEVELOPMENT_ONLY_FILE), "").unwrap();
+        let refused = format!("{:#}", HomeFolder::prepare(&dir).unwrap_err());
+        assert!(refused.contains("sign-in is off"), "{refused}");
+        assert!(refused.contains("another folder"), "{refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phones_hear_the_name_the_home_has_or_home() {
+        let dir = temp_dir("name");
+        assert_eq!(HomeFolder::load(&dir).unwrap().name_for_phones(), "Home");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(HomeFolder::CONFIG_FILE),
+            r#"{ "schema_version": 1, "home_name": "", "setup": "pending" }"#,
+        )
+        .unwrap();
+        assert_eq!(HomeFolder::load(&dir).unwrap().name_for_phones(), "Home");
+        std::fs::write(
+            dir.join(HomeFolder::CONFIG_FILE),
+            r#"{ "schema_version": 1, "home_name": "Casa", "setup": "pending" }"#,
+        )
+        .unwrap();
+        assert_eq!(HomeFolder::load(&dir).unwrap().name_for_phones(), "Casa");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

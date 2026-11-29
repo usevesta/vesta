@@ -80,7 +80,7 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 | `vesta-hubd` | Logs a one-time sign-in URL at start-up (like Jupyter). `--ui web/dist` serves the UI on the hub's own origin; `--allow-origin http://localhost:5173` lets the Vite dev UI use a session. |
 | `vesta-hubd --dev` | `ApiAuth::Disabled` (below). |
 | The phone's app (built without `hub`) | Its proxy (`127.0.0.1`, the port of the last run when free) serves the embedded UI; the window opens the proxy's one-time URL, and again with a fresh one whenever the proxy switches homes (which ends every session). IPC for the exact proxy origin, the phone commands only ([Phones](#phones)). |
-| A paired phone (`vesta-hubd --data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
+| A paired phone (the app with the hub, `vesta-hubd --home` or `--data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
 
 ## The app shell
 

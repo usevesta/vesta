@@ -48,6 +48,7 @@
 //! and answers are `Cache-Control: no-store`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -89,6 +90,9 @@ pub(crate) struct Phones {
     pub(crate) pins: Pins,
     /// Development only: the link the `/api/v1/dev/*` routes act on.
     simulated: Option<MemoryLink>,
+    /// The home keeps phones that no link lists right now (its link could
+    /// not start): see [`crate::Hub::with_unlisted_phones`].
+    unlisted: AtomicBool,
 }
 
 impl Phones {
@@ -97,7 +101,13 @@ impl Phones {
             link,
             pins: Pins::default(),
             simulated,
+            unlisted: AtomicBool::new(false),
         }
+    }
+
+    /// See [`crate::Hub::with_unlisted_phones`].
+    pub(crate) fn set_unlisted(&self) {
+        self.unlisted.store(true, Ordering::Relaxed);
     }
 
     /// What admins hear about phones; `None` without a link.
@@ -112,7 +122,8 @@ impl Phones {
     }
 
     /// The home has phones of people who live here (anyone who is not a
-    /// guest), so it must have a settings PIN.
+    /// guest), so it must have a settings PIN. Phones nobody can list right
+    /// now may be such phones.
     async fn household(&self) -> bool {
         match &self.link {
             Some(link) => link
@@ -120,7 +131,7 @@ impl Phones {
                 .await
                 .iter()
                 .any(|phone| phone.role != PhoneRole::Guest),
-            None => false,
+            None => self.unlisted.load(Ordering::Relaxed),
         }
     }
 

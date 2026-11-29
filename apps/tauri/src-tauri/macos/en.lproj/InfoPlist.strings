@@ -1,0 +1,2 @@
+/* The Local Network question (macOS 15+), see Info.plist. */
+"NSLocalNetworkUsageDescription" = "VESTA uses your home network so your home and the phones added to it can reach each other.";

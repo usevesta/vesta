@@ -6644,6 +6644,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "png",
  "qrcode",
  "rqrr",
  "serde",

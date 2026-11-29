@@ -35,18 +35,18 @@ first run, before the home is set up, so they say nothing about whether it is.
 | File | Holds | Written |
 |---|---|---|
 | `settings-pin.json` | The settings PIN, hashed (see [`pairing.md`](pairing.md)) | When one is chosen; owner-only |
-| `clients.json` | The phones of the home (`vesta-hubd --home` only: the app has no link yet) | When a phone is added |
+| `clients.json` | The phones of the home | When a phone is added |
 
 **The Hub's own bookkeeping.** These may appear as soon as the Hub starts, before anything of the
 home exists, and never count as a home.
 
 | File | Holds | Written |
 |---|---|---|
-| `identity.key`, `clients.lock` | The Hub's key for the link to phones, and the lock that keeps two Hubs off one folder (`vesta-hubd --home`) | When the Hub starts |
-| `link.json` | The port the link to phones listens on, so phones find the home where they left it after a restart | By the link (`vesta-hubd --home`; the app has no link yet) on its first start, and again only when that port is taken and it has to listen on another |
+| `identity.key`, `clients.lock` | The Hub's key for the link to phones, and the lock that keeps two Hubs off one folder | When the Hub starts |
+| `link.json` | The port the link to phones listens on, so phones find the home where they left it after a restart | By the link on its first start, and again only when that port is taken and it has to listen on another |
 | `lookup.key` | The secret the home's name on the home network is derived from, given to each phone when it is added, so phones find the home when its address changes. Never the home's own name ([`pairing.md`](pairing.md)) | By the link on its first start; replaced only if it is damaged |
 | `panel-port` | The port the app's panel used last (the app only) | When the app starts |
-| `DEVELOPMENT-ONLY` | Left by `vesta-hubd --dev --data-dir`: `--home` refuses such a folder outright | By `--dev` |
+| `DEVELOPMENT-ONLY` | Left by `vesta-hubd --dev --data-dir`: `--home` refuses such a folder outright; the app runs the home in it but never starts the link to phones there | By `--dev` |
 
 So a folder holding only the Hub's files, or a settings PIN (for example an app data folder left
 by an earlier version, where a PIN was chosen while the app showed the simulated home), is still a
@@ -175,9 +175,10 @@ is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 
 ## Honest limits
 
-- **Phones learn the name at the next restart.** The link to phones is started with the name the
-  home has when the Hub starts ("Home" for a new one); a phone added before the next restart is
-  told that one. (The app has no link yet.)
+- **Phones added before a rename learn the new name when they next connect.** The link to phones
+  starts with the name the home has ("Home" for a new one) and the Hub tells it every new name, so
+  a phone that joins after the first run hears the chosen one (`vesta-hubd --home` and the app
+  alike).
 - **Not checked in the app.** The flow was walked in a desktop browser against `vesta-hubd
   --home` (and in demo mode); the app's change (`hub.rs`) was checked by its unit test and a
   desktop compile, not by running the app or on Android (running it would use the app's real

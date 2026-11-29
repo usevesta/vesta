@@ -177,6 +177,10 @@ fn show<R: Runtime>(
     let builder = builder
         .inner_size(430.0, 880.0)
         .min_inner_size(360.0, 560.0);
+    // A development home (`VESTA_DEV_HOME`) keeps nothing in the WebView's
+    // storage, which it would otherwise share with the installed app.
+    #[cfg(feature = "hub")]
+    let builder = builder.incognito(crate::hub::dev_home().is_some());
     #[cfg(desktop)]
     let builder = builder
         .title("VESTA")

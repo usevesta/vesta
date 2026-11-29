@@ -2,7 +2,7 @@
 
 How the app (`apps/tauri`, built with `--features hub`) keeps the home running on an Android
 tablet that is both the wall panel and the Hub, and where Android stops it without Device
-Owner. Code: `apps/tauri/plugins/panel/android/src/main/java/` (`HomeService.kt`,
+Owner; and how phones reach it ([Phones](#phones)). Code: `apps/tauri/plugins/panel/android/src/main/java/` (`HomeService.kt`,
 `HomeScreen.kt`, `KeepRunning.kt`, `PanelPlugin.kt`), `apps/tauri/src-tauri/src/android_home.rs`,
 `apps/tauri/src-tauri/src/kiosk/android.rs`.
 
@@ -184,6 +184,45 @@ It takes:
 - a `BOOT_COMPLETED` receiver that starts the service (allowed for `connectedDevice` on Android
   15).
 
-Its value arrives with phones wired into the app: today the app's hub serves only its own
-panel, so a hub running without the panel on screen helps nobody yet. It should come with that
-work, in its own pull request.
+Its value has arrived: the app's hub now serves phones too (below), so a hub that runs only
+while the panel has been opened since the tablet started leaves phones without their home after
+a crash or a restart that did not bring the panel back. It belongs in its own pull request.
+
+## Phones
+
+The app runs the home's link to its phones in the same process and from the same folder as the
+hub (`apps/tauri/src-tauri/src/hub.rs`, as `vesta-hubd --home` does: `docs/architecture/pairing.md`):
+the home's key, its phones, the link's port and the lookup secret in `/data/user/0/com.usevesta.app/`,
+QUIC over UDP on every interface, and the home announced on the home network with multicast DNS
+(port 5353). It starts and stops with the hub, so the service and its notice cover it too. If it
+cannot start (the folder cannot be written, a damaged list of phones), the home runs without it,
+the panel says "Phones can't be added from this screen right now" and the log says why.
+
+**What the service's locks do for the link.**
+
+| Traffic | What keeps it working with the screen off | Measured |
+|---|---|---|
+| Phones connecting and using the home (unicast UDP to the link's port) | The foreground service: the process keeps its network in Doze and is not frozen; the partial wake lock keeps the CPU on to answer | Emulator, forced Doze (deep `IDLE`, screen asleep, on battery): a phone joined before connected again and used the home as a member (`GET /api/v1/home`, `/devices`; `/phones` refused) through the link; process state `FOREGROUND_SERVICE` |
+| The home answering "where is it?" (multicast DNS questions from its phones) | The Wi-Fi multicast lock: many Wi-Fi chips drop incoming multicast with the screen off without it | Held for as long as the hub runs (`dumpsys wifi`: `Multicaster{vesta:home}`), the responder's sockets open on 5353; the emulator's network is not Wi-Fi hardware and does not filter multicast, so the effect itself can only be seen on a real tablet |
+| Latency of the first packets with the screen off | The high-performance Wi-Fi lock keeps Wi-Fi out of power save up to Android 13 | From Android 14 it only applies with the screen on: a phone's first request may wait for Wi-Fi to wake (a beacon interval, typically a few hundred milliseconds). Not measured |
+
+Nothing else was needed in the manifest: `INTERNET` (Tauri's template) and
+`CHANGE_WIFI_MULTICAST_STATE` (already the service's) are all the link uses. iroh reads the
+tablet's addresses itself; on the emulator the code carried both of its home-network addresses
+(`10.0.2.15`, `10.0.2.16`) on the link's port.
+
+**Reaching the emulator's link from the computer.** The emulator's network is behind its own
+NAT, so the code's addresses cannot be dialled from the computer. Its console can forward a UDP
+port, and the phone on a computer can then join through it (the pairing rule holds: the emulator
+sees the computer as `10.0.2.2`, an address of the home network):
+
+```sh
+adb emu redir add udp:47734:<the link's port>   # in link.json: adb shell run-as com.usevesta.app cat link.json
+# read the code from a screenshot (adb exec-out screencap -p > code.png), point the link at the
+# forwarded port, and join with the phone example; then: adb emu redir del udp:47734
+```
+
+Rewriting the link's address takes a few lines with `vesta_link::PairingPayload`
+(`from_link`, `addrs`, `to_link`); there is no committed tool for it. Taking the emulator off the
+network to see the "no network" state does not work without root (airplane mode leaves its
+`eth0` up); a unit test covers it (`vesta-link`, `host.rs`).

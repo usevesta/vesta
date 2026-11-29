@@ -329,6 +329,19 @@ impl Hub {
         self
     }
 
+    /// The home keeps a list of phones that this Hub cannot read right now:
+    /// its link to phones could not start (the app runs the home anyway,
+    /// AGENTS.md rule 7). Some of them may be phones of people who live
+    /// here, so the settings PIN fails closed as it does for a home with
+    /// such phones: without a record it cannot be checked (`pin_unknown`)
+    /// and no new one can be chosen from the panel. Only for a Hub without
+    /// [`HubOptions::phone_link`]; with a link, the link says.
+    #[must_use]
+    pub fn with_unlisted_phones(self) -> Self {
+        self.phones.set_unlisted();
+        self
+    }
+
     /// Starts with `scenes` (e.g. from [`load_scenes`]) and saves changes
     /// to `store` (e.g. a [`JsonFileStore`] for `scenes.json`). Without
     /// this call (or [`Hub::with_scenes_file`]) the home has no scenes and

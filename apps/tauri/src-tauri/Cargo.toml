@@ -19,8 +19,9 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Run the Hub in-process (wall tablet, desktop panel). Never on iOS.
-hub = ["dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c"]
+# Run the Hub in-process (wall tablet, desktop panel), with the home's link
+# to its phones, announced on the home network. Never on iOS.
+hub = ["dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c", "vesta-link/hub", "vesta-link/mdns"]
 
 [build-dependencies]
 tauri-build.workspace = true
@@ -37,12 +38,16 @@ vesta-core.workspace = true
 vesta-drivers = { workspace = true, optional = true }
 vesta-hub = { workspace = true, optional = true }
 # The phone's side (built without `hub`): joining a home from the code, the
-# homes of this device and the local proxy the page talks to. The hub's
-# build has it anyway, through vesta-hub.
+# homes of this device and the local proxy the page talks to. With `hub`,
+# also the home's side of the link to phones ("Add a phone", the API for
+# paired phones) as `vesta-hubd --home` runs it, announced on the home
+# network (the `hub` feature adds `vesta-link/hub` and `vesta-link/mdns`).
 vesta-link = { workspace = true, features = ["client"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 keepawake.workspace = true
+# `kill` and Ctrl-C stop the desktop app cleanly, the Hub and its link with it.
+tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 # A phone finds its home again on the Wi-Fi by name when the home's address
