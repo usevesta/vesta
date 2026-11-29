@@ -14,6 +14,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use vesta_core::Snapshot;
 
+use crate::accounts::{self, Accounts};
 use crate::dashboard::{self, Dashboards};
 use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
@@ -23,6 +24,8 @@ use crate::ws;
 pub(crate) struct AppState {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) dashboards: Arc<Dashboards>,
+    /// Apps to bring things in from, and the sign-ins in progress.
+    pub(crate) accounts: Arc<Accounts>,
     /// Paired phones, the pairing window and the settings PIN.
     pub(crate) phones: Arc<Phones>,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
@@ -42,6 +45,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/api/v1/ws", get(ws::upgrade))
         .merge(phones::routes(Arc::clone(&state.phones)))
+        .merge(accounts::routes(Arc::clone(&state.accounts)))
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }

@@ -6,6 +6,7 @@ import { DashboardScreen } from '@/app/DashboardScreen'
 import { ConnectionBanner } from '@/components/shell/ConnectionBanner'
 import { EmptyState } from '@/components/shell/EmptyState'
 import { useDashboardStore } from '@/live/dashboard-store'
+import { startLiveAccounts } from '@/live/accounts'
 import { saveLiveDashboard, useHomeItems } from '@/live/editor'
 import { DoorbellOverlayView } from '@/live/kiosk/DoorbellOverlayView'
 import { startDoorbell, startScreensaver } from '@/live/kiosk/kiosk'
@@ -49,6 +50,7 @@ export function LiveApp() {
 
   useEffect(() => startLive(), [])
   useEffect(() => startLivePhones(), [])
+  useEffect(() => startLiveAccounts(), [])
 
   const placeholder = failed ? (
     <EmptyState icon="warning" title={t('dashboard.loadFailedTitle')} body={t('dashboard.loadFailedBody')} />

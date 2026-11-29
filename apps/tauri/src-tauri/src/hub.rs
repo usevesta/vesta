@@ -29,8 +29,8 @@ use tokio::sync::oneshot;
 use vesta_core::{Dashboard, HubConfig};
 use vesta_drivers::Registry;
 use vesta_hub::{
-    ApiAuth, Hub, HubOptions, JsonFileStore, JsonPinFile, StateStorage, UiAsset, UiAssets,
-    bind_loopback,
+    ApiAuth, Hub, HubOptions, JsonConfigStore, JsonFileStore, JsonPinFile, StateStorage, UiAsset,
+    UiAssets, bind_loopback,
 };
 
 use crate::panel::Panel;
@@ -45,6 +45,8 @@ const STATE_DIR: &str = "state";
 /// The hashed settings PIN (`vesta_hub::JsonPinFile`), next to the home's
 /// other files.
 const SETTINGS_PIN_FILE: &str = "settings-pin.json";
+/// The home's devices, in the app data directory.
+const CONFIG_FILE: &str = "config.json";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The running Hub, kept as app state until exit.
@@ -88,9 +90,21 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         let mut hub = Hub::start(&config, dashboard, &Registry::builtin(), options).await?;
         // Edits to a real home are saved next to its config; the simulated
         // home keeps them in memory, like `vesta-hubd --dev`.
-        if let Some(path) = dashboard_file {
-            hub = hub.with_dashboard_store(JsonFileStore::new(path));
+        match dashboard_file {
+            Some(path) => {
+                hub = hub.with_dashboard_store(JsonFileStore::new(path));
+                // Devices added from the panel ("connect an app") are saved
+                // to the home's config, so they survive a restart.
+                hub = hub.with_config_store(JsonConfigStore::new(data_dir.join(CONFIG_FILE)));
+            }
+            // The simulated home offers a made-up app, so the flow can be
+            // tried before a home is set up (like `vesta-hubd --dev`).
+            None => hub = hub.with_demo_accounts(vesta_drivers::demo_account_providers()),
         }
+        // The apps this build can bring things in from. The hub only offers
+        // them once what they add can be saved (a real home), and none
+        // exists unless one is registered (`vesta_drivers::account_providers`).
+        hub = hub.with_accounts(vesta_drivers::account_providers());
         // The settings PIN survives restarts as a hash in the app's private
         // data folder. (Phones themselves need the link, which is not
         // wired into the app yet: `HubOptions::phone_link`.)
@@ -148,7 +162,7 @@ impl InProcessHub {
 
 /// The home to run and, for a real home, the file dashboard edits are saved to.
 fn load_home(data_dir: &Path) -> anyhow::Result<(HubConfig, Dashboard, Option<PathBuf>)> {
-    let config_path = data_dir.join("config.json");
+    let config_path = data_dir.join(CONFIG_FILE);
     let dashboard_path = data_dir.join("dashboard.json");
     let (config, dashboard, saved_to) = match (config_path.exists(), dashboard_path.exists()) {
         (false, false) => {

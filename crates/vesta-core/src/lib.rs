@@ -11,6 +11,7 @@
 //! deliberately **not** exported: it holds driver config (hosts, keys,
 //! passwords) that must never reach a client.
 
+pub mod account;
 pub mod bus;
 pub mod capability;
 pub mod command;
@@ -28,6 +29,12 @@ pub mod units;
 pub use async_trait::async_trait;
 pub use jiff::Timestamp;
 
+pub use account::{
+    ACCOUNT_SESSION_IDLE_SECS, AccountAnswer, AccountChoice, AccountFailure, AccountFlow,
+    AccountInput, AccountInputKind, AccountProvider, AccountProviderInfo, AccountProviders,
+    AccountSession, AccountStep, FlowStep, FoundStatus, FoundThing, LocalizedText,
+    MAX_ACCOUNT_ANSWER_CHARS, MAX_ACCOUNT_SESSIONS,
+};
 pub use bus::{BusEvent, BusRecv, EventBus, Subscription};
 pub use capability::{
     BatteryCapability, BatteryState, CameraCapability, CameraFeatures, CameraState, Capabilities,

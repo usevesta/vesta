@@ -18,7 +18,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use vesta_core::{DeviceConfig, DeviceDriver, DeviceId, DriverContext, DriverError};
+use vesta_core::{
+    AccountFailure, AccountFlow, AccountProvider, AccountProviderInfo, DeviceConfig, DeviceDriver,
+    DeviceId, DriverContext, DriverError,
+};
 
 /// The built-in simulated home (`config.json` + `dashboard.json`), for
 /// `vesta-hubd --dev` and for the app before a home is set up.
@@ -32,6 +35,66 @@ pub mod tuya {
     pub use vesta_driver_tuya::import::*;
     pub use vesta_driver_tuya::{Discovery, Status, TuyaConfig, Version, read_status};
 }
+
+/// The apps a household can bring things in from in this build ("connect an
+/// app"), one per driver feature that has one. The Hub only ever sees them
+/// as `Arc<dyn AccountProvider>`; an empty list means there is nothing to
+/// offer.
+///
+/// | App | Feature | Offered when |
+/// |---|---|---|
+pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
+    #[allow(unused_mut)]
+    let mut providers: Vec<Arc<dyn AccountProvider>> = Vec::new();
+    providers
+}
+
+/// Wraps an app so that a sign-in only ever sees the devices of its own
+/// driver. The Hub hands [`AccountProvider::begin`] the whole home (so a
+/// flow can tell what is already added), and every entry carries its
+/// driver's secrets: one driver has no business reading another's. This
+/// crate is the only place that knows which driver an app belongs to.
+#[cfg_attr(not(any(feature = "sim", feature = "tuya")), allow(dead_code))]
+fn own_devices_only(
+    driver: &'static str,
+    app: Arc<dyn AccountProvider>,
+) -> Arc<dyn AccountProvider> {
+    Arc::new(OwnDevicesOnly { driver, app })
+}
+
+struct OwnDevicesOnly {
+    driver: &'static str,
+    app: Arc<dyn AccountProvider>,
+}
+
+#[vesta_core::async_trait]
+impl AccountProvider for OwnDevicesOnly {
+    fn info(&self) -> AccountProviderInfo {
+        self.app.info()
+    }
+
+    async fn begin(
+        &self,
+        mut existing: Vec<DeviceConfig>,
+    ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+        existing.retain(|device| device.driver == self.driver);
+        self.app.begin(existing).await
+    }
+}
+
+/// A made-up app with made-up devices, for the development loop and tests
+/// (`vesta-hubd --dev`). Never offered by a real hub.
+#[cfg(feature = "sim")]
+pub fn demo_account_providers() -> Vec<Arc<dyn AccountProvider>> {
+    vec![own_devices_only(
+        "sim",
+        Arc::new(vesta_driver_sim::DemoApp::new()),
+    )]
+}
+
+/// The made-up app itself, for tests that need other waits.
+#[cfg(feature = "sim")]
+pub use vesta_driver_sim::DemoApp;
 
 /// Builds a driver from a device's driver-specific `config` object and
 /// what the Hub hands it for that device.
@@ -53,9 +116,11 @@ pub enum BuildError {
     },
 }
 
-/// Driver keys and the factories behind them.
+/// Driver keys and the factories behind them. Cheap to clone (the Hub keeps
+/// one to build devices that are added while it runs).
+#[derive(Clone)]
 pub struct Registry {
-    factories: BTreeMap<String, Box<DriverFactory>>,
+    factories: BTreeMap<String, Arc<DriverFactory>>,
 }
 
 impl Registry {
@@ -102,7 +167,7 @@ impl Registry {
             + Sync
             + 'static,
     {
-        self.factories.insert(driver.into(), Box::new(factory));
+        self.factories.insert(driver.into(), Arc::new(factory));
         self
     }
 
@@ -272,6 +337,72 @@ mod tests {
             panic!("a bad key must be refused");
         };
         assert!(!message.contains("short"), "{message}");
+    }
+
+    /// An app that only records which devices a sign-in was shown.
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    #[vesta_core::async_trait]
+    impl AccountProvider for Recorder {
+        fn info(&self) -> AccountProviderInfo {
+            AccountProviderInfo {
+                id: "recorder".to_owned(),
+                name: "Recorder".to_owned(),
+                summary: vesta_core::LocalizedText::new("Test", "Prueba"),
+            }
+        }
+
+        async fn begin(
+            &self,
+            existing: Vec<DeviceConfig>,
+        ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+            *self.0.lock().unwrap() = existing
+                .iter()
+                .map(|device| device.driver.clone())
+                .collect();
+            Err(AccountFailure::Other)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_only_sees_its_own_drivers_devices() {
+        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let app = own_devices_only("mine", recorder.clone());
+        assert_eq!(app.info().id, "recorder");
+
+        let home = vec![
+            device("mine", json!({ "secret": "a" })),
+            device("other", json!({ "secret": "b" })),
+            device("mine", json!({ "secret": "c" })),
+            device("another", json!({ "secret": "d" })),
+        ];
+        assert!(app.begin(home).await.is_err());
+        assert_eq!(*recorder.0.lock().unwrap(), ["mine", "mine"]);
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn the_demo_app_is_separate_from_the_real_ones() {
+        let demo = demo_account_providers();
+        assert_eq!(demo.len(), 1);
+        assert_eq!(demo[0].info().id, DemoApp::ID);
+        assert!(
+            account_providers()
+                .iter()
+                .all(|provider| provider.info().id != DemoApp::ID),
+            "a real hub never offers the made-up app"
+        );
+    }
+
+    #[test]
+    fn a_registry_can_be_cloned() {
+        let mut registry = Registry::empty();
+        registry.register("nothing", |_, _| {
+            Ok(Arc::new(Nothing) as Arc<dyn DeviceDriver>)
+        });
+        let copy = registry.clone();
+        assert!(copy.contains("nothing"));
+        assert!(copy.build(&device("nothing", json!({})), &ctx()).is_ok());
     }
 
     #[cfg(feature = "sim")]

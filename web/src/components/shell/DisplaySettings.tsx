@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { AccountsSection } from '@/accounts/AccountsSection'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import {
@@ -176,6 +177,7 @@ export function DisplaySettings() {
           </DialogHeader>
           <div className="grid grid-cols-1 gap-x-10 gap-y-8 overflow-x-hidden overflow-y-auto p-4 sm:p-6 lg:grid-cols-2 [&>*]:min-w-0">
             <div className="flex flex-col gap-8 [&>*]:min-w-0">
+              <AccountsSection />
               <PhonesSection />
             </div>
             <DisplaySection />

@@ -35,6 +35,7 @@ import {
   useDemoCharger,
   type DemoCharger,
 } from '@/demo/demo-charger'
+import { startDemoAccounts } from '@/demo/demo-accounts'
 import { startDemoPhones } from '@/demo/demo-phones'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
 import { widgetLabel } from '@/editor/model'
@@ -267,6 +268,7 @@ export function DemoApp() {
   useEffect(() => startDemoCharger(), [])
   useEffect(() => startDemoAppliances(), [])
   useEffect(() => startDemoPhones(), [])
+  useEffect(() => startDemoAccounts(), [])
 
   useEffect(() => {
     // Built once, in the language the screen starts in (like a real home).
