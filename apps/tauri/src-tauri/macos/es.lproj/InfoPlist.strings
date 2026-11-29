@@ -1,0 +1,2 @@
+/* La pregunta de Red local (macOS 15+), ver Info.plist. */
+"NSLocalNetworkUsageDescription" = "VESTA usa la red de tu casa para que tu casa y los móviles añadidos a ella se puedan encontrar.";

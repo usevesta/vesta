@@ -116,6 +116,10 @@ fn show<R: Runtime>(
         }
         allowed_here
     });
+    // A development home (`VESTA_DEV_HOME`) keeps nothing in the WebView's
+    // storage, which it would otherwise share with the installed app.
+    #[cfg(feature = "hub")]
+    let builder = builder.incognito(crate::hub::dev_home().is_some());
     #[cfg(desktop)]
     let builder = builder
         .title("VESTA")

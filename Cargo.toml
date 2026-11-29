@@ -96,6 +96,10 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # Test-only QR decoder (no image features): proves the matrix the panel
 # draws reads back as the pairing link.
 rqrr = { version = "0.11", default-features = false }
+# Development only: reading a screenshot of the panel's "Add a phone" code
+# (`vesta-hub`'s `read_code` example), so a phone on a computer can join.
+# Already in the build through Tauri's icon handling; no default features.
+png = { version = "0.18", default-features = false }
 # HTTP client for drivers that talk to devices on the home network (plain
 # HTTP on the LAN: no TLS, no proxy, no HTTP/2).
 reqwest = { version = "0.13", default-features = false }

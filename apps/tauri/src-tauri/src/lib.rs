@@ -106,6 +106,8 @@ fn setup(app: &mut App) -> anyhow::Result<()> {
         let hub = hub::start(&handle, on_stopped)?;
         let panel = hub.panel()?;
         app.manage(hub);
+        #[cfg(all(desktop, unix))]
+        hub::exit_on_signals(&handle);
         panel
     };
     #[cfg(not(feature = "hub"))]

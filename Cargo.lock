@@ -6492,6 +6492,7 @@ dependencies = [
  "vesta-core",
  "vesta-drivers",
  "vesta-hub",
+ "vesta-link",
 ]
 
 [[package]]
@@ -6613,6 +6614,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "png",
  "qrcode",
  "rqrr",
  "serde",

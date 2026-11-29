@@ -8,7 +8,16 @@
 //!   (`docs/architecture/first-run.md`). Each file is written when first
 //!   saved. The sample home is not the hub's: the first run offers it
 //!   ("Look around with a sample home first") and the panel shows it from
-//!   memory, so nothing done there reaches the real home.
+//!   memory, so nothing done there reaches the real home (nor its phones).
+//! - Phones: starts the home's link to them in the same folder, as
+//!   `vesta-hubd --home` does (`vesta-link`: the home's key, its phones,
+//!   the port the link listens on, the lookup secret), announced on the
+//!   home network with multicast DNS. The Hub serves its API on the
+//!   streams paired phones open and tells the link the home's name as it
+//!   changes; the link stops with the Hub. If the link cannot start (the
+//!   folder cannot be written, another hub holds it, a damaged list of
+//!   phones), the home runs without it (AGENTS.md rule 7), the panel says
+//!   phones cannot be added right now, and the log says why.
 //! - Release: listens on `127.0.0.1` (the port of the last run when it is
 //!   free, so the page origin and its per-screen settings survive a
 //!   restart; any free port otherwise) and serves the bundled UI and the
@@ -20,11 +29,18 @@
 //!   URL, so no secret ever reaches JavaScript. A window opened again later
 //!   (Android may destroy it while the hub keeps running) gets a fresh code.
 //! - On Android the hub outlives its window: a foreground service keeps the
-//!   process running while the hub runs (`crate::android_home`).
+//!   process running while the hub runs (`crate::android_home`), with the
+//!   locks the link needs with the screen off.
+//! - Development only: a debug desktop build started with
+//!   `VESTA_DEV_HOME=<folder>` runs the home kept in that folder instead of
+//!   the app's data folder, keeps nothing in the window's web storage
+//!   (which it would otherwise share with the installed app) and logs a
+//!   one-time sign-in link for a browser on this machine, as `vesta-hubd`
+//!   does. Release builds ignore it.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -33,8 +49,14 @@ use tauri::async_runtime::{self, JoinHandle};
 use tauri::{AppHandle, AssetResolver, Manager, Runtime, Url};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use vesta_core::PhoneLink;
 use vesta_drivers::Registry;
-use vesta_hub::{ApiAuth, HomeFolder, HubOptions, LoginCodes, UiAsset, UiAssets, bind_loopback};
+use vesta_hub::{
+    ApiAuth, HomeFolder, Hub, HubOptions, LOGIN_CODE_TTL, LoginCodes, UiAsset, UiAssets,
+    bind_loopback,
+};
+use vesta_link::lookup::{Announcer, Mdns};
+use vesta_link::{LinkHost, LinkOptions};
 
 use crate::panel::Panel;
 
@@ -43,7 +65,12 @@ use crate::panel::Panel;
 const DEV_HUB_ORIGIN: &str = "http://127.0.0.1:8181";
 /// Remembers the release port between runs (see the module docs).
 const PORT_FILE: &str = "panel-port";
+/// For the Hub, open requests and the link to phones (whose goodbye on the
+/// home network takes up to a second).
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Development only: the folder of a home to run instead of the app's own
+/// (see the module docs).
+pub const DEV_HOME_ENV: &str = "VESTA_DEV_HOME";
 
 /// The running Hub, kept as app state until exit.
 pub struct InProcessHub {
@@ -71,7 +98,17 @@ pub fn start<R: Runtime>(
     app: &AppHandle<R>,
     on_stopped: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<InProcessHub> {
-    let data_dir = app.path().app_data_dir().context("no app data directory")?;
+    let data_dir = match dev_home() {
+        Some(dir) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                "{DEV_HOME_ENV}: running the home kept in this folder, not the app's own \
+                 (development only)"
+            );
+            dir
+        }
+        None => app.path().app_data_dir().context("no app data directory")?,
+    };
     let home = HomeFolder::load(&data_dir)?;
     let dev_url = tauri::is_dev()
         .then(|| app.config().build.dev_url.clone())
@@ -97,26 +134,25 @@ pub fn start<R: Runtime>(
         None => options.ui = Some(Arc::new(EmbeddedUi::new(app.asset_resolver()))),
     }
 
-    let (hub, listener) = async_runtime::block_on(async {
-        // Everything the panel changes (the screen, the scenes, the things,
-        // the home's name, the settings PIN with its count of wrong guesses)
-        // is saved in the app's private data folder. A PIN file the app cannot read
-        // does not stop the panel: only the PIN stays locked. (Phones
-        // themselves need the link, which is not wired into the app yet:
-        // `HubOptions::phone_link`.)
-        let hub = home.start(&Registry::builtin(), options).await?;
-        // The apps this build can bring things in from: none unless one is
-        // registered (`vesta_drivers::account_providers`). Never the
-        // made-up one: the sample home is the panel's own.
-        let hub = hub.with_accounts(vesta_drivers::account_providers());
+    let (hub, listener, link) = async_runtime::block_on(async {
+        let (hub, link) = start_home(home, options, Arc::new(Mdns::new())).await?;
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \
                  Stop it or set VESTA_HUB_ORIGIN for both the app and the dev server",
-            )?,
-            None => bind_remembered(&data_dir).await?,
+            ),
+            None => bind_remembered(&data_dir).await,
         };
-        anyhow::Ok((hub, listener))
+        match listener {
+            Ok(listener) => anyhow::Ok((hub, listener, link)),
+            Err(error) => {
+                drop(hub);
+                if let Some(link) = link {
+                    link.shutdown().await;
+                }
+                Err(error)
+            }
+        }
     })?;
     let codes = hub
         .login_codes()
@@ -137,15 +173,147 @@ pub fn start<R: Runtime>(
         if let Err(error) = &served {
             tracing::error!("the hub stopped: {error:#}");
         }
+        // Phones go with the home: no more listening, no announcement,
+        // and the folder is free for the next start.
+        if let Some(link) = link {
+            link.shutdown().await;
+        }
         // Without waiting for it: `on_stopped` may call into the platform.
         drop(async_runtime::spawn_blocking(on_stopped));
         served
     });
-    Ok(InProcessHub {
+    let hub = InProcessHub {
         running: Mutex::new(Some(Running { stop, task })),
         codes,
         origin,
-    })
+    };
+    if dev_home().is_some() {
+        match hub.panel()? {
+            Panel::Local(url) | Panel::DevServer(url) => tracing::info!(
+                "{DEV_HOME_ENV}: to open the panel in a browser on this machine too, go to {url} \
+                 (works once, within {} s; start the app again for another)",
+                LOGIN_CODE_TTL.as_secs()
+            ),
+            Panel::Bundled => {}
+        }
+    }
+    Ok(hub)
+}
+
+/// On desktops, `kill` (SIGTERM) and Ctrl-C (SIGINT) stop the app the way
+/// closing its window does, so the Hub and the link to phones stop cleanly
+/// (open requests finish, the home says goodbye on the home network)
+/// instead of the process just ending.
+#[cfg(all(desktop, unix))]
+pub fn exit_on_signals<R: Runtime>(app: &AppHandle<R>) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let app = app.clone();
+    drop(async_runtime::spawn(async move {
+        let (Ok(mut terminate), Ok(mut interrupt)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            tracing::warn!("cannot listen for stop signals: the app only stops from its window");
+            return;
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        tracing::info!("asked to stop: stopping the home");
+        app.exit(0);
+    }));
+}
+
+/// `VESTA_DEV_HOME`, honoured only by debug builds on desktops (see the
+/// module docs): the folder of a home to run instead of the app's own.
+pub fn dev_home() -> Option<PathBuf> {
+    if !cfg!(all(debug_assertions, desktop)) {
+        return None;
+    }
+    std::env::var_os(DEV_HOME_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The home kept in `home`'s folder, with its link to phones from the same
+/// folder (see the module docs). Without the link the home runs all the
+/// same; with it, the Hub serves the streams its phones open and the link
+/// hears the home's name.
+async fn start_home(
+    home: HomeFolder,
+    mut options: HubOptions,
+    announcer: Arc<dyn Announcer>,
+) -> anyhow::Result<(Hub, Option<Arc<LinkHost>>)> {
+    let link = start_link(&home, announcer).await;
+    // Phones it keeps but cannot list now may be of people who live here:
+    // the settings PIN then fails closed.
+    let unlisted = link.is_none() && keeps_phones(home.dir());
+    if let Some(link) = &link {
+        options.phone_link = Some(Arc::clone(link) as Arc<dyn PhoneLink>);
+    }
+    // Everything the panel changes (the screen, the scenes, the things, the
+    // home's name, the settings PIN with its count of wrong guesses) is
+    // saved in the same folder. A PIN file the app cannot read does not
+    // stop the panel: only the PIN stays locked.
+    let hub = match home.start(&Registry::builtin(), options).await {
+        Ok(hub) => hub,
+        Err(error) => {
+            if let Some(link) = link {
+                link.shutdown().await;
+            }
+            return Err(error);
+        }
+    };
+    let hub = if unlisted {
+        hub.with_unlisted_phones()
+    } else {
+        hub
+    };
+    // The apps this build can bring things in from: none unless one is
+    // registered (`vesta_drivers::account_providers`). Never the made-up
+    // one: the sample home is the panel's own.
+    Ok((hub.with_accounts(vesta_drivers::account_providers()), link))
+}
+
+/// Starts the home's link to its phones, kept in the home's folder, as
+/// `vesta-hubd --home` does: the folder for its owner only and never one
+/// used with sign-in off ([`HomeFolder::prepare`]), the name phones hear
+/// ([`HomeFolder::name_for_phones`]), announced on the home network by
+/// `announcer` (multicast DNS in the app). `None` when it cannot start:
+/// the home runs without phones (AGENTS.md rule 7), and the log says why.
+async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<Arc<LinkHost>> {
+    let started = async {
+        HomeFolder::prepare(home.dir())?;
+        let mut options = LinkOptions::new(home.dir(), home.name_for_phones());
+        options.announcer = Some(announcer);
+        LinkHost::start(options)
+            .await
+            .context("could not start the link for phones")
+    }
+    .await;
+    match started {
+        Ok(link) => {
+            tracing::info!("phones can be added to this home, and use it through the link");
+            Some(Arc::new(link))
+        }
+        Err(error) => {
+            tracing::error!(
+                "phones cannot be added on this screen, and phones added before cannot reach \
+                 the home, until this is fixed (the home itself runs): {error:#}"
+            );
+            None
+        }
+    }
+}
+
+/// The folder holds a list of phones (or cannot tell): the home may have
+/// phones of people who live here.
+fn keeps_phones(dir: &Path) -> bool {
+    dir.join(vesta_link::store::CLIENTS_FILE)
+        .try_exists()
+        .unwrap_or(true)
 }
 
 impl InProcessHub {
@@ -387,6 +555,128 @@ mod tests {
         std::fs::write(dir.join("dashboard.json"), "{}").unwrap();
         assert!(HomeFolder::load(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sessions() -> HubOptions {
+        HubOptions {
+            auth: ApiAuth::Sessions,
+            ..HubOptions::default()
+        }
+    }
+
+    /// What the home is announced under, from the secret in its folder.
+    fn lookup_name(dir: &Path) -> vesta_link::lookup::LookupName {
+        let bytes: [u8; 32] = std::fs::read(dir.join(vesta_link::store::LOOKUP_FILE))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        vesta_link::lookup::LookupSecret::from_bytes(bytes).name()
+    }
+
+    /// The app runs the home's link to phones from the home's own folder,
+    /// as `vesta-hubd --home` does: the link's files next to the home's
+    /// (none of which counts as a home), the Hub serving the phones'
+    /// streams, the home announced on the link's port; stopping says
+    /// goodbye and frees the folder for the next start.
+    #[tokio::test]
+    async fn the_home_starts_its_link_to_phones_in_its_folder() {
+        use vesta_link::lookup::MemoryNetwork;
+        use vesta_link::store::{IDENTITY_FILE, LINK_FILE, LOCK_FILE, LOOKUP_FILE};
+
+        let dir = temp_dir("link");
+        let network = MemoryNetwork::new();
+        let (hub, link) = start_home(
+            HomeFolder::load(&dir).unwrap(),
+            sessions(),
+            Arc::new(network.clone()),
+        )
+        .await
+        .unwrap();
+        let link = link.expect("the link starts with the home");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "it holds the home's key");
+        }
+        for name in [IDENTITY_FILE, LOCK_FILE, LINK_FILE, LOOKUP_FILE] {
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        assert!(HomeFolder::load(&dir).unwrap().is_new(), "still a new home");
+        assert!(
+            link.api_streams().is_none(),
+            "the hub serves the streams phones open"
+        );
+        let port = vesta_link::store::load_link_port(&dir).unwrap().unwrap();
+        let announced = network.announced(&lookup_name(&dir));
+        assert!(!announced.is_empty(), "announced on the home network");
+        assert!(announced.iter().all(|addr| addr.port() == port));
+
+        drop(hub);
+        link.shutdown().await;
+        drop(link);
+        assert!(network.names().is_empty(), "goodbye on the home network");
+        // Started again on the same folder: the same home, its link too.
+        let (hub, link) = start_home(
+            HomeFolder::load(&dir).unwrap(),
+            sessions(),
+            Arc::new(network.clone()),
+        )
+        .await
+        .unwrap();
+        let link = link.expect("the folder was freed");
+        assert!(!network.announced(&lookup_name(&dir)).is_empty());
+        drop(hub);
+        link.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// When the link cannot start, the home runs without phones (AGENTS.md
+    /// rule 7): another hub holding the folder, or a folder that
+    /// `vesta-hubd --dev --data-dir` used with sign-in off.
+    #[tokio::test]
+    async fn the_home_runs_without_phones_when_its_link_cannot_start() {
+        use vesta_link::lookup::MemoryNetwork;
+
+        let network = MemoryNetwork::new();
+        let held = temp_dir("held");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(held.join(vesta_link::store::LOCK_FILE))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let (hub, link) = start_home(
+            HomeFolder::load(&held).unwrap(),
+            sessions(),
+            Arc::new(network.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(link.is_none(), "another hub holds the folder");
+        assert!(hub.login_codes().is_some(), "the panel still signs in");
+        assert!(network.names().is_empty(), "nothing announced");
+        assert!(!keeps_phones(&held), "no list of phones there");
+        drop((hub, lock));
+
+        let marked = temp_dir("dev-only");
+        std::fs::write(marked.join(HomeFolder::DEVELOPMENT_ONLY_FILE), "").unwrap();
+        std::fs::write(marked.join(vesta_link::store::CLIENTS_FILE), "{}").unwrap();
+        let (hub, link) = start_home(
+            HomeFolder::load(&marked).unwrap(),
+            sessions(),
+            Arc::new(network.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(link.is_none(), "a folder used with sign-in off");
+        assert!(keeps_phones(&marked), "its phones may live here");
+        assert!(!marked.join(vesta_link::store::IDENTITY_FILE).exists());
+        drop(hub);
+        for dir in [held, marked] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

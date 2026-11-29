@@ -107,7 +107,7 @@ const DEFAULT_STATE_DIR: &str = "state";
 /// What phones are told the home is called while it has no name yet (a
 /// new `--home`). Once it has one (the first run), phones that join hear
 /// that, and phones added before learn it when they next connect.
-const UNNAMED_HOME: &str = "Home";
+const UNNAMED_HOME: &str = HomeFolder::UNNAMED_HOME;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -331,10 +331,10 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
 }
 
 /// The settings PIN (hashed) lives next to the link's files.
-const SETTINGS_PIN_FILE: &str = "settings-pin.json";
+const SETTINGS_PIN_FILE: &str = HomeFolder::SETTINGS_PIN_FILE;
 /// In a data directory used with `--dev`: what it says, and why a hub with
-/// sign-in on will not use it.
-const DEV_ONLY_MARKER: &str = "DEVELOPMENT-ONLY";
+/// sign-in on will not use it ([`HomeFolder::prepare`] refuses it).
+const DEV_ONLY_MARKER: &str = HomeFolder::DEVELOPMENT_ONLY_FILE;
 const DEV_ONLY_TEXT: &str = "This folder was used by `vesta-hubd --dev --data-dir`, with sign-in \
 off: any program on that machine could add phones to it, even ones that can change settings. \
 A hub with sign-in on refuses to start on it. Use another folder for a real home.\n";
@@ -342,8 +342,11 @@ A hub with sign-in on refuses to start on it. Use another folder for a real home
 /// Creates the data directory, for its owner only (it holds the hub's key).
 /// `dev`: sign-in is off, so the folder is marked development-only, and
 /// only an empty folder or one marked before is taken. Without `dev`, a
-/// marked folder is refused.
+/// marked folder is refused ([`HomeFolder::prepare`], as in the app).
 fn prepare_data_dir(dir: &Path, dev: bool) -> anyhow::Result<()> {
+    if !dev {
+        return HomeFolder::prepare(dir);
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -355,33 +358,22 @@ fn prepare_data_dir(dir: &Path, dev: bool) -> anyhow::Result<()> {
     let marked = marker
         .try_exists()
         .with_context(|| format!("could not read {}", dir.display()))?;
-    if dev {
-        if !marked {
-            let used = std::fs::read_dir(dir)
-                .with_context(|| format!("could not read {}", dir.display()))?
-                .next()
-                .is_some();
-            if used {
-                bail!(
-                    "{} already holds a home that was not run with --dev. --dev turns sign-in \
-                     off, so it only uses an empty folder or one it marked itself \
-                     ({DEV_ONLY_MARKER}): pick another folder for development",
-                    dir.display()
-                );
-            }
+    if !marked {
+        let used = std::fs::read_dir(dir)
+            .with_context(|| format!("could not read {}", dir.display()))?
+            .next()
+            .is_some();
+        if used {
+            bail!(
+                "{} already holds a home that was not run with --dev. --dev turns sign-in \
+                 off, so it only uses an empty folder or one it marked itself \
+                 ({DEV_ONLY_MARKER}): pick another folder for development",
+                dir.display()
+            );
         }
-        std::fs::write(&marker, DEV_ONLY_TEXT)
-            .with_context(|| format!("could not write {}", marker.display()))?;
-    } else if marked {
-        bail!(
-            "{} was used by `vesta-hubd --dev`, where sign-in is off: any program on that \
-             machine could have added phones to it, even ones that can change settings. A hub \
-             with sign-in on does not trust it. Use another --data-dir for a real home (its \
-             phones are added again there), or delete this folder",
-            dir.display()
-        );
     }
-    Ok(())
+    std::fs::write(&marker, DEV_ONLY_TEXT)
+        .with_context(|| format!("could not write {}", marker.display()))
 }
 
 /// `vesta-hubd clear-settings-pin`: writes a record without a PIN, which
@@ -554,7 +546,7 @@ async fn start_home(
         hub_settings.bind_address,
         args.port.unwrap_or(hub_settings.port),
     );
-    let name = folder.config().name().unwrap_or(UNNAMED_HOME).to_owned();
+    let name = folder.name_for_phones().to_owned();
     let link = start_link(dir, &name, false, announcer).await?;
     let mut options = options(args)?;
     options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
@@ -749,7 +741,7 @@ mod tests {
         // A hub with sign-in on refuses it, and says why.
         let refused = format!("{:#}", prepare_data_dir(&dir, false).unwrap_err());
         assert!(refused.contains("sign-in is off"), "{refused}");
-        assert!(refused.contains("another --data-dir"), "{refused}");
+        assert!(refused.contains("another folder"), "{refused}");
 
         // A real home's folder: --dev keeps out of it.
         let real = temp_dir("real-home");

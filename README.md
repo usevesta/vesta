@@ -155,13 +155,16 @@ only: the hub keeps its key, its phones, the hashed settings PIN and the port it
 (so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
 are gone. It also announces itself on the home network with multicast DNS, under a name only its
 phones can work out, so they find it when its address or port changes (`--home DIR` does the same,
-with its folder). No app scans the code yet, so a small example joins in a phone's place. It
-reads the link the code holds from standard input (read the code with any QR reader; the link
-carries a secret, so keep it out of the shell history):
+with its folder, and so does the app). No app scans the code yet, so a small example joins in a
+phone's place. It reads the link the code holds from standard input (the link carries a secret,
+so keep it out of the shell history): `read_code` reads it from a screenshot of the panel (PNG)
+or from what the hub gives its panel (`GET /api/v1/pairing`), and writes it to standard output
+only:
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices
-cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone
+cargo run -p vesta-hub --example read_code -- code.png \
+  | cargo run -p vesta-link --features client --example phone -- join /tmp/vesta-phone
 ```
 
 `--dev --data-dir` is real pairing with sign-in off, so `vesta-hubd` marks such a folder
@@ -221,7 +224,25 @@ dev UI (open the same `/api/v1/session?code=…` path on `http://localhost:5173`
 wall panel in a native window. The home lives in the app data folder (e.g. `~/Library/Application
 Support/com.usevesta.app/` on macOS), laid out like `vesta-hubd --home`: with nothing there it is a
 new home and the panel shows the first run; delete the folder's `config.json`, `dashboard.json`,
-`settings-pin.json` and `state/` to start over.
+`settings-pin.json` and `state/` to start over (and the link's files below, to forget the phones).
+
+Phones are added from the panel ("Add a phone") as with `vesta-hubd --home`: the app runs the
+home's link to its phones from the same folder (its key, `clients.json`, `link.json`,
+`lookup.key`) and announces the home on the home network. If the link cannot start, the home runs
+anyway, the panel says phones cannot be added right now and the log says why. On macOS 15 and
+later the first start asks Local Network permission ("VESTA uses your home network so your home
+and the phones added to it can reach each other."); without it, phones on other devices cannot
+reach the home. `kill` and Ctrl-C stop the desktop app cleanly, as closing its window does.
+
+To try the app without touching the home of an installed copy, a debug build takes the folder of
+a home to run from `VESTA_DEV_HOME` (release builds ignore it): it keeps nothing in the window's
+web storage and logs a one-time sign-in link, so the same panel can be opened in a browser on
+this machine too.
+
+```sh
+open -n --env VESTA_DEV_HOME=/tmp/vesta-app-home --stderr /tmp/vesta-app.log \
+  target/debug/bundle/macos/VESTA.app
+```
 
 ```sh
 cd web && pnpm install && cd ../apps/tauri && pnpm install
@@ -263,7 +284,10 @@ adb logcat -s RustStdoutStderr:V Tauri/Console:V
 ```
 
 The home lives in the app's private folder (`/data/user/0/com.usevesta.app/`, reachable with
-`adb shell run-as com.usevesta.app` on debug builds); a fresh install shows the first run. Debug builds can be inspected from desktop Chrome at
+`adb shell run-as com.usevesta.app` on debug builds); a fresh install shows the first run. Phones
+reach the tablet's home through the link, also with the screen off (how the emulator's link can
+be reached from the computer: [`docs/architecture/android-hub.md`](docs/architecture/android-hub.md),
+"Phones"). Debug builds can be inspected from desktop Chrome at
 `chrome://inspect`. A release APK (`pnpm tauri android build --target aarch64 --apk --features
 hub`) comes out unsigned; signing for distribution is not set up yet.
 

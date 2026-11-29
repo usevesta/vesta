@@ -79,7 +79,7 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 | The app, `pnpm tauri dev` | The Hub listens where Vite proxies `/api` (`127.0.0.1:8181`, or `VESTA_HUB_ORIGIN`) and allows exactly the dev server's origin (`http://localhost:1420`); the window opens `http://localhost:1420/api/v1/session?code=…` through the proxy, with hot reload. |
 | `vesta-hubd` | Logs a one-time sign-in URL at start-up (like Jupyter). `--ui web/dist` serves the UI on the hub's own origin; `--allow-origin http://localhost:5173` lets the Vite dev UI use a session. |
 | `vesta-hubd --dev` | `ApiAuth::Disabled` (below). |
-| A paired phone (`vesta-hubd --data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
+| A paired phone (the app with the hub, `vesta-hubd --home` or `--data-dir`) | None on the Hub: the link authenticates the connection, and the role comes from the list of phones (see [Paired phones](#paired-phones)). `--dev` does not change what a phone may do. |
 
 ## The app shell
 
