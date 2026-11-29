@@ -43,7 +43,8 @@ home exists, and never count as a home.
 | File | Holds | Written |
 |---|---|---|
 | `identity.key`, `clients.lock` | The Hub's key for the link to phones, and the lock that keeps two Hubs off one folder (`vesta-hubd --home`) | When the Hub starts |
-| `link.json`, `lookup.key` | Where the link listens, so phones find the home after a restart, and the secret the home's name on the home network is derived from, so phones find it when its address changes (never the home's own name; [`pairing.md`](pairing.md)) | When the link starts |
+| `link.json` | The port the link to phones listens on, so phones find the home where they left it after a restart | By the link (`vesta-hubd --home`; the app has no link yet) on its first start, and again only when that port is taken and it has to listen on another |
+| `lookup.key` | The secret the home's name on the home network is derived from, given to each phone when it is added, so phones find the home when its address changes. Never the home's own name ([`pairing.md`](pairing.md)) | By the link on its first start; replaced only if it is damaged |
 | `panel-port` | The port the app's panel used last (the app only) | When the app starts |
 | `DEVELOPMENT-ONLY` | Left by `vesta-hubd --dev --data-dir`: `--home` refuses such a folder outright | By `--dev` |
 
