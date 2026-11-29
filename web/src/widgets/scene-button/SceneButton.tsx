@@ -68,7 +68,7 @@ export function SceneButton({
         aria-busy={busy || undefined}
         className={cn(
           'flex h-full min-h-16 w-full flex-1 items-center gap-3 rounded-[inherit] px-4 py-4 text-left outline-none md:px-5',
-          'focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed',
+          'focus-visible:ring-[3px] focus-visible:ring-ring disabled:cursor-not-allowed',
           busy ? 'cursor-progress' : 'enabled:active:bg-foreground/5',
         )}
         onClick={() => {

@@ -303,7 +303,7 @@ function ReviewStep({ found, busy, unsent }: { found: readonly FoundThing[]; bus
                     aria-checked={checked}
                     disabled={busy}
                     className={cn(
-                      'flex min-h-16 w-full items-center gap-4 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60',
+                      'flex min-h-16 w-full items-center gap-4 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring disabled:opacity-60',
                       checked ? 'border-primary bg-primary/10' : 'border-border',
                     )}
                     onClick={() => {

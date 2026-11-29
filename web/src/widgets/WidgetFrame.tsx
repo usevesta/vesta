@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Icon } from '@/components/Icon'
@@ -36,12 +36,28 @@ export interface WidgetFrameProps extends WidgetStatusProps {
 }
 
 /**
+ * True from the moment `lit` turns true while the tile is shown, until it
+ * turns false: what was already on when the tile appeared (another page,
+ * the app starting) is not "just turned on".
+ */
+function useTurnedOn(lit: boolean): boolean {
+  const [wasLit, setWasLit] = useState(lit)
+  const [turnedOn, setTurnedOn] = useState(false)
+  if (lit !== wasLit) {
+    setWasLit(lit)
+    setTurnedOn(lit)
+  }
+  return turnedOn
+}
+
+/**
  * Common tile chrome: icon, name, state line, and the states you can read
  * from across the room. Active tiles are tinted with their accent, idle
- * ones recede, one that is not responding is dimmed and says so. While a
- * command waits for the device the tile gets a ring and `aria-busy`; the
- * control that sent it shows its own spinner. State is never color alone:
- * the state line says it in words.
+ * ones recede, one that is not responding dims its icon and controls and
+ * says so (its name and that line stay at full strength). While a command
+ * waits for the device the tile gets a ring and `aria-busy`; the control
+ * that sent it shows its own spinner. State is never color alone: the
+ * state line says it in words.
  */
 export function WidgetFrame({
   icon,
@@ -69,12 +85,14 @@ export function WidgetFrame({
   )
 
   const lit = active && !unavailable
+  const turnedOn = useTurnedOn(lit)
+  const dimmed = unavailable && 'opacity-60'
 
   const header = (
     <>
       <span
         data-slot="widget-icon"
-        className="flex size-12 shrink-0 items-center justify-center rounded-2xl"
+        className={cn('flex size-12 shrink-0 items-center justify-center rounded-2xl', dimmed)}
       >
         <Icon name={icon} className={cn('size-6', lit && iconClassName)} />
       </span>
@@ -100,7 +118,7 @@ export function WidgetFrame({
           </span>
         )}
       </span>
-      {headerAction}
+      {headerAction != null && <span className={cn('flex shrink-0', dimmed)}>{headerAction}</span>}
     </>
   )
 
@@ -111,13 +129,13 @@ export function WidgetFrame({
       data-slot="widget"
       data-tone={tone}
       data-active={lit || undefined}
+      data-turned-on={turnedOn || undefined}
       data-pending={pending || undefined}
       data-unavailable={unavailable || undefined}
       aria-busy={pending || undefined}
       className={cn(
         'glass-surface @container h-full gap-4 rounded-2xl text-base shadow-xs [--card-spacing:--spacing(4)] md:[--card-spacing:--spacing(5)] dark:shadow-none',
         pending && 'ring-2',
-        unavailable && 'opacity-60',
         className,
       )}
     >
@@ -132,7 +150,7 @@ export function WidgetFrame({
         </label>
       )}
       {children != null && (
-        <div className="flex flex-1 flex-col justify-end gap-4 px-(--card-spacing)">{children}</div>
+        <div className={cn('flex flex-1 flex-col justify-end gap-4 px-(--card-spacing)', dimmed)}>{children}</div>
       )}
     </Card>
   )

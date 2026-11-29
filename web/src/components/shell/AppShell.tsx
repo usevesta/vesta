@@ -29,7 +29,7 @@ export function AppShell({ pages, activePageId, onSelectPage, banner, headerExtr
   )
 
   return (
-    <div className="group/shell flex h-dvh w-full flex-col overflow-hidden select-none md:flex-row">
+    <div data-slot="shell" className="group/shell flex h-dvh w-full flex-col overflow-hidden select-none md:flex-row">
       {pages.length > 1 && (
         <PageNav
           pages={pages}

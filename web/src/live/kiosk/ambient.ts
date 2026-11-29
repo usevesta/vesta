@@ -74,6 +74,12 @@ export function driftOffset(minute: number): Offset {
   }
 }
 
+/**
+ * Opacity of the screensaver's clock and words at night. Dimmer, and still
+ * readable (4.5:1 on the scrim: `src/theme/tokens.test.ts` checks it).
+ */
+export const NIGHT_DIM = 0.75
+
 /** Late evening and night: the screensaver shows even dimmer. */
 export function isNight(date: Date): boolean {
   const hour = date.getHours()
