@@ -7,6 +7,7 @@ import type { IconName } from '@/lib/icons'
 import { useCommand } from '@/lib/use-command'
 import { cn } from '@/lib/utils'
 import type { WidgetStatusProps } from '@/widgets/types'
+import { useTurnedOn } from '@/widgets/use-turned-on'
 
 export interface SceneButtonProps extends WidgetStatusProps {
   /** The scene's name, e.g. "Good night". */
@@ -28,7 +29,8 @@ export interface SceneButtonProps extends WidgetStatusProps {
  * the same icon, name and state line as every other tile. It lights up
  * while the scene runs and goes back to rest when the home answered: a
  * scene has no state to show, it sets everything once and never keeps
- * things that way afterwards.
+ * things that way afterwards. One that cannot run dims its icon and says
+ * why; its name and that line stay at full strength.
  */
 export function SceneButton({
   label,
@@ -42,6 +44,8 @@ export function SceneButton({
   const activate = useCommand(onActivate)
   const busy = pending || activate.busy
   const disabled = unavailable || missing
+  // The icon pops when a press starts the scene, not when a page with a running one appears.
+  const turnedOn = useTurnedOn(busy)
 
   let status: string | undefined
   if (missing) status = t('scene.missing')
@@ -53,13 +57,13 @@ export function SceneButton({
       data-slot="widget"
       data-widget="scene"
       data-active={busy || undefined}
+      data-turned-on={turnedOn || undefined}
       data-pending={busy || undefined}
       data-unavailable={disabled || undefined}
       aria-busy={busy || undefined}
       className={cn(
         'glass-surface @container h-full gap-0 rounded-2xl p-0 text-base shadow-xs dark:shadow-none',
         busy && 'ring-2',
-        disabled && 'opacity-60',
       )}
     >
       <button
@@ -68,7 +72,8 @@ export function SceneButton({
         aria-busy={busy || undefined}
         className={cn(
           'flex h-full min-h-16 w-full flex-1 items-center gap-3 rounded-[inherit] px-4 py-4 text-left outline-none md:px-5',
-          'focus-visible:ring-[3px] focus-visible:ring-ring disabled:cursor-not-allowed',
+          // Inset: the card around the button clips anything drawn outside it.
+          'focus-visible:ring-3 focus-visible:ring-ring focus-visible:ring-inset disabled:cursor-not-allowed',
           busy ? 'cursor-progress' : 'enabled:active:bg-foreground/5',
         )}
         onClick={() => {
@@ -76,7 +81,10 @@ export function SceneButton({
           if (!busy) activate.run()
         }}
       >
-        <span data-slot="widget-icon" className="flex size-12 shrink-0 items-center justify-center rounded-2xl">
+        <span
+          data-slot="widget-icon"
+          className={cn('flex size-12 shrink-0 items-center justify-center rounded-2xl', disabled && 'opacity-60')}
+        >
           {/* The spinner takes the icon's place while the scene runs. */}
           <BusyIcon busy={busy} name={missing ? 'warning' : icon} className="size-6" />
         </span>

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Icon } from '@/components/Icon'
@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card'
 import type { IconName } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import type { WidgetStatusProps } from '@/widgets/types'
+import { useTurnedOn } from '@/widgets/use-turned-on'
 
 /**
  * The kind of thing a tile controls. It picks the tile's accent (see
@@ -33,21 +34,6 @@ export interface WidgetFrameProps extends WidgetStatusProps {
   headerControlId?: string
   className?: string
   children?: ReactNode
-}
-
-/**
- * True from the moment `lit` turns true while the tile is shown, until it
- * turns false: what was already on when the tile appeared (another page,
- * the app starting) is not "just turned on".
- */
-function useTurnedOn(lit: boolean): boolean {
-  const [wasLit, setWasLit] = useState(lit)
-  const [turnedOn, setTurnedOn] = useState(false)
-  if (lit !== wasLit) {
-    setWasLit(lit)
-    setTurnedOn(lit)
-  }
-  return turnedOn
 }
 
 /**

@@ -15,6 +15,12 @@ const PRESETS = [':root', '.dark', ':root[data-theme="glass-dark"]'] as const
 
 const KINDS = ['light', 'climate', 'power', 'cover', 'clean'] as const
 
+/**
+ * Every accent a tile draws with: one per kind, and `--primary` for tiles
+ * without a kind (a scene button, the clock).
+ */
+const TILE_ACCENTS = [...KINDS.map((kind) => `--kind-${kind}`), '--primary'] as const
+
 describe('theme tokens', () => {
   it('define the contracted-power colors in every preset', () => {
     for (const preset of PRESETS) {
@@ -215,18 +221,19 @@ describe('theme contrast (WCAG AA)', () => {
       expect(contrast(over(get(values, '--primary'), card), card)).toBeGreaterThanOrEqual(3)
     })
 
-    it(`${preset}: every kind's accent stands out where it is drawn (3:1)`, () => {
-      // A slider's fill, a checked switch, the vacuum's bar: on the card, on
-      // the lit tile (also its most tinted corner) and against a slider's track.
+    it(`${preset}: every tile accent stands out where it is drawn (3:1)`, () => {
+      // A slider's fill, a checked switch, the vacuum's bar, a running
+      // scene's icon: on the card, on the lit tile (also its most tinted
+      // corner) and against a slider's track.
       const card = surface(values, '--card')
-      for (const kind of KINDS) {
-        const accent = get(values, `--kind-${kind}`)
+      for (const name of TILE_ACCENTS) {
+        const accent = get(values, name)
         const shown = over(accent, BLACK)
         const tile = litTile(values, accent)
-        expect(contrast(shown, card), `${preset}: ${kind} on the card`).toBeGreaterThanOrEqual(3)
-        expect(contrast(shown, tile.body), `${preset}: ${kind} on its lit tile`).toBeGreaterThanOrEqual(3)
-        expect(contrast(shown, tile.corner), `${preset}: ${kind} in the lit tile's corner`).toBeGreaterThanOrEqual(3)
-        expect(contrast(shown, tile.track), `${preset}: ${kind} against a slider's track`).toBeGreaterThanOrEqual(3)
+        expect(contrast(shown, card), `${preset}: ${name} on the card`).toBeGreaterThanOrEqual(3)
+        expect(contrast(shown, tile.body), `${preset}: ${name} on its lit tile`).toBeGreaterThanOrEqual(3)
+        expect(contrast(shown, tile.corner), `${preset}: ${name} in the lit tile's corner`).toBeGreaterThanOrEqual(3)
+        expect(contrast(shown, tile.track), `${preset}: ${name} against a slider's track`).toBeGreaterThanOrEqual(3)
       }
     })
 
@@ -247,7 +254,7 @@ describe('theme contrast (WCAG AA)', () => {
         ['--card', surface(values, '--card')],
         ['--popover', surface(values, '--popover')],
         ['--sidebar', surface(values, '--sidebar')],
-        ...KINDS.map((kind): [string, Rgb] => [`lit ${kind} tile`, litTile(values, get(values, `--kind-${kind}`)).body]),
+        ...TILE_ACCENTS.map((name): [string, Rgb] => [`a tile lit with ${name}`, litTile(values, get(values, name)).body]),
       ]
       for (const [name, ground] of grounds) {
         expect(contrast(over(ring, ground), ground), `${preset}: --ring on ${name}`).toBeGreaterThanOrEqual(3)
@@ -258,11 +265,8 @@ describe('theme contrast (WCAG AA)', () => {
   it('components draw the focus ring at full strength', () => {
     // `ring-ring/50` halves the ring that the checks above measured.
     const sources = import.meta.glob<string>('/src/**/*.tsx', { query: '?raw', import: 'default', eager: true })
-    // The PIN pad is looked after on its own (see the pull request that hardened it).
-    const later = new Set(['/src/phones/PinPad.tsx'])
     expect(Object.keys(sources).length).toBeGreaterThan(20)
     for (const [path, source] of Object.entries(sources)) {
-      if (later.has(path)) continue
       expect(source, path).not.toMatch(/(?:ring|outline)-(?:sidebar-)?ring\/\d+/)
     }
     expect(css).not.toMatch(/outline-ring\/\d+/)
