@@ -1,10 +1,13 @@
 //! iOS/iPadOS, through the app's panel plugin (`apps/tauri/plugins/panel`,
-//! Swift):
+//! Swift). Only a wall panel's page may call these: every iOS build is the
+//! phone's app today, whose page is never granted them
+//! (`phone::permissions`), so a phone's screen times out as usual. This is
+//! here for an iPad on the wall as a client.
 //! - The screen stays on while the panel shows: the idle timer is turned
 //!   off (`UIApplication.isIdleTimerDisabled`), which iOS only honours
 //!   while the app is in the foreground.
-//! - The safe area needs no call: the plugin hands it to the page when the
-//!   WebView is created (`ios/Sources/SafeArea.swift`).
+//! - The safe area needs no call: WKWebView reports it to the page by
+//!   itself (`ios/Sources/PanelPlugin.swift`).
 //!
 //! Still to come in that plugin:
 //! - Brightness: `UIScreen.brightness`, remembering the person's level

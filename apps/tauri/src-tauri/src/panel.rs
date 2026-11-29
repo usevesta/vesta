@@ -169,15 +169,13 @@ fn show<R: Runtime>(
     }
 
     let allowed = origin.clone();
-    let builder = WebviewWindowBuilder::new(app, label, url).on_navigation(
-        move |target| {
-            let allowed_here = may_navigate(&allowed, target);
-            if !allowed_here {
-                tracing::warn!(target = %origin_of(target), "blocked navigation away from the panel");
-            }
-            allowed_here
-        },
-    );
+    let builder = WebviewWindowBuilder::new(app, label, url).on_navigation(move |target| {
+        let allowed_here = may_navigate(&allowed, target);
+        if !allowed_here {
+            tracing::warn!(target = %origin_of(target), "blocked navigation away from the panel");
+        }
+        allowed_here
+    });
     // A wall panel's window, or a phone-sized one for the phone's app on a
     // computer (development).
     #[cfg(all(desktop, feature = "hub"))]
