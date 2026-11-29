@@ -11,8 +11,8 @@
 //! things, an empty screen, and the panel walks whoever opens it through
 //! naming it, choosing the settings PIN, bringing things in and making the
 //! screen (`docs/architecture/first-run.md`). Everything is saved in the
-//! folder as it is first needed: `config.json`, `dashboard.json`, `state/`,
-//! the settings PIN and the link's files (the hub's key, the phones), the
+//! folder as it is first needed: `config.json`, `dashboard.json`,
+//! `scenes.json`, `state/`, the settings PIN and the link's files (the hub's key, the phones), the
 //! folder readable by its owner only. `--demo-app` also offers the made-up
 //! "Demo app" in "Connect an app", to try that step where no real app is
 //! offered; what it adds are simulated things, saved like any other.
@@ -122,8 +122,8 @@ struct Args {
     tool: Option<Tool>,
 
     /// The simple way: run the home kept in DIR, with everything in it
-    /// (its things, its screen, the devices' state, the hub's key, the
-    /// phones and the settings PIN). A new or empty folder is a new home:
+    /// (its things, its screen, its scenes, the devices' state, the hub's
+    /// key, the phones and the settings PIN). A new or empty folder is a new home:
     /// the panel walks you through setting it up. Created if missing,
     /// readable by its owner only.
     #[arg(
@@ -539,10 +539,7 @@ async fn start_home(
     let mut options = options(args)?;
     options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
     tracing::info!(dir = %dir.display(), "the home's files and the devices' state are kept here");
-    let hub = folder
-        .start(&Registry::builtin(), options)
-        .await?
-        .with_scenes_file(dir.join("scenes.json"));
+    let hub = folder.start(&Registry::builtin(), options).await?;
     Ok((hub, addr, Some(link)))
 }
 
@@ -814,6 +811,7 @@ mod tests {
         for name in [
             HomeFolder::CONFIG_FILE,
             HomeFolder::DASHBOARD_FILE,
+            HomeFolder::SCENES_FILE,
             SETTINGS_PIN_FILE,
         ] {
             assert!(!dir.join(name).exists(), "{name}");

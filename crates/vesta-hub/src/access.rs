@@ -250,12 +250,28 @@ mod tests {
             );
         }
         // Everyone may read the home's name; naming it and finishing its
-        // first run are settings.
+        // first run are settings, not the household's level that scenes
+        // use: a member activates a scene but does not rename the home.
         assert_eq!(route_access(&get, "/api/v1/home"), Access::Home);
-        assert_eq!(
-            route_access(&Method::PATCH, "/api/v1/home"),
-            Access::Settings
-        );
+        for method in [Method::PATCH, Method::PUT, Method::POST, Method::DELETE] {
+            assert_eq!(
+                route_access(&method, "/api/v1/home"),
+                Access::Settings,
+                "{method}"
+            );
+        }
+        for role in [Role::Admin, Role::Member, Role::Guest] {
+            assert!(may(role, route_access(&get, "/api/v1/home")), "{role:?}");
+            assert_eq!(
+                may(role, route_access(&Method::PATCH, "/api/v1/home")),
+                role == Role::Admin,
+                "{role:?}"
+            );
+        }
+        assert!(may(
+            Role::Member,
+            route_access(&Method::POST, "/api/v1/scenes/{id}/activate")
+        ));
     }
 
     #[test]

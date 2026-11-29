@@ -36,8 +36,8 @@ cargo run --release -p vesta-hubd -- --home ~/vesta-home --ui web/dist
 ```
 
 Open the sign-in link it prints (it works once, within 60 s) in a browser on the same machine. The
-folder is created readable by you only and holds the whole home (its things, its screen, the
-settings PIN, the phones); start the hub again with the same command. A real home offers no app to
+folder is created readable by you only and holds the whole home (its things, its screen, its
+scenes, the settings PIN, the phones); start the hub again with the same command. A real home offers no app to
 bring things in from yet ([`docs/architecture/accounts.md`](docs/architecture/accounts.md)): to try
 that step, add `--demo-app` for a made-up one whose things are simulated (and saved in that home).
 
@@ -87,7 +87,8 @@ with no hub at all (in memory).
 blinds and fans the way you want them, tick them, and the home saves how they are. Pressing the
 button sets them once; it never keeps them that way afterwards, so a wall switch always wins
 ([`docs/architecture/scenes.md`](docs/architecture/scenes.md)). Scenes are saved to `scenes.json`
-next to the dashboard file (in memory with `--dev`).
+next to the dashboard file (in the `--home` folder or the app's data folder, with the home's other
+files; in memory with `--dev`).
 
 Devices keep what they must remember across restarts (for example a charger's last known
 charging hours) in a `state` folder next to the config file, one JSON file per device, or

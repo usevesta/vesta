@@ -2,8 +2,8 @@
 //! acting as the panel.
 //!
 //! - Runs the home kept in the app data directory
-//!   ([`vesta_hub::HomeFolder`]: `config.json`, `dashboard.json`, `state/`,
-//!   `settings-pin.json`). A fresh installation has none of them: it is a
+//!   ([`vesta_hub::HomeFolder`]: `config.json`, `dashboard.json`,
+//!   `scenes.json`, `state/`, `settings-pin.json`). A fresh installation has none of them: it is a
 //!   real, empty home that is not set up, and the panel shows the first run
 //!   (`docs/architecture/first-run.md`). Each file is written when first
 //!   saved. The sample home is not the hub's: the first run offers it
@@ -79,16 +79,13 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
     }
 
     let (hub, listener) = async_runtime::block_on(async {
-        // Everything the panel changes (the screen, the things, the home's
-        // name, the settings PIN with its count of wrong guesses) is saved
-        // in the app's private data folder. A PIN file the app cannot read
+        // Everything the panel changes (the screen, the scenes, the things,
+        // the home's name, the settings PIN with its count of wrong guesses)
+        // is saved in the app's private data folder. A PIN file the app cannot read
         // does not stop the panel: only the PIN stays locked. (Phones
         // themselves need the link, which is not wired into the app yet:
         // `HubOptions::phone_link`.)
         let hub = home.start(&Registry::builtin(), options).await?;
-        // Scenes live in `scenes.json` next to the dashboard; the file
-        // appears with the first scene someone saves.
-        let hub = hub.with_scenes_file(data_dir.join("scenes.json"));
         // The apps this build can bring things in from: none unless one is
         // registered (`vesta_drivers::account_providers`). Never the
         // made-up one: the sample home is the panel's own.
@@ -290,6 +287,10 @@ mod tests {
             home.pin_store().path(),
             dir.join("settings-pin.json").as_path()
         );
+        // Scenes are kept with the home's other files, as before next to
+        // the dashboard; a new home has none (no file).
+        assert_eq!(home.scenes_path(), dir.join("scenes.json"));
+        assert!(!home.scenes_path().exists());
         // What an earlier version left there (the port, a PIN chosen while
         // it showed the simulated home) does not make it a home.
         std::fs::write(dir.join(PORT_FILE), "4242").unwrap();

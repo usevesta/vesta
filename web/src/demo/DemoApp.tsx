@@ -9,7 +9,6 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   DEMO_ENTRY_BY_TARGET,
-  demoDashboard,
   demoItems,
   demoName,
   saveDemoDashboard,
@@ -38,13 +37,8 @@ import {
 } from '@/demo/demo-charger'
 import { startDemoAccounts } from '@/demo/demo-accounts'
 import { startDemoPhones } from '@/demo/demo-phones'
-import {
-  captureDemoScene,
-  demoGoodNight,
-  removeDemoScene,
-  runDemoScene,
-  useDemoSceneStore,
-} from '@/demo/demo-scenes'
+import { captureDemoScene, removeDemoScene, runDemoScene, useDemoSceneStore } from '@/demo/demo-scenes'
+import { demoStart } from '@/demo/demo-start'
 import { demoItemsNow, demoPartName, startDemoThings, useDemoThingsStore } from '@/demo/demo-things'
 import { startDemoSetup } from '@/demo/demo-setup'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
@@ -348,10 +342,9 @@ export function DemoApp({ firstRun = false, onLeave }: { firstRun?: boolean; onL
     // Built once, in the language the screen starts in (like a real home).
     // The first run starts from an empty screen, like a new home.
     if (useDemoDashboardStore.getState().dashboard === null) {
-      const sample = demoDashboard(t)
-      useDemoDashboardStore.setState({ dashboard: firstRun ? { ...sample, pages: [] } : sample })
-      // A home that is not set up yet has no scenes; the sample home has its one.
-      useDemoSceneStore.setState({ scenes: firstRun ? [] : [demoGoodNight(t('demo.scenes.goodNight'))] })
+      const start = demoStart(t, firstRun)
+      useDemoDashboardStore.setState({ dashboard: start.dashboard })
+      useDemoSceneStore.setState({ scenes: start.scenes })
     }
   }, [t, firstRun])
 

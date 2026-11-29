@@ -5,6 +5,7 @@
 //! |---|---|---|
 //! | `config.json` | The home's name, whether it is set up, its things and rooms. Holds device keys | When first saved; owner-only (`0600` on unix) |
 //! | `dashboard.json` | The screen: pages and tiles | When first saved |
+//! | `scenes.json` | The household's scenes | When the first scene is saved |
 //! | `state/` | What devices remember across restarts (never secrets) | By the devices |
 //! | `settings-pin.json` | The settings PIN, hashed | When one is chosen; owner-only |
 //!
@@ -14,9 +15,12 @@
 //! A folder with none of these is a **new home**: no name, no things, an
 //! empty screen, and not set up, so the panel shows the first run. Nothing
 //! is written until something is saved. Each file that is missing is read
-//! as a new home's (no `dashboard.json` yet: an empty screen), and a file
-//! that is there but cannot be read or is not valid stops the hub, as
-//! before: it is never replaced by a new one.
+//! as a new home's (no `dashboard.json` yet: an empty screen; no
+//! `scenes.json`: no scenes), and a config or dashboard that is there but
+//! cannot be read or is not valid stops the hub, as before: it is never
+//! replaced by a new one. A broken `scenes.json` does not stop it (the home
+//! runs without scenes and the file is left alone, see
+//! [`Hub::with_scenes_file`]), so it never holds up the first run.
 //!
 //! A `config.json` without `setup` (every one written before the first run
 //! existed) is a home that is set up, and nothing in it is changed by
@@ -42,6 +46,7 @@ pub struct HomeFolder {
 impl HomeFolder {
     pub const CONFIG_FILE: &'static str = "config.json";
     pub const DASHBOARD_FILE: &'static str = "dashboard.json";
+    pub const SCENES_FILE: &'static str = "scenes.json";
     pub const STATE_DIR: &'static str = "state";
     pub const SETTINGS_PIN_FILE: &'static str = "settings-pin.json";
 
@@ -108,6 +113,11 @@ impl HomeFolder {
         JsonFileStore::new(self.dir.join(Self::DASHBOARD_FILE))
     }
 
+    /// Where its scenes are kept: `scenes.json`, next to the dashboard.
+    pub fn scenes_path(&self) -> PathBuf {
+        self.dir.join(Self::SCENES_FILE)
+    }
+
     /// Where its settings PIN is kept: `settings-pin.json`.
     pub fn pin_store(&self) -> JsonPinFile {
         JsonPinFile::new(self.dir.join(Self::SETTINGS_PIN_FILE))
@@ -130,6 +140,7 @@ impl HomeFolder {
         let config_store = self.config_store()?;
         let dashboard_store = self.dashboard_store();
         let pin_store = self.pin_store();
+        let scenes = self.scenes_path();
         if self.is_new() {
             tracing::info!(
                 dir = %self.dir.display(),
@@ -143,6 +154,7 @@ impl HomeFolder {
         let hub = Hub::start(&self.config, self.dashboard, registry, options).await?;
         Ok(hub
             .with_dashboard_store(dashboard_store)
+            .with_scenes_file(scenes)
             .with_config_store(config_store)
             .with_pin_store(pin_store))
     }

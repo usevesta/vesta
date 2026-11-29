@@ -20,6 +20,7 @@ the app's data folder (`~/Library/Application Support/com.usevesta.app/` on macO
 |---|---|---|
 | `config.json` | The home's name, whether it is set up, its things and rooms. Device keys | When something of it is first saved; owner-only (`0600` on unix) from its first byte |
 | `dashboard.json` | The screen | When it is first saved |
+| `scenes.json` | The household's scenes ([`scenes.md`](scenes.md)) | When the first scene is saved. A new home has none, and the first run writes none. A broken one does not stop the Hub or hold up the first run: the home runs without scenes and the file is left alone |
 | `state/` | What devices remember across restarts (never secrets) | By the devices |
 | `settings-pin.json` | The settings PIN, hashed (see [`pairing.md`](pairing.md)) | When one is chosen; owner-only |
 | `identity.key`, `clients.json` | The hub's key and the phones of the home (`vesta-hubd --home` only: the app has no link yet) | When the hub starts / a phone is added |
@@ -80,7 +81,8 @@ large type, controls at least 56 px tall, English and Spanish.
 | First screen | "Make my screen for me" or "I'll arrange it myself" (finishes and opens arranging). A screen saved already: "Keep my screen" or "Make it again for me" | — |
 | Done | The everyday screen, with one line: where the settings are | — |
 
-**Make my screen for me** (`web/src/setup/make-screen.ts`, pure, tested) uses the editor's own
+**Make my screen for me** (`web/src/setup/make-screen.ts`, pure, tested) builds tiles for things
+only, never scene buttons (a new home has no scenes), with the editor's own
 rules: the tile a thing gets is `widgetForItem`'s, rooms group as `groupByRoom` does. One room or
 none: one "Home" page. Several: a page per room, named after it, with an icon guessed from its
 name in either language, and "Other things" for things in no room. The clock goes first on the
@@ -106,6 +108,8 @@ my home** to go back.
   first run.
 - **No Hub restart.** Because the sample is the panel's, switching does not restart the in-process
   Hub (`apps/tauri/src-tauri/src/hub.rs` only decides which home to run, the real one, always).
+- The sample home keeps its sample scene ("Good night"); the first run in demo mode
+  (`?demo=1&first_run=1`) starts like a new home, with an empty screen and no scenes.
 - The app no longer offers the made-up app ("Demo app"): a real home would keep what it adds.
   `vesta-hubd` offers it with `--dev`, or with `--demo-app` to try the things step of a real
   first run.
@@ -117,6 +121,10 @@ my home** to go back.
 | See the home's name and whether it is set up | yes | yes | yes |
 | Name the home, finish the first run | yes (finishing needs a PIN) | `403 not_allowed` | `403 not_allowed` |
 
+In `access.rs` terms: `GET /api/v1/home` is in the `Home` list next to the devices, the dashboard
+and the scenes; `PATCH` is a setting, not the "household" level (admins and members) that
+activating a scene uses.
+
 Someone at the panel during the first run can do everything the steps offer: the panel's session
 is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 
@@ -125,13 +133,14 @@ is an admin, and nobody has chosen a PIN yet. That is what the PIN step closes.
 | Property | Test |
 |---|---|
 | An empty folder set up through the API, started again as the same home (name, things, screen, PIN) | `crates/vesta-hub/tests/first_run.rs` |
+| A new home has no scenes and the first run writes none; a scene saved later is in the folder after a restart; a broken `scenes.json` does not hold up the first run | same |
 | A restart half way; an existing home comes up set up with its files byte for byte; a broken file is not replaced | same |
 | Refusals; finishing without a PIN changes nothing, also with sign-in off | same |
-| Everyone reads `GET /home`, only admins `PATCH` it, through a phone's tunnel | `tests/phone_api.rs` |
+| Everyone reads `GET /home`, only admins `PATCH` it, through a phone's tunnel; it is not the "household" level scenes are activated with | `tests/phone_api.rs`, unit tests in `access.rs` |
 | `config.json` created by its first save, owner-only; `set_home` keeps the rest of the text | unit tests in `runtime.rs` |
 | `vesta-hubd --home`: flags, a new folder is a real empty home, owner-only | unit tests in `apps/hubd/src/main.rs` |
 | The app: an empty data folder is a real, empty home; a home from before stays set up | unit test in `apps/tauri/src-tauri/src/hub.rs` |
-| Steps, resuming, "make my screen for me", the store, the live API, leaving the sample home | `web/src/setup/*.test.ts`, `web/src/live/setup.test.ts`, `web/src/app/sample-home.test.ts` |
+| Steps, resuming, "make my screen for me" (things only, no scene buttons), the store, the live API, leaving the sample home, what the sample home starts with | `web/src/setup/*.test.ts`, `web/src/live/setup.test.ts`, `web/src/app/sample-home.test.ts`, `web/src/demo/demo-start.test.ts` |
 | The whole first run against `vesta-hubd --home` on an empty folder, then a restart | `web/e2e/first-run.e2e.ts` |
 
 ## Honest limits

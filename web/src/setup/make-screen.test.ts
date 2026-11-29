@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Dashboard } from '@/api/generated'
 import { groupByRoom, MAX_PAGES, MAX_WIDGETS_PER_PAGE, widgetForItem, type HomeItem } from '@/editor/model'
+import { SCENE_WIDGET } from '@/scenes/scenes'
 import { makeScreen, pageIconFor } from '@/setup/make-screen'
 
 const BASE: Dashboard = {
@@ -66,6 +67,24 @@ describe('make my screen for me', () => {
     expect(screen.theme).toEqual(base.theme)
     expect(screen.kiosk).toEqual(base.kiosk)
     expect(screen.pages.map((page) => page.id)).toEqual(['home'])
+  })
+
+  it('builds tiles for things only: no scene buttons, even over a screen that had one', () => {
+    const base: Dashboard = {
+      ...BASE,
+      pages: [{ id: 'home', title: 'Home', grid_columns: 4, widgets: [{ type: SCENE_WIDGET, col_span: 2, row_span: 1, props: { scene: 'good_night' } }] }],
+    }
+    const items = [
+      item('lamp/main', KITCHEN),
+      item('blind/main', SALON, { type: 'window_covering', capabilities: ['cover'] }),
+      item('plug/main', undefined, { type: 'outlet', capabilities: ['on_off', 'power_meter'] }),
+    ]
+    for (const screen of [makeScreen(BASE, items, TITLES), makeScreen(base, items, TITLES), makeScreen(base, [], TITLES)]) {
+      const widgets = screen.pages.flatMap((page) => page.widgets)
+      expect(widgets.some((widget) => widget.type === SCENE_WIDGET)).toBe(false)
+      // Every tile is a thing's, but the clock.
+      expect(widgets.filter((widget) => widget.target === undefined).map((widget) => widget.type)).toEqual(['clock-weather'])
+    }
   })
 
   it('shows the clock when there is nothing else to show', () => {

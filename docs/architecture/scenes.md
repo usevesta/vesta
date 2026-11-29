@@ -90,7 +90,7 @@ The screens give the home 15 s to answer a request about scenes and 30 s to answ
 
 ## Storage
 
-`scenes.json`, next to the dashboard file, written atomically. Like every other JSON file it is only the persistence format and nobody edits it by hand.
+`scenes.json`, next to the dashboard file (with `vesta-hubd --home` and in the app, in the home's folder with its other files: [`first-run.md`](first-run.md)), written atomically. Like every other JSON file it is only the persistence format and nobody edits it by hand.
 
 ```json
 {

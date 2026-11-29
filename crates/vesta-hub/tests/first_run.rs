@@ -480,3 +480,105 @@ async fn what_the_home_route_refuses() {
     assert_eq!(files_in(&dir.0), Vec::<String>::new());
     assert_eq!(get(&app, "/api/v1/home").await, json!({ "set_up": false }));
 }
+
+/// Captures `targets` as a scene called `name`, as the editor does.
+async fn capture(app: &Router, name: &str, targets: &[&str]) -> Reply {
+    call(
+        app,
+        Method::POST,
+        "/api/v1/scenes/capture",
+        Some(json!({ "name": name, "targets": targets })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn scenes_are_kept_with_the_home_s_other_files() {
+    let dir = TempDir::new();
+    let hub = start(&dir.0).await;
+    let app = hub.router();
+
+    // A home that is not set up yet has no scenes, and the first run
+    // writes none.
+    assert_eq!(get(&app, "/api/v1/scenes").await["scenes"], json!([]));
+    let named = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/home",
+        Some(json!({ "name": "Casa" })),
+    )
+    .await;
+    assert_eq!(named.status, StatusCode::OK);
+    let pin = call(
+        &app,
+        Method::PUT,
+        "/api/v1/settings-pin",
+        Some(json!({ "new": "2468" })),
+    )
+    .await;
+    assert_eq!(pin.status, StatusCode::NO_CONTENT);
+    bring_in_things(&app).await;
+    let done = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/home",
+        Some(json!({ "set_up": true })),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert!(!dir.file("scenes.json").exists(), "{:?}", files_in(&dir.0));
+    assert_eq!(get(&app, "/api/v1/scenes").await["scenes"], json!([]));
+
+    // A scene saved afterwards lands in the home's folder...
+    let captured = capture(&app, "Evening", &["demo_desk_lamp/main"]).await;
+    assert_eq!(captured.status, StatusCode::CREATED, "{}", captured.json);
+    assert!(dir.file("scenes.json").is_file());
+    drop(app);
+    drop(hub);
+
+    // ...and is there after a restart.
+    let hub = start(&dir.0).await;
+    let app = hub.router();
+    let scenes = get(&app, "/api/v1/scenes").await;
+    assert_eq!(scenes["scenes"][0]["name"], "Evening", "{scenes}");
+}
+
+#[tokio::test]
+async fn a_broken_scenes_file_does_not_hold_up_the_first_run() {
+    let dir = TempDir::new();
+    fs::create_dir_all(&dir.0).unwrap();
+    // Left over, or damaged: never a reason for the home not to start.
+    fs::write(dir.file("scenes.json"), "{ not json").unwrap();
+    let hub = start(&dir.0).await;
+    let app = hub.router();
+    assert_eq!(get(&app, "/api/v1/home").await, json!({ "set_up": false }));
+    assert_eq!(get(&app, "/api/v1/scenes").await["scenes"], json!([]));
+    for (body, status) in [
+        (json!({ "name": "Casa" }), StatusCode::OK),
+        (json!({ "set_up": true }), StatusCode::FORBIDDEN),
+    ] {
+        let reply = call(&app, Method::PATCH, "/api/v1/home", Some(body)).await;
+        assert_eq!(reply.status, status, "{}", reply.json);
+    }
+    let pin = call(
+        &app,
+        Method::PUT,
+        "/api/v1/settings-pin",
+        Some(json!({ "new": "2468" })),
+    )
+    .await;
+    assert_eq!(pin.status, StatusCode::NO_CONTENT);
+    let done = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/home",
+        Some(json!({ "set_up": true })),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK);
+    // The file is left for someone to look at.
+    assert_eq!(
+        fs::read_to_string(dir.file("scenes.json")).unwrap(),
+        "{ not json"
+    );
+}
