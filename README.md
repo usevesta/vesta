@@ -150,9 +150,10 @@ With `--data-dir DIR` phones are added for real through `crates/vesta-link`, on 
 only: the hub keeps its key, its phones, the hashed settings PIN and the port its link listens on
 (so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
 are gone. It also announces itself on the home network with multicast DNS, under a name only its
-phones can work out, so they find it when its address or port changes. No app scans the code yet, so a small example joins in a
-phone's place. It reads the link the code holds from standard input (read the code with any QR
-reader; the link carries a secret, so keep it out of the shell history):
+phones can work out, so they find it when its address or port changes (`--home DIR` does the same,
+with its folder). No app scans the code yet, so a small example joins in a phone's place. It
+reads the link the code holds from standard input (read the code with any QR reader; the link
+carries a secret, so keep it out of the shell history):
 
 ```sh
 cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, simulated devices

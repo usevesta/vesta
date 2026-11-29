@@ -291,7 +291,7 @@ struct Network {
 
 struct Service {
     id: u64,
-    service_type: String,
+    name: LookupName,
     addrs: Vec<SocketAddr>,
 }
 
@@ -316,8 +316,18 @@ impl MemoryNetwork {
         self.lock()
             .services
             .iter()
-            .filter(|service| service.service_type == name.service_type)
+            .filter(|service| service.name.service_type == name.service_type)
             .flat_map(|service| service.addrs.iter().copied())
+            .collect()
+    }
+
+    /// Every name something is announced or answered under right now,
+    /// with all its labels: what anyone on the network could read.
+    pub fn names(&self) -> Vec<LookupName> {
+        self.lock()
+            .services
+            .iter()
+            .map(|service| service.name.clone())
             .collect()
     }
 
@@ -330,7 +340,7 @@ impl MemoryNetwork {
         let id = network.next_id;
         network.services.push(Service {
             id,
-            service_type: name.service_type.clone(),
+            name: name.clone(),
             addrs: addrs.to_vec(),
         });
     }
@@ -353,7 +363,7 @@ impl Announcer for MemoryNetwork {
         let id = network.next_id;
         network.services.push(Service {
             id,
-            service_type: name.service_type.clone(),
+            name: name.clone(),
             addrs: with_port(ips, port),
         });
         Ok(Box::new(MemoryAnnouncement {

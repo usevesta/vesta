@@ -42,7 +42,6 @@ async fn the_home_announces_its_name_where_it_listens_and_stops_on_shutdown() {
     let id = home.host.id().to_string();
     for label in [name.service_type(), name.instance(), name.host()] {
         assert!(!label.contains("vesta"), "{label}");
-        assert!(!label.contains("test"), "{label}");
         assert!(!label.contains(&id[..6]), "{label}");
     }
     // Another secret, another name: nothing.
@@ -424,5 +423,47 @@ async fn a_phone_without_a_secret_is_never_looked_up() {
     )
     .await;
     assert_eq!(network.lookups(), 0);
+    home.stop().await;
+}
+
+/// The home's name and its name on the network have nothing to do with
+/// each other: renaming the home (the first run, or later) changes nothing
+/// that is announced, every phone gets the same lookup secret whenever it
+/// joins, and no label carries the name.
+#[tokio::test]
+async fn renaming_the_home_changes_nothing_on_the_network() {
+    let network = MemoryNetwork::new();
+    let home = HomeDouble::announced_in(
+        temp_dir("vesta-home"),
+        "Test home",
+        Some(loopback()),
+        TestClock::new(),
+        Arc::new(network.clone()),
+    )
+    .await;
+    let before = Phone::new();
+    let first = before.join(&home).await;
+    let name = name_of(&first);
+    let announced = network.announced(&name);
+
+    home.host.set_home_name("Beach house");
+    let after = Phone::new();
+    let second = after.join(&home).await;
+    assert_eq!(
+        second.home.home_name, "Beach house",
+        "a phone joining now hears it"
+    );
+    assert_eq!(second.home.lookup, first.home.lookup, "the same secret");
+    assert_eq!(network.announced(&name), announced, "the same announcement");
+    for labels in network.names() {
+        assert_eq!(labels, name);
+        for label in [labels.service_type(), labels.instance(), labels.host()] {
+            // Random letters may hold a short word by chance; five letters
+            // or more, about once in a million.
+            for word in ["beach", "house"] {
+                assert!(!label.contains(word), "{label} carries {word}");
+            }
+        }
+    }
     home.stop().await;
 }

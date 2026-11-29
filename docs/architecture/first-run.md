@@ -23,7 +23,7 @@ the app's data folder (`~/Library/Application Support/com.usevesta.app/` on macO
 | `scenes.json` | The household's scenes ([`scenes.md`](scenes.md)) | When the first scene is saved. A new home has none, and the first run writes none. A broken one does not stop the Hub or hold up the first run: the home runs without scenes and the file is left alone |
 | `state/` | What devices remember across restarts (never secrets) | By the devices |
 | `settings-pin.json` | The settings PIN, hashed (see [`pairing.md`](pairing.md)) | When one is chosen; owner-only |
-| `identity.key`, `link.json`, `clients.json` | The hub's key, the port the link listens on (so phones find the home again after a restart) and the phones of the home (`vesta-hubd --home` only: the app has no link yet) | When the hub starts (`link.json` again if that port was taken) / a phone is added |
+| `identity.key`, `link.json`, `lookup.key`, `clients.json` | The hub's key, the port the link listens on (so phones find the home again after a restart), the secret its name on the home network is derived from (so phones find it when its address changes; never the home's name) and the phones of the home (`vesta-hubd --home` only: the app has no link yet) | When the hub starts (`link.json` again if that port was taken) / a phone is added |
 
 `vesta-hubd --home` creates the folder readable by its owner only (`0700`), refuses one marked
 `DEVELOPMENT-ONLY` by `--dev`, and keeps everything else as `--config`/`--dashboard`/`--data-dir`
