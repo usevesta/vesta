@@ -9,16 +9,28 @@ import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useEndpointView } from '@/live/device-store'
+import { countdown } from '@/live/kiosk/ambient'
 import { dismissDoorbell, useKioskStore } from '@/live/kiosk/kiosk'
 import { liveClient } from '@/live/live'
 import { openCommand } from '@/live/sensitive'
 import { useNow } from '@/lib/use-now'
 
-function AutoCloseCountdown({ until }: { until: number }) {
+/** "Closes by itself in 12 s", with a thin bar that runs down (transform only). */
+function AutoClose({ until, totalSec }: { until: number; totalSec: number }) {
   const { t } = useTranslation()
   const now = useNow('second')
-  const seconds = Math.max(0, Math.ceil((until - now.getTime()) / 1_000))
-  return <>{t('doorbell.autoClose', { seconds })}</>
+  const { seconds, fraction } = countdown(until, now.getTime(), totalSec)
+  return (
+    <div className="flex flex-col items-center gap-2" aria-live="off">
+      <span aria-hidden className="block h-1 w-full max-w-sm overflow-hidden rounded-full bg-muted">
+        <span
+          className="block h-full origin-left rounded-full bg-muted-foreground/60 transition-transform duration-1000 ease-linear motion-reduce:transition-none"
+          style={{ transform: `scaleX(${String(fraction)})` }}
+        />
+      </span>
+      <p className="text-base text-muted-foreground tabular-nums">{t('doorbell.autoClose', { seconds })}</p>
+    </div>
+  )
 }
 
 export interface DoorbellOverlayViewProps {
@@ -26,15 +38,18 @@ export interface DoorbellOverlayViewProps {
 }
 
 /**
- * Full-screen "someone is at the door": camera (placeholder until live
- * video lands) and the open-door action, which asks for confirmation and
- * then sends the command as confirmed.
+ * Full-screen "someone is at the door": a title nobody can miss, the camera
+ * (placeholder until live video lands) and two large actions. Opening the
+ * door asks for confirmation and then sends the command as confirmed.
  */
 export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
   const { t } = useTranslation()
   const ringing = useKioskStore((s) => s.ringing)
   const ringingUntil = useKioskStore((s) => s.ringingUntil)
   const [confirming, setConfirming] = useState(false)
+  // A ring that ended takes its question with it: the next ring must never
+  // start on "Open the door?", one tap away from opening.
+  if (!ringing && confirming) setConfirming(false)
   const doorbell = useEndpointView(overlay.doorbell_target)
   const door = useEndpointView(overlay.open_target)
   const command = door === undefined ? null : openCommand(door.endpoint)
@@ -61,35 +76,52 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
     >
       <DialogContent
         showCloseButton={false}
-        className="top-0 left-0 flex h-dvh w-full max-w-none translate-x-0 translate-y-0 flex-col gap-6 rounded-none bg-background p-6 ring-0 sm:max-w-none md:p-10"
+        // Focus stays on the overlay itself: a key pressed as the bell rings must not close it.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+        }}
+        className="top-0 left-0 flex h-dvh w-full max-w-none translate-x-0 translate-y-0 flex-col gap-5 rounded-none bg-background p-5 ring-0 outline-none sm:max-w-none md:gap-6 md:p-8"
       >
-        <DialogHeader className="flex-row items-center gap-4 text-left">
-          <span className="flex size-16 shrink-0 items-center justify-center rounded-2xl bg-primary text-primary-foreground">
-            <Icon name="doorbell" className="size-9 motion-safe:animate-pulse" />
+        <DialogHeader className="flex-row items-center gap-4 text-left md:gap-6">
+          <span className="relative flex size-16 shrink-0 items-center justify-center md:size-20">
+            <span
+              aria-hidden
+              className="absolute inset-0 rounded-full bg-primary opacity-0 motion-safe:animate-[ambient-halo_2.4s_ease-out_infinite]"
+            />
+            <span className="relative flex size-full items-center justify-center rounded-full bg-primary text-primary-foreground">
+              <Icon name="doorbell" className="size-8 md:size-10" />
+            </span>
           </span>
-          <span className="flex min-w-0 flex-col gap-1">
-            <DialogTitle className="text-3xl leading-tight">{t('doorbell.title')}</DialogTitle>
-            <DialogDescription className="text-lg">{doorbell?.endpoint.name ?? ''}</DialogDescription>
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <DialogTitle className="text-3xl leading-tight font-semibold text-balance md:text-5xl">
+              {t('doorbell.title')}
+            </DialogTitle>
+            <DialogDescription className="truncate text-lg md:text-2xl">{doorbell?.endpoint.name ?? ''}</DialogDescription>
           </span>
         </DialogHeader>
 
-        <div className="flex min-h-40 flex-1 flex-col items-center justify-center gap-4 rounded-2xl bg-muted p-6 text-center text-muted-foreground">
-          <Icon name="video_off" className="size-16" />
-          <p className="text-xl">{t('camera.notAvailable')}</p>
+        <div className="flex min-h-32 flex-1 flex-col items-center justify-center gap-4 rounded-3xl bg-muted p-6 text-center text-muted-foreground">
+          <Icon name="video_off" className="size-14 opacity-70 md:size-20" />
+          <p className="text-lg text-balance md:text-xl">{t('camera.notAvailable')}</p>
         </div>
 
-        <div className="flex flex-col gap-3 sm:flex-row">
-          <Button variant="secondary" className="h-auto min-h-16 flex-1 gap-3 text-xl" onClick={dismissDoorbell}>
-            <Icon name="close" className="size-6" />
+        <div className="flex flex-col-reverse gap-3 sm:flex-row md:gap-4">
+          <Button
+            variant="secondary"
+            className="h-auto min-h-16 flex-1 gap-3 rounded-2xl text-xl md:min-h-20 md:text-2xl"
+            onClick={dismissDoorbell}
+          >
+            <Icon name="close" className="size-6 md:size-7" />
             {t('doorbell.dismiss')}
           </Button>
           {command !== null && (
             <CommandButton
-              className="h-auto min-h-16 flex-1 gap-3 text-xl"
+              className="h-auto min-h-16 flex-1 gap-3 rounded-2xl text-xl md:min-h-20 md:text-2xl"
               disabled={door?.available !== true}
               busy={door?.pending === true}
               icon="door_open"
-              iconClassName="size-6"
+              iconClassName="size-6 md:size-7"
               onClick={() => {
                 setConfirming(true)
               }}
@@ -98,14 +130,10 @@ export function DoorbellOverlayView({ overlay }: DoorbellOverlayViewProps) {
             </CommandButton>
           )}
         </div>
-        {ringingUntil !== null && (
-          <p className="text-center text-sm text-muted-foreground" aria-live="off">
-            <AutoCloseCountdown until={ringingUntil} />
-          </p>
-        )}
+        {ringingUntil !== null && <AutoClose until={ringingUntil} totalSec={overlay.auto_dismiss_sec} />}
 
         <ConfirmDialog
-          open={confirming}
+          open={confirming && ringing}
           onOpenChange={setConfirming}
           icon="door"
           title={t('door.confirmTitle', { name: doorName })}

@@ -22,6 +22,7 @@ export const es: Translation = {
   connection: {
     connecting: 'Conectando con tu casa…',
     lost: 'Ahora mismo no se puede conectar con tu casa.',
+    homeStillWorks: 'Tu casa sigue funcionando como siempre. Solo esta pantalla está esperando.',
     retrying: 'Reintentando…',
     retryingIn: 'Reintentando en {{seconds}} s',
     retryNow: 'Reintentar ahora',
@@ -188,6 +189,11 @@ export const es: Translation = {
   screensaver: {
     label: 'Salvapantallas',
     hint: 'Toca la pantalla para activarla',
+    open: 'Abierto: {{names}}',
+    more: '{{count}} más',
+    charging: 'El coche se está cargando',
+    lightOn: '1 luz encendida',
+    lightsOn: '{{count}} luces encendidas',
   },
   light: {
     brightness: 'Brillo',
