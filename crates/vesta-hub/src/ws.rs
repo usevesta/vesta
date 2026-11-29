@@ -2,6 +2,9 @@
 //!
 //! - On connect the client receives a `snapshot`, then `state`, `event`,
 //!   `availability` and `dashboard_changed` updates as they happen.
+//! - Admins also receive `phones_changed` and `pairing_alert` (see
+//!   `phones.rs`). A session that falls behind those gets a bare
+//!   `phones_changed`: reload the list.
 //! - If the session falls behind the bus (`RecvError::Lagged`), it sends a
 //!   fresh `snapshot` instead of the missed updates.
 //! - Every `command` gets exactly one `command_result`. Commands run
@@ -12,19 +15,23 @@
 
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::Response;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 use vesta_core::{
-    BusRecv, ClientMessage, CommandError, CommandRequest, CommandResult, ServerMessage,
+    BusRecv, ClientMessage, CommandError, CommandRequest, CommandResult, LinkEvent, ServerMessage,
 };
 
 use crate::api::AppState;
+use crate::auth::{Identity, Role};
 use crate::dashboard;
+use crate::phones;
 
 /// Commands are tiny; anything bigger is not a VESTA client.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -36,19 +43,31 @@ const MAX_REQUEST_ID_CHARS: usize = 64;
 /// Keeps NAT/Wi-Fi paths warm and detects dead peers.
 const PING_EVERY: Duration = Duration::from_secs(25);
 
-pub(crate) async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+pub(crate) async fn upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+) -> Response {
+    let admin = hears_about_phones(identity.map(|Extension(identity)| identity));
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_failed_upgrade(|error| tracing::debug!(%error, "websocket upgrade failed"))
         .on_upgrade(move |socket| async move {
             let mut commands = JoinSet::new();
-            if let Err(error) = session(socket, state, &mut commands).await {
+            if let Err(error) = session(socket, state, admin, &mut commands).await {
                 tracing::debug!(%error, "websocket session ended with an error");
             }
             // Commands already sent run to completion even if the client
             // went away (e.g. a Wi-Fi handoff right after tapping a button).
             commands.detach_all();
         })
+}
+
+/// Who added which phone, and pairing alerts, are for admins only. The
+/// auth layer attaches the identity; a session without one hears nothing
+/// about phones.
+fn hears_about_phones(identity: Option<Identity>) -> bool {
+    identity.is_some_and(|identity| identity.role == Role::Admin)
 }
 
 type Sender = SplitSink<WebSocket, Message>;
@@ -62,11 +81,13 @@ async fn send(tx: &mut Sender, message: &ServerMessage) -> anyhow::Result<()> {
 async fn session(
     socket: WebSocket,
     state: AppState,
+    admin: bool,
     commands: &mut JoinSet<CommandResult>,
 ) -> anyhow::Result<()> {
     let AppState {
         runtime,
         dashboards,
+        phones,
         mut shutdown,
         ..
     } = state;
@@ -76,6 +97,7 @@ async fn session(
     let mut updates = runtime.subscribe();
     let mut dashboard_changes = dashboards.subscribe();
     let mut dashboard_open = true;
+    let mut phone_events = if admin { phones.subscribe() } else { None };
     send(&mut tx, &ServerMessage::Snapshot(runtime.snapshot())).await?;
 
     let mut keepalive = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -118,6 +140,11 @@ async fn session(
                 // The dashboard service is gone (shutting down).
                 Err(_) => dashboard_open = false,
             },
+            message = phone_message(&mut phone_events), if phone_events.is_some() => {
+                if let Some(message) = message {
+                    send(&mut tx, &message).await?;
+                }
+            }
             Some(done) = commands.join_next() => match done {
                 Ok(result) => send(&mut tx, &ServerMessage::CommandResult(result)).await?,
                 Err(error) => tracing::warn!(%error, "command task failed"),
@@ -132,6 +159,24 @@ async fn session(
                 let _ = tx.send(Message::Close(Some(close))).await;
                 return Ok(());
             }
+        }
+    }
+}
+
+/// The next thing to tell an admin about phones. `None`, with `events`
+/// cleared, once the link is gone (shutting down).
+async fn phone_message(
+    events: &mut Option<broadcast::Receiver<LinkEvent>>,
+) -> Option<ServerMessage> {
+    match events.as_mut()?.recv().await {
+        Ok(event) => Some(phones::message_for(event)),
+        Err(broadcast::error::RecvError::Lagged(_)) => {
+            tracing::debug!("admin session fell behind on phones; asking it to reload");
+            Some(phones::resync_message())
+        }
+        Err(broadcast::error::RecvError::Closed) => {
+            *events = None;
+            None
         }
     }
 }
@@ -179,6 +224,49 @@ mod tests {
 
     fn parse_json(value: serde_json::Value) -> Incoming {
         parse(&value.to_string())
+    }
+
+    #[test]
+    fn only_admins_hear_about_phones() {
+        use crate::auth::IdentityKind;
+
+        assert!(hears_about_phones(Some(Identity::LOCAL_PANEL)));
+        assert!(hears_about_phones(Some(Identity::DEV)));
+        for role in [Role::Member, Role::Guest] {
+            let identity = Identity {
+                kind: IdentityKind::LocalPanel,
+                role,
+            };
+            assert!(!hears_about_phones(Some(identity)), "{role:?}");
+        }
+        assert!(!hears_about_phones(None));
+    }
+
+    #[tokio::test]
+    async fn link_events_become_messages_until_the_link_is_gone() {
+        let (events, receiver) = broadcast::channel(2);
+        let mut receiver = Some(receiver);
+        events.send(LinkEvent::WindowClosed).unwrap();
+        let message = phone_message(&mut receiver).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            json!({ "type": "pairing_alert", "kind": "window_closed" })
+        );
+
+        // Three events in a buffer of two: the session is told to reload.
+        for _ in 0..3 {
+            events.send(LinkEvent::WindowClosed).unwrap();
+        }
+        let message = phone_message(&mut receiver).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            json!({ "type": "phones_changed" })
+        );
+
+        drop(events);
+        while phone_message(&mut receiver).await.is_some() {}
+        assert!(receiver.is_none(), "stops listening once the link is gone");
+        assert!(phone_message(&mut receiver).await.is_none());
     }
 
     #[test]

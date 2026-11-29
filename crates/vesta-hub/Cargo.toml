@@ -9,11 +9,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
 axum = { workspace = true, features = ["http1", "json", "matched-path", "tokio", "ws"] }
 base64.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
 getrandom.workspace = true
 percent-encoding.workspace = true
+qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
@@ -23,9 +25,11 @@ vesta-core.workspace = true
 vesta-drivers.workspace = true
 
 [dev-dependencies]
+rqrr.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 vesta-drivers = { workspace = true, features = ["sim"] }
 
 [lints]

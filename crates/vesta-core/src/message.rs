@@ -11,6 +11,7 @@ use crate::command::{CommandRequest, CommandResult};
 use crate::device::Device;
 use crate::event::EndpointEvent;
 use crate::id::{DeviceId, Target};
+use crate::pairing::{PairingAlert, PhonesChanged};
 
 /// Hub → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -22,6 +23,10 @@ pub enum ServerMessage {
     Availability(AvailabilityChange),
     CommandResult(CommandResult),
     DashboardChanged(DashboardChanged),
+    /// Admins only: the list of paired phones changed.
+    PhonesChanged(PhonesChanged),
+    /// Admins only: something about pairing the panel must show.
+    PairingAlert(PairingAlert),
 }
 
 /// Client → Hub.
@@ -95,5 +100,17 @@ impl From<CommandResult> for ServerMessage {
 impl From<DashboardChanged> for ServerMessage {
     fn from(value: DashboardChanged) -> Self {
         Self::DashboardChanged(value)
+    }
+}
+
+impl From<PhonesChanged> for ServerMessage {
+    fn from(value: PhonesChanged) -> Self {
+        Self::PhonesChanged(value)
+    }
+}
+
+impl From<PairingAlert> for ServerMessage {
+    fn from(value: PairingAlert) -> Self {
+        Self::PairingAlert(value)
     }
 }

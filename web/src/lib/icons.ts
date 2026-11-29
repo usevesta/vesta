@@ -68,6 +68,11 @@ import {
   RotateCw,
   Maximize2,
   Settings,
+  ShieldCheck,
+  Smartphone,
+  Delete,
+  UserRound,
+  UserRoundPlus,
   SlidersHorizontal,
   Snowflake,
   Sofa,
@@ -144,6 +149,12 @@ export const ICONS = {
   demo: FlaskConical,
   edit: SquarePen,
   pages: LayoutList,
+  // Phones that can use the home
+  phone: Smartphone,
+  household: UserRound,
+  guest: UserRoundPlus,
+  can_change_settings: ShieldCheck,
+  backspace: Delete,
 
   // States
   loading: LoaderCircle,

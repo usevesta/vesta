@@ -143,6 +143,9 @@ fn every_capabilities_md_json_example_round_trips() {
                     seen.dashboard_changed += 1;
                 }
                 ServerMessage::Snapshot(_) => panic!("unexpected snapshot example"),
+                ServerMessage::PhonesChanged(_) | ServerMessage::PairingAlert(_) => {
+                    panic!("unexpected pairing example")
+                }
             },
             None if value.get("driver").is_some() => {
                 let device = round_trip::<DeviceConfig>(&value);

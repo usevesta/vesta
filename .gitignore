@@ -23,6 +23,12 @@ dashboard.json
 .vesta/
 # Devices' kept state (`vesta-hubd --state-dir`, default `state/` next to config.json): a home's own data.
 /state/
+# A hub's data directory (`vesta-hubd --data-dir`): its own key, the phones
+# of the home and the hashed settings PIN.
+identity.key
+clients.json
+clients.lock
+settings-pin.json
 *.p8
 *.p12
 *.mobileprovision

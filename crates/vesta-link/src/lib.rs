@@ -1,0 +1,104 @@
+//! The secure link between a home and its phones.
+//!
+//! "Add a phone" by scanning the QR code on the wall panel, and the
+//! authenticated connection a phone uses afterwards. Protocol and threat
+//! model: `docs/architecture/pairing.md`.
+//!
+//! - Always compiled: the pairing link ([`payload`]) and the wire messages.
+//! - `hub`: the home's identity, the list of phones (`clients.json`), the
+//!   pairing window and the accepting endpoint ([`LinkHost`], which
+//!   implements [`vesta_core::PhoneLink`]).
+//! - `client`: joining a home from a pairing link ([`client::pair`]) and
+//!   connecting to it afterwards.
+//!
+//! Transport and authentication are iroh's (QUIC + TLS 1.3 with raw public
+//! keys). Nothing here invents cryptography: secrets come from the OS
+//! CSPRNG and are compared in constant time.
+//!
+//! v1 runs on the home network only: relays are off, nothing is published.
+
+pub mod payload;
+mod wire;
+
+#[cfg(feature = "client")]
+pub mod client;
+#[cfg(feature = "hub")]
+mod host;
+#[cfg(feature = "hub")]
+pub mod store;
+#[cfg(feature = "hub")]
+pub mod window;
+
+#[cfg(feature = "hub")]
+pub use host::{ApiStream, Clock, LinkHost, LinkHostError, LinkOptions, SystemClock};
+pub use iroh::{EndpointId, SecretKey};
+pub use payload::{
+    DEFAULT_PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network,
+};
+pub use wire::{ALPN_API, ALPN_PAIR};
+
+/// Fills `buf` from the operating system's CSPRNG.
+pub(crate) fn os_random(buf: &mut [u8]) -> Result<(), RandomError> {
+    getrandom::fill(buf).map_err(|_| RandomError)
+}
+
+/// The operating system could not provide random bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the operating system could not provide random bytes")]
+pub struct RandomError;
+
+/// A new key for a home or a phone, straight from the OS CSPRNG.
+#[cfg(any(test, feature = "hub", feature = "client"))]
+pub(crate) fn new_secret_key() -> Result<SecretKey, RandomError> {
+    let mut bytes = [0u8; 32];
+    os_random(&mut bytes)?;
+    let key = SecretKey::from_bytes(&bytes);
+    bytes.fill(0);
+    Ok(key)
+}
+
+/// Writes `bytes` to `path` so that a crash never leaves half a file and,
+/// on unix, nobody but the owner can read it (mode 0600).
+#[cfg(any(feature = "hub", feature = "client"))]
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    };
+    let mut suffix = [0u8; 8];
+    os_random(&mut suffix).map_err(std::io::Error::other)?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        suffix
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let tmp = dir.join(tmp_name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        // The rename itself must survive a power cut too, or an older
+        // file (one that still names a removed phone) could come back.
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}

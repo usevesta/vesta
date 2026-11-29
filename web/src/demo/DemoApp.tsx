@@ -35,6 +35,7 @@ import {
   useDemoCharger,
   type DemoCharger,
 } from '@/demo/demo-charger'
+import { startDemoPhones } from '@/demo/demo-phones'
 import { useDemoStore, type DemoState } from '@/demo/demo-store'
 import { widgetLabel } from '@/editor/model'
 import { isWidgetType, type AnyWidgetSpec, type WidgetSpec } from '@/widgets/registry'
@@ -265,6 +266,7 @@ export function DemoApp() {
   // The sample charger, plugs and robot run while the demo is on screen.
   useEffect(() => startDemoCharger(), [])
   useEffect(() => startDemoAppliances(), [])
+  useEffect(() => startDemoPhones(), [])
 
   useEffect(() => {
     // Built once, in the language the screen starts in (like a real home).

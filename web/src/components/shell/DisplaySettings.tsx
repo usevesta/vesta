@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Icon } from '@/components/Icon'
@@ -12,9 +12,12 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog'
 import { Switch } from '@/components/ui/switch'
+import { useEditorStore } from '@/editor/editor-store'
 import { setLanguage } from '@/i18n'
 import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
 import type { IconName } from '@/lib/icons'
+import { AddPhoneFlow } from '@/phones/AddPhoneFlow'
+import { PhonesSection } from '@/phones/PhonesSection'
 import { COLOR_SCHEME_PREFERENCES, presetSupportsSchemeChoice, THEME_PRESETS } from '@/theme/theme'
 import { selectPreset, useThemeStore } from '@/theme/theme-store'
 
@@ -56,17 +59,17 @@ function ChoiceGroup<T extends string>({
   )
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2">
       <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
       {children}
-    </section>
+    </div>
   )
 }
 
 /** Per-screen display choices: style, light/dark, transparency, language. */
-export function DisplaySettings() {
+function DisplaySection() {
   const { t, i18n } = useTranslation()
   const { presetOverride, colorScheme, glass, setPresetOverride, setColorScheme, setGlass } = useThemeStore()
   const preset = useThemeStore(selectPreset)
@@ -75,72 +78,111 @@ export function DisplaySettings() {
   const language = isLanguage(current) ? current : 'en'
 
   return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="ghost" className="size-14 rounded-xl" aria-label={t('display.open')}>
-          <Icon name="settings" className="size-7" />
+    <section className="flex flex-col gap-4">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-xl font-semibold">{t('settings.display')}</h2>
+        <p className="text-base text-muted-foreground">{t('display.description')}</p>
+      </div>
+
+      <Group title={t('display.style')}>
+        <Button
+          variant={presetOverride === null ? 'default' : 'secondary'}
+          aria-pressed={presetOverride === null}
+          className="h-auto min-h-14 w-full gap-2 text-base"
+          onClick={() => {
+            setPresetOverride(null)
+          }}
+        >
+          <Icon name="home" className="size-5" />
+          {t('display.homeStyle')}
         </Button>
-      </DialogTrigger>
-      <DialogContent className="gap-6 p-6 sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="text-2xl">{t('display.title')}</DialogTitle>
-          <DialogDescription className="text-base">{t('display.description')}</DialogDescription>
-        </DialogHeader>
+        <ChoiceGroup
+          label={t('display.style')}
+          value={presetOverride}
+          onChange={setPresetOverride}
+          choices={THEME_PRESETS.map((value) => ({ value, label: t(`display.preset.${value}`) }))}
+        />
+      </Group>
 
-        <Section title={t('display.style')}>
-          <Button
-            variant={presetOverride === null ? 'default' : 'secondary'}
-            aria-pressed={presetOverride === null}
-            className="h-auto min-h-14 w-full gap-2 text-base"
-            onClick={() => {
-              setPresetOverride(null)
-            }}
-          >
-            <Icon name="home" className="size-5" />
-            {t('display.homeStyle')}
+      {presetSupportsSchemeChoice(preset) && (
+        <Group title={t('display.colorScheme')}>
+          <ChoiceGroup
+            label={t('display.colorScheme')}
+            value={colorScheme}
+            onChange={setColorScheme}
+            choices={COLOR_SCHEME_PREFERENCES.map((value) => ({
+              value,
+              label: t(`display.scheme.${value}`),
+              icon: `scheme_${value}` as const,
+            }))}
+          />
+        </Group>
+      )}
+
+      {preset === 'glass-dark' && (
+        <label htmlFor={glassSwitchId} className="flex min-h-14 cursor-pointer items-center gap-4">
+          <span className="flex flex-1 flex-col">
+            <span className="text-base font-medium">{t('display.effects')}</span>
+            <span className="text-sm text-muted-foreground">{t('display.effectsHint')}</span>
+          </span>
+          <Switch id={glassSwitchId} size="lg" checked={glass} onCheckedChange={setGlass} />
+        </label>
+      )}
+
+      <Group title={t('display.language')}>
+        <ChoiceGroup
+          label={t('display.language')}
+          value={language}
+          onChange={setLanguage}
+          choices={SUPPORTED_LANGUAGES.map((value) => ({ value, label: t(`language.${value}`) }))}
+        />
+      </Group>
+    </section>
+  )
+}
+
+/**
+ * Settings, behind the gear button: apps the home is connected to and the
+ * phones that can use it on one side, how this screen looks on the other.
+ * One column that scrolls on a phone. (The name is historic: it started as
+ * the display settings.)
+ */
+export function DisplaySettings() {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+
+  // Settings step aside when the screen starts being arranged (e.g. "Put
+  // them on a screen" after bringing things in from an app).
+  useEffect(
+    () =>
+      useEditorStore.subscribe((state, previous) => {
+        if (state.session !== null && previous.session === null) setOpen(false)
+      }),
+    [],
+  )
+
+  return (
+    <>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogTrigger asChild>
+          <Button variant="ghost" className="size-14 rounded-xl" aria-label={t('settings.open')}>
+            <Icon name="settings" className="size-7" />
           </Button>
-          <ChoiceGroup
-            label={t('display.style')}
-            value={presetOverride}
-            onChange={setPresetOverride}
-            choices={THEME_PRESETS.map((value) => ({ value, label: t(`display.preset.${value}`) }))}
-          />
-        </Section>
-
-        {presetSupportsSchemeChoice(preset) && (
-          <Section title={t('display.colorScheme')}>
-            <ChoiceGroup
-              label={t('display.colorScheme')}
-              value={colorScheme}
-              onChange={setColorScheme}
-              choices={COLOR_SCHEME_PREFERENCES.map((value) => ({
-                value,
-                label: t(`display.scheme.${value}`),
-                icon: `scheme_${value}` as const,
-              }))}
-            />
-          </Section>
-        )}
-
-        {preset === 'glass-dark' && (
-          <label htmlFor={glassSwitchId} className="flex min-h-14 cursor-pointer items-center gap-4">
-            <span className="flex flex-1 flex-col">
-              <span className="text-base font-medium">{t('display.effects')}</span>
-              <span className="text-sm text-muted-foreground">{t('display.effectsHint')}</span>
-            </span>
-            <Switch id={glassSwitchId} size="lg" checked={glass} onCheckedChange={setGlass} />
-          </label>
-        )}
-
-        <Section title={t('display.language')}>
-          <ChoiceGroup
-            label={t('display.language')}
-            value={language}
-            onChange={setLanguage}
-            choices={SUPPORTED_LANGUAGES.map((value) => ({ value, label: t(`language.${value}`) }))}
-          />
-        </Section>
-      </DialogContent>
-    </Dialog>
+        </DialogTrigger>
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-xl lg:max-w-5xl">
+          <DialogHeader className="border-b border-border p-4 pr-16 sm:p-6 sm:pr-16">
+            <DialogTitle className="text-2xl">{t('settings.title')}</DialogTitle>
+            <DialogDescription className="text-base">{t('settings.description')}</DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-1 gap-x-10 gap-y-8 overflow-x-hidden overflow-y-auto p-4 sm:p-6 lg:grid-cols-2 [&>*]:min-w-0">
+            <div className="flex flex-col gap-8 [&>*]:min-w-0">
+              <PhonesSection />
+            </div>
+            <DisplaySection />
+          </div>
+        </DialogContent>
+      </Dialog>
+      <AddPhoneFlow />
+    </>
   )
 }

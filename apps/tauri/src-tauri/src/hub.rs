@@ -29,7 +29,8 @@ use tokio::sync::oneshot;
 use vesta_core::{Dashboard, HubConfig};
 use vesta_drivers::Registry;
 use vesta_hub::{
-    ApiAuth, Hub, HubOptions, JsonFileStore, StateStorage, UiAsset, UiAssets, bind_loopback,
+    ApiAuth, Hub, HubOptions, JsonFileStore, JsonPinFile, StateStorage, UiAsset, UiAssets,
+    bind_loopback,
 };
 
 use crate::panel::Panel;
@@ -41,6 +42,9 @@ const DEV_HUB_ORIGIN: &str = "http://127.0.0.1:8181";
 const PORT_FILE: &str = "panel-port";
 /// The devices' state, in the app data directory.
 const STATE_DIR: &str = "state";
+/// The hashed settings PIN (`vesta_hub::JsonPinFile`), next to the home's
+/// other files.
+const SETTINGS_PIN_FILE: &str = "settings-pin.json";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The running Hub, kept as app state until exit.
@@ -87,6 +91,10 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<(InProcessHub, Pa
         if let Some(path) = dashboard_file {
             hub = hub.with_dashboard_store(JsonFileStore::new(path));
         }
+        // The settings PIN survives restarts as a hash in the app's private
+        // data folder. (Phones themselves need the link, which is not
+        // wired into the app yet: `HubOptions::phone_link`.)
+        let hub = hub.with_pin_store(JsonPinFile::new(data_dir.join(SETTINGS_PIN_FILE)))?;
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \

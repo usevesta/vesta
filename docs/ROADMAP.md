@@ -8,8 +8,8 @@ Status: **pre-alpha, design phase.** Nothing here is a promise; it is the curren
 Goal: a real home controlled from a wall tablet and phones on the same network.
 - Hub on an Android wall tablet (`hub` feature). `vesta-hubd` on macOS/Linux is the development loop from day one.
 - Tuya local driver: lights, switches, blinds, garage door, fans.
-- Pairing with a QR code and per-home device keys (LAN only).
-- Dashboard rendered from `dashboard.json`, basic in-app editor, themes, kiosk basics.
+- Pairing with a QR code and per-home device keys (LAN only). Status: implemented for the home network in `crates/vesta-link`, with the panel's "Add a phone" screens and `vesta-hubd --data-dir`; not wired into the app, and no phone app scans the code yet (`docs/architecture/pairing.md`, "Implementation status").
+- Dashboard rendered from `dashboard.json`, basic in-app editor (now with an arrange mode: press and hold a tile, then drag), themes, kiosk basics.
 - Safe degradation from day one (see `AGENTS.md`, rule 7).
 
 ### v1.1 — Away from home
