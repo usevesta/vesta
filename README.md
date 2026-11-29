@@ -242,8 +242,43 @@ Android pieces:
   never edited by hand for VESTA behaviour: regenerate it with the CLI after a Tauri upgrade.
 - `apps/tauri/plugins/panel` (`tauri-plugin-vesta-panel`): VESTA's native Android code, an
   Android library merged into the app. Its network security config allows plain HTTP only to
-  `127.0.0.1` and `localhost` (the panel's own origin), in debug and release; it also keeps the
-  screen on while the panel is in the foreground.
+  `127.0.0.1` and `localhost` (the panel's own origin), in debug and release; it keeps the
+  screen on while the panel is in the foreground, runs the foreground service that keeps the
+  home running, and holds "Open VESTA when this tablet starts" (below).
+
+#### Setting up a tablet as the wall panel
+
+What the tablet needs, and what happens on it
+([`docs/architecture/android-hub.md`](docs/architecture/android-hub.md) has the details and what
+was measured):
+
+- **Mains power** and **no screen lock** (Android starts apps only after the first unlock).
+- Once the home is set up (right after the first run), the panel asks two things, once, through
+  Android's own dialogs: **notifications**
+  (so the tablet can show that the home is running, and say if it stops) and **running with the
+  screen off** (Android's battery exemption; some makers' battery savers stop apps without it).
+  Both can be changed later in Settings, This screen. The home runs either way while the screen
+  is on (during the first run too; on Android 13+ its notice only shows once notifications are
+  allowed).
+- **The notice**: while the home runs, a quiet notification says "Your home is running on this
+  screen" (no sound). It is the sign that Android keeps the home going with the screen off and
+  the app in the background. Android 13+ also lists VESTA under "Active apps" in quick
+  settings; stopping it there stops the home until VESTA is opened again.
+- **After a power cut**: turn on **"Open VESTA when this tablet starts"** (Settings, This
+  screen; off by default). VESTA becomes the tablet's Home screen through Android's own dialog:
+  the panel and the home come back by themselves after the tablet starts, and after Android
+  closes them, and the tablet's Home button shows the panel. Turning it off gives the tablet its
+  own Home screen back. Without it, the home comes back when someone opens VESTA, and if
+  Android ever closes it the notice says "Your home stopped on this screen. Tap to start it
+  again."
+
+A full kiosk (the tablet locked to VESTA, updates without asking) needs Device Owner and comes
+later (see the roadmap).
+
+To watch the service with `adb`: `adb shell dumpsys activity services com.usevesta.app`
+(`HomeService`, `isForeground=true`), `adb shell dumpsys notification --noredact` (the notice),
+`adb shell dumpsys power | grep vesta` (the wake lock). The hub's port is in
+`adb shell run-as com.usevesta.app cat /data/user/0/com.usevesta.app/panel-port`.
 
 ## Devices
 
