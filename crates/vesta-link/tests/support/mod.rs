@@ -117,17 +117,25 @@ impl HomeDouble {
         bind: SocketAddr,
         clock: Arc<TestClock>,
     ) -> Self {
-        Self::try_start_in(dir, name, bind, clock).await.unwrap()
+        Self::try_start_in(dir, name, Some(bind), clock)
+            .await
+            .unwrap()
+    }
+
+    /// A home that picks its own address, as a real one does: every
+    /// interface, the port it used last time if it can.
+    pub async fn start_anywhere_in(dir: PathBuf, name: &str, clock: Arc<TestClock>) -> Self {
+        Self::try_start_in(dir, name, None, clock).await.unwrap()
     }
 
     async fn try_start_in(
         dir: PathBuf,
         name: &str,
-        bind: SocketAddr,
+        bind: Option<SocketAddr>,
         clock: Arc<TestClock>,
     ) -> Result<Self, vesta_link::LinkHostError> {
         let mut options = LinkOptions::new(&dir, name);
-        options.bind = Some(bind);
+        options.bind = bind;
         options.clock = clock.clone();
         let host = LinkHost::start(options).await?;
         let log = Log::default();
@@ -157,7 +165,7 @@ impl HomeDouble {
         clock: Arc<TestClock>,
     ) -> Self {
         for _ in 0..100 {
-            match Self::try_start_in(dir.clone(), name, bind, clock.clone()).await {
+            match Self::try_start_in(dir.clone(), name, Some(bind), clock.clone()).await {
                 Ok(home) => return home,
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }

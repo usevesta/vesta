@@ -19,7 +19,7 @@ use hyper::header::HeaderValue;
 use hyper::{HeaderMap, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use jiff::{SignedDuration, Timestamp};
-use support::{HomeDouble, temp_dir};
+use support::{HomeDouble, TestClock, temp_dir};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -62,15 +62,27 @@ fn options() -> ProxyOptions {
 struct Phone {
     dir: std::path::PathBuf,
     homes: Arc<Homes>,
+    client: ClientOptions,
 }
 
 impl Phone {
+    /// A phone on loopback, for homes on loopback.
     fn new() -> Self {
+        Self::with(client_options())
+    }
+
+    /// A phone on every interface, for homes that pick their own address.
+    fn anywhere() -> Self {
+        Self::with(ClientOptions::default())
+    }
+
+    fn with(client: ClientOptions) -> Self {
         let dir = temp_dir("vesta-phone");
         let homes = Homes::open(&dir, FileKeyStore::new(dir.join("keys"))).unwrap();
         Self {
             dir,
             homes: Arc::new(homes),
+            client,
         }
     }
 
@@ -80,7 +92,7 @@ impl Phone {
 
     async fn join(&self, home: &HomeDouble, grant: PairingGrant) -> HomeEntry {
         let ticket = home.host.open_window(grant).await.unwrap();
-        let joined = client::pair(&ticket.link, "Test phone", &client_options())
+        let joined = client::pair(&ticket.link, "Test phone", &self.client)
             .await
             .unwrap();
         home.host.close_window().await;
@@ -98,7 +110,8 @@ impl Phone {
         .await
     }
 
-    async fn proxy(&self, options: ProxyOptions) -> PhoneProxy {
+    async fn proxy(&self, mut options: ProxyOptions) -> PhoneProxy {
+        options.client = self.client.clone();
         PhoneProxy::start(options, self.homes.clone())
             .await
             .unwrap()
@@ -757,6 +770,111 @@ async fn an_unreachable_home_is_tried_again_until_it_answers() {
     connected(&proxy).await;
     let reply = get(&proxy, "/api/v1/echo", &webview(&proxy, Some(&cookie))).await;
     assert_eq!(reply.status, StatusCode::OK);
+    home.stop().await;
+}
+
+/// The port the link listens on (remembered in its data directory).
+fn link_port(home: &HomeDouble) -> u16 {
+    let port = vesta_link::store::load_link_port(&home.dir)
+        .unwrap()
+        .expect("the port is remembered");
+    let addrs = home.host.local_addrs();
+    assert!(
+        addrs
+            .iter()
+            .any(|addr| addr.is_ipv4() && addr.port() == port),
+        "it listens there: {addrs:?}"
+    );
+    port
+}
+
+/// Stops a home and waits until the system has let go of its port.
+async fn stop_for_good(home: HomeDouble) -> u16 {
+    let port = link_port(&home);
+    home.stop().await;
+    drop(home);
+    for _ in 0..200 {
+        if std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+            return port;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("port {port} was not let go");
+}
+
+#[tokio::test]
+async fn a_home_that_restarts_is_found_again_without_adding_the_phone_again() {
+    // A real home picks its own address: every interface, any port the
+    // first time.
+    let dir = temp_dir("vesta-home");
+    let clock = TestClock::new();
+    let home = HomeDouble::start_anywhere_in(dir.clone(), "Test home", clock.clone()).await;
+    let phone = Phone::anywhere();
+    let entry = phone.join_as_member(&home).await;
+    assert!(
+        !entry.home.addrs.is_empty(),
+        "the code's hints are the first cached addresses"
+    );
+    let mut options = options();
+    options.connect_timeout = Duration::from_millis(500);
+    let proxy = phone.proxy(options).await;
+    connected(&proxy).await;
+    let cookie = sign_in(&proxy).await;
+    let reply = get(&proxy, "/api/v1/echo", &webview(&proxy, Some(&cookie))).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // A power cut: the home goes away and comes back on the same data.
+    let port = stop_for_good(home).await;
+    wait_for(&proxy, |s| s.state != LinkState::Connected).await;
+    let home = HomeDouble::start_anywhere_in(dir, "Test home", clock).await;
+    assert_eq!(link_port(&home), port, "the same port as before");
+
+    // The phone finds it by itself, with its backoff, and is still paired.
+    connected(&proxy).await;
+    let reply = get(&proxy, "/api/v1/echo", &webview(&proxy, Some(&cookie))).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "the same session, nothing to add again"
+    );
+    assert_eq!(home.host.phones().await.len(), 1);
+    assert_eq!(phone.homes.list().len(), 1);
+    let cached = phone.homes.get(&entry.home.hub).unwrap().home.addrs;
+    assert!(
+        cached.iter().any(|addr| addr.port() == port),
+        "where it answered is cached: {cached:?}"
+    );
+    home.stop().await;
+}
+
+#[tokio::test]
+async fn a_taken_port_means_another_one_which_is_remembered() {
+    let dir = temp_dir("vesta-home");
+    let clock = TestClock::new();
+    let home = HomeDouble::start_anywhere_in(dir.clone(), "Test home", clock.clone()).await;
+    let phone = Phone::anywhere();
+    phone.join_as_member(&home).await;
+    let old = stop_for_good(home).await;
+
+    // Something else took the port while the home was off.
+    let squatter = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, old)).unwrap();
+    let home = HomeDouble::start_anywhere_in(dir.clone(), "Test home", clock.clone()).await;
+    let new = link_port(&home);
+    assert_ne!(new, old);
+
+    // What still does not survive: the phone only knows the old address.
+    let mut options = options();
+    options.connect_timeout = Duration::from_millis(300);
+    let proxy = phone.proxy(options).await;
+    wait_for(&proxy, |s| matches!(s.state, LinkState::Unreachable { .. })).await;
+    drop(proxy);
+
+    // The new port is the one remembered now, even once the old is free.
+    let again = stop_for_good(home).await;
+    assert_eq!(again, new);
+    drop(squatter);
+    let home = HomeDouble::start_anywhere_in(dir, "Test home", clock).await;
+    assert_eq!(link_port(&home), new);
     home.stop().await;
 }
 

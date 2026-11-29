@@ -5,8 +5,10 @@
 //!   written.
 //! - `identity.key`: the home's secret key (32 raw bytes), made on first
 //!   start.
+//! - `link.json`: the port the link listened on, so the next start listens
+//!   on the same one and phones find the home where they left it.
 //!
-//! Both are written to a temporary file and renamed, with mode 0600 on
+//! All are written to a temporary file and renamed, with mode 0600 on
 //! unix. On Android the data dir is app-private storage; wrapping
 //! `identity.key` with an Android Keystore key is a later platform task.
 
@@ -23,6 +25,10 @@ use crate::RandomError;
 
 pub const CLIENTS_FILE: &str = "clients.json";
 pub const IDENTITY_FILE: &str = "identity.key";
+/// Where the link listened last time.
+pub const LINK_FILE: &str = "link.json";
+/// Version of `link.json`.
+pub const LINK_SCHEMA_VERSION: u32 = 1;
 /// Held (an OS file lock) by the one hub that uses the data directory.
 pub const LOCK_FILE: &str = "clients.lock";
 /// Version of `clients.json`.
@@ -46,6 +52,8 @@ pub enum StoreError {
     Damaged { file: &'static str },
     #[error("{CLIENTS_FILE} was written by a newer version (schema {found})")]
     NewerSchema { found: u32 },
+    #[error("{file} was written by a newer version (schema {found})")]
+    NewerFile { file: &'static str, found: u32 },
     #[error(transparent)]
     Random(#[from] RandomError),
     /// Two hubs on one directory would overwrite each other's list of
@@ -446,7 +454,7 @@ fn sweep_temp_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = [CLIENTS_FILE, IDENTITY_FILE]
+        let ours = [CLIENTS_FILE, IDENTITY_FILE, LINK_FILE]
             .iter()
             .any(|file| name.starts_with(&format!(".{file}.")));
         if ours && name.ends_with(".tmp") {
@@ -473,6 +481,47 @@ fn opaque_id() -> Result<String, RandomError> {
     let mut bytes = [0u8; 16];
     crate::os_random(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkFile {
+    schema_version: u32,
+    port: u16,
+}
+
+/// The port the link listened on last time (`link.json` in `dir`), if it
+/// was saved. A damaged file is [`StoreError::Damaged`] (the caller takes
+/// any free port and saves that one); one written by a newer version is
+/// [`StoreError::NewerFile`] (better left as it is).
+pub fn load_link_port(dir: &Path) -> Result<Option<u16>, StoreError> {
+    let bytes = match std::fs::read(dir.join(LINK_FILE)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io(LINK_FILE, source)),
+    };
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u32,
+    }
+    let version: Version = serde_json::from_slice(&bytes).map_err(|_| damaged(LINK_FILE))?;
+    if version.schema_version > LINK_SCHEMA_VERSION {
+        return Err(StoreError::NewerFile {
+            file: LINK_FILE,
+            found: version.schema_version,
+        });
+    }
+    let file: LinkFile = serde_json::from_slice(&bytes).map_err(|_| damaged(LINK_FILE))?;
+    Ok((file.port != 0).then_some(file.port))
+}
+
+/// Remembers the port the link listens on (`link.json` in `dir`).
+pub fn save_link_port(dir: &Path, port: u16) -> Result<(), StoreError> {
+    let file = LinkFile {
+        schema_version: LINK_SCHEMA_VERSION,
+        port,
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|_| damaged(LINK_FILE))?;
+    crate::write_private(&dir.join(LINK_FILE), &bytes).map_err(|e| io(LINK_FILE, e))
 }
 
 /// The home's secret key from `identity.key` in `dir`, created on first
@@ -520,6 +569,66 @@ fn io(file: &'static str, source: std::io::Error) -> StoreError {
 
 fn damaged(file: &'static str) -> StoreError {
     StoreError::Damaged { file }
+}
+
+#[cfg(test)]
+mod link_port_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let mut suffix = [0u8; 8];
+        crate::os_random(&mut suffix).unwrap();
+        let name: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("vesta-link-port-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_links_port_is_remembered_privately() {
+        let dir = temp_dir();
+        assert_eq!(load_link_port(&dir).unwrap(), None);
+        save_link_port(&dir, 40123).unwrap();
+        assert_eq!(load_link_port(&dir).unwrap(), Some(40123));
+        save_link_port(&dir, 40124).unwrap();
+        assert_eq!(load_link_port(&dir).unwrap(), Some(40124));
+        let raw = std::fs::read_to_string(dir.join(LINK_FILE)).unwrap();
+        assert!(raw.contains("\"schema_version\": 1"), "{raw}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(LINK_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_newer_link_file_is_reported() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(LINK_FILE), b"not json").unwrap();
+        assert!(matches!(
+            load_link_port(&dir),
+            Err(StoreError::Damaged { file: LINK_FILE })
+        ));
+        std::fs::write(dir.join(LINK_FILE), br#"{"schema_version": 1, "port": 0}"#).unwrap();
+        assert_eq!(load_link_port(&dir).unwrap(), None, "port 0 means none");
+        std::fs::write(
+            dir.join(LINK_FILE),
+            br#"{"schema_version": 2, "ports": [1, 2]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_link_port(&dir),
+            Err(StoreError::NewerFile { found: 2, .. })
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

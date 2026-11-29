@@ -96,8 +96,9 @@ curl -X POST localhost:8080/api/v1/dev/code-reused                        # "Som
 ```
 
 With `--data-dir DIR` phones are added for real through `crates/vesta-link`, on the home network
-only: the hub keeps its key, its phones and the hashed settings PIN in DIR (readable by its owner
-only), and those two routes are gone. No app scans the code yet, so a small example joins in a
+only: the hub keeps its key, its phones, the hashed settings PIN and the port its link listens on
+(so phones find it again after a restart) in DIR (readable by its owner only), and those two routes
+are gone. No app scans the code yet, so a small example joins in a
 phone's place. It reads the link the code holds from standard input (read the code with any QR
 reader; the link carries a secret, so keep it out of the shell history):
 

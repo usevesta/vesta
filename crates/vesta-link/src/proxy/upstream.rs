@@ -178,7 +178,14 @@ impl Upstream {
                 self.set(LinkState::Connecting);
             }
             let started = Instant::now();
-            match client::connect_within(&home, key.clone(), &client, connect_timeout).await {
+            // Where the home answered most recently (the store is updated
+            // after every connection), not where it was when it became
+            // active.
+            let current = homes
+                .get(&home.hub)
+                .map(|entry| entry.home)
+                .unwrap_or_else(|| home.clone());
+            match client::connect_within(&current, key.clone(), &client, connect_timeout).await {
                 Ok(conn) => {
                     failures = 0;
                     let conn = Arc::new(conn);
