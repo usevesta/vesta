@@ -100,6 +100,13 @@ cargo run -p vesta-hubd -- --dev --data-dir /tmp/vesta-dev      # real pairing, 
 cargo run -p vesta-link --features client --example join -- /tmp/vesta-phone
 ```
 
+`--dev --data-dir` is real pairing with sign-in off, so `vesta-hubd` marks such a folder
+`DEVELOPMENT-ONLY` and a hub with sign-in on refuses to use it; `--dev` in turn refuses a folder a
+real home uses. A forgotten settings PIN is cleared from the hub's own storage, never from the panel:
+stop the hub, run `vesta-hubd clear-settings-pin --data-dir DIR`, start it and choose a new one on
+the panel (every admin is told). Deleting the file is not enough: a home with phones of people who
+live here and no PIN file keeps the PIN locked.
+
 `--home-name NAME` sets what phones call the home (default "Home"). What is built, what is not
 and where the code differs from the design:
 [`docs/architecture/pairing.md`](docs/architecture/pairing.md).

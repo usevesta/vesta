@@ -115,6 +115,7 @@ https://<pairing domain>/p#<base64url(payload)>
 
 ## Removing a phone
 - Removing a phone from the panel or from an admin phone deletes it from the hub's client list and immediately closes its connections. Its next attempt is refused, and the app shows "This phone was removed from <home name>".
+- Removing or renaming the phone of someone who lives here (a member or an admin) takes the settings PIN, like adding one: otherwise anyone at the panel could remove every admin phone. A guest's phone needs none. "Undo" right after adding a phone does not ask again: the panel reuses the PIN typed in that flow, for the phones it let in only.
 - A guest's access ends at its expiry the same way.
 - "Remove this home" on the phone deletes its key and entry locally.
 
@@ -124,6 +125,8 @@ https://<pairing domain>/p#<base64url(payload)>
 | Hub `clients.json` | `schema_version`, an opaque `home_id`, and per client: an opaque id (what the API shows), EndpointId, name, role, created/expires/last-seen. Public keys only. Written atomically, mode `0600`. |
 | Hub `identity.key` | Hub secret key (see Identities). |
 | Hub `clients.lock` | Empty. Locked by the running hub so a second one cannot use the same directory. |
+| Hub `settings-pin.json` | `schema_version` 2: the Argon2id hash of the settings PIN (salt and parameters, never the PIN), the wrong PINs in a row and when their lock ends. Written atomically and fsynced, mode `0600`, before every answer to a PIN. Version 1 files (the hash alone) are still read. |
+| Hub `DEVELOPMENT-ONLY` | Present only in a folder `vesta-hubd --dev --data-dir` used (sign-in off): a hub with sign-in on refuses that folder. |
 | Phone | Per-home key in the keystore; per-home entry (hub EndpointId, name, role, cached addresses, mDNS name secret). |
 
 Pairing secrets live only in memory, and only while a window is open.
@@ -136,13 +139,13 @@ Pairing secrets live only in memory, and only while a window is open.
 | Anyone on the internet without the EndpointId | Nothing specific to VESTA | Find the home: the key is not published anywhere in v1. In v1.1 only a relay URL is published. |
 | Relay / DNS operator (v1.1; number 0 by default, self-hostable) | See which keys talk, when, and how much. See the hub's IP while it holds its relay connection, and clients' IPs. | Read or alter any traffic (end-to-end encrypted to the peers' keys). |
 | Another app on the same phone or tablet | Connect to `127.0.0.1` ports | Use the API without the session cookie that only the app's WebView holds. Get past the proxy's Origin/Host/cookie checks. |
-| Someone who can touch the panel (visitor, babysitter) | Add a time-limited **guest** phone; every admin is notified | Add a member or admin without the settings PIN or an admin's approval. Stay hidden: every addition is announced. |
+| Someone who can touch the panel (visitor, babysitter) | Add a time-limited **guest** phone (at most 31 days); every admin is notified. Rename or remove guests. In a home with no phones of people who live here yet (the installer's first step), choose its first settings PIN; every admin present is told. Guess the PIN: 5 tries, then one try per 30 s, 1 min, 2 min, … up to one an hour (about 7 months on average for 4 digits) | Add, rename or remove a member or admin without the settings PIN (or, in v1.1, an admin's approval). Choose or reset the PIN once the home has people in it, even when its file is lost, damaged or from a newer version: the PIN then fails closed and only the owner, with the hub's storage, can clear it. Get fresh guesses by restarting the panel or cutting its power: the count is saved before each guess is checked. Stay hidden: every addition, and every PIN chosen or changed, is announced. |
 | A visitor who photographs the QR | Try to use it from inside the home network | Use it from elsewhere (direct path only). Use it silently: a used code reveals the race on both screens. |
 | Thief of a phone | Use the app if the phone is unlocked and the app is open | Open doors without the biometric check. Keep access after removal. |
 | Thief of the wall tablet | Impersonate the home to its phones with the stolen hub key | Stay trusted after the home is set up again: re-adding a phone to the new hub offers "Replace <home>", which deletes the old entry. |
 | Malicious QR sticker | Make a phone add a fake "home" | Control the real home, learn its keys (per-home client keys), or run code in the app (no hub-supplied HTML/JS, one active home). |
 
-Out of scope for now: a compromised hub OS, malware with root on the phone.
+Out of scope for now: a compromised hub OS, malware with root on the phone. Someone who can write the hub's data folder (a shell on the headless box, root on the tablet) can do anything, including clearing the settings PIN; that is also how the owner recovers a forgotten one (see [Implementation status](#implementation-status)).
 
 ## Planned hardening
 - **Hardware-bound confirmation for sensitive commands.** At pairing, the app also registers a P-256 key held by the Secure Enclave or StrongBox and bound to biometrics. Opening a door then needs a signature over the command and a fresh hub challenge. The hub verifies that the biometric check happened instead of trusting the app.
@@ -201,12 +204,39 @@ Loopback tests (`crates/vesta-link/tests/pairing.rs`) run a home and phones as i
 - **Settings is an allow-list.** "No settings" is enforced as: members and guests may only `GET` the devices, the dashboard and the WebSocket (and `/api/v1/health`); every other route, including any route added later, is for admins until it is put in the table in `access.rs`. The phone and sign-in routes keep their own admin check as well.
 - **What was already running keeps running.** A WebSocket command a phone sent before it was removed or demoted runs to completion (it was allowed when it arrived); an HTTP request still being handled when the phone's stream is cut does not get to answer.
 
+### The settings PIN (`vesta-hub`)
+| Rule | Where | Test |
+|---|---|---|
+| 4 to 8 digits; Argon2id (RustCrypto `argon2`, OWASP baseline parameters), random salt, constant-time compare, one check at a time; never logged, echoed or in an error. Anything that is not 4 to 8 digits (stray spaces included) is `422 pin_invalid` and **not counted** | `pin.rs` | unit tests; `tests/phones.rs` (parallel guesses, no PIN in any answer or log line) |
+| Fails closed: no record while the home has phones of people who live here, or a record this hub cannot use (damaged, newer schema), counts as **set but unknown**: every check is `403 pin_unknown`, no new PIN can be chosen from the panel, the file is never overwritten, `GET /api/v1/pairing` says `pin_unknown: true`. Only a home without such phones, or a record cleared on purpose (`PinRecord::cleared`, written by `vesta-hubd clear-settings-pin`), lets the panel choose one | `pin.rs` (`PinState`), `phones.rs` | `tests/phones.rs` (phones and no file; damaged, newer and empty files; cleared record) |
+| A damaged or newer PIN file does not stop the hub: the home runs, guests can be added, only what needs the PIN waits | `lib.rs` (`with_pin_store`), `pin.rs` | `tests/phones.rs` (a hub starting with a damaged or newer file) |
+| The count of wrong PINs and the end of the lock are saved with the hash, and a guess is saved as wrong **before** it is checked: a guess that cannot be saved is not checked. Restarts and power cuts give no fresh guesses, and the lock keeps doubling across them. A lock carried across a restart follows the wall clock and is never longer than the count earned | `pin.rs` | unit tests; `tests/phones.rs` (paused time and a real file, three restarts) |
+| A check or a change runs to its end as its own task, and memory is updated in the same step as the save: a request dropped half way cannot leave memory and file disagreeing, nor a change unannounced | `pin.rs` (`one_step`, `save_now`) | unit test (a change whose request is aborted mid-save) |
+| Every admin session hears `pairing_alert` `pin_chosen` / `pin_changed`, with or without a link; a phone's role is checked for each alert | `pin.rs`, `ws.rs` | `tests/phones.rs`; `tests/phone_api.rs` (admin, member, guest and a member promoted while connected) |
+| Renaming or removing a phone that is not a guest's takes the PIN, in the JSON body (`PhoneUpdate.pin`, `RemovePhone.pin` on `DELETE`), never in the URL | `phones.rs` | `tests/phones.rs`; `tests/phone_api.rs` |
+| Names typed for a phone follow the rule the link applies to suggested names (`vesta_core::clean_phone_name`): one that would be changed by it (invisible or text-reordering characters, control characters, too long) is `422 invalid_name` | `vesta-core` `pairing.rs`, `phones.rs`, `vesta-link` `store.rs` | unit tests; `tests/phones.rs` |
+| `vesta-hubd --dev --data-dir` marks the folder `DEVELOPMENT-ONLY`; a hub with sign-in on refuses it, and `--dev` refuses a folder that a real hub used | `apps/hubd` | unit test |
+| The panel asks for the PIN with the same pad before removing or renaming someone who lives here (and for a new one first when none exists); "Undo" in the same flow does not ask again. The pad works from a keyboard and announces how many digits were entered; after `429` its countdown comes from `Retry-After` on the panel's own clock | `web/src/phones` | `phones-store.test.ts`, `live/phones.test.ts`, `e2e/phones.e2e.ts` against `vesta-hubd --dev`; the pad's keyboard and announcements were checked by hand in a browser (there are no component tests) |
+
+**Recovering a forgotten or unreadable PIN.** Nothing at the panel resets it, on purpose. The owner, with the hub's own storage:
+- **Headless hub (`vesta-hubd --data-dir DIR`):** stop the hub, run `vesta-hubd clear-settings-pin --data-dir DIR` (it refuses while a hub holds the folder), start it again, and choose a new PIN on the panel ("Add a phone", "Someone who lives here"); every admin is told. After a downgrade, starting the newer version again is enough: the newer file was left untouched.
+- **Desktop app (`--features hub`):** quit the app and run the same command on the app's data folder (on macOS `~/Library/Application Support/com.usevesta.app`).
+- **Wall tablet (Android):** the file is in the app's private storage, which nobody at the panel can reach, so there is no reset today short of clearing the app's storage in Android's settings, which removes the whole home (its devices, its phones and its key: every phone has to be added again). After a downgrade, reinstalling the newer version is enough. A developer with a debug build can reach the folder with `adb shell run-as com.usevesta.app`. Setting a new PIN from an admin phone comes with approval on an admin phone (v1.1).
+
+Until then a home that cannot check its PIN keeps working: guests can be added and removed, and everyone keeps using the home.
+
 ### Known gaps in what is implemented
 - **Saves run on the async executor, under the one lock.** Adding, renaming and removing a phone, and the periodic save (at most once a minute when nothing fails), write and fsync `clients.json` while holding the lock the handshake hook also takes. The per-connection writes are gone; moving the rest to a blocking thread is not done.
 - **The directory fsync after a rename is not tested** (it needs a power cut), and the lock is an advisory OS lock: it stops a second hub, not another program that writes the file.
 - **The handshake bounds are not load-tested**: there is no test that stalls 64 handshakes from several sources.
 - **A guest's end, seen from the Hub,** takes up to a second (the Hub's check of open streams; the link's own tick hangs the guest up within half a second). Removal is announced by the link and takes effect at once on both sides.
 - **The stream limits are per Hub, in memory**: 16 per phone and 128 in all. They are not load-tested beyond one phone filling its 16.
+- **The settings PIN on a tablet is a `0600` file**, not yet wrapped with an Android Keystore key; its hash cannot survive an offline search (at most 10⁸ PINs) by someone who copies it.
+- **A full or read-only disk makes the PIN unusable** (a guess that cannot be saved is not checked) until there is room again. Fail closed, but it also stops the household.
+- **The lock across a restart trusts the wall clock**: a clock set ahead while the hub is off ends a lock early (the count still stands, so the next wrong PIN locks for twice as long).
+- **Admin phones are asked for the PIN too**, for adding, renaming and removing anyone who is not a guest: the routes do not tell the panel from an admin phone yet. Whether an admin phone's own key should count as the approval is open.
+- **The panel cannot change the PIN yet**: `PUT /api/v1/settings-pin` with the current one works, but there is no screen for it; the panel only chooses the first one.
+- **A name with a joined emoji** (zero-width joiners) is refused when typed, the same rule the link applies to suggested names.
 
 ### Not implemented yet
 - Key storage in OS keystores, on both sides. The client's `KeyStore` trait has one implementation, a `0600` file per home (the headless-Linux fallback); the hub's `identity.key` is a `0600` file, not yet wrapped with an Android Keystore key.
