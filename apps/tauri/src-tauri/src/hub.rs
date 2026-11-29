@@ -292,9 +292,23 @@ mod tests {
         assert_eq!(home.scenes_path(), dir.join("scenes.json"));
         assert!(!home.scenes_path().exists());
         // What an earlier version left there (the port, a PIN chosen while
-        // it showed the simulated home) does not make it a home.
+        // it showed the simulated home) does not make it a home, nor do the
+        // hub's own files (a link's key, its phones, where it listens).
         std::fs::write(dir.join(PORT_FILE), "4242").unwrap();
         assert!(HomeFolder::load(&dir).unwrap().is_new());
+        for name in [
+            "settings-pin.json",
+            "identity.key",
+            "clients.json",
+            "clients.lock",
+            "link.json",
+            "lookup.key",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let home = HomeFolder::load(&dir).unwrap();
+        assert!(home.is_new());
+        assert_eq!(home.config().setup, vesta_core::SetupState::Pending);
 
         // Half way through the first run: named, no screen yet.
         std::fs::write(
@@ -307,10 +321,12 @@ mod tests {
         assert_eq!(home.config().name(), Some("Casa"));
         assert!(home.dashboard().pages.is_empty());
 
-        // A home set up before the first run existed comes up set up.
+        // A home set up before the first run existed comes up set up, the
+        // hub's own files around it or not.
         std::fs::write(dir.join("config.json"), vesta_drivers::demo::CONFIG).unwrap();
         std::fs::write(dir.join("dashboard.json"), vesta_drivers::demo::DASHBOARD).unwrap();
         let home = HomeFolder::load(&dir).unwrap();
+        assert!(!home.is_new());
         assert!(home.config().setup.is_done());
         assert!(!home.dashboard().pages.is_empty());
 
