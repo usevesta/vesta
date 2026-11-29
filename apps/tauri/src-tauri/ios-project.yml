@@ -1,11 +1,15 @@
 # The Xcode project's XcodeGen spec, read by `tauri ios init`
 # (`bundle.iOS.template` in tauri.conf.json). A copy of Tauri's own template
 # (tauri-cli 2.12.6, crates/tauri-cli/templates/mobile/ios/project.yml) with
-# one addition, marked VESTA below: the app's localized texts
-# (`ios/<language>.lproj/InfoPlist.strings`), which iOS only reads from the
-# top of the app bundle and Tauri has no setting for on iOS. After a Tauri
-# upgrade, copy the new template again and put the addition back; then
-# regenerate the project with `pnpm tauri ios init`.
+# two additions, marked VESTA below:
+# - the app's localized texts (`ios/<language>.lproj/InfoPlist.strings`),
+#   which iOS only reads from the top of the app bundle and Tauri has no
+#   setting for on iOS;
+# - the system libraries the link to the home needs (iroh's network
+#   watching and DNS settings): a Rust static library does not tell Xcode
+#   what to link, and Tauri's template only links its own frameworks.
+# After a Tauri upgrade, copy the new template again and put the additions
+# back; then regenerate the project with `pnpm tauri ios init`.
 name: {{app.name}}
 options:
   bundleIdPrefix: {{app.identifier}}
@@ -115,6 +119,10 @@ targets:
       - sdk: UIKit.framework{{#if this.ios-frameworks}}{{~#each ios-frameworks}}
       - sdk: {{this}}.framework{{/each}}{{/if}}
       - sdk: WebKit.framework
+      # VESTA: what the link to the home calls into (iroh: the network's
+      # interfaces and routes, the system's DNS settings).
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
     preBuildScripts:
       {{~#each ios-pre-build-scripts}}{{#if this.path}}
       - path {{this.path}}{{/if}}{{#if this.script}}
