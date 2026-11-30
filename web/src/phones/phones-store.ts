@@ -727,6 +727,24 @@ function onEvent(event: PhonesEvent): void {
     }
     return
   }
+  if (event.kind === 'phone_check_again') {
+    // The settings PIN set a phone up to open doors again, after its faces
+    // or fingerprints changed: every admin hears it.
+    if (event.phone !== undefined) {
+      toast(i18n.t('phones.phoneCheckAgain', { name: event.phone.name }), {
+        id: `phone-check-again:${event.phone.id}`,
+      })
+    }
+    return
+  }
+  if (event.kind === 'phone_check_wrong_pin') {
+    // A wrong settings PIN on a phone, setting up its check: every admin
+    // hears it, so guessing from a stolen phone is noticed.
+    if (event.phone !== undefined) {
+      toast(i18n.t('phones.phoneCheckWrongPin', { name: event.phone.name }))
+    }
+    return
+  }
   if (event.kind === 'code_reused') {
     stopRotation()
     setFlow({ step: 'reused', phone: event.phone ?? (flow?.step === 'added' ? flow.phone : null) })

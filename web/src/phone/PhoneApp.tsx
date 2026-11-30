@@ -12,6 +12,7 @@ import { homeName, sayLongWay, sayNotAnswering, screenOf, unreachableWords } fro
 import { startPhone, usePhoneStore, watchNotAnswering } from '@/phone/phone-store'
 import { GoneScreen, JoinedScreen, JoinFailedScreen, JoiningScreen } from '@/phone/ResultScreens'
 import { ScanScreen, Viewfinder } from '@/phone/ScanScreen'
+import { TieNotice } from '@/phone/TieNotice'
 
 /**
  * Says the home is not answering, but only after a while (`QUIET_MS`):
@@ -117,6 +118,7 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
             <>
               <QuietNotice name={name} home={screen.home} />
               <LongWayNotice name={name} />
+              <TieNotice home={screen.home} />
             </>
           }
         />

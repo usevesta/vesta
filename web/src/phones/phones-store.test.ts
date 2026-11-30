@@ -420,6 +420,15 @@ describe('renaming and removing the phones of people who live here', () => {
     expect(flow()).toMatchObject({ step: 'who' })
   })
 
+  it('tells the admins when the settings PIN set a phone up to open doors again', () => {
+    toasts.said.length = 0
+    const { api, send } = scripted({})
+    disconnect = connectPhones(api)
+    send({ type: 'pairing_alert', kind: 'phone_check_again', phone: PHONE })
+    send({ type: 'pairing_alert', kind: 'phone_check_wrong_pin', phone: PHONE })
+    expect(toasts.said).toEqual(['phones.phoneCheckAgain', 'phones.phoneCheckWrongPin'])
+  })
+
   it('tells the admins the first time each phone is used from away', () => {
     toasts.said.length = 0
     const { api, send } = scripted({})
