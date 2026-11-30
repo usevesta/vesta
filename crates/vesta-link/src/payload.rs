@@ -1,14 +1,24 @@
-//! The pairing link shown as a QR code on the wall panel.
+//! The pairing link shown as a QR code on the wall panel, and the
+//! invitation an admin sends to someone who isn't there
+//! (`docs/architecture/invitations.md`): the same domain and path, told
+//! apart by the payload's version.
 //!
 //! ```text
 //! https://<pairing domain>/p#<base64url(payload)>
-//! payload = version (1) ‖ hub EndpointId (32) ‖ secret (16) ‖ LAN address hints
-//! hint    = 4 ‖ IPv4 (4) ‖ port (2, big endian)
-//!         | 6 ‖ IPv6 (16) ‖ port (2, big endian)
+//! code       = 1 ‖ hub EndpointId (32) ‖ secret (16) ‖ LAN address hints
+//! hint       = 4 ‖ IPv4 (4) ‖ port (2, big endian)
+//!            | 6 ‖ IPv6 (16) ‖ port (2, big endian)
+//! invitation = 2 ‖ the door's EndpointId (32) ‖ secret (16)
+//!            ‖ its end, Unix minutes (4, big endian)
+//!            ‖ the home's relays (`RelayList`'s payload form, 1 to 6)
 //! ```
 //!
-//! The part after `#` never reaches a server. The link holds the pairing
-//! secret, so it is never logged and `Debug` never prints it.
+//! Both are at most [`MAX_PAYLOAD_LEN`] bytes. The version is read before
+//! anything else, so a link of a later version is "made by a newer
+//! version" whatever its length.
+//!
+//! The part after `#` never reaches a server. The link holds a secret, so
+//! it is never logged and `Debug` never prints it.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -16,12 +26,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use iroh::EndpointId;
+use jiff::Timestamp;
 use subtle::ConstantTimeEq;
 
 use crate::RandomError;
+use crate::away::RelayList;
 
-/// The only payload version this build writes and reads.
+/// The payload version of a code on the panel.
 pub const PAYLOAD_VERSION: u8 = 1;
+/// The payload version of an invitation.
+pub const INVITATION_VERSION: u8 = 2;
+/// Whether a link may name a relay on this device's loopback: only in this
+/// crate's own unit tests, where iroh's relay for tests is on 127.0.0.1.
+/// Every other build, the apps' and the tests outside the crate included,
+/// refuses it like any relay inside a network.
+pub(crate) const LOOPBACK_RELAYS_IN_LINKS: bool = cfg!(test);
 /// Where the QR code's link points by default: a static page of the project
 /// that only explains how to install VESTA (`pairing.md`, "QR payload").
 pub const DEFAULT_PAIRING_DOMAIN: &str = "pair.usevesta.com";
@@ -34,8 +53,14 @@ const KEY_LEN: usize = 32;
 const FIXED_LEN: usize = 1 + KEY_LEN + SECRET_LEN;
 const HINT_V4: u8 = 4;
 const HINT_V6: u8 = 6;
-/// Longest payload: fixed part plus [`MAX_ADDR_HINTS`] IPv6 hints.
-const MAX_PAYLOAD_LEN: usize = FIXED_LEN + MAX_ADDR_HINTS * 19;
+/// Longest payload of either kind: a code's fixed part plus
+/// [`MAX_ADDR_HINTS`] IPv6 hints (201 bytes). An invitation is made to fit
+/// in it too, so an app that knows only codes reads as far as the version.
+pub const MAX_PAYLOAD_LEN: usize = FIXED_LEN + MAX_ADDR_HINTS * 19;
+/// An invitation before its relays: version, door, secret, end.
+const INVITATION_FIXED_LEN: usize = 1 + KEY_LEN + SECRET_LEN + 4;
+/// Longest base64url text of a payload.
+const MAX_FRAGMENT_LEN: usize = MAX_PAYLOAD_LEN.div_ceil(3) * 4;
 
 /// The single-use secret in a pairing link: 128 bits from the OS CSPRNG.
 /// Compared in constant time, never printed.
@@ -103,6 +128,9 @@ pub enum PayloadError {
     TooManyAddrs,
     #[error("the pairing domain is not a host name")]
     InvalidDomain,
+    /// A code on the panel, given where an invitation was expected.
+    #[error("this is a code for the wall panel, not an invitation")]
+    NotAnInvitation,
 }
 
 impl PairingPayload {
@@ -183,26 +211,217 @@ impl PairingPayload {
 
     /// Reads a scanned link. The domain is not checked against a list: it
     /// is a convenience for opening the app, never a security check (the
-    /// phone only ever talks to the key inside the payload).
+    /// phone only ever talks to the key inside the payload). An invitation
+    /// is [`PayloadError::UnknownVersion`] here: read links with
+    /// [`read_link`] to tell the two apart.
     pub fn from_link(link: &str) -> Result<Self, PayloadError> {
-        let rest = link
-            .trim()
-            .strip_prefix("https://")
-            .ok_or(PayloadError::NotALink)?;
-        let (host, rest) = rest.split_once('/').ok_or(PayloadError::NotALink)?;
-        if !is_host(host) {
-            return Err(PayloadError::NotALink);
+        let (version, fragment) = fragment_of(link)?;
+        if version != PAYLOAD_VERSION {
+            return Err(PayloadError::UnknownVersion);
         }
-        let fragment = rest.strip_prefix("p#").ok_or(PayloadError::NotALink)?;
-        // Longest base64url text of a valid payload; refuse before decoding.
-        if fragment.is_empty() || fragment.len() > MAX_PAYLOAD_LEN.div_ceil(3) * 4 {
+        Self::from_bytes(&decode(fragment)?)
+    }
+}
+
+/// What a link from the pairing domain holds.
+#[derive(Debug, Clone)]
+pub enum Scanned {
+    /// A code shown on the wall panel.
+    Code(PairingPayload),
+    /// An invitation sent by an admin.
+    Invitation(InvitationPayload),
+}
+
+/// Reads a link of either kind: the version first, then the length, then
+/// the rest, strictly.
+pub fn read_link(link: &str) -> Result<Scanned, PayloadError> {
+    let (version, fragment) = fragment_of(link)?;
+    let bytes = decode(fragment)?;
+    match version {
+        PAYLOAD_VERSION => PairingPayload::from_bytes(&bytes).map(Scanned::Code),
+        INVITATION_VERSION => InvitationPayload::from_bytes(&bytes).map(Scanned::Invitation),
+        _ => Err(PayloadError::UnknownVersion),
+    }
+}
+
+/// The fragment of `https://<host>/p#<fragment>` and the version its first
+/// byte holds, read before its length: a link of a later version is "made
+/// by a newer version" whatever its length.
+fn fragment_of(link: &str) -> Result<(u8, &str), PayloadError> {
+    let rest = link
+        .trim()
+        .strip_prefix("https://")
+        .ok_or(PayloadError::NotALink)?;
+    let (host, rest) = rest.split_once('/').ok_or(PayloadError::NotALink)?;
+    if !is_host(host) {
+        return Err(PayloadError::NotALink);
+    }
+    let fragment = rest.strip_prefix("p#").ok_or(PayloadError::NotALink)?;
+    // The first byte is in the first two characters; the first four decode
+    // on their own.
+    let head = fragment.get(..4).ok_or(PayloadError::Malformed)?;
+    let version = URL_SAFE_NO_PAD
+        .decode(head)
+        .map_err(|_| PayloadError::Malformed)?
+        .first()
+        .copied()
+        .ok_or(PayloadError::Malformed)?;
+    if version != PAYLOAD_VERSION && version != INVITATION_VERSION {
+        return Err(PayloadError::UnknownVersion);
+    }
+    Ok((version, fragment))
+}
+
+/// The payload bytes of a fragment of a version this build reads: refused
+/// before decoding when longer than any payload can be.
+fn decode(fragment: &str) -> Result<Vec<u8>, PayloadError> {
+    if fragment.len() > MAX_FRAGMENT_LEN {
+        return Err(PayloadError::Malformed);
+    }
+    URL_SAFE_NO_PAD
+        .decode(fragment)
+        .map_err(|_| PayloadError::Malformed)
+}
+
+/// An invitation to a home, as an admin sends it
+/// (`docs/architecture/invitations.md`, section 2). It names a door the
+/// home opened for this invitation alone, never the home's own key, an
+/// address of the home or its name. Never logged; `Debug` prints neither
+/// the door nor the secret.
+#[derive(Clone)]
+pub struct InvitationPayload {
+    /// The door's public key: the only key the phone talks to for it.
+    pub door: EndpointId,
+    /// Shown to the door, inside TLS, to prove the phone holds the
+    /// invitation.
+    pub secret: PairingSecret,
+    /// When it can no longer be answered, in whole minutes.
+    pub ends_at: Timestamp,
+    /// The home's relays, the one the door is on first: the only way to
+    /// the door. Never empty, never inside a network.
+    pub relays: RelayList,
+}
+
+impl fmt::Debug for InvitationPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvitationPayload")
+            .field("door", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .field("ends_at", &self.ends_at)
+            .field("relays", &self.relays.len())
+            .finish()
+    }
+}
+
+impl InvitationPayload {
+    /// The binary payload: its end rounded down to a minute, and as many of
+    /// the relays as fit in [`MAX_PAYLOAD_LEN`], in order. The home makes an
+    /// invitation only when the first one (the door's) fits
+    /// ([`InvitationPayload::fits_first`]).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MAX_PAYLOAD_LEN);
+        out.push(INVITATION_VERSION);
+        out.extend_from_slice(self.door.as_bytes());
+        out.extend_from_slice(self.secret.expose());
+        out.extend_from_slice(&unix_minutes(self.ends_at).to_be_bytes());
+        out.extend_from_slice(&fitted(&self.relays).to_bytes());
+        out
+    }
+
+    /// Whether the first relay of `relays` fits in the payload (a relay's
+    /// `host[:port]` may be up to 255 bytes; the payload has room for
+    /// about 140).
+    pub fn fits_first(relays: &RelayList) -> bool {
+        !fitted(relays).is_empty()
+    }
+
+    /// Strict: every byte must belong to the format; between 1 and 6
+    /// relays, none inside a network ([`RelayList::from_bytes`]).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PayloadError> {
+        if bytes.len() > MAX_PAYLOAD_LEN {
             return Err(PayloadError::Malformed);
         }
-        let bytes = URL_SAFE_NO_PAD
-            .decode(fragment)
+        let (&version, rest) = bytes.split_first().ok_or(PayloadError::Malformed)?;
+        if version != INVITATION_VERSION {
+            return Err(if version == PAYLOAD_VERSION {
+                PayloadError::NotAnInvitation
+            } else {
+                PayloadError::UnknownVersion
+            });
+        }
+        let (key, rest) = take::<KEY_LEN>(rest)?;
+        let door = EndpointId::from_bytes(&key).map_err(|_| PayloadError::Malformed)?;
+        let (secret, rest) = take::<SECRET_LEN>(rest)?;
+        let (minutes, rest) = take::<4>(rest)?;
+        let minutes = u32::from_be_bytes(minutes);
+        if minutes == 0 {
+            return Err(PayloadError::Malformed);
+        }
+        let ends_at =
+            Timestamp::from_second(i64::from(minutes) * 60).map_err(|_| PayloadError::Malformed)?;
+        let relays = RelayList::from_bytes_on(rest, LOOPBACK_RELAYS_IN_LINKS)
             .map_err(|_| PayloadError::Malformed)?;
-        Self::from_bytes(&bytes)
+        if relays.is_empty() {
+            return Err(PayloadError::Malformed);
+        }
+        Ok(Self {
+            door,
+            secret: PairingSecret(secret),
+            ends_at,
+            relays,
+        })
     }
+
+    /// `https://<domain>/p#<payload>`: the text sent to the person.
+    pub fn to_link(&self, domain: &str) -> Result<String, PayloadError> {
+        if !is_host(domain) {
+            return Err(PayloadError::InvalidDomain);
+        }
+        Ok(format!(
+            "https://{domain}/p#{}",
+            URL_SAFE_NO_PAD.encode(self.to_bytes())
+        ))
+    }
+
+    /// Reads an invitation; a code on the panel is
+    /// [`PayloadError::NotAnInvitation`].
+    pub fn from_link(link: &str) -> Result<Self, PayloadError> {
+        let (version, fragment) = fragment_of(link)?;
+        if version == PAYLOAD_VERSION {
+            return Err(PayloadError::NotAnInvitation);
+        }
+        Self::from_bytes(&decode(fragment)?)
+    }
+}
+
+/// `at` in whole Unix minutes, rounded down; 0 before 1970, `u32::MAX`
+/// after the year 10 000.
+pub(crate) fn unix_minutes(at: Timestamp) -> u32 {
+    u32::try_from(at.as_second().div_euclid(60).max(0)).unwrap_or(u32::MAX)
+}
+
+/// `at` rounded down to a whole minute, as an invitation carries it.
+#[cfg(any(test, feature = "hub"))]
+pub(crate) fn to_minute(at: Timestamp) -> Timestamp {
+    Timestamp::from_second(i64::from(unix_minutes(at)) * 60).unwrap_or(at)
+}
+
+/// The first relays of `relays` that fit in an invitation's payload, in
+/// order.
+fn fitted(relays: &RelayList) -> RelayList {
+    let mut kept = Vec::new();
+    for url in relays.urls() {
+        let mut next = kept.clone();
+        next.push(url.clone());
+        let Ok(list) = RelayList::new(next.clone()) else {
+            break;
+        };
+        if INVITATION_FIXED_LEN + list.to_bytes().len() > MAX_PAYLOAD_LEN {
+            break;
+        }
+        kept = next;
+    }
+    RelayList::new(kept).unwrap_or_default()
 }
 
 /// An address that can only belong to the home network or to this device:
@@ -471,6 +690,218 @@ mod tests {
         let refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
         let read = PairingPayload::from_bytes(&payload(&refs).to_bytes()).unwrap();
         assert_eq!(read.addrs.len(), MAX_ADDR_HINTS);
+    }
+
+    fn invitation(relays: &[&str]) -> InvitationPayload {
+        InvitationPayload {
+            door: crate::new_secret_key().unwrap().public(),
+            secret: PairingSecret::from_bytes([9; SECRET_LEN]),
+            ends_at: "2026-12-01T18:30:00Z".parse().unwrap(),
+            relays: RelayList::parse(relays.iter().copied()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_invitation_round_trips() {
+        let original = invitation(&["https://relay.example.org", "https://8.8.4.4:8443"]);
+        let link = original.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
+        assert!(link.starts_with("https://pair.usevesta.com/p#"));
+        let read = InvitationPayload::from_link(&link).unwrap();
+        assert_eq!(read.door, original.door);
+        assert!(bool::from(read.secret.ct_eq(&original.secret)));
+        assert_eq!(read.ends_at, original.ends_at);
+        assert_eq!(read.relays, original.relays);
+        assert!(matches!(read_link(&link).unwrap(), Scanned::Invitation(_)));
+        let code = payload(&["192.168.1.20:4433"])
+            .to_link("example.org")
+            .unwrap();
+        assert!(matches!(read_link(&code).unwrap(), Scanned::Code(_)));
+        assert_eq!(
+            InvitationPayload::from_link(&code).unwrap_err(),
+            PayloadError::NotAnInvitation
+        );
+    }
+
+    /// The end travels in whole minutes, rounded down.
+    #[test]
+    fn an_invitations_end_is_a_whole_minute() {
+        let mut original = invitation(&["https://relay.example.org"]);
+        original.ends_at = "2026-12-01T18:30:59.9Z".parse().unwrap();
+        let read = InvitationPayload::from_bytes(&original.to_bytes()).unwrap();
+        assert_eq!(read.ends_at, "2026-12-01T18:30:00Z".parse().unwrap());
+        assert_eq!(to_minute(original.ends_at), read.ends_at);
+        // Minute 0 is no end at all.
+        let mut bytes = original.to_bytes();
+        bytes[49..53].fill(0);
+        assert_eq!(
+            InvitationPayload::from_bytes(&bytes).unwrap_err(),
+            PayloadError::Malformed
+        );
+    }
+
+    #[test]
+    fn every_truncation_of_an_invitation_is_refused() {
+        let bytes = invitation(&["https://a.example", "https://b.example"]).to_bytes();
+        for len in 0..bytes.len() {
+            assert!(
+                InvitationPayload::from_bytes(&bytes[..len]).is_err(),
+                "length {len}"
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(
+            InvitationPayload::from_bytes(&longer).is_err(),
+            "a trailing byte"
+        );
+        assert!(InvitationPayload::from_bytes(&bytes).is_ok());
+    }
+
+    /// Between 1 and 6 relays, each `host[:port]` and on the internet.
+    #[test]
+    fn an_invitations_relays_are_checked() {
+        let with_relays = |relays: &[u8]| {
+            let mut bytes = invitation(&["https://a.example"]).to_bytes();
+            bytes.truncate(INVITATION_FIXED_LEN);
+            bytes.extend_from_slice(relays);
+            InvitationPayload::from_bytes(&bytes)
+        };
+        assert!(with_relays(b"\x01\x09a.example").is_ok());
+        assert!(with_relays(b"\x00").is_err(), "no relay");
+        let mut seven = vec![7u8];
+        for n in 0..7 {
+            seven.extend_from_slice(&[3, b'r', b'0' + n, b'.']);
+        }
+        assert!(with_relays(&seven).is_err(), "seven relays");
+        for bad in [
+            &b"\x01\x0ba.example/x"[..],
+            b"\x01\x0bu@a.example",
+            b"\x01\x0b192.168.1.1",
+            b"\x01\x09nas.local",
+            b"\x01\x06router",
+            b"\x01\x09localhost",
+        ] {
+            assert!(with_relays(bad).is_err(), "{bad:?}");
+        }
+        // An address on the internet is a relay like a name.
+        assert!(
+            with_relays(b"\x01\x0d203.0.113.9:8").is_err(),
+            "documentation"
+        );
+        assert!(with_relays(b"\x01\x078.8.4.4").is_ok());
+        assert!(with_relays(b"\x01\x13[2a00:1450::1]:4433").is_ok());
+        // 443 is never written: it is implied.
+        assert!(with_relays(b"\x01\x0ba.example:443").is_err());
+    }
+
+    /// n0's four relays fit in 201 bytes, the longest code: an app that
+    /// knows only codes reads as far as the version. A longer list is cut,
+    /// the first relay (the door's) kept.
+    #[test]
+    fn an_invitation_fits_where_a_code_does() {
+        let n0 = invitation(&[]);
+        let n0 = InvitationPayload {
+            relays: crate::away::default_relays(),
+            ..n0
+        };
+        let bytes = n0.to_bytes();
+        assert_eq!(bytes.len(), 162);
+        let link = n0.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
+        assert_eq!(link.split_once('#').unwrap().1.len(), 216);
+        assert_eq!(InvitationPayload::from_link(&link).unwrap().relays.len(), 4);
+
+        let long: Vec<String> = (0..6)
+            .map(|n| format!("https://relay-{n}.a-rather-long-name.example.org:44330"))
+            .collect();
+        let long = InvitationPayload {
+            relays: RelayList::parse(long.iter().map(String::as_str)).unwrap(),
+            ..n0.clone()
+        };
+        let bytes = long.to_bytes();
+        assert!(bytes.len() <= MAX_PAYLOAD_LEN);
+        let read = InvitationPayload::from_bytes(&bytes).unwrap();
+        assert!(read.relays.len() < 6);
+        assert_eq!(read.relays.urls()[0], long.relays.urls()[0]);
+        assert!(InvitationPayload::fits_first(&long.relays));
+        let huge = format!("https://{}.example.org", "r".repeat(200));
+        assert!(!InvitationPayload::fits_first(
+            &RelayList::parse([huge.as_str()]).unwrap()
+        ));
+    }
+
+    /// How a phone that knows only codes read a link before this version:
+    /// the length first, then the version. An invitation reaches the
+    /// version there, and is "made by a newer version".
+    #[test]
+    fn an_app_that_knows_only_codes_says_it_needs_an_update() {
+        fn read_as_before(link: &str) -> Result<(), PayloadError> {
+            let fragment = link.split_once("/p#").ok_or(PayloadError::NotALink)?.1;
+            if fragment.is_empty() || fragment.len() > MAX_PAYLOAD_LEN.div_ceil(3) * 4 {
+                return Err(PayloadError::Malformed);
+            }
+            let bytes = URL_SAFE_NO_PAD
+                .decode(fragment)
+                .map_err(|_| PayloadError::Malformed)?;
+            match bytes.first() {
+                Some(&PAYLOAD_VERSION) => Ok(()),
+                _ => Err(PayloadError::UnknownVersion),
+            }
+        }
+        let mut n0 = invitation(&[]);
+        n0.relays = crate::away::default_relays();
+        let link = n0.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
+        assert_eq!(read_as_before(&link), Err(PayloadError::UnknownVersion));
+        // This version's reader of codes says the same.
+        assert_eq!(
+            PairingPayload::from_link(&link).unwrap_err(),
+            PayloadError::UnknownVersion
+        );
+    }
+
+    /// The version is read first: a link of a later version is "made by a
+    /// newer version" whatever its length, never "damaged".
+    #[test]
+    fn the_version_is_read_before_the_length() {
+        let longer = format!(
+            "https://example.org/p#{}",
+            URL_SAFE_NO_PAD.encode([3u8; 900])
+        );
+        assert_eq!(
+            read_link(&longer).unwrap_err(),
+            PayloadError::UnknownVersion
+        );
+        assert_eq!(
+            PairingPayload::from_link(&longer).unwrap_err(),
+            PayloadError::UnknownVersion
+        );
+        // A version this build reads, too long to be one: damaged.
+        let too_long = format!(
+            "https://example.org/p#{}",
+            URL_SAFE_NO_PAD.encode([2u8; 300])
+        );
+        assert_eq!(read_link(&too_long).unwrap_err(), PayloadError::Malformed);
+        let too_long = format!(
+            "https://example.org/p#{}",
+            URL_SAFE_NO_PAD.encode([1u8; 300])
+        );
+        assert_eq!(read_link(&too_long).unwrap_err(), PayloadError::Malformed);
+        for short in [
+            "https://example.org/p#A",
+            "https://example.org/p#AgI",
+            "https://example.org/p#",
+        ] {
+            assert!(read_link(short).is_err(), "{short}");
+        }
+    }
+
+    #[test]
+    fn an_invitations_debug_never_prints_its_door_or_secret() {
+        let p = invitation(&["https://relay.example.org"]);
+        let text = format!("{p:?}");
+        assert!(!text.contains("09"), "{text}");
+        assert!(!text.contains(&p.door.to_string()), "{text}");
+        assert!(!text.contains(&p.door.fmt_short().to_string()), "{text}");
+        assert!(text.contains("redacted"));
     }
 
     #[test]

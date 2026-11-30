@@ -70,6 +70,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 # The proxy tests' WebSocket client and the test double's echo.
 tokio-tungstenite.workspace = true
+# Captures every log line of an invitation, to prove no secret is in it.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
 [[example]]
 name = "pair_in_process"

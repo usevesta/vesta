@@ -42,6 +42,7 @@
 //! never forwarded by a router).
 
 pub mod away;
+pub mod invite;
 pub mod lookup;
 pub mod payload;
 mod wire;
@@ -60,11 +61,16 @@ pub mod store;
 pub mod window;
 
 #[cfg(feature = "hub")]
-pub use host::{Clock, GuestReach, LinkHost, LinkHostError, LinkOptions, SystemClock};
+pub use host::{
+    CancelReason, Clock, GuestReach, Invitation, InvitationEvent, InvitationState, Invite,
+    InviteError, LetInOutcome, LinkHost, LinkHostError, LinkOptions, MadeInvitation, SystemClock,
+};
 pub use iroh::{EndpointId, SecretKey};
 pub use payload::{
     DEFAULT_PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network,
 };
+#[cfg(feature = "hub")]
+pub use store::Inviter;
 pub use wire::{ALPN_API, ALPN_PAIR};
 
 /// Fills `buf` from the operating system's CSPRNG.
