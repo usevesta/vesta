@@ -227,11 +227,23 @@ The home's key is in every code the panel shows. So anyone who once photographed
 
   So biometrics only makes the thief's work longer and leaves a trace (a new face or finger on the phone), but does not by itself keep them out.
 
-  **The fix, next:** tie the check to the faces and fingers set up when the phone joined the home.
-  - Android: a key made at joining that a new face or finger invalidates, and that is only ever used to decrypt afterwards, never re-created. When it is invalid, the phone says it cannot confirm until it is added to the home again.
-  - iOS: the biometry state LocalAuthentication reports (`domainState.biometry.stateHash`), kept at joining and compared on each check. That needs Swift of the app's own.
-  - It adds a face or fingerprint prompt to joining a home.
-  - It is also most of the way to the hardware-bound confirmation below.
+  **The fix: the check tied to the faces and fingers set up at joining** (the pull request after the fourth). The coordinator's brief, 2026-11-30: a key made at joining on Android, invalidated by a new enrolment and never made again; the biometry state kept at joining on iOS and compared on each check; the joining screen's words; what happens to phones that joined before; and how the person gets back after adding a finger of their own, without an admin adding the phone again.
+  - **What the phone keeps, for each home** (a member's or an admin's phone; guests have no sensitive commands), in the app's own folder next to its keys:
+    - **Android:** a key of its own in the Android Keystore: AES-256-GCM, usable only right after a strong (Class 3) face or fingerprint check, once per use, and invalidated by Android when a face or finger is added. `KeyGenParameterSpec.Builder.setInvalidatedByBiometricEnrollment`, on by default for such a key: such keys "are *irreversibly invalidated* when a new biometric is enrolled, or when all existing biometrics are deleted", which "improves security by ensuring that an unauthorized person who obtains the password can't gain the use of biometric-authenticated keys by enrolling their own biometric. However, invalidating keys makes key-dependent operations impossible, requiring some fallback procedure to authenticate the user and set up a new key" (the Android 37 sources). With it, 32 random bytes sealed at joining. The app's own Kotlin (the phone plugin), not Tauri's biometric plugin: that one keeps a single key for the whole app and quietly makes a new one when it is invalidated.
+    - **iOS:** what LocalAuthentication reports about the faces and fingers set up, read from the same check that confirmed it was the person: `domainState.biometry.stateHash` (iOS 18 and later) and `evaluatedPolicyDomainState` (older, still answered), both kept when both are there. Apple's headers (iOS SDK 27.2, `LADomainState.h`, `LAContext.h`): "If biometric database was modified (fingers, faces were removed or added), `stateHash` data will change", with a warning: "the value returned by this property can change exceptionally between major OS versions even if the state of biometry has not changed". The app's own Swift (the panel plugin), not Tauri's plugin, which cannot read it.
+  - **At joining:** on the home's first screen after the phone joined (still at home: pairing is home-only), "One more step: confirm it's you" asks the person to confirm with the system's prompt, and the phone keeps the result. "Not now", cancelled, or no face or fingerprint set up: the phone has joined all the same, and is "not tied yet" (below). The tie needs the home on screen, so it is not part of the "<home> is ready" screen itself.
+  - **On each check before a sensitive command:**
+    - **Android:** the home's key unlocks through the prompt and must open the sealed bytes. A key invalidated by a new face or finger, a key missing, or bytes it cannot open: **changed**. The key is only ever made at a tie, never on a check.
+    - **iOS:** the prompt, then the state from the same check compared with the one kept. Different: **changed**.
+    - **Changed** sends nothing, at home and away, and says why, before any prompt (Android: the key refuses to start; iOS: the state, read without a prompt, then again from the check). On Android any other way the key cannot be used (some phones' updates break keys) counts as changed too, so the PIN recovers it.
+  - **Phones that joined before this version** (and phones that skipped the prompt at joining, and a phone let in by invitation, `invitations.md`, which joins away from home) are **not tied yet**. They keep everything else: the home, the lights, the scenes, the settings of an admin. Only sensitive commands wait: from them the phone asks to "confirm it's you once, at home". At home (the home's own endpoint, which takes phones only on the home network since the fourth pull request), the same prompt as at joining ties it. **No PIN for this first tie:** such a phone is where every phone was before this version, and the home cannot tell an honest phone from one whose thief already added a face; asking all of them for the PIN would stop every household member at the first door after the update.
+  - **After a face or finger changed** (added on Android, or all removed; added or removed on iOS, including "Reset Face ID"; and on iOS, exceptionally, after a major update with nothing changed, as Apple warns), the person gets back **at home, with the settings PIN**, on the phone itself: the PIN first, typed by anyone who knows it, then the prompt, which makes a new tie. No admin adds the phone again, and the phone keeps its place in the home. Why the PIN: a new face or finger is exactly what a thief who knows the phone's code does, and being at home is not enough on its own, since the home's Wi-Fi reaches the street. It is the bar a phone of someone who lives here already needs to be added (presence and the PIN). **Admins are told** each time the PIN is typed for it ("The settings PIN was typed on {{name}} so it can open doors again"), and each time a wrong one is ("A wrong settings PIN was typed on {{name}}"). **Each phone gets three wrong PINs a day here**, fewer than the household's five free ones: a member's stolen phone, in reach of the home's Wi-Fi, can neither guess for long nor lock the household out of its own PIN, which removing that phone takes (in memory: a restart of the home gives them back).
+  - **Where the home checks:** `POST /api/v1/phone-check`, for a member's or an admin's phone on the home network only (`at_home_only` from away), with the settings PIN when the phone sends one; the phone sends it after a change, and asks without it first so that away from home it says "Do this at home" before asking for a PIN. The rest is the phone's own: **still the app's word**, like the prompt itself. A copied key, or an app built to lie, skips all of it.
+  - **A wall panel from before this check** cannot be asked. A first tie goes ahead without it (it needs no PIN), so a newer phone app keeps opening doors there, now tied; a tie after a change waits for the panel's update ("Your home needs an update").
+  - **The phone's own housekeeping:** one prompt at a time; none while the app is not on screen; on Android, the key of a tie that did not finish is forgotten, and at every start the keys no home keeps any more (a home joined again, a tie never answered) are swept.
+  - **Going back to an older app** that does not know the tie writes `homes.json` back without it, which turns "changed" into "not tied yet". Android refuses an older version over a newer one unless the app's data is wiped, which removes the homes too.
+  - **What it stops:** a thief who knows the phone's code and adds a face or finger of their own opens nothing from this phone, at home or away, until someone types the settings PIN at home. **What it does not:** a thief who knows the settings PIN too; a copied key (the hardware-bound confirmation below); a phone that was never tied, until its first tie (the thief could tie their own face at home); on Android, removing one fingerprint of several (only an addition invalidates the key, or removing them all).
+  - **It is also most of the way to the hardware-bound confirmation below:** the Android key, made at a tie and used once per check, is the place where the home's challenge would be signed.
 
   **What a phone with no face or fingerprint set up says** (biometrics only): "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always." (Spanish in section 5.) On iOS the plugin reads what is set up when the app starts, hence "open VESTA again".
 
@@ -352,6 +364,16 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 | The home does not know the phone's way of sending yet (an older home) | "{{door}} wasn't opened: your home needs an update before doors can be opened from this phone. You can still do this from the wall panel." | "{{door}} no se ha abierto: tu casa necesita una actualización para poder abrir puertas desde este móvil. Puedes hacerlo desde la pantalla." |
 | The person cancelled the prompt | Nothing is shown ("{{door}} wasn't opened." is kept for quiet callers) | No se muestra nada ("{{door}} no se ha abierto.") |
 | iOS, the first time Face ID is used | "VESTA uses Face ID to make sure it's you before opening or unlocking anything." | "VESTA usa Face ID para asegurarse de que eres tú antes de abrir o desbloquear algo." |
+| **The check tied to the faces and fingerprints set up** (section 3). On the home's screen, right after joining, and on a phone that joined before: a member's or an admin's | "One more step: confirm it's you". "So that only you can open doors and gates from this phone, confirm it's you with your face or fingerprint. Do it at home, on its Wi-Fi." Buttons: "Confirm it's me", "Not now" | "Un paso más: confirma que eres tú". "Para que solo tú puedas abrir puertas desde este móvil, confirma que eres tú con la cara o la huella. Hazlo en casa, con su wifi." Botones: "Confirmar que soy yo", "Ahora no" |
+| …its prompt | "Confirm it's you to open doors from this phone" | "Confirma que eres tú para abrir puertas desde este móvil" |
+| …done | "Done: this phone checks it's you before opening doors." | "Hecho: este móvil comprueba que eres tú antes de abrir puertas." |
+| …away from home | "Do this at home, on its Wi-Fi." | "Hazlo en casa, con su wifi." |
+| A door pressed on a phone not tied yet | "{{door}} wasn't opened: this phone hasn't confirmed it's you yet. Do it once at home, on its Wi-Fi." | "{{door}} no se ha abierto: este móvil aún no ha confirmado que eres tú. Hazlo una vez en casa, con su wifi." |
+| The faces or fingerprints changed: on the phone's home screen | "Doors stay shut from this phone". "The faces or fingerprints set up on this phone changed. To open doors from it again, confirm it's you here at home, with the settings PIN." Button: "Confirm it's me" | "Las puertas no se abren desde este móvil". "Las caras o huellas registradas en este móvil han cambiado. Para volver a abrir puertas desde él, confirma que eres tú aquí en casa, con el PIN de ajustes." Botón: "Confirmar que soy yo" |
+| …a door pressed | "{{door}} wasn't opened: the faces or fingerprints set up on this phone changed. To open doors from it again, confirm it's you at home, with the settings PIN." | "{{door}} no se ha abierto: las caras o huellas registradas en este móvil han cambiado. Para volver a abrir puertas desde él, confirma que eres tú en casa, con el PIN de ajustes." |
+| …the PIN pad | "Confirm it's you again". "Type the settings PIN, then confirm it's you with your face or fingerprint." | "Confirma de nuevo que eres tú". "Escribe el PIN de ajustes y después confirma que eres tú con la cara o la huella." |
+| …the admins hear | "The settings PIN was typed on {{name}} so it can open doors again." | "Se ha escrito el PIN de ajustes en {{name}} para que vuelva a abrir puertas." |
+| …and for a wrong PIN | "A wrong settings PIN was typed on {{name}}." | "Se ha escrito un PIN de ajustes incorrecto en {{name}}." |
 | An iPhone taking the long way at home (Local Network off, as above) | Under the line above: "If you're at home, VESTA may not be allowed on your local network: Settings, VESTA, Local Network." | "Si estás en casa, puede que VESTA no tenga permiso para la red local: Ajustes, VESTA, Red local." |
 | A code scanned away from home | Unchanged: "You need to be at home, on the same Wi-Fi" | Unchanged: "Tienes que estar en casa, en la misma wifi" |
 
@@ -461,6 +483,12 @@ The run must show, and write down:
     - cancelling opens nothing and says nothing;
     - Face ID failed until it locks: the door does not open with the passcode, whatever iOS asks for, and the phone says "Too many tries";
     - with Face ID switched off for VESTA in the phone's settings, the phone says it cannot confirm, and the wall panel still opens the door.
+17. **The check tied to the faces and fingerprints set up** (section 3), on the real iPhone and, when there is one, an Android phone:
+    - an iPhone that joined before this version: its home screen says "One more step"; a door says "confirm it's you once at home"; away, "Confirm it's me" says "Do this at home"; at home it ties with Face ID and no PIN, and the door then opens after Face ID;
+    - adding a second Face ID appearance (iOS "Set Up an Alternate Appearance") or a fingerprint (Android): no prompt is shown for a door, the phone says the faces or fingerprints changed, at home and on mobile data, and the wall panel still opens the door;
+    - at home, "Confirm it's me": the settings PIN first (a wrong one counts, as on the panel), then the prompt; the admins' panel says the PIN was typed on that phone; the door opens again after the prompt;
+    - on Android, removing one fingerprint of several changes nothing; removing them all does;
+    - joining a new home: its first screen asks "One more step"; "Not now" leaves it for later.
 
 ## 9. The implementation plan
 Each is one pull request with its tests, in this order.
@@ -512,7 +540,7 @@ Each is one pull request with its tests, in this order.
    - The home records how a command was confirmed (`Confirmation`), for the fourth pull request to refuse anything but the phone's prompt from away.
    - **Tests:** the home's route and the header only from a phone's link; the proxy dropping the page's `vesta-` headers; the app's answers failing closed; the page's path through the phone.
    - **Built** (`pairing.md`, "Implementation status"). Built into both debug APKs in the fourth pull request (Gradle fetches `androidx.biometric` from Google's Maven as part of the ordinary build); not run on a phone yet: the owner's real test does.
-   - **Next, proposed:** tie the check to the faces and fingers set up when the phone joined (section 3, "What biometrics only does not stop yet"). It adds a prompt to joining a home and Swift of the app's own on iOS.
+   - **Next:** tie the check to the faces and fingers set up when the phone joined (item 4b).
 
 4. **The switch, the doors and the words.**
    - The home's setting, on by default (a file in the home's folder; admin-only, PIN on the panel), and the notice at the end of the first run.
@@ -560,6 +588,15 @@ Each is one pull request with its tests, in this order.
      - **iroh's DNS on Android** needs the app's JNI context. Tauri's window layer (tao) initialises the same `ndk-context` crate iroh's resolver reads, when the activity starts, so nothing is added: the alternative, `iroh::dns::install_android_jni_context`, is `unsafe`.
        - The day the hub starts from its service without the panel (`android-hub.md`), this must be looked at again.
        - The owner's real test shows whether relay names resolve on the tablet and the phone.
+
+4b. **The check tied to the faces and fingers set up at joining** (asked for after the biometric pull request; section 3, "The fix").
+   - Android: a key per home in the Keystore, invalidated by a face or finger added, made only at a tie (`ConfirmTie.kt` in the phone plugin). iOS: the biometry state from the check compared with the one kept (`PanelPlugin.swift`). Tauri's biometric plugin is gone: it kept one key for the whole app, made a new one when that was invalidated, and cannot read iOS's state.
+   - The tie of each home is kept with it in the phone's list of homes (`homes.json`, `tie`, optional and opaque to the link); a tie the app cannot read counts as changed. Joining the home again starts without one.
+   - `POST /api/v1/phone-check` (`vesta-hub`'s `phone_check.rs`): members' and admins' phones, on the home network only, with the settings PIN when sent; the admins hear it (`phone_check_again`) and every wrong PIN (`phone_check_wrong_pin`); three wrong PINs a day per phone.
+   - **Code review** (a separate reviewer; section "Review of the tied check's code" below).
+   - The page: "One more step" on the home's screen for a phone not tied yet, "Doors stay shut from this phone" after a change, with the PIN pad; two new reasons a door did not open.
+   - **Tests:** the hub's route (who, from where, the PIN, the admins' alert); the app's decisions before any prompt (guest, not tied, unreadable is changed, the tie's form); iOS's comparison; the link's storage of the tie; the page's flow and words. The native code is compiled in the Android and iOS builds, not run.
+   - **Needs the owner:** item 17 of the real test.
 
 5. **The real test** above, with its numbers written into this document, and the fixes it calls for.
    - **Tests:** by hand.
@@ -701,6 +738,22 @@ Attacked the same way: a reviewer with only the diff, this design, the plugin's 
 | 9 | A prompt that never answers left the button waiting | **Fixed:** two minutes, then nothing is sent |
 | 10 | The new route did not check request ids as the WebSocket does | **Fixed** |
 | — | Nits: an older home answered as "cannot reach your home"; the Face ID sentence said only doors | **Fixed:** "your home needs an update"; "opening or unlocking anything" |
+
+### Review of the tied check's code
+A separate reviewer read the whole change (item 4b) against the rules above. It found no path where a check confirms when it should not, and no way to replace a tie without the PIN.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | On iOS, a door after a change still showed Face ID first, then said "changed"; the documents said before any prompt | **Fixed:** the state is read without a prompt first |
+| 2 | On Android, a key that exists but does not open the bytes, or one a phone's update broke, looked "tied" before a prompt: every door failed and nothing offered the way back | **Fixed:** every way the key cannot be used counts as changed (the PIN recovers it), and a door refused for the tie shows the notice again |
+| 3 | A member's phone could guess the settings PIN through the new route, unnoticed, and lock the household out of its own PIN | **Fixed:** three wrong PINs a day per phone, fewer than the household's free ones, and the admins hear each |
+| 4 | Two Android prompts at once would answer one of them never, or with the other's key | **Fixed:** one prompt at a time in the app and in the plugin, the unlocked key must be the one asked for, and a prompt holds no thread while it waits |
+| 5 | A prompt asked for while the app was going to the background never answered | **Fixed:** refused at once as cancelled |
+| 6 | Keys left behind: a tie cancelled, a home joined again, a removal that failed halfway | **Fixed:** a tie that does not finish forgets its key, a removal forgets it once the home is gone, and every start sweeps the keys no home keeps |
+| 7 | A key's name came from the clock | **Fixed:** random, and never one in use |
+| 8 | A newer phone app with an older wall panel could never tie, so it lost doors | **Fixed:** a first tie goes ahead without the home; one after a change waits for the update |
+| 9 | Going back to an older app drops the tie | **Recorded** (section 3): Android refuses it without wiping the app's data |
+| — | Nits: the admins' sentence in this document; away from home the phone asked for the PIN first; "Not now" hid the only way in; the alert channel's catch-up after a lag says "PIN changed" | **Fixed**, except the catch-up, which stays: what a lagging panel missed is a change either way |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.

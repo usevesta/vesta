@@ -92,6 +92,7 @@ mod home;
 mod http;
 mod json_text;
 mod memory_link;
+mod phone_check;
 mod phones;
 mod pin;
 mod qr;

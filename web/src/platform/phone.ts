@@ -11,7 +11,15 @@
  * generated from Rust.
  */
 import type { CommandRequest } from '@/api/generated'
-import type { CameraAccess, ConfirmOutcome, JoinOutcome, PhoneState, Scan } from '@/api/generated/phone-shell'
+import type {
+  CameraAccess,
+  ConfirmOutcome,
+  JoinOutcome,
+  PhoneState,
+  Scan,
+  TieOutcome,
+  TieState,
+} from '@/api/generated/phone-shell'
 import type { Invoke } from '@/platform/platform'
 
 export type { CameraAccess }
@@ -68,6 +76,19 @@ export interface PhonePlatform {
    * `unavailable` means this app has no prompt (a computer).
    */
   confirmCommand: (prompt: string, cancel: string, request: CommandRequest) => Promise<ConfirmOutcome>
+  /**
+   * Whether this phone's check before a door is tied to the faces and
+   * fingerprints set up on it, for `home`, as far as it can tell without a
+   * prompt.
+   */
+  tieStatus: (home: string) => Promise<TieState>
+  /**
+   * Ties it to the faces and fingerprints set up now, for `home` (on
+   * screen): the home is asked first (at home only; with the settings PIN,
+   * `pin`, once the phone has a tie for it), then the system's prompt
+   * showing `prompt`.
+   */
+  tie: (home: string, pin: string | null, prompt: string, cancel: string) => Promise<TieOutcome>
   cameras: Cameras
 }
 
@@ -85,6 +106,9 @@ const REFUSALS = [
   'locked_out',
   'not_recognised',
   'cannot_check',
+  'not_tied',
+  'changed',
+  'not_allowed',
   'not_sent',
   'home_too_old',
   'unanswered',
@@ -107,6 +131,44 @@ export function decodeConfirmOutcome(value: unknown): ConfirmOutcome {
   }
   const refusal = REFUSALS.find((known) => known === record.outcome)
   return refusal === undefined ? { outcome: 'cannot_check' } : { outcome: refusal }
+}
+
+const TIE_STATES: readonly TieState[] = ['tied', 'not_tied', 'changed', 'not_needed', 'unavailable']
+
+/**
+ * The app's answer to `phone_tie_status`, read strictly: anything this
+ * page does not know is `tied`, which shows nothing; the check itself says
+ * what is wrong before any door.
+ */
+export function decodeTieState(value: unknown): TieState {
+  return TIE_STATES.find((known) => known === value) ?? 'tied'
+}
+
+/**
+ * The app's answer to `phone_tie`, read strictly: anything this page does
+ * not know is `failed` (nothing was kept, as far as it can tell).
+ */
+export function decodeTieOutcome(value: unknown): TieOutcome {
+  if (typeof value !== 'object' || value === null) return { outcome: 'failed' }
+  const record = value as Record<string, unknown>
+  switch (record.outcome) {
+    case 'tied':
+    case 'not_needed':
+    case 'home_too_old':
+    case 'failed':
+      return { outcome: record.outcome }
+    case 'not_confirmed':
+      return { outcome: 'not_confirmed', why: decodeConfirmOutcome(record.why) }
+    case 'refused': {
+      if (typeof record.error !== 'string') return { outcome: 'failed' }
+      const wait = record.retry_after
+      return typeof wait === 'number' && Number.isFinite(wait) && wait >= 0
+        ? { outcome: 'refused', error: record.error, retry_after: wait }
+        : { outcome: 'refused', error: record.error }
+    }
+    default:
+      return { outcome: 'failed' }
+  }
 }
 
 /**
@@ -295,6 +357,20 @@ export function shellPhone(invoke: Invoke): PhonePlatform {
       } catch {
         // The app did not answer: nothing was confirmed.
         return { outcome: 'cannot_check' }
+      }
+    },
+    tieStatus: async (home) => {
+      try {
+        return decodeTieState(await invoke<unknown>('phone_tie_status', { id: home }))
+      } catch {
+        return 'tied'
+      }
+    },
+    tie: async (home, pin, prompt, cancel) => {
+      try {
+        return decodeTieOutcome(await invoke<unknown>('phone_tie', { id: home, pin, prompt, cancel }))
+      } catch {
+        return { outcome: 'failed' }
       }
     },
     cameras: { system, app: appCamera(invoke, system) },

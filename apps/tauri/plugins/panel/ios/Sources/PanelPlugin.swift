@@ -7,12 +7,29 @@
 // the home indicator and reports them in `env(safe-area-inset-*)` by
 // itself (measured in the simulator, README "iOS and iPadOS"). Android's
 // WebView does not, hence its `SafeArea.kt`.
+//
+// The phone's face or fingerprint check before a sensitive command, tied to
+// what was set up when the phone joined each home (`away-from-home.md`,
+// section 3): `confirmBiometry` shows the system's prompt (Face ID or
+// Touch ID only, "Enter Password" hidden) and answers the biometry state
+// read from that same check; `biometryState` answers it without a prompt.
+// Rust keeps the state at joining and compares it on each check
+// (`phone/confirm.rs`). Apple's headers: "If biometric database was
+// modified (fingers, faces were removed or added), `stateHash` data will
+// change." Tauri's biometric plugin cannot read it.
 
+import LocalAuthentication
 import Tauri
 import UIKit
 
 struct KeepScreenOnArgs: Decodable {
   let on: Bool
+}
+
+struct ConfirmBiometryArgs: Decodable {
+  /// The sentence the prompt shows, and its cancel button.
+  let prompt: String
+  let cancel: String
 }
 
 class PanelPlugin: Plugin {
@@ -31,6 +48,83 @@ class PanelPlugin: Plugin {
       UIApplication.shared.isIdleTimerDisabled = args.on
     }
     invoke.resolve()
+  }
+
+  /// What is set up now, without a prompt: `{"stateHash": base64?,
+  /// "domainState": base64?}`, or a rejection naming why no check can be
+  /// made (`biometryNotEnrolled`, `biometryNotAvailable`, `passcodeNotSet`,
+  /// `biometryLockout`).
+  @objc public func biometryState(_ invoke: Invoke) throws {
+    let context = LAContext()
+    var error: NSError?
+    if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+      invoke.resolve(Self.states(of: context))
+    } else {
+      Self.refuse(invoke, error)
+    }
+  }
+
+  /// The system's prompt, Face ID or Touch ID only, then the state read
+  /// from that same check (as `biometryState`). Rejects with the reason's
+  /// name (`userCancel`, `authenticationFailed`, …).
+  @objc public func confirmBiometry(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(ConfirmBiometryArgs.self)
+    let context = LAContext()
+    // An empty title hides "Enter Password": the code never answers.
+    context.localizedFallbackTitle = ""
+    context.localizedCancelTitle = args.cancel
+    context.touchIDAuthenticationAllowableReuseDuration = 0
+    var error: NSError?
+    guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+    else {
+      Self.refuse(invoke, error)
+      return
+    }
+    context.evaluatePolicy(
+      .deviceOwnerAuthenticationWithBiometrics, localizedReason: args.prompt
+    ) { success, error in
+      if success {
+        invoke.resolve(Self.states(of: context))
+      } else {
+        Self.refuse(invoke, error)
+      }
+    }
+  }
+
+  /// Both forms when the system has both: `domainState.biometry.stateHash`
+  /// (iOS 18 and later) and `evaluatedPolicyDomainState` (older, still
+  /// answered), so a phone tied before an update still compares.
+  private static func states(of context: LAContext) -> JsonObject {
+    var answer: JsonObject = [:]
+    if #available(iOS 18.0, *) {
+      if let hash = context.domainState.biometry.stateHash {
+        answer["stateHash"] = hash.base64EncodedString()
+      }
+    }
+    if let legacy = context.evaluatedPolicyDomainState {
+      answer["domainState"] = legacy.base64EncodedString()
+    }
+    return answer
+  }
+
+  /// The same names Rust reads for Android (`phone/confirm.rs`, `refusal`).
+  private static func refuse(_ invoke: Invoke, _ error: Error?) {
+    let name: String
+    switch (error as? LAError)?.code {
+    case .userCancel?: name = "userCancel"
+    case .systemCancel?: name = "systemCancel"
+    case .appCancel?: name = "appCancel"
+    case .userFallback?: name = "userFallback"
+    case .authenticationFailed?: name = "authenticationFailed"
+    case .biometryLockout?: name = "biometryLockout"
+    case .biometryNotEnrolled?: name = "biometryNotEnrolled"
+    case .biometryNotAvailable?: name = "biometryNotAvailable"
+    case .passcodeNotSet?: name = "passcodeNotSet"
+    case .invalidContext?: name = "invalidContext"
+    case .notInteractive?: name = "notInteractive"
+    default: name = "unknown"
+    }
+    invoke.reject(name, code: name)
   }
 }
 

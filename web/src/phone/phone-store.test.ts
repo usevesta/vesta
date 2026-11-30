@@ -103,6 +103,8 @@ function fakeShell(start: PhoneState = BASE) {
       return Promise.resolve()
     },
     confirmCommand: () => Promise.resolve({ outcome: 'cancelled' }),
+    tieStatus: () => Promise.resolve('tied'),
+    tie: () => Promise.resolve({ outcome: 'tied' }),
     cameras: { system: camera, app: own },
   }
   return {

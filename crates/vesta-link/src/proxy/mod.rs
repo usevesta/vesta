@@ -287,6 +287,43 @@ pub enum CommandSendError {
     NoAnswer,
 }
 
+/// Why the home did not let this phone tie its check
+/// ([`PhoneProxy::ask_phone_check`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PhoneCheckError {
+    /// The home could not be asked (no home on screen, unreachable, busy).
+    #[error("the home could not be asked")]
+    NotSent,
+    /// The home refused: `error` is its reason (`at_home_only`,
+    /// `not_allowed`, or a PIN refusal such as `pin_wrong`), with the
+    /// seconds until a locked PIN may be tried again.
+    #[error("the home refused: {error}")]
+    Refused {
+        error: String,
+        retry_after: Option<u64>,
+    },
+    /// The home does not know this request yet (it needs an update).
+    #[error("the home needs an update for this")]
+    TooOld,
+    /// Sent, but no usable answer came back.
+    #[error("the home did not answer")]
+    NoAnswer,
+}
+
+/// `POST /api/v1/phone-check`'s body.
+#[derive(serde::Serialize)]
+struct PhoneCheck<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pin: Option<&'a str>,
+}
+
+/// A refusal's body, as the home writes it.
+#[derive(serde::Deserialize)]
+struct Refusal {
+    #[serde(default)]
+    error: String,
+}
+
 /// The home on screen when the person asked for a command
 /// ([`PhoneProxy::home_on_screen`]): a confirmed command goes to it or
 /// nowhere, never to a home that came on screen while the phone was
@@ -516,6 +553,78 @@ impl PhoneProxy {
             .header_value()
             .ok_or(CommandSendError::NotConfirmed)?;
         let body = serde_json::to_vec(request).map_err(|_| CommandSendError::NotConfirmed)?;
+        let (status, _, bytes) = self
+            .app_request(
+                home,
+                "/api/v1/commands",
+                Some(HeaderValue::from_static(value)),
+                body,
+            )
+            .await?;
+        match status {
+            StatusCode::OK => {}
+            // An older home: no such route (or not for this phone's role
+            // table yet). It ran nothing.
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(CommandSendError::TooOld);
+            }
+            status if status.is_client_error() => return Err(CommandSendError::Refused),
+            _ => return Err(CommandSendError::NoAnswer),
+        }
+        let result: CommandResult =
+            serde_json::from_slice(&bytes).map_err(|_| CommandSendError::NoAnswer)?;
+        if result.request_id != request.request_id {
+            return Err(CommandSendError::NoAnswer);
+        }
+        Ok(result)
+    }
+
+    /// Asks `home` (still on screen) whether this phone may tie its check
+    /// before a sensitive command to the faces and fingers set up now:
+    /// only at home, a member's or an admin's phone, and with the settings
+    /// PIN when `pin` is given (`POST /api/v1/phone-check`; the app's own
+    /// code, like [`PhoneProxy::send_confirmed_command`]).
+    pub async fn ask_phone_check(
+        &self,
+        pin: Option<&str>,
+        home: HomeOnScreen,
+    ) -> Result<(), PhoneCheckError> {
+        let body = serde_json::to_vec(&PhoneCheck { pin }).map_err(|_| PhoneCheckError::NotSent)?;
+        let (status, retry_after, bytes) = self
+            .app_request(home, "/api/v1/phone-check", None, body)
+            .await
+            .map_err(|error| match error {
+                CommandSendError::NoAnswer => PhoneCheckError::NoAnswer,
+                _ => PhoneCheckError::NotSent,
+            })?;
+        match status {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(PhoneCheckError::TooOld),
+            status if status.is_client_error() => {
+                let refused: Refusal = serde_json::from_slice(&bytes).unwrap_or(Refusal {
+                    error: String::new(),
+                });
+                Err(PhoneCheckError::Refused {
+                    error: refused.error,
+                    retry_after,
+                })
+            }
+            _ => Err(PhoneCheckError::NoAnswer),
+        }
+    }
+
+    /// One request from the app's own code to `home` (still on screen),
+    /// `POST uri` with a JSON body and, if any, the header that says the
+    /// phone's prompt confirmed it. The home's status, its `Retry-After`
+    /// in seconds if any, and its body; or why it went nowhere
+    /// ([`CommandSendError::NoAnswer`] once it may have arrived).
+    async fn app_request(
+        &self,
+        home: HomeOnScreen,
+        uri: &'static str,
+        confirmed_by: Option<HeaderValue>,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Option<u64>, Bytes), CommandSendError> {
         let inner = &self.inner;
         // Another home on screen since: `NoHome`.
         let upstream = inner.upstream(home.0).map_err(CommandSendError::from)?;
@@ -544,40 +653,33 @@ impl PhoneProxy {
         });
         let mut out = Request::new(full(Bytes::from(body)));
         *out.method_mut() = Method::POST;
-        *out.uri_mut() = Uri::from_static("/api/v1/commands");
+        *out.uri_mut() = Uri::from_static(uri);
         let headers = out.headers_mut();
         if let Ok(host) = HeaderValue::from_str(&inner.addr.to_string()) {
             headers.insert(HOST, host);
         }
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(CONFIRMED_BY_HEADER, HeaderValue::from_static(value));
-        // From here on the command may have reached the home: whatever goes
+        if let Some(value) = confirmed_by {
+            headers.insert(CONFIRMED_BY_HEADER, value);
+        }
+        // From here on the request may have reached the home: whatever goes
         // wrong is "no answer", never "nothing was sent".
         let response = tokio::time::timeout(limits.response_timeout, sender.send_request(out))
             .await
             .map_err(|_| CommandSendError::NoAnswer)?
             .map_err(|_| CommandSendError::NoAnswer)?;
-        match response.status() {
-            StatusCode::OK => {}
-            // An older home: no such route (or not for this phone's role
-            // table yet). It ran nothing.
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
-                return Err(CommandSendError::TooOld);
-            }
-            status if status.is_client_error() => return Err(CommandSendError::Refused),
-            _ => return Err(CommandSendError::NoAnswer),
-        }
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
         let bytes = Limited::new(response.into_body(), limits.max_response_body)
             .collect()
             .await
             .map_err(|_| CommandSendError::NoAnswer)?
             .to_bytes();
-        let result: CommandResult =
-            serde_json::from_slice(&bytes).map_err(|_| CommandSendError::NoAnswer)?;
-        if result.request_id != request.request_id {
-            return Err(CommandSendError::NoAnswer);
-        }
-        Ok(result)
+        Ok((status, retry_after, bytes))
     }
 
     /// Where the proxy listens (`127.0.0.1:<port>`).

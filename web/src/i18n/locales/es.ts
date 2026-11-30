@@ -100,6 +100,8 @@ export const es: Translation = {
       atHomeOnly: 'Esto solo se puede cambiar en casa, en la pantalla o en este móvil con el wifi de casa.',
     },
     usedAway: '{{name}} se acaba de usar fuera de casa por primera vez.',
+    phoneCheckAgain: 'Se ha escrito el PIN de ajustes en {{name}} para que vuelva a abrir puertas.',
+    phoneCheckWrongPin: 'Se ha escrito un PIN de ajustes incorrecto en {{name}}.',
     title: 'Móviles',
     description: 'Móviles y tabletas que pueden usar tu casa.',
     add: 'Añadir un móvil',
@@ -405,6 +407,9 @@ export const es: Translation = {
       '{{name}} no se ha abierto: tu casa necesita una actualización para poder abrir puertas desde este móvil. Puedes hacerlo desde la pantalla.',
     atHomeOnly: '{{name}} solo se puede abrir en casa.',
     phonePromptRequired: 'Para abrir {{name}} desde fuera de casa, usa la app de VESTA en tu móvil: antes comprueba que eres tú.',
+    phoneNotTied: '{{name}} no se ha abierto: este móvil aún no ha confirmado que eres tú. Hazlo una vez en casa, con su wifi.',
+    phoneChanged:
+      '{{name}} no se ha abierto: las caras o huellas registradas en este móvil han cambiado. Para volver a abrir puertas desde él, confirma que eres tú en casa, con el PIN de ajustes.',
   },
   phoneConfirm: {
     open: 'Confirma que eres tú para abrir {{name}}',
@@ -913,6 +918,35 @@ export const es: Translation = {
       homeOnlyAdmin: 'Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles.',
     },
     longWay: 'Llegando a {{name}} por el camino largo. Puede ir algo más lento.',
+    tie: {
+      notTiedTitle: 'Un paso más: confirma que eres tú',
+      notTiedBody:
+        'Para que solo tú puedas abrir puertas desde este móvil, confirma que eres tú con la cara o la huella. Hazlo en casa, con su wifi.',
+      changedTitle: 'Las puertas no se abren desde este móvil',
+      changedBody:
+        'Las caras o huellas registradas en este móvil han cambiado. Para volver a abrir puertas desde él, confirma que eres tú aquí en casa, con el PIN de ajustes.',
+      confirm: 'Confirmar que soy yo',
+      later: 'Ahora no',
+      prompt: 'Confirma que eres tú para abrir puertas desde este móvil',
+      pinTitle: 'Confirma de nuevo que eres tú',
+      pinBody: 'Escribe el PIN de ajustes y después confirma que eres tú con la cara o la huella.',
+      said: {
+        done: 'Hecho: este móvil comprueba que eres tú antes de abrir puertas.',
+        atHomeOnly: 'Hazlo en casa, con su wifi.',
+        notAllowed: 'Este móvil no puede abrir puertas.',
+        pinUnknown: 'Ahora mismo no se puede comprobar el PIN de ajustes. Inténtalo más tarde o abre las puertas desde la pantalla.',
+        pinNotSet: 'Primero elige un PIN de ajustes en la pantalla.',
+        notSetUp:
+          'Este móvil no puede confirmar que eres tú: configura el desbloqueo con la cara o la huella en sus ajustes y vuelve a intentarlo.',
+        noScreenLock: 'Este móvil no puede confirmar que eres tú: pon un bloqueo de pantalla en sus ajustes y vuelve a intentarlo.',
+        lockedOut: 'Demasiados intentos. Desbloquea el móvil con su código y vuelve a intentarlo.',
+        notRecognised: 'Este móvil no te ha reconocido. Inténtalo de nuevo.',
+        cannotCheck:
+          'Este móvil no ha podido confirmar que eres tú. Comprueba en los ajustes del móvil que VESTA puede usar el desbloqueo con la cara o la huella.',
+        homeTooOld: 'Tu casa necesita una actualización antes de poder hacer esto.',
+        failed: 'No ha funcionado. Inténtalo de nuevo.',
+      },
+    },
     settingUp: {
       title: '{{name}} todavía se está preparando',
       body: 'Termina la puesta en marcha en la pantalla y vuelve después.',

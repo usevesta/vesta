@@ -299,6 +299,8 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         "allow-phone-remove",
         "allow-phone-dismiss",
         "allow-phone-confirm-command",
+        "allow-phone-tie-status",
+        "allow-phone-tie",
     ];
     let own_scanner = [
         "allow-phone-camera",
@@ -320,8 +322,8 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     assert_eq!(android, expected);
     // iOS: the system's scanner only, as before.
     let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
-    assert_eq!(&ios[..6], common);
-    assert_eq!(ios.len(), 11);
+    assert_eq!(&ios[..8], common);
+    assert_eq!(ios.len(), 13);
     for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");

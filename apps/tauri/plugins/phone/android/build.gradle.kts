@@ -33,6 +33,11 @@ dependencies {
     // exact version.
     implementation("androidx.appcompat:appcompat:1.7.1")
 
+    // The face or fingerprint prompt before a sensitive command, tied to
+    // the home's own Keystore key (ConfirmTie.kt): the same version Tauri's
+    // biometric plugin shipped before (Apache-2.0, AndroidX).
+    implementation("androidx.biometric:biometric:1.1.0")
+
     // The app's own scanner (CodeScanner.kt, QrReader.kt): the camera and
     // its frames, the same CameraX version Tauri's barcode-scanner plugin
     // ships (Apache-2.0, AndroidX), and ZXing's decoder (Apache-2.0, plain

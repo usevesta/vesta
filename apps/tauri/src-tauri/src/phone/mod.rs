@@ -54,7 +54,7 @@ use tauri::{AppHandle, Manager, Runtime, State, Url};
 use tokio::sync::watch;
 use vesta_link::EndpointId;
 use vesta_link::client::{self, ClientOptions};
-use vesta_link::homes::{Homes, HomesError};
+use vesta_link::homes::{HomeEntry, Homes, HomesError};
 use vesta_link::proxy::{LinkState, PhoneProxy, ProxyError, ProxyOptions};
 
 use crate::panel::{self, Panel};
@@ -62,13 +62,15 @@ use scan::CodeReader;
 use state::{Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 10] = [
+pub const COMMANDS: [&str; 12] = [
     "phone_state",
     "phone_join",
     "phone_show",
     "phone_remove",
     "phone_dismiss",
     "phone_confirm_command",
+    "phone_tie_status",
+    "phone_tie",
     "phone_camera",
     "phone_camera_settings",
     "phone_scan",
@@ -345,11 +347,22 @@ impl Phone {
     }
 
     fn hub(&self, id: &str) -> Result<EndpointId, PhoneError> {
+        self.entry(id).map(|entry| entry.home.hub)
+    }
+
+    /// The home the page calls `id`.
+    fn entry(&self, id: &str) -> Result<HomeEntry, PhoneError> {
         let homes = self.proxy.homes().list();
         self.handles
             .find(&homes, id)
-            .map(|entry| entry.home.hub)
+            .cloned()
             .ok_or(PhoneError::NotFound)
+    }
+
+    /// The home on screen now, if any.
+    fn on_screen(&self) -> Option<HomeEntry> {
+        let hub = self.showing()?;
+        self.proxy.homes().get(&hub)
     }
 
     fn showing(&self) -> Option<EndpointId> {
@@ -735,7 +748,14 @@ pub async fn phone_remove<R: Runtime>(
     shell: State<'_, PhoneShell>,
     home: String,
 ) -> Result<(), PhoneError> {
-    if shell.phone.remove(&home).await? {
+    let entry = shell.phone.entry(&home)?;
+    let removed = shell.phone.remove(&home).await;
+    // Its key for the check before a door goes with it, once the home is
+    // gone, even if showing the next one failed afterwards.
+    if shell.phone.entry(&home).is_err() {
+        confirm::forget(&app, &entry).await;
+    }
+    if removed? {
         shell.sign_in_again(&app).map_err(|error| {
             tracing::warn!("could not sign the window in again: {error:#}");
             PhoneError::Failed
@@ -758,14 +778,55 @@ pub async fn phone_confirm_command<R: Runtime>(
     request: vesta_core::CommandRequest,
 ) -> Result<confirm::ConfirmOutcome, PhoneError> {
     // The home on screen as the person asks: the command goes to it or to
-    // nowhere, never to one put on screen while the phone was asking.
+    // nowhere, never to one put on screen while the phone was asking. Read
+    // before the home itself: one put on screen in between makes sending
+    // fail, never checks one home's tie for another.
     let home = shell.phone.proxy().home_on_screen();
-    match confirm::check(&app, prompt, cancel).await {
+    let Some(entry) = shell.phone.on_screen() else {
+        return Ok(confirm::ConfirmOutcome::NotSent);
+    };
+    match confirm::check(&app, &entry, prompt, cancel).await {
         Ok(confirmation) => {
             Ok(confirm::send(shell.phone.proxy(), &request, confirmation, home).await)
         }
         Err(outcome) => Ok(outcome),
     }
+}
+
+/// `phone_tie_status`: whether this phone's check before a sensitive command
+/// is tied for the home `id`, without a prompt (`confirm.rs`).
+#[tauri::command]
+pub async fn phone_tie_status<R: Runtime>(
+    app: AppHandle<R>,
+    shell: State<'_, PhoneShell>,
+    id: String,
+) -> Result<confirm::TieState, PhoneError> {
+    let entry = shell.phone.entry(&id)?;
+    Ok(confirm::state(&app, &entry).await)
+}
+
+/// `phone_tie`: ties this phone's check before a sensitive command to the
+/// faces and fingers set up now, for the home `id`, which must be on
+/// screen: when it joins, the first time for a phone that joined before,
+/// or with the settings PIN (`pin`) after a change (`confirm.rs`). `prompt`
+/// is the sentence the system shows, `cancel` its cancel button.
+#[tauri::command]
+pub async fn phone_tie<R: Runtime>(
+    app: AppHandle<R>,
+    shell: State<'_, PhoneShell>,
+    id: String,
+    pin: Option<String>,
+    prompt: String,
+    cancel: String,
+) -> Result<confirm::TieOutcome, PhoneError> {
+    let home = shell.phone.proxy().home_on_screen();
+    let entry = shell.phone.entry(&id)?;
+    if shell.phone.showing() != Some(entry.home.hub) {
+        return Err(PhoneError::NotFound);
+    }
+    let outcome = confirm::tie(&app, shell.phone.proxy(), &entry, home, pin, prompt, cancel).await;
+    shell.phone.refresh();
+    Ok(outcome)
 }
 
 /// `phone_dismiss`: the page showed how the last join went.

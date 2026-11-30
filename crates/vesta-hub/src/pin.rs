@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use vesta_core::{PairingAlertKind, Timestamp};
+use vesta_core::{PairingAlert, PairingAlertKind, Timestamp};
 
 use crate::dashboard::write_private;
 
@@ -464,7 +464,9 @@ struct Inner {
     memory: Mutex<Memory>,
     /// Held for a whole check or change: one at a time.
     checking: tokio::sync::Mutex<()>,
-    alerts: broadcast::Sender<PairingAlertKind>,
+    /// What admins hear from the Hub itself: the settings PIN chosen or
+    /// changed, and a phone set up again with it ([`Pins::announce`]).
+    alerts: broadcast::Sender<PairingAlert>,
 }
 
 /// The settings PIN of a running Hub: the one place that checks and
@@ -542,9 +544,16 @@ impl Pins {
         Some(Timestamp::now().checked_add(left).unwrap_or(Timestamp::MAX))
     }
 
-    /// "The settings PIN was chosen / changed", as it happens.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PairingAlertKind> {
+    /// "The settings PIN was chosen / changed", and what else the Hub
+    /// announces with it ([`Pins::announce`]), as it happens.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PairingAlert> {
         self.inner.alerts.subscribe()
+    }
+
+    /// Tells every admin listening something the settings PIN was used
+    /// for. Nobody listening is fine.
+    pub(crate) fn announce(&self, alert: PairingAlert) {
+        let _ = self.inner.alerts.send(alert);
     }
 
     /// Accepts `pin` if it is the settings PIN.
@@ -619,7 +628,10 @@ impl Pins {
                 PinChange::Changed => PairingAlertKind::PinChanged,
             };
             // No admin is listening: nobody to tell.
-            let _ = inner.alerts.send(alert);
+            let _ = inner.alerts.send(PairingAlert {
+                kind: alert,
+                phone: None,
+            });
             Ok(change)
         })
         .await
@@ -1044,7 +1056,7 @@ mod tests {
         let pins = Pins::default();
         let mut alerts = pins.subscribe();
         pins.set(Some("ignored"), "482915", false).await.unwrap();
-        assert_eq!(alerts.try_recv().unwrap(), PairingAlertKind::PinChosen);
+        assert_eq!(alerts.try_recv().unwrap().kind, PairingAlertKind::PinChosen);
         assert!(matches!(
             pins.set(None, "1111", true).await,
             Err(PinError::Wrong)
@@ -1059,7 +1071,10 @@ mod tests {
             pins.set(Some("482915"), "1111", true).await.unwrap(),
             PinChange::Changed
         );
-        assert_eq!(alerts.try_recv().unwrap(), PairingAlertKind::PinChanged);
+        assert_eq!(
+            alerts.try_recv().unwrap().kind,
+            PairingAlertKind::PinChanged
+        );
         assert!(matches!(
             pins.check("482915", true).await,
             Err(PinError::Wrong)
@@ -1265,6 +1280,9 @@ mod tests {
             "the new PIN works: {checked:?}"
         );
         assert!(store.inner.load().unwrap().unwrap().has_pin());
-        assert_eq!(alerts.recv().await.unwrap(), PairingAlertKind::PinChosen);
+        assert_eq!(
+            alerts.recv().await.unwrap().kind,
+            PairingAlertKind::PinChosen
+        );
     }
 }

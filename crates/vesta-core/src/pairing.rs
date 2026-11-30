@@ -312,6 +312,15 @@ pub enum PairingAlertKind {
     /// A phone used the home from away for the first time: "<name> was
     /// just used away from home for the first time". `phone` says which.
     UsedAway,
+    /// The settings PIN was typed on a phone, at home, so it can open
+    /// doors again after its faces or fingerprints changed: "The settings
+    /// PIN was typed on <name> so it can open doors again". `phone` says
+    /// which.
+    PhoneCheckAgain,
+    /// A wrong settings PIN was typed on a phone, to set up its check
+    /// again: "A wrong settings PIN was typed on <name>". `phone` says
+    /// which.
+    PhoneCheckWrongPin,
 }
 
 /// WebSocket: something about pairing (or the settings PIN) the people at

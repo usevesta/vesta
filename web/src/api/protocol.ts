@@ -305,6 +305,8 @@ const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
   code_reused: true,
   window_closed: true,
   used_away: true,
+  phone_check_again: true,
+  phone_check_wrong_pin: true,
   pin_chosen: true,
   pin_changed: true,
 }

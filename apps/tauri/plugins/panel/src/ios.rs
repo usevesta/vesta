@@ -6,6 +6,8 @@ use tauri::Runtime;
 use tauri::plugin::mobile::PluginInvokeError;
 use tauri::plugin::{PluginApi, PluginHandle};
 
+use super::{BiometryState, NotConfirmed};
+
 // `@_cdecl("init_plugin_vesta_panel")` in `PanelPlugin.swift`.
 tauri::ios_plugin_binding!(init_plugin_vesta_panel);
 
@@ -23,10 +25,46 @@ struct On {
     on: bool,
 }
 
+#[derive(Serialize)]
+struct ConfirmBiometry<'a> {
+    prompt: &'a str,
+    cancel: &'a str,
+}
+
+fn not_confirmed(error: PluginInvokeError) -> NotConfirmed {
+    match error {
+        PluginInvokeError::InvokeRejected(response) => {
+            NotConfirmed(response.code.or(response.message))
+        }
+        _ => NotConfirmed(None),
+    }
+}
+
 impl<R: Runtime> Panel<R> {
     /// Turns the idle timer off (the screen stays on while the app is in
     /// the foreground) or on again.
     pub fn set_keep_on(&self, on: bool) -> Result<(), PluginInvokeError> {
         self.0.run_mobile_plugin("setKeepScreenOn", On { on })
+    }
+
+    /// What is set up now, without a prompt; or why no check can be made.
+    pub fn biometry_state(&self) -> Result<BiometryState, NotConfirmed> {
+        self.0
+            .run_mobile_plugin("biometryState", ())
+            .map_err(not_confirmed)
+    }
+
+    /// The system's prompt showing `prompt` (Face ID or Touch ID only),
+    /// then the state read from that same check. Waits for the person,
+    /// without holding a thread: drop the future to stop waiting.
+    pub async fn confirm_biometry(
+        &self,
+        prompt: &str,
+        cancel: &str,
+    ) -> Result<BiometryState, NotConfirmed> {
+        self.0
+            .run_mobile_plugin_async("confirmBiometry", ConfirmBiometry { prompt, cancel })
+            .await
+            .map_err(not_confirmed)
     }
 }

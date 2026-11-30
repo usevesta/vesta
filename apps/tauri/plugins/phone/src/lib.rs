@@ -14,6 +14,11 @@
 //!   Keystore ([`Phone::seal`], [`Phone::open`]), and the app's no-backup
 //!   folder ([`Phone::no_backup_dir`]) for the sealed keys and the list of
 //!   homes, which Android leaves out of its backups.
+//! - The face or fingerprint check before a sensitive command, tied to
+//!   what was set up when the phone joined each home: a key of the home's
+//!   own in the Keystore that a face or finger added invalidates, made only
+//!   at a tie ([`Phone::tie_status`], [`Phone::tie`], [`Phone::check`],
+//!   [`Phone::forget_tie`]; `ConfirmTie.kt`).
 //! - A Wi-Fi multicast lock while the app is on screen, so the phone can
 //!   find its home on the Wi-Fi by name after the home's address changed.
 //! - The app's own scanner for the code on the wall panel (CameraX and
@@ -72,6 +77,21 @@ impl SealError {
         }
     }
 }
+
+/// A new tie (`ConfirmTie.kt`): the new key's name and the bytes it sealed
+/// (base64).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NewTie {
+    pub alias: String,
+    pub sealed: String,
+}
+
+/// Why the face or fingerprint check, or a tie, did not confirm: the name
+/// `PhonePlugin.kt` rejected with (`changed`, the prompt's errors such as
+/// `userCancel`, or why no check can be made such as `biometryNotEnrolled`),
+/// `None` when the plugin could not be asked at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotConfirmed(pub Option<String>);
 
 /// What the app's own scanner answered (`CodeScanner.kt`). Its `Debug`
 /// never shows what was read.
@@ -139,7 +159,7 @@ mod android {
     use tauri::plugin::PluginHandle;
     use tauri::plugin::mobile::PluginInvokeError;
 
-    use super::{CameraPermission, Scanned, SealError, SystemReader};
+    use super::{CameraPermission, NewTie, NotConfirmed, Scanned, SealError, SystemReader};
 
     /// `android/src/main/java/PhonePlugin.kt`.
     pub(super) const PACKAGE: &str = "com.usevesta.phone";
@@ -216,6 +236,55 @@ mod android {
     #[derive(Deserialize)]
     struct SystemReaderState {
         state: SystemReader,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TieStatusArgs<'a> {
+        alias: Option<&'a str>,
+        sealed: Option<&'a str>,
+    }
+
+    #[derive(Deserialize)]
+    struct TieStatus {
+        status: String,
+    }
+
+    #[derive(Serialize)]
+    struct TieArgs<'a> {
+        home: &'a str,
+        prompt: &'a str,
+        cancel: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct KeepTiesArgs<'a> {
+        aliases: &'a [String],
+    }
+
+    #[derive(Deserialize)]
+    struct Forgotten {
+        forgotten: u32,
+    }
+
+    #[derive(Serialize)]
+    struct CheckArgs<'a> {
+        alias: &'a str,
+        sealed: &'a str,
+        prompt: &'a str,
+        cancel: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct ForgetTieArgs<'a> {
+        alias: &'a str,
+    }
+
+    fn not_confirmed(error: PluginInvokeError) -> NotConfirmed {
+        match error {
+            PluginInvokeError::InvokeRejected(response) => NotConfirmed(response.message),
+            _ => NotConfirmed(None),
+        }
     }
 
     fn seal_error(error: PluginInvokeError) -> SealError {
@@ -320,6 +389,81 @@ mod android {
         /// Ends scan `ticket` and any before it, even one not started yet.
         pub fn cancel_scan(&self, ticket: u64) -> Result<(), PluginInvokeError> {
             self.0.run_mobile_plugin("cancelScan", ScanArgs { ticket })
+        }
+
+        /// What a home's tie says now, before any prompt (`ConfirmTie.kt`):
+        /// `tied`, `changed` or `notTied`.
+        pub fn tie_status(
+            &self,
+            alias: Option<&str>,
+            sealed: Option<&str>,
+        ) -> Result<String, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<TieStatus>("tieStatus", TieStatusArgs { alias, sealed })
+                .map(|answer| answer.status)
+        }
+
+        /// Makes a new key for `home` (under a name no key has) and,
+        /// through the system's prompt showing `prompt`, seals fresh bytes
+        /// with it. Waits for the person, without holding a thread: drop
+        /// the future to stop waiting (the key of a tie never answered is
+        /// swept later, [`Phone::keep_ties`]).
+        pub async fn tie(
+            &self,
+            home: &str,
+            prompt: &str,
+            cancel: &str,
+        ) -> Result<NewTie, NotConfirmed> {
+            self.0
+                .run_mobile_plugin_async::<NewTie>(
+                    "tie",
+                    TieArgs {
+                        home,
+                        prompt,
+                        cancel,
+                    },
+                )
+                .await
+                .map_err(not_confirmed)
+        }
+
+        /// The check before a sensitive command: the prompt, then the
+        /// home's key must open what [`Phone::tie`] sealed. Waits for the
+        /// person, as [`Phone::tie`]; `changed` without a prompt when it
+        /// never will.
+        pub async fn check(
+            &self,
+            alias: &str,
+            sealed: &str,
+            prompt: &str,
+            cancel: &str,
+        ) -> Result<(), NotConfirmed> {
+            self.0
+                .run_mobile_plugin_async::<()>(
+                    "check",
+                    CheckArgs {
+                        alias,
+                        sealed,
+                        prompt,
+                        cancel,
+                    },
+                )
+                .await
+                .map_err(not_confirmed)
+        }
+
+        /// Forgets every key of this kind but `aliases` (those the homes
+        /// keep): how many went. Does nothing while a prompt is open.
+        pub fn keep_ties(&self, aliases: &[String]) -> Result<u32, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<Forgotten>("keepTies", KeepTiesArgs { aliases })
+                .map(|answer| answer.forgotten)
+        }
+
+        /// Forgets a home's key.
+        pub fn forget_tie(&self, alias: &str) -> Result<(), PluginInvokeError> {
+            self.0
+                .run_mobile_plugin("forgetTie", ForgetTieArgs { alias })
         }
 
         /// Opens what [`Phone::seal`] made (base64 in, base64 out).
