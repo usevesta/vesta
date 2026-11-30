@@ -54,6 +54,7 @@ pub mod v2c {
 /// |---|---|---|
 /// | Smart Life / Tuya Smart | `tuya` | there is a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when it runs, or else when it was built ([`tuya_registration`]) |
 /// | Shelly (found on the home network, no sign-in) | `shelly` | always (`vesta_driver_shelly::ShellyDevices`) |
+/// | V2C (a car charger found on the home network, no sign-in) | `v2c` | always (`vesta_driver_v2c::V2cChargers`) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
     let mut providers: Vec<Arc<dyn AccountProvider>> = Vec::new();
@@ -62,6 +63,13 @@ pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     providers.push(own_devices_only(
         vesta_driver_shelly::DRIVER,
         Arc::new(vesta_driver_shelly::ShellyDevices::on_the_home_network()),
+    ));
+    // Nothing to register with either: the charger is found on the home
+    // network (it does not announce itself, so its own network is asked).
+    #[cfg(feature = "v2c")]
+    providers.push(own_devices_only(
+        vesta_driver_v2c::DRIVER,
+        Arc::new(vesta_driver_v2c::V2cChargers::on_the_home_network()),
     ));
     // `None` without a registration: the app is then simply not offered.
     #[cfg(feature = "tuya")]
@@ -153,7 +161,7 @@ fn tuya_provider(
 /// driver's secrets: one driver has no business reading another's. This
 /// crate is the only place that knows which driver an app belongs to.
 #[cfg_attr(
-    not(any(feature = "sim", feature = "tuya", feature = "shelly")),
+    not(any(feature = "sim", feature = "tuya", feature = "shelly", feature = "v2c")),
     allow(dead_code)
 )]
 fn own_devices_only(
@@ -504,6 +512,20 @@ mod tests {
         );
     }
 
+    /// Finding a charger needs no registration either. Only its name and
+    /// words are read here: a search is never started (there is a real
+    /// charger on the network this is developed on; the provider's own
+    /// tests ask pretend chargers on loopback only).
+    #[cfg(feature = "v2c")]
+    #[test]
+    fn the_v2c_chargers_are_offered() {
+        let v2c = account_providers()
+            .into_iter()
+            .find(|provider| provider.info().id == "v2c_chargers")
+            .expect("offered");
+        assert_eq!(v2c.info().name, "V2C");
+    }
+
     /// An app that only records which devices a sign-in was shown.
     struct Recorder(std::sync::Mutex<Vec<String>>);
 
@@ -571,12 +593,10 @@ mod tests {
         assert_eq!(offered, tuya_registration().is_some());
         if !offered {
             // Only what needs no registration is left (finding Shelly
-            // devices on the home network).
-            assert!(
-                account_providers()
-                    .iter()
-                    .all(|provider| provider.info().id == "shelly_devices")
-            );
+            // devices and V2C chargers on the home network).
+            assert!(account_providers().iter().all(|provider| {
+                ["shelly_devices", "v2c_chargers"].contains(&provider.info().id.as_str())
+            }));
         }
     }
 
