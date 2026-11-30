@@ -1248,6 +1248,10 @@ async fn the_logs_never_hold_an_invitations_secrets() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    // Other tests run on other threads with no subscriber: a log line one of
+    // them reached first, while this one was being set, can stay switched
+    // off for every thread. Asked again now, every line counts this one.
+    tracing::callsite::rebuild_interest_cache();
     let home = Home::start(&relays).await;
     let made = home.invite(PhoneRole::Member).await;
     let (key, claimed) = answer(&made.link, &relays).await;
