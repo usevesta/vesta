@@ -9,6 +9,10 @@
 //!   home is active: one at a time. Written to a temporary file and
 //!   renamed, mode `0600` on unix, with a `schema_version` (2; version 1
 //!   files, from before homes carried a lookup secret, are still read).
+//! - What ties the phone's check before a sensitive command to the faces
+//!   and fingers set up when it joined (`tie`, optional; `away-from-home.md`,
+//!   section 3): kept here so it goes with its home, opaque to the link (the
+//!   app reads it, and fails closed on what it cannot read).
 //! - The phone's private key for each home goes to a [`KeyStore`], never to
 //!   this file: the OS keystore where the app has one (see
 //!   [`SealedFileKeyStore`](crate::client::SealedFileKeyStore) and the
@@ -97,6 +101,11 @@ pub struct HomeEntry {
     /// A name given on this phone ("rename locally"); `None`: the home's own.
     pub name: Option<String>,
     pub added_at: Timestamp,
+    /// What ties this phone's check before a sensitive command to the faces
+    /// and fingers set up when it joined this home, as the app wrote it
+    /// ([`Homes::set_tie`]); `None`: not tied yet. Joining the home again
+    /// starts without one.
+    pub tie: Option<serde_json::Value>,
 }
 
 impl HomeEntry {
@@ -135,6 +144,9 @@ struct StoredHome {
     /// version cannot use never makes the whole file unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relays: Option<Vec<String>>,
+    /// Optional, opaque to the link: the app's ([`HomeEntry::tie`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tie: Option<serde_json::Value>,
 }
 
 impl StoredHome {
@@ -154,6 +166,7 @@ impl StoredHome {
             },
             name: self.name.clone(),
             added_at: self.added_at,
+            tie: self.tie.clone(),
         }
     }
 }
@@ -250,6 +263,7 @@ impl Homes {
             added_at: now,
             lookup: home.lookup,
             relays: home.relays.map(|relays| relays.to_strings()),
+            tie: None,
         };
         let entry = stored.entry();
         self.change(|file| {
@@ -333,6 +347,27 @@ impl Homes {
             home.name = name;
             Ok(())
         })
+    }
+
+    /// Keeps what ties this phone's check to the faces and fingers set up
+    /// now, for `hub`, in place of the one before, which it answers (the
+    /// app forgets what that one held, such as an Android key).
+    pub fn set_tie(
+        &self,
+        hub: &EndpointId,
+        tie: serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, HomesError> {
+        let mut before = None;
+        self.change(|file| {
+            let home = file
+                .homes
+                .iter_mut()
+                .find(|home| home.hub == *hub)
+                .ok_or(HomesError::NotFound)?;
+            before = home.tie.replace(tie);
+            Ok(())
+        })?;
+        Ok(before)
     }
 
     /// Makes `hub` the active home, or none. Use
@@ -877,6 +912,41 @@ mod tests {
         assert_eq!(homes.list().len(), 1);
         assert_eq!(homes.get(&hub).unwrap().home.role, PhoneRole::Member);
         assert_eq!(homes.key(&hub).unwrap().public(), new_key);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A home's tie is kept with it across a restart, answered back when a
+    /// new one replaces it, and gone when the phone joins the home again.
+    #[test]
+    fn a_tie_goes_with_its_home() {
+        let dir = temp_dir();
+        let homes = open(&dir);
+        let mut first = joined("Home", PhoneRole::Member);
+        let hub = first.home.hub;
+        homes.add(first).unwrap();
+        assert_eq!(homes.get(&hub).unwrap().tie, None);
+        let tie = serde_json::json!({ "kind": "ios_state", "state_hash": "AAEC" });
+        assert_eq!(homes.set_tie(&hub, tie.clone()).unwrap(), None);
+        drop(homes);
+
+        let homes = open(&dir);
+        assert_eq!(homes.get(&hub).unwrap().tie, Some(tie.clone()));
+        let next = serde_json::json!({ "kind": "ios_state", "state_hash": "AwQF" });
+        assert_eq!(homes.set_tie(&hub, next).unwrap(), Some(tie));
+        let elsewhere = crate::new_secret_key().unwrap().public();
+        assert!(matches!(
+            homes.set_tie(&elsewhere, serde_json::json!({})),
+            Err(HomesError::NotFound)
+        ));
+
+        first = joined("Home", PhoneRole::Member);
+        first.home.hub = hub;
+        homes.add(first).unwrap();
+        assert_eq!(
+            homes.get(&hub).unwrap().tie,
+            None,
+            "joined again: not tied yet"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
