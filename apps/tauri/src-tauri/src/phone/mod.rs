@@ -37,7 +37,11 @@ pub mod confirm;
 mod dev;
 #[cfg(any(all(target_os = "ios", debug_assertions), test))]
 mod dev_ios;
+#[cfg(target_os = "ios")]
+mod ios;
 mod keys;
+#[cfg(mobile)]
+mod network;
 mod scan;
 pub mod state;
 mod ui;
@@ -530,6 +534,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
 
     let mut options = ProxyOptions::new(Arc::new(ui::EmbeddedUi::new(app.asset_resolver())));
     options.measure = crate::measure_for_this_build();
+    // The kind of network before the proxy starts, so its first try at the
+    // home already knows it (`network.rs`).
+    #[cfg(target_os = "android")]
+    {
+        options.network = android::network_now(app);
+    }
+    #[cfg(target_os = "ios")]
+    let network = ios::watch(app);
+    #[cfg(target_os = "ios")]
+    if let Some((_, kind)) = &network {
+        options.network = *kind;
+    }
     // Finding the home again on the Wi-Fi when its address changed. Not on
     // iOS: Bonjour goes through the system there (`pairing.md`).
     #[cfg(not(target_os = "ios"))]
@@ -582,6 +598,11 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
 
     #[cfg(target_os = "android")]
     android::start(app);
+    // A change of network while the proxy was starting.
+    #[cfg(target_os = "ios")]
+    if let Some((changes, started)) = &network {
+        changes.flush(app, *started);
+    }
     #[cfg(all(desktop, debug_assertions))]
     dev::read_links(app);
     #[cfg(all(target_os = "ios", debug_assertions))]

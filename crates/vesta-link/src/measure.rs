@@ -13,6 +13,11 @@
 //!   it is one of n0's, which are public (any other relay is `own`: a
 //!   household's own domain, or an address). The lines can be pasted into
 //!   a report as they are.
+//! - The phone also writes each round of attempts to reach its home
+//!   ([`log_attempt`]): which way started when, and why plan B started
+//!   (its head start over, the home network failed, or mobile data), which
+//!   failed, and which connected after how long. That is how the head start
+//!   is measured.
 //! - Target `vesta::measure`, level info: `grep vesta::measure` finds them.
 
 use std::net::IpAddr;
@@ -166,6 +171,32 @@ pub fn log_path(side: &'static str, through: &'static str, conn: &Connection, ow
         rtt_ms = rtt.map_or(-1, |rtt| i64::try_from(rtt.as_millis()).unwrap_or(i64::MAX)),
         paths,
         "path in use"
+    );
+}
+
+/// One line about an attempt to reach the home, in a round that began
+/// `after` ago: `way` (`home-network` or `plan-b`), `what` happened
+/// (`started`, `failed`, `looking-up` the home by name after its cached
+/// addresses failed, `connected`, `none` when the round ends with no
+/// connection, or `interrupted` when the phone said mobile data meanwhile), `why` (for plan B: `head-start-over`,
+/// `home-network-failed`, `mobile-data`; otherwise `-`), and the kind of
+/// network the phone said it was on (`local`, `mobile`, `unknown`).
+pub fn log_attempt(
+    way: &'static str,
+    what: &'static str,
+    why: &'static str,
+    network: &'static str,
+    after: Duration,
+) {
+    tracing::info!(
+        target: "vesta::measure",
+        side = "phone",
+        way,
+        what,
+        why,
+        network,
+        after_ms = i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        "attempt"
     );
 }
 
