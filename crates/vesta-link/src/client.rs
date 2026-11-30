@@ -423,6 +423,11 @@ impl HomeConnection {
         self.through_relay
     }
 
+    /// The endpoint the connection was made on.
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
     /// The path in use goes through a relay right now ("the long way").
     pub(crate) fn on_relay_path(&self) -> bool {
         self.conn

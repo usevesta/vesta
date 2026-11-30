@@ -197,6 +197,10 @@ pub struct ProxyOptions {
     /// The kind of network the phone is on when the proxy starts; later
     /// changes through [`PhoneProxy::set_network`].
     pub network: NetworkKind,
+    /// The measurement log of the owner's real test ([`crate::measure`]):
+    /// a line about the path in use every 10 s. Off unless asked, never in
+    /// a release build ([`crate::measure::wanted`]).
+    pub measure: bool,
 }
 
 impl ProxyOptions {
@@ -221,6 +225,7 @@ impl ProxyOptions {
             relay_patience: Duration::from_secs(60 * 60),
             relay_slow_retry: Duration::from_secs(10 * 60),
             network: NetworkKind::Unknown,
+            measure: false,
         }
     }
 }
@@ -399,6 +404,7 @@ struct Inner {
     head_start: Duration,
     relay_patience: Duration,
     relay_slow_retry: Duration,
+    measure: bool,
     /// What the phone's system last said about the network.
     network: watch::Sender<upstream::NetworkReport>,
     status: Arc<watch::Sender<LinkStatus>>,
@@ -427,6 +433,7 @@ impl PhoneProxy {
             relay_patience,
             relay_slow_retry,
             network,
+            measure,
         } = options;
         let extra_origins = extra_origins
             .iter()
@@ -482,6 +489,7 @@ impl PhoneProxy {
             head_start,
             relay_patience,
             relay_slow_retry,
+            measure,
             network: watch::channel(upstream::NetworkReport {
                 kind: network,
                 seq: 0,
@@ -818,6 +826,7 @@ impl Inner {
                         relay_patience: self.relay_patience,
                         relay_slow_retry: self.relay_slow_retry,
                         network: self.network.subscribe(),
+                        measure: self.measure,
                     },
                 );
                 target.upstream = Some(upstream);

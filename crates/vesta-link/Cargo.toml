@@ -41,7 +41,10 @@ getrandom.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 mdns-sd = { workspace = true, optional = true }
-iroh.workspace = true
+# `unstable-net-report` only exposes `Endpoint::net_report` (no dependency
+# of its own), for the debug-only measurement log of the owner's real test
+# (`measure.rs`); "unstable": its shape may change in a minor version.
+iroh = { workspace = true, features = ["unstable-net-report"] }
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

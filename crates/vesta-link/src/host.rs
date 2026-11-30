@@ -180,6 +180,11 @@ pub struct LinkOptions {
     /// section 2): `away` is kept as what this home offers, and nothing
     /// starts until it is switched on again ([`PhoneLink::switch_away`]).
     pub away_switched_off: bool,
+    /// The measurement log of the owner's real test ([`crate::measure`]):
+    /// every 10 s, the path in use of each phone's connection and the
+    /// network report of the endpoint for away. Off unless asked, never in
+    /// a release build ([`crate::measure::wanted`]).
+    pub measure: bool,
     /// Tests only: the relay map the away endpoint uses instead of the
     /// one made from `away` (iroh's relay for tests, on loopback, with its
     /// own port for address discovery), trusted without checking its
@@ -204,6 +209,7 @@ impl LinkOptions {
             guests: GuestReach::Anywhere,
             away: None,
             away_switched_off: false,
+            measure: false,
             #[cfg(test)]
             relays: None,
             #[cfg(test)]
@@ -313,6 +319,8 @@ struct Shared {
     /// Counts up whenever an invitation changes: doors and held status
     /// requests look again.
     invite_changes: watch::Sender<u64>,
+    /// See [`LinkOptions::measure`].
+    measure: bool,
 }
 
 /// What phones are told about where the home can be reached, numbered.
@@ -1202,6 +1210,7 @@ impl LinkHost {
             guests,
             away,
             away_switched_off,
+            measure,
             #[cfg(test)]
             relays,
             #[cfg(test)]
@@ -1257,6 +1266,7 @@ impl LinkHost {
             invite_events,
             invite_waiting: Mutex::new(Vec::new()),
             invite_changes: watch::channel(0).0,
+            measure,
         });
         if lost {
             shared.tell([InvitationEvent::Lost]);
@@ -1988,6 +1998,20 @@ async fn serve_api(shared: &Shared, conn: Connection, away: bool) {
     ));
     let at_home = (!away || guest_home_only)
         .then(|| tokio::spawn(keep_at_home(conn.clone(), shared.own.clone())));
+    // The owner's real test: a line about this phone's path every 10 s,
+    // until the connection ends (it is closed below), with its last line.
+    if shared.measure {
+        let own = shared.own.clone();
+        let own: crate::measure::OwnAddrs =
+            Arc::new(move || own.read().unwrap_or_else(PoisonError::into_inner).clone());
+        tokio::spawn(crate::measure::follow(
+            "home",
+            if away { "away" } else { "home" },
+            None,
+            own,
+            conn.clone(),
+        ));
+    }
 
     while let Ok((send, recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
