@@ -156,6 +156,7 @@ impl EvChargerCommand {
             Self::SetChargingSchedule { enabled, windows } => Some(ChargingSchedule {
                 enabled: *enabled,
                 windows: windows.clone(),
+                set_elsewhere: Vec::new(),
                 origin: None,
             }),
             _ => None,

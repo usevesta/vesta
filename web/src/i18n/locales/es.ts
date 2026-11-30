@@ -719,6 +719,7 @@ export const es: Translation = {
       unknown: 'Las horas del cargador se verán aquí cuando se guarden desde esta pantalla.',
       unknownAsk: 'Abre «Cambiar horas» para ver las horas puestas en el cargador.',
       noneSet: 'El cargador no tiene horas de carga puestas.',
+      setElsewhere: 'El cargador también sigue estas horas. Se pusieron fuera de esta pantalla y solo se pueden cambiar allí.',
       otherAppHint: 'Los cambios hechos en la app del propio cargador no se ven aquí.',
       origin: {
         charger: 'Leídas del cargador {{age}}',

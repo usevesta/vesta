@@ -75,6 +75,33 @@ export function ScheduleSummary({ windows }: { windows: readonly ChargingWindow[
   )
 }
 
+/**
+ * Hours the charger also follows that cannot be changed from here (set
+ * outside this screen, in a place VESTA never writes): said in a line, then
+ * listed. Nothing when there are none.
+ */
+export function HoursSetElsewhere({ windows }: { windows: readonly ChargingWindow[] }) {
+  const { t } = useTranslation()
+  const text = useWindowText()
+  const unique = uniqueWindows(windows)
+  if (unique.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1" data-slot="hours-set-elsewhere">
+      <p className="flex items-start gap-1.5 text-sm leading-snug text-muted-foreground">
+        <Icon name="info" className="mt-0.5 size-4 shrink-0" />
+        {t('ev.hours.setElsewhere')}
+      </p>
+      <ul className="flex flex-col gap-0.5">
+        {unique.map((window, index) => (
+          <li key={index} className="text-base font-medium tabular-nums">
+            {text(window)}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 export interface HoursOriginProps {
   /** Where the hours on screen came from, and when (absent: not known). */
   origin?: ScheduleOrigin
@@ -355,6 +382,7 @@ function EditorBody({
             {t('ev.hours.add')}
           </Button>
         )}
+        <HoursSetElsewhere windows={schedule?.set_elsewhere ?? []} />
         {problem !== null && (
           <p role="status" className="flex items-start gap-1.5 text-sm leading-snug text-warning">
             <Icon name="warning" className="mt-0.5 size-4 shrink-0" />
