@@ -3,7 +3,7 @@
 Status: **design, revised after an adversarial review; for the owner's decisions; nothing built.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
 
 ## Why now
-The phone's app has joined and used a home on a real iPhone. When the owner took that iPhone off the home's Wi-Fi, it could not find the home. That is v1 working as designed: both endpoints use `RelayMode::Disabled` with no address lookup, the phone only dials home-network addresses (`client.rs`, `connect_within`), and the home refuses anything that does not arrive over IP before the handshake (`host.rs`, `accept_loop`). It is also the first thing a household tries.
+The phone's app has joined and used a home on a real iPhone. Taken off the home's Wi-Fi, that iPhone could not find the home. That is v1 working as designed: both endpoints use `RelayMode::Disabled` with no address lookup, the phone only dials home-network addresses (`client.rs`, `connect_within`), and the home refuses anything that does not arrive over IP before the handshake (`host.rs`, `accept_loop`). It is also the first thing a household tries.
 
 ## What is already decided
 Not reopened here; the design is built on it.
@@ -263,7 +263,7 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 - **Heavy things over plan B** (a large picture on a screen, many tiles at once) are slowed by the relay's limits. Commands and states are small.
 
 ## 7. Homes behind carrier-grade NAT
-The owner's home is behind carrier-grade NAT: no port forwarding is possible there.
+Homes behind carrier-grade NAT are common. The address on the outside of the household's router belongs to the carrier, not to the home, so no port can be forwarded there even by hand. The first real test will be run from such a home.
 
 **What is known:**
 - **iroh's own NAT tests** (`tests/patchbay/nat.rs` in iroh 1.5.0) use three kinds of NAT:
@@ -278,7 +278,7 @@ The owner's home is behind carrier-grade NAT: no port forwarding is possible the
   - RFC 6888 REQ-7 recommends endpoint-independent filtering.
   - RFC 6888 REQ-9: a carrier-grade NAT "MUST implement a protocol giving subscribers explicit control over NAT mappings", which "SHOULD be the Port Control Protocol".
 
-  Not every carrier follows them, and which kind the owner's carrier runs is not known.
+  Not every carrier follows them, and which kind of NAT a given carrier runs cannot be known in advance: it has to be measured.
 - **IPv6:** many carriers that put IPv4 behind carrier-grade NAT also give IPv6. Between two IPv6 addresses there is no NAT at all, only the router's firewall, which hole punching handles as it handles a typical home router. If both the home and the phone's mobile data have IPv6, the carrier's IPv4 NAT does not matter.
 - **n0's figures:** "roughly 9 out of 10 network configurations allow a direct connection", and failures concentrate "in some corporate firewalls or cellular networks". These are not figures for carrier-grade NAT, and no share is claimed here.
 
@@ -316,9 +316,9 @@ Every endpoint gets an explicit `RelayMode::Custom` with that relay, so no test 
 14. **Lookups:** none while the platform says mobile data (the network kind injected), and none while a plan-B connection lasts. On mobile data, no packet goes to a cached home-network address.
 15. **0-RTT:** the phone's plan-B endpoint keeps no TLS tickets, and a second connection sends no early data.
 
-**By the owner, for real.** Their iPhone on mobile data, against `vesta-hubd --home` on this Mac:
+**By the owner, for real.** A real iPhone on mobile data, against `vesta-hubd --home` on a Mac at home:
 - the hub on a spare port (not 18450, 18620 or 8080);
-- the Mac kept awake (`caffeinate`), behind the home's carrier-grade NAT;
+- the Mac kept awake (`caffeinate`), in a home behind carrier-grade NAT (the case to measure);
 - n0's public relays (or the relay chosen in decision 5).
 
 The run must show, and write down:
