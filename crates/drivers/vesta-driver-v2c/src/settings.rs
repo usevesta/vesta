@@ -43,15 +43,23 @@ fn text(en: &str, es: &str) -> LocalizedText {
 }
 
 /// The labels the person has to find on V2C's website on the way to the
-/// key, **exactly as the website shows them**. They are quoted on screen as
-/// they are, even a word the glossary keeps out of VESTA's own sentences
-/// ("token"); the words around them stay plain. Source: V2C's support page
-/// "Get token ID API REST cloud", which is in English. What the website
-/// shows in Spanish is still to be confirmed by someone who can sign in:
-/// until then both languages quote these. The only place they are written.
-const SITE_USER_MENU: &str = "User";
-const SITE_API_MENU: &str = "API";
-const SITE_KEY_BUTTON: &str = "Get token";
+/// key, **exactly as the website shows them** in each language (v2c.cloud,
+/// read in English and in Spanish by someone signed in). They are quoted on
+/// screen as they are, capitals included, even a word the glossary keeps out
+/// of VESTA's own sentences ("Token"); the words around them stay plain. In
+/// Spanish the first step is the person's own user, not a label, so the
+/// sentence says it ("Pulsa en tu usuario") instead of quoting it. These and
+/// the sentence in [`key_help`] are the only place they are written.
+pub(crate) const SITE_USER_MENU_EN: &str = "User";
+pub(crate) const SITE_API_MENU: &str = "API";
+pub(crate) const SITE_KEY_BUTTON_EN: &str = "Get Token";
+pub(crate) const SITE_KEY_BUTTON_ES: &str = "Obtener Token";
+
+/// A website's label as a sentence quotes it: on one line (a no-break space
+/// between its words), so it reads as the one thing to find there.
+fn on_one_line(label: &str) -> String {
+    label.replace(' ', "\u{a0}")
+}
 
 /// Where the key comes from and what it does, in the household's words.
 /// Also the instructions of the key's step when a charger is added.
@@ -67,10 +75,15 @@ pub(crate) fn key_help() -> Vec<LocalizedText> {
         ),
         LocalizedText::new(
             format!(
-                "Open “{SITE_USER_MENU}” (top left), then “{SITE_API_MENU}”, and press “{SITE_KEY_BUTTON}”. What it shows is the key: copy it."
+                "Open “{user}” (top left), then “{api}”, and press “{button}”. What it shows is the key: copy it.",
+                user = on_one_line(SITE_USER_MENU_EN),
+                api = on_one_line(SITE_API_MENU),
+                button = on_one_line(SITE_KEY_BUTTON_EN),
             ),
             format!(
-                "Abre «{SITE_USER_MENU}» (arriba a la izquierda), luego «{SITE_API_MENU}», y pulsa «{SITE_KEY_BUTTON}». Lo que aparece es la clave: cópiala."
+                "Pulsa en tu usuario (arriba a la izquierda), luego en «{api}» y después en «{button}». Lo que aparece es la clave: cópiala.",
+                api = on_one_line(SITE_API_MENU),
+                button = on_one_line(SITE_KEY_BUTTON_ES),
             ),
         ),
         text(

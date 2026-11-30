@@ -280,14 +280,23 @@ timers' numbering (`0/1` or `1/2`) and how soon the cloud's copy shows a write a
 here hides the editor until then: that is the owner's decision. Reading the hours (opening the
 editor) and the key's check use only `GET /device/reported`.
 
-The key is made on the **v2c.cloud** website, not in the phone app: sign in with the charger's
-V2C account, open **User** (top left) → **API** → **Get token** (V2C support page "Get token ID
-API REST cloud"). The panel's instructions quote those labels exactly as the website shows
-them, in quotation marks ("press “Get token”"): a label the person has to find on someone
-else's website is quoted as it is, even a word the glossary keeps out of VESTA's own sentences.
-Everything around the quotes stays plain. The labels are written in one place (`src/settings.rs`,
-`SITE_*`). The support page is in English; what the website shows in Spanish is still to be
-confirmed, and until then the Spanish instructions quote the same labels.
+The key is made on the **v2c.cloud** website, not in the phone app. Sign in with the charger's
+V2C account, then, as the website reads in each language:
+
+| Website in | The way to the key |
+|---|---|
+| English | **User** (top left) → **API** → **Get Token** |
+| Spanish | your own user (top left) → **API** → **Obtener Token** |
+
+The panel's instructions quote those labels exactly as the website shows them, capitals
+included, in quotation marks ("press “Get Token”", "después en «Obtener Token»"): a label the
+person has to find on someone else's website or app is quoted as it is, even a word the
+glossary keeps out of VESTA's own sentences. Everything around the quotes stays plain ("la
+clave", never that word outside the quote). In Spanish the first step is the person's own user,
+not a label, so the sentence says it ("Pulsa en tu usuario (arriba a la izquierda)") instead of
+quoting it. A quoted label stays on one line on screen (no-break spaces), so «Obtener Token»
+never breaks in two. The labels are written in one place (`src/settings.rs`, `SITE_*`), next to
+the sentences that quote them (`key_help`); the live check's own message uses the same ones.
 
 It goes in **two ways**, both brand-free on the Hub's side:
 
