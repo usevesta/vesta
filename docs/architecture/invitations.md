@@ -1,6 +1,6 @@
 # Inviting someone who isn't here
 
-Status: **design, revised after an adversarial review; for the owner's decisions. Nothing in it is built, and nothing in how pairing behaves changes with it.** It answers one question the owner asked about [`away-from-home.md`](away-from-home.md): *"Imagine we want to invite someone who is not at home."* This document lets an admin invite a person who is somewhere else, and lets that person join and use the home without ever having been there. It proposes a change to `AGENTS.md` rule 8 ([section 6](#6-the-proposal-for-rule-8)), which only the owner can accept. The decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by the adversarial review and its answers. Statements about iroh say where they were verified ([Sources](#sources-what-was-verified-and-where)).
+Status: **design, revised after an adversarial review; decided by the owner on 2026-11-30, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-11-30)); being built, one pull request per step of [the plan](#8-the-implementation-plan).** Step 1 (`vesta-link`: the link, the door, the exchange and the phone's side, as a library nothing reaches yet) is the first. **Nothing a household can use exists before step 5, and until then nothing in how pairing behaves changes.** It answers one question the owner asked about [`away-from-home.md`](away-from-home.md): *"Imagine we want to invite someone who is not at home."* This document lets an admin invite a person who is somewhere else, and lets that person join and use the home without ever having been there. It changes `AGENTS.md` rule 8 ([section 6](#6-the-new-wording-of-rule-8)): the owner accepted the new wording, and it goes into `AGENTS.md` in step 5, the pull request in which invitations become usable, so that the rules and the code agree at every commit. The decisions are listed at the end, followed by the adversarial review and its answers and the corrections found once the home's endpoint for away was built. Statements about iroh say where they were verified ([Sources](#sources-what-was-verified-and-where)).
 
 ## Why this needs a design
 Today's rules forbid it on purpose:
@@ -14,9 +14,11 @@ Three things make it hard. A link sent through a messenger is seen by more than 
 Not reopened here; the design is built on it.
 - **Reaching the home away from home** ([`away-from-home.md`](away-from-home.md)):
   - nothing is published, and phones learn the home's relays from the home;
+  - the home has two endpoints with the same key: the one on the home network, which never has a relay, and a second one for away, with the home's relays (built, #36: `host/away_endpoint.rs`);
   - the gate ignores every relayed sender that is not one of the home's current phones, before any handshake (built: `crates/vesta-link/src/host.rs`, `arrival`, `Pools`);
-  - pairing with the code on the panel is refused off the home network, in the hook (`may_pair`).
-- **The owner's decisions since that design** (recorded in it by the pull request that builds it): the home can be reached away from home by default (decision 2), and guests and sensitive commands work from away too (decisions 3 and 4).
+  - pairing with the code on the panel is refused off the home network, in the hook (`may_pair`), and the endpoint for away does not even offer it (it accepts `vesta/api/1` only).
+- **The owner's decisions in that design** (2026-11-30, recorded there): the home can be reached away from home by default (decision 2); guests can use the home from away (decision 3); sensitive commands work from away (decision 4), behind the phone's biometric prompt, **biometrics only** (no phone code as a fallback).
+- **This design's six decisions** (the owner, 2026-11-30, all as recommended; [below](#decisions-taken-by-the-owner-2026-11-30)).
 - **[`pairing.md`](pairing.md):**
   - roles (admin, member, guest until a date) fixed by the home, never asked for by the phone;
   - a key per home, made on the phone and never sent anywhere;
@@ -37,7 +39,7 @@ In the glossary's words; nothing says link, server, relay, IP, port or token. Th
 - **From an admin's phone, wherever it is.** That is the case the owner asked about: neither of the two people is at home. The phone has a share sheet, so the invitation goes out the way the admin writes to that person anyway.
 - **From the panel**, with the same steps. A wall tablet usually has nothing to send messages with, so the panel offers "Send" (the system's share sheet) only when the device has one, and "Copy" on a computer acting as the panel. It **never shows an invitation as a code to scan**: the code on the panel is for people who are there, and scanning an invitation with a phone's camera would open it on that phone.
 - **Only while the home can be used away from home.** The invitation's door is reached through the home's relays. If an admin has switched "Use it away from home" off, the panel and admin phones say how to turn it on instead. Switching it off cancels the open invitations.
-- **Guests only while guests may use the home from away** (`GuestReach::Anywhere`, the owner's decision 3). With guests at home only, the home would ignore an invited guest before the handshake, so "A guest" is not offered.
+- **Guests too.** The owner decided that guests can use the home from away (`away-from-home.md`, decision 3; `GuestReach::Anywhere`, the default), so "A guest" is offered. The other setting (`GuestReach::AtHome`) stays in the code, unsurfaced; a home set to it refuses guest invitations, since its gate would ignore an invited guest before the handshake.
 
 **Steps.** Every step is in the "Add a phone" flow the panel already has (`web/src/phones`), with one new choice at its start.
 
@@ -45,10 +47,10 @@ In the glossary's words; nothing says link, server, relay, IP, port or token. Th
 |---|---|---|
 | The choice, under "Add a phone" (admins only) | "Invite someone who isn't here". "They get a message, and use your home from their phone wherever they are." | "Invitar a alguien que no está aquí". "Recibe un mensaje y usa tu casa desde su móvil, esté donde esté." |
 | The home is for use at home only | "To invite someone who isn't here, first turn on Use it away from home in Settings." | "Para invitar a alguien que no está aquí, activa antes Usar fuera de casa en los ajustes." |
-| The settings PIN, always, on the panel and on a phone ([decision 4](#decisions-for-the-owner)) | "Enter the settings PIN". "Only people who know it can invite someone." | "Escribe el PIN de ajustes". "Solo quien lo sabe puede invitar a alguien." |
+| The settings PIN, always, on the panel and on a phone ([decision 4](#decisions-taken-by-the-owner-2026-11-30)) | "Enter the settings PIN". "Only people who know it can invite someone." | "Escribe el PIN de ajustes". "Solo quien lo sabe puede invitar a alguien." |
 | Who | "Who is it for?", a name ("Their name"; e.g. "Sam") | "¿Para quién es?", un nombre ("Su nombre"; p. ej. "Sam") |
 | As what | "Someone who lives here" ("Can use everything in the home."), or "A guest" ("Only for a while. It stops working by itself."), then "Until when?" (Tonight, Tomorrow night, One week, as today; never more than 31 days) | "Alguien de casa" ("Puede usar todo en casa."), o "Un invitado" ("Solo por un tiempo. Deja de funcionar solo."), luego "¿Hasta cuándo?" (como hoy; nunca más de 31 días) |
-| No admin from away ([decision 3](#decisions-for-the-owner)), one line under the choices | "To let someone change settings, add their phone at the wall panel." | "Para que alguien pueda cambiar ajustes, añade su móvil en la pantalla." |
+| No admin from away ([decision 3](#decisions-taken-by-the-owner-2026-11-30)), one line under the choices | "To let someone change settings, add their phone at the wall panel." | "Para que alguien pueda cambiar ajustes, añade su móvil en la pantalla." |
 | Send | "Send the invitation to {{name}}". "Send it the way you usually write to them. It works for one phone, until {{when}}." Buttons "Send" and "Copy" | "Envía la invitación a {{name}}". "Envíasela por donde le escribas normalmente. Sirve para un solo móvil, hasta {{when}}." Botones "Enviar" y "Copiar" |
 | The message the share sheet starts with (the person sending can change it) | "You're invited to use a home with VESTA. Open this on your phone. It works once, until {{when}}." and the invitation on its own line | "Te invitan a usar una casa con VESTA. Ábrelo en tu móvil. Sirve una sola vez, hasta {{when}}." y la invitación en su propia línea |
 | In the list of phones, until it ends | "{{name}} · invited, until {{when}}", with "Cancel the invitation" | "{{name}} · invitación hasta {{when}}", con "Cancelar la invitación" |
@@ -61,7 +63,7 @@ The message names neither the home nor the person: it stays in chat histories an
 | When | English | Spanish |
 |---|---|---|
 | A phone answered the invitation | "A phone opened {{name}}'s invitation". "Before letting it in, call {{name}} and ask for the number they see on their phone." Buttons "Enter the number" and "Don't let in" | "Un móvil ha abierto la invitación de {{name}}". "Antes de dejarlo entrar, llama a {{name}} y pídele el número que ve en su móvil." Botones "Escribir el número" y "No dejar entrar" |
-| The settings PIN, then the number pad (on the panel too, [decision 4](#decisions-for-the-owner)) | "The number on {{name}}'s phone" | "El número que ve {{name}} en su móvil" |
+| The settings PIN, then the number pad (on the panel too, [decision 4](#decisions-taken-by-the-owner-2026-11-30)) | "The number on {{name}}'s phone" | "El número que ve {{name}} en su móvil" |
 | A wrong number (3 tries; a wrong PIN does not count as one) | "That's not the number on {{name}}'s phone. Ask again. If they see a different number, or none, don't let this phone in." | "Ese no es el número del móvil de {{name}}. Pregúntale otra vez. Si ve un número distinto, o ninguno, no dejes entrar a este móvil." |
 | The third wrong number | "This phone wasn't let in. If {{name}} still wants to join, send a new invitation." | "Este móvil no ha entrado. Si {{name}} aún quiere unirse, envíale otra invitación." |
 | Let in | "{{name}} can now use {{home}}" | "{{name}} ya puede usar {{home}}" |
@@ -118,16 +120,22 @@ https://<pairing domain>/p#<base64url(payload)>
 payload = 2 (1 byte)
         ‖ the invitation's door: its endpoint id (32 bytes)
         ‖ the invitation's secret (16 bytes)
-        ‖ the last minute it can be answered: Unix minutes (4 bytes, big endian)
-        ‖ the number of relays (1 byte, 1 to 4)
-        ‖ for each: its length (1 byte) ‖ its host, with ":port" when not 443 (ASCII)
+        ‖ when it can no longer be answered: Unix minutes (4 bytes, big endian)
+        ‖ the home's relays, in `away::RelayList`'s payload form:
+          their number (1 byte; 1 to 6 here)
+          ‖ for each: its length (1 byte) ‖ host[:port], the port only when not 443 (ASCII)
 ```
 - **The same domain and path as the code** (`/p`): the page and the server behind it cannot tell an invitation from a code, and the phone's link filter needs no change. **Payload version 2** says it is an invitation.
-- **At most 201 bytes**, the longest version 1 payload. An app that knows only version 1 then reads as far as the version and says "Something needs an update" (`PayloadError::UnknownVersion`, `JoinOutcome::Outdated`). A longer payload would be refused before that as damaged, because `from_link` checks the length first; the first pull request also makes it read the version first. Relays are written as host names (each is `https://<host>/`), cut to what fits, the one the door is on first. With n0's four relays it is 162 bytes, 216 characters.
+- **At most 201 bytes**, the longest version 1 payload. An app that knows only version 1 then reads as far as the version and says "Something needs an update" (`PayloadError::UnknownVersion`, `JoinOutcome::Outdated`). A longer payload would be refused before that as damaged, because `from_link` checks the length first; the first pull request also makes it read the version first. Relays are written as `host[:port]` (each is `https://<host[:port]>/`), as many as fit, the one the door is on first. With n0's four relays it is 162 bytes, 216 characters.
+- **Its end in whole minutes.** The home rounds the invitation's end down to a minute, so the link and the home agree on it to the second.
 - **The secret is in the fragment**, like the code's: a browser never sends what follows `#` in a request ([below](#who-learns-what)).
 - **No hub key, no addresses, no home name.** The door's id is a fresh key the home made for this invitation alone, and it dies with it ([section 4](#4-the-invitations-own-door)).
-- **The relays** are the home's list ([`away-from-home.md`](away-from-home.md), decision 1: nothing is published, so the invitation hands them over). The phone accepts only plain host names, at most 4, as for a home's relays, and dials them only for this invitation.
-- **Strict decoding**, as for the code: an unknown version, a truncated or trailing byte, 0 or more than 4 relays, a host that is not a host name, are refused. `Debug` never prints it, and it is never logged.
+- **The relays** are the home's list ([`away-from-home.md`](away-from-home.md), decision 1: nothing is published, so the invitation hands them over), and the phone dials them only for this invitation. They are read as any list of a home's relays is (`away::RelayList`, [corrections](#corrections-after-the-homes-endpoint-for-away-was-built) 1 and 2):
+  - each is `host[:port]`, the host a name or an IP address (IPv6 in brackets), `https://` implied;
+  - at most 6 (`MAX_RELAYS`, the home's own limit), and as many as fit in 201 bytes;
+  - **at least 1 in an invitation**: a door is reached only through relays. The payload form itself accepts an empty list, as the list's other forms do (empty is how "switched off" is told), so the invitation's reader refuses it.
+- **No relay inside a network** ([correction](#corrections-after-the-homes-endpoint-for-away-was-built) 3). Reading the payload form (`RelayList::from_bytes`) applies the rule a phone applies to a list it receives from its home (`RelayList::received`): no private, shared, link-local, loopback or documentation address, no `localhost`, no single-label or local name. A link can therefore never send a phone to a relay inside the network it is on, whichever code reads it. The phone's resolver also keeps only global addresses for a relay's name (`GlobalOnly`, as for plan B), so a name cannot point inside a network either. The one exception is iroh's relay for tests on loopback, in the link crate's own unit tests only.
+- **Strict decoding**, as for the code: an unknown version, a truncated or trailing byte, 0 or more than 6 relays, a relay twice, a relay that is not `host[:port]` or that points inside a network, are refused. `Debug` never prints it, and it is never logged.
 - **Never a QR code.**
 
 ### What the secret is for
@@ -150,7 +158,7 @@ The phone knocks with **its own key for the home**, made when the person taps "O
 
 ### Single use, life, cancelling, how many
 - **Single use.** The first phone that completes the exchange ([section 4](#the-exchange-vestainvite1)) owns the invitation. Every later claim, from that same phone too, gets "Someone else used this invitation", and the admins are told. Looking at what it is for does not use it up.
-- **How long.** It can be answered for **24 hours** ([decision 5](#decisions-for-the-owner)). Once answered, it waits for an admin for up to 24 hours from that moment, and a phone let in has until the same end to collect what it needs. That extension helps only the phone that answered: the link itself is spent. Time is the wall clock, never counted as earlier than the latest time the home has seen (as for guests, `store.rs` `observe`), and the monotonic clock as well within a run (as for the window, `window.rs` `Moment`): setting the clock back keeps nothing open.
+- **How long.** It can be answered for **24 hours** ([decision 5](#decisions-taken-by-the-owner-2026-11-30)). Once answered, it waits for an admin for up to 24 hours from that moment, and a phone let in has until the same end to collect what it needs. That extension helps only the phone that answered: the link itself is spent. Time is the wall clock, never counted as earlier than the latest time the home has seen (as for guests, `store.rs` `observe`), and the monotonic clock as well within a run (as for the window, `window.rs` `Moment`): setting the clock back keeps nothing open.
 - **A guest's end** is fixed in the invitation, at most 31 days ahead whatever the PIN. If it comes before the invitation's own end, the invitation ends then.
 - **Cancelling.** Any admin, on the panel or an admin phone, from the list of phones, with no PIN (cancelling only takes access away). Its door closes at once. Removing the phone that made it cancels it too, and so does switching "Use it away from home" off.
 - **How many.** At most **4 open at once** per home: each is a door, an iroh endpoint with a relay connection.
@@ -179,7 +187,7 @@ When a phone answers, it and the door each compute **six digits from the exchang
 | A messenger account taken over, the number asked in the same chat | Not stopped | Not stopped: the attacker answers in the chat with their own number | **Not stopped**, the same way. Stopped only if the number is asked **by voice** of someone whose voice the admin knows, which is why every sentence says "call" |
 | The link changed on the way (a door of the attacker's) | Not stopped: the person joins the attacker's "home", the attacker answers the real invitation | Stopped if compared (one in a million) | Stopped (one in a million) |
 | An admin who does not bother | Lets anyone in | Lets anyone in | Cannot: there is no way on without a number |
-| A stolen admin phone with the PIN ([section 6](#6-the-proposal-for-rule-8)) | Not stopped | Not stopped (the thief holds both screens) | **Not stopped**. Limited by the announcements and the list, not by the number |
+| A stolen admin phone with the PIN ([section 6](#6-the-new-wording-of-rule-8)) | Not stopped | Not stopped (the thief holds both screens) | **Not stopped**. Limited by the announcements and the list, not by the number |
 | Someone standing next to the person, using their phone | Not stopped | Not stopped | Not stopped |
 
 **What a household that knows nothing about any of this will do:**
@@ -187,14 +195,14 @@ When a phone answers, it and the door each compute **six digits from the exchang
 - With numbers to compare, most glance and tap; some never call.
 - With a number to type, they cannot go on without asking for it. Some will ask by message rather than call, which still stops a forwarded or leaked invitation; it does not stop a messenger account taken over.
 
-**Recommendation: the number, typed by the admin with the PIN, for everyone invited from away, guests included** ([decision 2](#decisions-for-the-owner)). Guests skip approval at the panel today because the person adding them is standing in front of the panel. From away nothing stands in for that, and a guest from away can use the home from anywhere until the end time. **The cost:** a call (or a message) before anyone gets in, every time.
+**Decided (the owner, 2026-11-30, as recommended): the number, typed by the admin with the PIN, for everyone invited from away, guests included** ([decision 2](#decisions-taken-by-the-owner-2026-11-30)). Guests skip approval at the panel today because the person adding them is standing in front of the panel. From away nothing stands in for that, and a guest from away can use the home from anywhere until the end time. **The cost:** a call (or a message) before anyone gets in, every time.
 
 ## 4. The invitation's own door
 
-### Why not the home's own endpoint
-The obvious design puts the home's key and a secret in the link, and lets the home's gate admit the newcomer through a relay while the invitation is open. Read against iroh 1.5, that design gives too much to anyone who holds the link:
+### Why not one of the home's own endpoints
+The obvious design puts the home's key and a secret in the link, and lets the home's endpoint for away from home (its second endpoint, #36: the home's key, its relays, and IP sockets on any port) admit the newcomer through a relay while the invitation is open. The endpoint on the home network has no relay at all, so it could not be the door either. Read against iroh 1.5, that design gives too much to anyone who holds the link:
 - **The home's key would be in every chat history and backup for good.** With it, anyone can tell whether the home is online, and be told by the relay when it goes off ([`away-from-home.md`](away-from-home.md), "What the gate cannot stop yet").
-- **A completed handshake hands over the home's addresses.** iroh registers a connection and adds the endpoint's own addresses (its home-network addresses, and its public address from QUIC address discovery) to it as candidates **before** the `after_handshake` hook runs (`away-from-home.md`, review finding 3; `iroh-1.5.0/src/endpoint/connection.rs`, `conn_from_noq_conn`). Anyone holding the link could complete a handshake, so anyone holding the link would learn where the home is.
+- **A completed handshake hands over the home's addresses.** iroh registers a connection and adds the endpoint's own addresses (for the endpoint for away: its local addresses, and its public address from QUIC address discovery, which it runs with its relays) to it as candidates **before** the `after_handshake` hook runs (`away-from-home.md`, review finding 3; `iroh-1.5.0/src/endpoint/connection.rs`, `conn_from_noq_conn`). Anyone holding the link could complete a handshake, so anyone holding the link would learn where the home is.
 
 ### The invitation's endpoint
 For each invitation the home makes **a second iroh endpoint**, its door:
@@ -204,7 +212,7 @@ For each invitation the home makes **a second iroh endpoint**, its door:
 - **Opened when the invitation is made, and only then.** The home waits for the door to be on a relay (`Endpoint::online`; a person is waiting for the "Send" screen, so a few seconds are fine) and puts that relay first in the link.
 - **A relay the household runs with access control** (only listed keys carried, `away-from-home.md`'s remedy for the "home is online" leak) would not carry the door or the newcomer. Invitations are not offered with such a relay until the home can tell it to admit them.
 
-The home's own endpoint, and its gate, **do not change**. The newcomer's key is a stranger there, ignored like any other, until it is let in ([section 5](#5-what-does-not-change)).
+The home's two endpoints, and their gate, **do not change**. The newcomer's key is a stranger at both, ignored like any other, until it is let in ([section 5](#5-what-does-not-change)).
 
 ### Its gate, and its hook
 Before anything is computed or sent, as on the home's endpoint (`arrival`):
@@ -234,7 +242,7 @@ One bidirectional stream per request, a small JSON message each way, after the h
 
 **From the answering phone's own key only** (the hook checks the TLS key):
 - `Status` → `Waiting { h }`, `NotLetIn`, `Ended`, or `LetIn { home: the home's endpoint id, home_id, home_name, role, guest_until, lookup, relays }`. The home holds the stream for up to 25 s while nothing changes, so a phone on the waiting screen hears at once. `Waiting` repeats `h`, for a phone that lost `Revealed`; it is checked against `c` like the first.
-- `LetIn` is **the first time this phone learns the home's key.** The phone checks that `home_id` gives the `home_tag` of the `Offer`, and that it has no home with that key or that id. Then it moves its key from the door's id to the home's and saves the entry, as joining does. **An invitation never replaces a home already on the phone**: a door that named another home's key in `LetIn` would otherwise overwrite it. It then dials the home's key through its relays, and the home's gate now lets it in ([`away-from-home.md`](away-from-home.md), section 1).
+- `LetIn` is **the first time this phone learns the home's key.** The phone checks that `home_id` gives the `home_tag` of the `Offer`, and that it has no home with that key or that id. Then it moves its key from the door's id to the home's and saves the entry, as joining does. **An invitation never replaces a home already on the phone**: a door that named another home's key in `LetIn` would otherwise overwrite it. It then dials the home's key through its relays, reaching the home's endpoint for away, whose gate now lets it in ([`away-from-home.md`](away-from-home.md), section 1).
 - Once the home has seen this phone's first connection, the invitation is done and its door closes.
 
 **Letting in, on the home's side:** an admin, on the panel or a phone, enters the PIN, checked and counted as the PIN always is, and then the number. A wrong PIN never counts as a wrong number. The number is compared in constant time with the one the home computed. On a match the home adds the claimant's key to its phones with the invitation's role and end, and records which phone (or the panel) invited it. It never touches an existing entry: step 1 refused existing keys, and the check is made again here. After three wrong numbers the claim is refused. Either way the phone is told on its next `Status`.
@@ -279,15 +287,15 @@ The phone's later connections to the home itself are an ordinary phone's: plan B
 
 ## 5. What does not change
 - **The code on the panel** stays for people who are there, and is refused from away on every path ([`away-from-home.md`](away-from-home.md), "Pairing stays impossible from outside, on every path"). The pairing hook, the window and its rotation are untouched.
-- **The home's gate**: only the home's current phones get through a relay. Invitations never add anything to it; a phone let in is a phone.
+- **The home's two endpoints and their gate**: only the home's current phones get through a relay, to the endpoint for away; the endpoint on the home network never has a relay. Invitations never add anything to either; a phone let in is a phone.
 - **Keys never leave a phone.** The new phone makes its key and keeps it in its keystore before it claims, as for the code.
 - **The role, and a guest's end, are the invitation's.** The claim carries neither, and the home adds the phone with the invitation's grant. A phone that is already one of the home's does not answer an invitation (`home_tag`), and the home never lets an invitation change an existing phone.
 - **A phone never loses a home to an invitation**: `LetIn` for a home it already has is refused.
 - **Removing works the same**: from the panel or an admin phone, with the PIN for someone who lives here, at once, wherever the phone is.
 - **iOS and Android need no new permission**: no camera, and no Local Network (the phone never dials a home-network address for an invitation; it may later, once it is a phone of the home and is at home).
 
-## 6. The proposal for rule 8
-**The sentences**, to replace rule 8's first bullet in `AGENTS.md` if the owner accepts them:
+## 6. The new wording of rule 8
+**The sentences**, to replace rule 8's first bullet in `AGENTS.md`. The owner accepted them (decision 1, 2026-11-30). They go into `AGENTS.md` in step 5 of [the plan](#8-the-implementation-plan), the pull request in which invitations become usable by a household, so that the rules and the code agree at every commit; until then rule 8 stays as it is, and so does the code a household can reach.
 
 > - **Joining a home:**
 >   - **At home**, a phone scans a QR code shown on the Hub's own screen, containing the Hub's public key and a single-use 128-bit secret that rotates while shown. It is accepted only from the home network, never through a relay. Physical presence is required but not sufficient: adding anyone other than a time-limited guest also needs an admin's approval (the settings PIN, or an admin phone).
@@ -301,25 +309,25 @@ The goal in `pairing.md` ("Being in the home is required, but not enough") becom
   - **The PIN alone** stays useless from away: invitations are made at the panel (in the house) or from an admin's phone.
   - **A member's phone and the PIN:** useless too, since members cannot invite.
   - **An admin's phone, unlocked, and the PIN** (watched over a shoulder, written on the fridge): with invitations, the thief can invite phones of their own from anywhere, as members or guests, and let them in. **Those phones stay after the stolen phone is removed.** That is the real change: a stolen admin phone's access used to end with its removal; now it can be made to outlive it.
-- **An admin's stolen unlocked phone without the PIN** can do what it could under [`away-from-home.md`](away-from-home.md): use the home from anywhere until removed, sensitive commands included by the owner's decision 4. It cannot invite or let anyone in.
+- **An admin's stolen unlocked phone without the PIN** can do what it could under [`away-from-home.md`](away-from-home.md): use the home from anywhere until removed, and sensitive commands too (the owner's decision 4) if the thief gets past the phone's biometric prompt. That prompt is biometrics only (the owner's decision, 2026-11-30: no phone code as a fallback). A thief who knows the phone's code can still add a face or finger of their own, until the check is tied to the ones set up when the phone joined (`away-from-home.md`, "What biometrics only does not stop yet"). It cannot invite or let anyone in.
 
 **What limits it, all of it buildable now:**
-- **The PIN for every invitation and every letting-in**, on the panel and on a phone ([decision 4](#decisions-for-the-owner)), checked and counted at the home: 5 tries, then a lock that doubles, saved before each guess ([`pairing.md`](pairing.md), "The settings PIN").
+- **The PIN for every invitation and every letting-in**, on the panel and on a phone ([decision 4](#decisions-taken-by-the-owner-2026-11-30)), checked and counted at the home: 5 tries, then a lock that doubles, saved before each guess ([`pairing.md`](pairing.md), "The settings PIN").
 - **The PIN is changed only at the panel.** Otherwise the thief could change it from away, and the household could no longer remove the phones the thief let in, nor the stolen phone. On the wall tablet there is no way to reset it short of setting the home up again. Today any admin phone can change it (`PUT /api/v1/settings-pin`); pull request 2 refuses it from a phone.
-- **No admin by invitation** ([decision 3](#decisions-for-the-owner)): a thief cannot make a second admin to invite more after the first is removed.
+- **No admin by invitation** ([decision 3](#decisions-taken-by-the-owner-2026-11-30)): a thief cannot make a second admin to invite more after the first is removed.
 - **A guest by invitation lasts at most 31 days**, whatever the PIN.
 - **Announced where the household is**: on the panel's main screen and on every other admin phone, each with its own "seen", so clearing them on the stolen phone hides nothing.
 - **The list of phones says who invited whom** ("Joined from away · invited from Alex's phone"). Removing a phone offers to remove the phones it invited, and cancels its open invitations.
 - **At most 4 open invitations**, each answerable for 24 hours.
-- **Not done, and why:** a rule that a second admin must let in what the first invited would stop a lone thief, but many homes have one admin. It is offered as an option ([decision 4](#decisions-for-the-owner)), off by default.
+- **Not done, and why:** a rule that a second admin must let in what the first invited would stop a lone thief, but many homes have one admin. It is an option ([decision 4](#decisions-taken-by-the-owner-2026-11-30)), off by default.
 
 ## 7. Alternatives, and why not
 | | What it is | What it gives up | Why not |
 |---|---|---|---|
 | **Only when both phones are at home** (today's sketch in `pairing.md`) | An admin's phone at home shows or sends an invitation; it is accepted only on the home network | Nothing of today's rules | It does not answer the question: the person is not there. It only helps devices without a camera, which can already be added from a debug build's terminal |
-| **Guests from away, members only at home** | As designed, but only "A guest" can be chosen when inviting | A family member abroad stays a guest (at most 31 days at a time) until they come home and scan the code | A real option, and the narrower one: a stolen admin phone with the PIN can then only make phones that end by themselves within 31 days. **Offered to the owner** ([decision 1](#decisions-for-the-owner)) |
-| **An invitation that works once the person arrives** | Sent from away; accepted only on the home network (the person must come to the house's Wi-Fi), with no number to compare | Nothing of today's rules: presence stays required | It lets the admin be away, not the person, and the person in the owner's question is not at home. It would replace the "without a camera" sketch well. **Offered to the owner** as the narrowest choice ([decision 1](#decisions-for-the-owner)) |
-| **The home's own endpoint as the door** | The link carries the home's key; the home's gate lets the newcomer through while the invitation is open | — | Every invitation would leave the home's key in chat histories for good, and anyone holding it would get the home's addresses from the handshake ([section 4](#why-not-the-homes-own-endpoint)) |
+| **Guests from away, members only at home** | As designed, but only "A guest" can be chosen when inviting | A family member abroad stays a guest (at most 31 days at a time) until they come home and scan the code | A real option, and the narrower one: a stolen admin phone with the PIN can then only make phones that end by themselves within 31 days. **Offered to the owner, who chose the wider design** ([decision 1](#decisions-taken-by-the-owner-2026-11-30)) |
+| **An invitation that works once the person arrives** | Sent from away; accepted only on the home network (the person must come to the house's Wi-Fi), with no number to compare | Nothing of today's rules: presence stays required | It lets the admin be away, not the person, and the person in the owner's question is not at home. It would replace the "without a camera" sketch well. **Offered to the owner** as the narrowest choice, **not chosen** ([decision 1](#decisions-taken-by-the-owner-2026-11-30)) |
+| **The home's own endpoint as the door** | The link carries the home's key; the home's gate lets the newcomer through while the invitation is open | — | Every invitation would leave the home's key in chat histories for good, and anyone holding it would get the home's addresses from the handshake ([section 4](#why-not-one-of-the-homes-own-endpoints)) |
 | **The door's key derived from the link** | Nothing to store on the home | — | Anyone holding the link could take the door's place at the relay (a relay delivers to the newest connection of a key) and pretend to be the home to the person |
 | **A key derived from the secret that every holder knocks with** (this design's first draft) | The door's gate could ignore every key but one before the handshake | — | Every holder shares that key at the relay, which delivers only to the newest connection of a key, while iroh's client merely logs that it was displaced and does not reconnect: anyone holding the link could keep the person out, silently, for the invitation's whole life. And the claim's key would not be proven by TLS ([review](#adversarial-review), findings 4 and 5) |
 | **A tap, or numbers compared by eye** | Less to do for the admin | — | [Section 3](#three-ways-to-approve-and-what-each-stops): they stop nothing the single use does not, unless the household compares, and most will not |
@@ -329,12 +337,13 @@ The goal in `pairing.md` ("Being in the home is required, but not enough") becom
 ## 8. The implementation plan
 Each is one pull request with its tests. **CI runs every test on loopback with iroh's relay for tests**, as the gate's tests do (`host/gate_tests.rs`: `run_relay_server`, a self-signed certificate, the endpoints given that relay explicitly), with no internet and nothing sent to n0.
 
-**What it needs first:** [`away-from-home.md`](away-from-home.md)'s pull request 2 (the home's endpoint with relays, `LinkOptions::away`, the relay list in `PairResponse` and on change) for the home's side, and its pull request 3 (the phone's plan B) for the new phone's first connection to the home. Both are being built.
+**What it needs first** ([correction](#corrections-after-the-homes-endpoint-for-away-was-built) 4): [`away-from-home.md`](away-from-home.md)'s pull request 2, which gave the home **a second endpoint** for away, with the home's key and its relays (#36: `host/away_endpoint.rs`, `LinkOptions::away`, the relay list in `PairResponse` and in `LinkInfo`; the endpoint on the home network has no relay), and its pull request 3, the phone's plan B, for the new phone's first connection to the home (#40). Both are merged.
 
 1. **The invitation in `vesta-link`** (library; nothing uses it yet).
-   - **Contents:** the version 2 payload, and `from_link` reading the version before the length; `invitations.json`; the door (relay-only endpoint, its gate, its two pools, its hook, `vesta/invite/1` with the commitment and the number); on the phone's side `client::invitation` (look, claim, status, `LetIn` saved as a join that never replaces a home); `PhoneLink` gains make, list, cancel, let in, refuse; `LinkEvent` gains the invitation's events; `clients.json` records which phone, or the panel, invited a phone (an optional field, so an older hub keeps reading it).
+   - **Contents:** the version 2 payload, and `from_link` reading the version before the length; `invitations.json`; the door (relay-only endpoint, its gate, its two pools, its hook, `vesta/invite/1` with the commitment and the number); on the phone's side `client::invitation` (look, claim, status, `LetIn` saved as a join that never replaces a home); `LinkHost` gains make, list, cancel, let in, refuse and the invitation's events; `clients.json` records which phone, or the panel, invited a phone (an optional field, so an older hub keeps reading it).
+   - **Not `PhoneLink` and `LinkEvent` yet:** `vesta-hub` implements `PhoneLink` twice (`memory_link.rs` and its tests) and matches every `LinkEvent`, so changing them is pull request 2's, in the hub. In this one the calls and the events are `LinkHost`'s own, and nothing in the hub or the apps calls them.
    - **Tests:**
-     - The link: a round trip; every truncation; an unknown version; 0 or 5 relays; a host that is not a host name; n0's four relays fit in 201 bytes and a longer list is cut, the door's relay kept; an app reading only version 1 says it needs an update; `Debug` and the logs (captured at every level) never hold the secret.
+     - The link: a round trip; every truncation; an unknown version; 0 or 7 relays; a relay that is not `host[:port]`; a relay inside a network, as an address or a name, on loopback too outside the crate's unit tests; n0's four relays fit in 201 bytes and a longer list is cut, the door's relay kept; an app reading only version 1 says it needs an update; `Debug` and the logs (captured at every level) never hold the secret.
      - A phone with nothing but the invitation, relay-only, joins after the number is typed, then reaches the home's own endpoint through the relay and opens an API stream.
      - Not let in: refused; three wrong numbers; the invitation ending while it waits; cancelled while it waits (the door goes silent).
      - Single use: a second phone gets `Used`, before and after the first is let in, and the event is raised once; the first phone claiming again gets `Used` too; a `Status` from it after a lost `Revealed` gives the same `h`.
@@ -345,64 +354,62 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
      - The door's gate and hook: 100 made-up keys take at most the door's pool, never the claimant's, and get nothing without the secret; a relay double that stamps a key other than the one its handshake proves gets nothing for it.
      - No addresses: the phone's connection to the door has only a relay path, and the door's endpoint reports no direct address and no QUIC address discovery.
      - The home's own endpoint: the claimant's key before it is let in is ignored through the relay; after it, it gets in.
-     - The role and end: a claim cannot change them; a guest invitation over 31 days is refused; a guest invitation is refused while guests are for use at home only; a guest invitation whose end passes ends the invitation.
+     - The role and end: a claim cannot change them; an admin invitation is refused; a guest invitation over 31 days is refused; a guest invitation is refused on a home set to keep guests at home (`GuestReach::AtHome`, unsurfaced); a guest invitation whose end passes ends the invitation.
      - Time: the clock set back neither keeps an invitation open nor brings one back.
      - A restart: an open invitation, and a waiting claim, survive it on the same folder, with the same number; a damaged `invitations.json` drops them and raises an event.
      - 0-RTT: the phone's invitation endpoints keep no tickets; the source check for `into_0rtt` covers the door.
      - Removing the phone that made an invitation cancels it.
-   - **Needs the owner:** decisions 1, 2, 3 and 5.
+   - **Needed the owner's** decisions 1, 2, 3 and 5: taken.
 
 2. **The home's API and notices in `vesta-hub`.**
    - **Contents:** `POST /api/v1/invitations` (admins; the PIN; the role, a guest's end, the name), `GET /api/v1/invitations`, `DELETE /api/v1/invitations/{id}` (admins, no PIN), `POST /api/v1/invitations/{id}/let-in` (admins; the PIN, then the number; on the panel too), `POST /api/v1/invitations/{id}/refuse`; the link itself only in the answer to the admin who made it, never in a list, a log or a WebSocket message; `notices.json` with a "seen" per viewer; `pairing_alert` kinds for invitations; "invited from" in the list of phones; `PUT /api/v1/settings-pin` refused from a phone.
    - **Tests:** `tests/phones.rs` and `tests/phone_api.rs` style: every role against every route; the PIN counted on the wrong-PIN path, and a wrong PIN never counted as a wrong number; three wrong numbers; notices seen by one viewer still unseen by others; the link absent from every answer but the first and from the logs; changing the PIN from a phone refused; end to end with `vesta-hubd --dev` and the web's e2e (the panel's flow, with the claim made by the `vesta-link` example from the test).
-   - **Needs the owner:** decisions 4 and 6.
+   - **Needed the owner's** decisions 4 and 6: taken.
 
 3. **The panel's and admin phone's screens** (`web/src/phones`): "Invite someone who isn't here", the share sheet and "Copy", the invitations in the list, the PIN and the number pad, the notices banner on the panel's main screen, "Remove them too?".
    - **Tests:** web unit tests of the store and the flow; e2e against `vesta-hubd --dev`.
    - **The share sheet** on the phones comes from the phone plugin (Android `ACTION_SEND`; iOS once the plugin has an iOS side, [`pairing.md`](pairing.md), "Moving iOS behind the same commands"); "Copy" works everywhere.
-   - **Needs the owner:** decision 6.
+   - **Needed the owner's** decision 6: taken.
 
 4. **The invited phone** (`apps/tauri`, `web/src/phone`): a version 2 link from the system or from "I have an invitation"; "Open", look, join, waiting with the number, every ending, the invitation kept in `homes.json` without its secret; then the home as usual.
    - **Tests:** `phone/tests.rs` against a real home and the test relay (joined after the number; every ending; nothing sent before "Open"; nothing logged, at every level); web unit tests; the Android emulator with the link sent as an intent (as for the code), against a home on this machine whose door uses the test relay.
    - **Before invitations ship:** the pairing domain is the project's, served with the policy as a header, with the page's text and its verification files. Without the files, "I have an invitation" is the way in.
-   - **Needs the owner:** decision 6, and [`away-from-home.md`](away-from-home.md)'s pull request 3 merged.
+   - **Needed** the owner's decision 6 (taken) and [`away-from-home.md`](away-from-home.md)'s pull request 3 (merged, #40).
 
-5. **`AGENTS.md` and the docs**, if decision 1 accepts invitations from away: rule 8 as in section 6, `pairing.md`'s goal and threat model rows as built.
+5. **`AGENTS.md` and the docs**, in the pull request that makes invitations usable by a household (decision 1 accepted them): rule 8 as in [section 6](#6-the-new-wording-of-rule-8), `pairing.md`'s goal and threat model rows as built. Not before, so that the rules and the code agree at every commit.
 
 6. **The real test, by the owner**: an admin's phone on mobile data invites a second phone, also on mobile data, through a real messenger. The run writes down: the second tap after installing; the number read over a call; the seconds from "Join" to the home's screens; the panel's banner; a second phone answering the same invitation; the invitation cancelled and the person's phone saying it cannot reach the home; a stolen-phone drill (the invited phone removed, the inviting phone removed, "Remove them too?").
 
-## Decisions for the owner
-In the order they block the work.
+## Decisions taken by the owner (2026-11-30)
+The owner read the six decisions below and answered: **all as recommended.** They are recorded here with their costs left as they were put to him, in the order they blocked the work.
 
-1. **Invitations from away at all, and how wide** (blocks everything).
-   - **Recommendation:** as designed: members and guests, invited and let in from anywhere.
-   - **Cost:** rule 8 changes ([section 6](#6-the-proposal-for-rule-8)). A stolen unlocked admin phone **with the PIN** can make phones that outlive its removal, limited by the announcements, the list, no admins by invitation, and the PIN changed only at the panel.
-   - **Narrower, guests only from away:** members still join only at home with the code. Anything made from a stolen admin phone ends by itself within 31 days. A relative abroad is a guest until they come home.
-   - **Narrowest, an invitation that works once the person arrives:** the admin can be away, the person must come to the house's Wi-Fi. Rule 8's presence stays. It does not answer "someone who is not at home".
-2. **How a phone is let in** (blocks pull request 1: the exchange carries the number).
-   - **Recommendation:** the number on the person's phone, typed by an admin with the PIN, for members and guests alike.
-   - **Cost:** a call (or a message) every time. Without a call, a messenger account taken over is not stopped.
-   - **A tap instead:** easier, and the invitation becomes a bearer token: whoever opens it first is in. **Compared by eye:** as strong only when the household compares.
-3. **Admins by invitation** (blocks pull request 1: what a grant may hold).
-   - **Recommendation:** never. An admin is added with the code on the panel; there is no way yet to raise a phone's role.
-   - **Cost:** an admin who lives abroad cannot be one until they come once. A thief cannot make a second admin from a stolen phone.
-4. **The PIN, and a second admin** (blocks pull request 2).
-   - **Recommendation:** the settings PIN for making an invitation and for letting a phone in, on the panel and on a phone; the PIN changed only at the panel. No second admin required (an option, off).
-   - **Cost:** an admin who forgot the PIN cannot invite from away. An admin away cannot change the PIN. Today admin phones are asked for the PIN for adding someone who lives here anyway ([`pairing.md`](pairing.md), "Known gaps").
-   - **The key alone instead:** an admin's stolen unlocked phone could invite without anything else.
-5. **How long, and how many** (blocks pull request 1).
-   - **Recommendation:** 24 hours to be answered, then 24 hours for an admin to let in; at most 4 open.
-   - **Cost:** a person who opens it two days later needs a new one. Longer means longer in chat histories unspent.
-6. **The words** (blocks pull requests 2 to 4).
-   - **Recommendation:** the sentences in [section 1](#1-the-story-for-the-two-people).
-   - **Cost:** "call {{name}}" asks a household for a step it may find odd; it is the step that makes the number mean something.
+1. **Invitations from away at all, and how wide.** **Decided: members and guests, invited and let in from anywhere.**
+   - **Cost, as accepted:** rule 8 changes ([section 6](#6-the-new-wording-of-rule-8)). A stolen unlocked admin phone **with the PIN** can make phones that outlive its removal, limited by the announcements, the list, no admins by invitation, and the PIN changed only at the panel.
+   - **Not chosen, narrower, guests only from away:** members still join only at home with the code. Anything made from a stolen admin phone ends by itself within 31 days. A relative abroad is a guest until they come home.
+   - **Not chosen, narrowest, an invitation that works once the person arrives:** the admin can be away, the person must come to the house's Wi-Fi. Rule 8's presence stays. It does not answer "someone who is not at home".
+2. **How a phone is let in.** **Decided: the number on the person's phone, typed by an admin with the settings PIN, for members and guests alike.**
+   - **Cost, as accepted:** a call (or a message) every time. Without a call, a messenger account taken over is not stopped.
+   - **Not chosen, a tap:** easier, and the invitation becomes a bearer token: whoever opens it first is in. **Not chosen, compared by eye:** as strong only when the household compares.
+3. **Admins by invitation.** **Decided: never.** An admin is added with the code on the panel; there is no way yet to raise a phone's role.
+   - **Cost, as accepted:** an admin who lives abroad cannot be one until they come once. A thief cannot make a second admin from a stolen phone.
+4. **The PIN, and a second admin.** **Decided: the settings PIN for making an invitation and for letting a phone in, on the panel and on a phone; the PIN changed only at the panel; a second admin's approval as an option, off by default.**
+   - **Cost, as accepted:** an admin who forgot the PIN cannot invite from away. An admin away cannot change the PIN. Today admin phones are asked for the PIN for adding someone who lives here anyway ([`pairing.md`](pairing.md), "Known gaps").
+   - **Not chosen, the key alone:** an admin's stolen unlocked phone could invite without anything else.
+5. **How long, and how many.** **Decided: 24 hours to be answered, then 24 hours for an admin to let in; at most 4 open.**
+   - **Cost, as accepted:** a person who opens it two days later needs a new one. Longer means longer in chat histories unspent.
+6. **The words.** **Decided: the sentences in [section 1](#1-the-story-for-the-two-people), as drafted.**
+   - **Cost, as accepted:** "call {{name}}" asks a household for a step it may find odd; it is the step that makes the number mean something.
 
-Not asked, decided here (say if not):
+Two more decisions of the owner's from the same day touch this design, both recorded in [`away-from-home.md`](away-from-home.md):
+- **Guests can use the home from away** (its decision 3). "A guest" is offered when inviting; the refusal of guest invitations stays in the code for a home set to keep guests at home, which nothing offers ([section 1](#the-admin)).
+- **Sensitive commands need the phone's biometric prompt, biometrics only**, with no phone code as a fallback. What a stolen admin phone can do is stated with it ([section 6](#what-is-given-up-plainly)).
+
+Not asked, decided in this design (the owner may overturn any of them):
 - the door is an endpoint of its own, relay-only, with a random key ([section 4](#4-the-invitations-own-door));
 - the link never carries the home's key, its addresses, its opaque id or its name;
 - the phone knocks with its own key, and nothing goes out before "Open";
 - an invitation never replaces a home on the phone, nor changes a phone on the home;
-- a guest by invitation lasts at most 31 days, and is offered only while guests may use the home from away;
+- a guest by invitation lasts at most 31 days whatever the PIN;
 - invitations need "Use it away from home" on, and switching it off cancels them; they are not offered with a household relay that carries only listed keys;
 - they survive a restart (`invitations.json`);
 - cancelling, refusing and "Seen" need no PIN;
@@ -434,13 +441,23 @@ Before hand-in, a reviewer was given only this document, `AGENTS.md`, `pairing.m
 | 9 | **The pairing page is a single point of trust**: whoever serves it could add a script that reads the fragment of every invitation opened in a browser | **Agreed.** In "Who learns what", in the threat model, and a condition before invitations ship: the domain is the project's, with the policy sent as a header. A stolen invitation still needs the number |
 | 10 | **The notice said "{{name}} opened the invitation"** even when someone else had, priming the admin to accept a number by message | **Agreed.** "A phone opened {{name}}'s invitation", and the wrong-number sentence says "a different number, or none" |
 | 11 | **An older app would say "not a VESTA code"**, not "needs an update": the payload with four relay URLs is over 201 bytes, and `from_link` refuses longer text before reading the version | **Confirmed in the code.** Relays are written as host names and cut to fit 201 bytes (162 with n0's four), and the first pull request makes `from_link` read the version first |
-| 12 | **An invited guest could never connect while guests are for use at home only** (the default `GuestReach::AtHome`), and its door would stay open | **Confirmed in the code.** "A guest" is offered only with `GuestReach::Anywhere` (the owner's decision 3), and a guest invitation is refused otherwise |
+| 12 | **An invited guest could never connect while guests are for use at home only** (then the default, `GuestReach::AtHome`), and its door would stay open | **Confirmed in the code** as it was then. Since then the owner decided that guests can use the home from away (`GuestReach::Anywhere`, now the default), so "A guest" is offered. A guest invitation is still refused on a home set to `AtHome`, which nothing offers |
 | 13 | **Looking without a tap**: any web page can make the system open an invitation, and VESTA would reach relays the attacker named, telling them the phone's address and that VESTA is installed | **Agreed.** Nothing goes out before "Open". The secret is never saved on the phone (iOS backs up the app's data folder) |
 | 14 | **Restart races**: a door that revealed and then crashed before saving would reopen the invitation to a second claimant; the end time and the wrong-number count were not said to be saved, nor the clocks used | **Agreed.** The claim, both values and the count are saved before `Revealed`; the end is held by the wall clock never earlier than the latest time seen, and the monotonic clock within a run |
 | 15 | **The home's opaque id was given to anyone holding a link**, an identifier only its phones had | **Agreed.** The `Offer` carries an HMAC of the id with the door's id, which only the home's phones can recognise |
 | 16 | **Wording that overstated**: "works for at most 24 hours" while a claimed door stays up to 48; "learns nothing but its name and role" left out the guest's end and the relays; "`Used` for everything" contradicted "idempotent" | **Agreed.** "Can be answered for at most 24 hours"; what the phone learns is listed in full; a claim is never idempotent now (finding 1) |
 | 17 | **The relay's queue toward the door can be filled** by anyone who knows its id, with made-up keys | **Agreed; stated** next to the gate, with who can already do as much |
 | 18 | **A household relay with access control** (only listed keys carried) would not carry the door or the newcomer | **Agreed.** Invitations are not offered with such a relay until the home can tell it to admit them |
+
+## Corrections after the home's endpoint for away was built
+The other worker compared this document with what #36 built. Each point was checked against the code; the document is corrected above, and where the code had to change for it, that is in pull request 1.
+
+| # | The document said | The code | Corrected to |
+|---|---|---|---|
+| 1 | At most 4 relays, "as for a home's relays", and 0 refused | `away::RelayList` allows up to 6 (`MAX_RELAYS`); its payload form accepts 0, as its other forms do (an empty list is how "switched off" is told) | Up to 6, as many as fit in 201 bytes. The invitation's reader refuses an empty list itself, since `from_bytes` has to accept one |
+| 2 | Relays as "plain host names" | `host[:port]`, the host a name **or an IP address** (IPv6 in brackets) | `host[:port]`, a name or an address, everywhere the link is described |
+| 3 | (Not said.) A link's relays only have to be on the internet if someone checks | `RelayList::received` drops relays pointing inside a network (private, shared, link-local, loopback, documentation addresses, `localhost`, single-label and local names), but `from_bytes`, the form an invitation carries, checked form only | **The code changes: `from_bytes` gains `received`'s rule**, rather than leaving it to the invitation's reader. The payload form exists only to be read from a link, so no reader of it has a reason to skip the rule, and a later one cannot forget it. Loopback is accepted only in the link crate's own unit tests, where iroh's relay for tests is on 127.0.0.1; every other build refuses it, which a test outside the crate pins. The phone also resolves relay names keeping global addresses only |
+| 4 | "Pull request 2 (the home's endpoint with relays…)" | #36 added **a second endpoint** for away, with the home's key and its relays; the endpoint on the home network has none | "The home's endpoint for away", in [section 4](#why-not-one-of-the-homes-own-endpoints), [section 5](#5-what-does-not-change) and the plan's prerequisites |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-base 1.5.0, iroh-relay 1.5.0 and rustls 0.23.46, the versions in `Cargo.lock`, from the cargo registry. Statements already verified for [`away-from-home.md`](away-from-home.md) are cited there and not repeated. Nothing was sent to n0's relays or DNS service from this machine.
@@ -463,6 +480,8 @@ Read for this design: iroh 1.5.0, iroh-base 1.5.0, iroh-relay 1.5.0 and rustls 0
 | Relay-only endpoints reach a home through iroh's relay for tests on loopback | `crates/vesta-link/src/host/gate_tests.rs` (the phones built with `clear_ip_transports`) |
 | An Android intent hands the app the whole link, fragment included | `PairingLinks.kt` (`encodedFragment`); checked on the emulator ([`pairing.md`](pairing.md), "Checked on the Android emulator") |
 | `from_link` checks the length before the version; an unknown version is `JoinOutcome::Outdated` | `crates/vesta-link/src/payload.rs` (`from_link`, `MAX_PAYLOAD_LEN`); `apps/tauri/src-tauri/src/phone/state.rs` (`outcome_of`) |
+| `RelayList` holds up to 6 relays; its payload form accepts an empty list and, before pull request 1, checked form only; `received` drops relays inside a network | `crates/vesta-link/src/away.rs` (`MAX_RELAYS`, `from_bytes`, `received`, `reachable_from_anywhere`) |
+| The home's endpoint on the home network has no relay (`RelayMode::Disabled`); a second endpoint with the home's key, its relays and IP sockets on any port serves `vesta/api/1` only | `crates/vesta-link/src/host.rs` (`LinkHost::start`); `crates/vesta-link/src/host/away_endpoint.rs` (`AwayCtl::endpoint`) |
 | `PhoneStore::add` overwrites an existing key's role and end; `Homes::add` replaces an entry with the same home key | `crates/vesta-link/src/store.rs` (`add`); `crates/vesta-link/src/homes.rs` (`add`, `add_entry`) |
 | A guest stays at most 31 days only without the PIN; the PIN can be changed by any admin, phones included | `crates/vesta-hub/src/phones.rs` (`needs_pin`, `MAX_GUEST_STAY_WITHOUT_PIN`, `set_pin` behind `admins_only`) |
 
