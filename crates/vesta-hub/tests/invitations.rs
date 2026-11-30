@@ -93,7 +93,11 @@ async fn home(invitations: bool, notices_file: Option<std::path::PathBuf>) -> Ho
     let cookie = panel_cookie(&hub).await;
     let home = Home { hub, link, cookie };
     let chosen = home
-        .panel(Method::PUT, "/api/v1/settings-pin", Some(json!({ "new": PIN })))
+        .panel(
+            Method::PUT,
+            "/api/v1/settings-pin",
+            Some(json!({ "new": PIN })),
+        )
         .await;
     assert_eq!(chosen.status, StatusCode::NO_CONTENT);
     home
@@ -159,7 +163,10 @@ impl Home {
 
     /// A request from the phone `id`, through its link.
     async fn phone(&self, id: &str, method: Method, path: &str, body: Option<Value>) -> Reply {
-        let io = self.link.open_stream(id).expect("the link refused the stream");
+        let io = self
+            .link
+            .open_stream(id)
+            .expect("the link refused the stream");
         let (mut sender, connection): (SendRequest<Body>, _) =
             http1::handshake(TokioIo::new(io)).await.unwrap();
         tokio::spawn(async move {
@@ -240,7 +247,10 @@ async fn invitations_are_off_until_turned_on() {
     }
     let notices = home.panel(Method::GET, "/api/v1/notices", None).await;
     assert_eq!(notices.status, StatusCode::OK);
-    assert!(home.link.answer("invitation-1").is_none(), "nothing was made");
+    assert!(
+        home.link.answer("invitation-1").is_none(),
+        "nothing was made"
+    );
 }
 
 /// Members and guests reach none of it.
@@ -277,7 +287,10 @@ async fn making_an_invitation_takes_the_pin_always() {
 
     // No PIN, a wrong one: refused, and a wrong one counts as a guess.
     let none = post(json!({ "name": "Sam", "role": "member" })).await;
-    assert_eq!((none.status, none.error()), (StatusCode::FORBIDDEN, "pin_required"));
+    assert_eq!(
+        (none.status, none.error()),
+        (StatusCode::FORBIDDEN, "pin_required")
+    );
     let guest_tonight = json!({ "name": "Sam", "role": "guest", "guest_until": in_hours(3) });
     let short_guest = post(guest_tonight.clone()).await;
     assert_eq!(short_guest.error(), "pin_required", "a short guest too");
@@ -294,7 +307,10 @@ async fn making_an_invitation_takes_the_pin_always() {
             json!({ "name": "Sam", "role": "guest", "guest_until": in_hours(32 * 24) }),
             "invalid_grant",
         ),
-        (json!({ "name": "\u{200b}", "role": "member" }), "invalid_name"),
+        (
+            json!({ "name": "\u{200b}", "role": "member" }),
+            "invalid_name",
+        ),
     ] {
         for _ in 0..3 {
             let mut body = body.clone();
@@ -309,12 +325,17 @@ async fn making_an_invitation_takes_the_pin_always() {
     let made = home.invite_from(ADMIN).await;
     let link = made["link"].as_str().unwrap().to_owned();
     assert!(link.starts_with("https://"));
-    assert_eq!(made["invitation"]["by"], json!({ "by": "phone", "id": ADMIN }));
+    assert_eq!(
+        made["invitation"]["by"],
+        json!({ "by": "phone", "id": ADMIN })
+    );
     assert_eq!(made["invitation"]["state"], json!({ "state": "open" }));
     // At the panel too, and a guest.
     let mut body = guest_tonight;
     body["pin"] = json!(PIN);
-    let at_panel = home.panel(Method::POST, "/api/v1/invitations", Some(body)).await;
+    let at_panel = home
+        .panel(Method::POST, "/api/v1/invitations", Some(body))
+        .await;
     assert_eq!(at_panel.status, StatusCode::CREATED, "{at_panel:?}");
     assert_eq!(at_panel.json["invitation"]["by"], json!({ "by": "panel" }));
 
@@ -322,7 +343,8 @@ async fn making_an_invitation_takes_the_pin_always() {
     for reply in [
         home.panel(Method::GET, "/api/v1/invitations", None).await,
         home.panel(Method::GET, "/api/v1/notices", None).await,
-        home.phone(ADMIN2, Method::GET, "/api/v1/notices", None).await,
+        home.phone(ADMIN2, Method::GET, "/api/v1/notices", None)
+            .await,
     ] {
         assert!(!reply.json.to_string().contains(&link), "{reply:?}");
     }
@@ -351,7 +373,10 @@ async fn letting_in_takes_the_pin_then_the_number() {
 
     // Nobody answered yet: nothing to let in, no PIN asked.
     let early = let_in("11112222", "123456").await;
-    assert_eq!((early.status, early.error()), (StatusCode::CONFLICT, "not_answered"));
+    assert_eq!(
+        (early.status, early.error()),
+        (StatusCode::CONFLICT, "not_answered")
+    );
 
     let number = home.link.answer(&id).unwrap();
     // Not a number: refused before the PIN, never counted, as often as
@@ -379,7 +404,10 @@ async fn letting_in_takes_the_pin_then_the_number() {
     assert_eq!(right.json["result"], "let_in", "{right:?}");
     let phone_id = right.json["phone"]["id"].as_str().unwrap().to_owned();
     assert_eq!(right.json["phone"]["role"], "member");
-    assert_eq!(right.json["phone"]["invited_by"], json!({ "by": "phone", "id": ADMIN }));
+    assert_eq!(
+        right.json["phone"]["invited_by"],
+        json!({ "by": "phone", "id": ADMIN })
+    );
     // Decided: nothing more to type.
     let again = let_in(PIN, &number).await;
     assert_eq!(again.error(), "invitation_decided");
@@ -414,7 +442,11 @@ async fn three_wrong_numbers_and_refusing_and_cancelling() {
         assert_eq!(reply.json, expected);
     }
     let late = home
-        .panel(Method::POST, &path, Some(json!({ "pin": PIN, "number": number })))
+        .panel(
+            Method::POST,
+            &path,
+            Some(json!({ "pin": PIN, "number": number })),
+        )
         .await;
     assert_eq!(late.error(), "invitation_decided");
 
@@ -423,7 +455,12 @@ async fn three_wrong_numbers_and_refusing_and_cancelling() {
     let id = made["invitation"]["id"].as_str().unwrap().to_owned();
     home.link.answer(&id).unwrap();
     let refused = home
-        .phone(ADMIN2, Method::POST, &format!("/api/v1/invitations/{id}/refuse"), None)
+        .phone(
+            ADMIN2,
+            Method::POST,
+            &format!("/api/v1/invitations/{id}/refuse"),
+            None,
+        )
         .await;
     assert_eq!(refused.status, StatusCode::NO_CONTENT);
     // Cancelled without a PIN; then gone.
@@ -431,11 +468,16 @@ async fn three_wrong_numbers_and_refusing_and_cancelling() {
     let id = made["invitation"]["id"].as_str().unwrap().to_owned();
     let cancel = format!("/api/v1/invitations/{id}");
     assert_eq!(
-        home.phone(ADMIN2, Method::DELETE, &cancel, None).await.status,
+        home.phone(ADMIN2, Method::DELETE, &cancel, None)
+            .await
+            .status,
         StatusCode::NO_CONTENT
     );
     let gone = home.phone(ADMIN2, Method::DELETE, &cancel, None).await;
-    assert_eq!((gone.status, gone.error()), (StatusCode::NOT_FOUND, "unknown_invitation"));
+    assert_eq!(
+        (gone.status, gone.error()),
+        (StatusCode::NOT_FOUND, "unknown_invitation")
+    );
 }
 
 /// Each viewer has its own "seen": an admin phone marking everything seen
@@ -493,7 +535,10 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
             "invitation_made"
         ]
     );
-    assert_eq!(at_panel.json["notices"][3]["by"], json!({ "by": "phone", "id": ADMIN }));
+    assert_eq!(
+        at_panel.json["notices"][3]["by"],
+        json!({ "by": "phone", "id": ADMIN })
+    );
     assert_eq!(at_panel.json["notices"][0]["invitation"]["name"], "Sam");
 
     // The thief's phone clears its own.
@@ -502,15 +547,26 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
         .await;
     assert_eq!(cleared.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        unseen(&home.phone(ADMIN, Method::GET, "/api/v1/notices", None).await),
+        unseen(
+            &home
+                .phone(ADMIN, Method::GET, "/api/v1/notices", None)
+                .await
+        ),
         0
     );
     // Nobody else's.
     assert_eq!(
-        unseen(&home.phone(ADMIN2, Method::GET, "/api/v1/notices", None).await),
+        unseen(
+            &home
+                .phone(ADMIN2, Method::GET, "/api/v1/notices", None)
+                .await
+        ),
         4
     );
-    assert_eq!(unseen(&home.panel(Method::GET, "/api/v1/notices", None).await), 4);
+    assert_eq!(
+        unseen(&home.panel(Method::GET, "/api/v1/notices", None).await),
+        4
+    );
     // The panel marks one; the rest stay unseen there.
     let first = at_panel.json["notices"][0]["id"].clone();
     home.panel(
@@ -519,7 +575,10 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
         Some(json!({ "ids": [first] })),
     )
     .await;
-    assert_eq!(unseen(&home.panel(Method::GET, "/api/v1/notices", None).await), 3);
+    assert_eq!(
+        unseen(&home.panel(Method::GET, "/api/v1/notices", None).await),
+        3
+    );
     // No route removes one.
     let delete = home.panel(Method::DELETE, "/api/v1/notices", None).await;
     assert_eq!(delete.status, StatusCode::METHOD_NOT_ALLOWED);
@@ -545,7 +604,10 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
     };
     let cookie = panel_cookie(&home.hub).await;
     let home = Home { cookie, ..home };
-    assert_eq!(unseen(&home.panel(Method::GET, "/api/v1/notices", None).await), 3);
+    assert_eq!(
+        unseen(&home.panel(Method::GET, "/api/v1/notices", None).await),
+        3
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -564,7 +626,12 @@ async fn admins_hear_about_invitations_live() {
     assert_eq!(kinds, ["invitation_made", "invitation_answered"]);
     assert_eq!(alerts[1]["invitation"], json!({ "id": id, "name": "Sam" }));
     assert!(!alerts.iter().any(|a| a.to_string().contains("https://")));
-    assert!(member.alerts_within(Duration::from_millis(300)).await.is_empty());
+    assert!(
+        member
+            .alerts_within(Duration::from_millis(300))
+            .await
+            .is_empty()
+    );
 }
 
 /// "Remove them too?": removing a phone that invited others removes them
@@ -607,9 +674,15 @@ async fn removing_a_phone_can_remove_those_it_invited() {
         .iter()
         .map(|phone| phone["id"].as_str().unwrap())
         .collect();
-    assert!(!ids.contains(&ADMIN) && !ids.contains(&invited.as_str()), "{ids:?}");
+    assert!(
+        !ids.contains(&ADMIN) && !ids.contains(&invited.as_str()),
+        "{ids:?}"
+    );
     let list = home.panel(Method::GET, "/api/v1/invitations", None).await;
-    assert!(!list.json.to_string().contains(&still_open), "cancelled with it");
+    assert!(
+        !list.json.to_string().contains(&still_open),
+        "cancelled with it"
+    );
 }
 
 /// A WebSocket from a phone, through its link.

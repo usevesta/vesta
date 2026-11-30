@@ -1951,7 +1951,7 @@ async fn the_hub_sees_an_invitation_through_the_link() {
     assert!(made.link.starts_with("https://pair.usevesta.com/p#"));
     assert_eq!(made.invitation.by, Inviter::Panel);
     let listed = PhoneLink::invitations(&home.host).await.invitations;
-    assert_eq!(listed, [made.invitation.clone()]);
+    assert_eq!(listed, std::slice::from_ref(&made.invitation));
 
     let (_, claimed) = answer(&made.link, &relays).await;
     let (_, number) = claimed.unwrap();
