@@ -29,6 +29,11 @@
 //!   (the idle timer).
 //! - Nothing for the safe area: WKWebView reports it to the page by
 //!   itself (`ios/Sources/PanelPlugin.swift`).
+//! - The phone's face or fingerprint check before a sensitive command
+//!   (`Panel::confirm_biometry`), with the biometry state read from that
+//!   same check, and that state without a prompt (`Panel::biometry_state`):
+//!   the app ties the check to what was set up when the phone joined each
+//!   home. Tauri's biometric plugin cannot read that state.
 //!
 //! The page never calls this plugin: it declares no commands, so no
 //! capability can grant them. The app's kiosk commands and its hub call it
@@ -99,6 +104,26 @@ pub enum NetworkClass {
     #[serde(other)]
     Unknown,
 }
+
+/// What LocalAuthentication reports about the faces and fingers set up on
+/// an iPhone or iPad (base64 of opaque bytes): it changes when one is added
+/// or removed. Both forms when the system has both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BiometryState {
+    /// `domainState.biometry.stateHash` (iOS 18 and later).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
+    /// `evaluatedPolicyDomainState` (older, still answered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_state: Option<String>,
+}
+
+/// Why the check did not confirm: the name `PanelPlugin.swift` rejected
+/// with (`userCancel`, `biometryNotEnrolled`, …), `None` when the plugin
+/// could not be asked at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotConfirmed(pub Option<String>);
 
 #[cfg(target_os = "android")]
 pub use android::Panel;

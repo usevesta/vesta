@@ -71,6 +71,15 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
             }
         }
     }
+    // The keys for the check before a door that no home keeps any more,
+    // before any prompt can be open.
+    if let Some(shell) = app.try_state::<PhoneShell>() {
+        let homes = shell.phone().proxy().homes().clone();
+        let handle = app.clone();
+        drop(async_runtime::spawn_blocking(move || {
+            super::confirm::sweep(&handle, &homes);
+        }));
+    }
     let Some(native) = app.try_state::<NativePhone<R>>() else {
         tracing::warn!("the phone plugin is not registered: links from the camera app do nothing");
         return;

@@ -98,6 +98,9 @@ pub(crate) struct Phones {
     /// Admins may invite someone who isn't here
     /// ([`crate::HubOptions::invitations`]).
     invitations: AtomicBool,
+    /// Wrong settings PINs each phone typed to set up its check again
+    /// (`phone_check.rs`).
+    pub(crate) check_tries: crate::phone_check::WrongTries,
 }
 
 impl Phones {
@@ -108,6 +111,7 @@ impl Phones {
             simulated,
             unlisted: AtomicBool::new(false),
             invitations: AtomicBool::new(false),
+            check_tries: crate::phone_check::WrongTries::default(),
         }
     }
 
@@ -132,8 +136,14 @@ impl Phones {
 
     /// What admins hear about the settings PIN (chosen, changed), with or
     /// without a link.
-    pub(crate) fn pin_alerts(&self) -> broadcast::Receiver<PairingAlertKind> {
+    pub(crate) fn pin_alerts(&self) -> broadcast::Receiver<PairingAlert> {
         self.pins.subscribe()
+    }
+
+    /// Tells every admin listening something the settings PIN was used
+    /// for (`phone_check.rs`).
+    pub(crate) fn announce(&self, alert: PairingAlert) {
+        self.pins.announce(alert);
     }
 
     /// The home has phones of people who live here (anyone who is not a
@@ -242,24 +252,21 @@ pub(crate) fn resync_message() -> ServerMessage {
 /// `alerts` cleared, once the Hub is gone. A session that fell behind
 /// hears "changed": what it missed is a change either way.
 pub(crate) async fn next_pin_alert(
-    alerts: &mut Option<broadcast::Receiver<PairingAlertKind>>,
+    alerts: &mut Option<broadcast::Receiver<PairingAlert>>,
 ) -> Option<ServerMessage> {
-    let kind = match alerts.as_mut()?.recv().await {
-        Ok(kind) => kind,
-        Err(broadcast::error::RecvError::Lagged(_)) => PairingAlertKind::PinChanged,
+    let alert = match alerts.as_mut()?.recv().await {
+        Ok(alert) => alert,
+        Err(broadcast::error::RecvError::Lagged(_)) => PairingAlert {
+            kind: PairingAlertKind::PinChanged,
+            phone: None,
+            invitation: None,
+        },
         Err(broadcast::error::RecvError::Closed) => {
             *alerts = None;
             return None;
         }
     };
-    Some(
-        PairingAlert {
-            kind,
-            phone: None,
-            invitation: None,
-        }
-        .into(),
-    )
+    Some(alert.into())
 }
 
 /// The routes of the module docs. With a simulated link, also the routes
@@ -814,15 +821,33 @@ mod tests {
     async fn pin_alerts_become_messages_until_the_hub_is_gone() {
         let (alerts, receiver) = broadcast::channel(1);
         let mut receiver = Some(receiver);
-        alerts.send(PairingAlertKind::PinChosen).unwrap();
+        alerts
+            .send(PairingAlert {
+                kind: PairingAlertKind::PinChosen,
+                phone: None,
+                invitation: None,
+            })
+            .unwrap();
         let message = next_pin_alert(&mut receiver).await.unwrap();
         assert_eq!(
             serde_json::to_value(message).unwrap(),
             serde_json::json!({ "type": "pairing_alert", "kind": "pin_chosen" })
         );
         // Missed some: what was missed is a change either way.
-        alerts.send(PairingAlertKind::PinChosen).unwrap();
-        alerts.send(PairingAlertKind::PinChosen).unwrap();
+        alerts
+            .send(PairingAlert {
+                kind: PairingAlertKind::PinChosen,
+                phone: None,
+                invitation: None,
+            })
+            .unwrap();
+        alerts
+            .send(PairingAlert {
+                kind: PairingAlertKind::PinChosen,
+                phone: None,
+                invitation: None,
+            })
+            .unwrap();
         let message = next_pin_alert(&mut receiver).await.unwrap();
         assert_eq!(
             serde_json::to_value(message).unwrap(),

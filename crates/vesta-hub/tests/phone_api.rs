@@ -990,6 +990,125 @@ async fn doors_kept_at_home_hold_from_the_first_request() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A phone asks before it ties its check to the faces and fingers set up
+/// on it: a member's or an admin's, at home only; with the settings PIN
+/// after a change, which admins hear about.
+#[tokio::test]
+async fn a_phone_sets_up_its_check_at_home_and_admins_hear_the_pin() {
+    let (hub, link) = home().await;
+    let hub = choose_pin(hub, &link).await;
+    link.offer_away(true);
+    let mut admin = Socket::open(&link, ADMIN).await;
+    let ask = |pin: Option<&str>| match pin {
+        Some(pin) => json!({ "pin": pin }),
+        None => json!({}),
+    };
+
+    // A guest has no sensitive commands; away is not at home.
+    let mut guest = http(&link, GUEST).await;
+    let refused = try_call(
+        &mut guest,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(None)),
+    )
+    .await
+    .unwrap();
+    assert!(refused.refused(), "{}", refused.json);
+    let mut away = http_from_away(&link, MEMBER).await;
+    let refused = try_call(
+        &mut away,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(Some("73519264"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.error(), Some("at_home_only"));
+
+    // At home: the first tie needs nothing more.
+    let mut member = http(&link, MEMBER).await;
+    let first = try_call(
+        &mut member,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.status, StatusCode::OK);
+    // After a change, the PIN: a wrong one is refused like anywhere else,
+    // and the admins hear it.
+    let wrong = try_call(
+        &mut member,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(Some("11111111"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong.error(), Some("pin_wrong"));
+    let news = admin.news_within(Duration::from_secs(1)).await;
+    assert!(
+        news.iter().any(|value| value["kind"] == "phone_check_wrong_pin"
+            && value["phone"]["id"] == MEMBER),
+        "{news:?}"
+    );
+    let again = try_call(
+        &mut member,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(Some("73519264"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.status, StatusCode::OK);
+    let news = admin.news_within(Duration::from_secs(1)).await;
+    assert!(
+        news.iter().any(|value| value["type"] == "pairing_alert"
+            && value["kind"] == "phone_check_again"
+            && value["phone"]["id"] == MEMBER),
+        "{news:?}"
+    );
+
+    // A few wrong PINs a day per phone, then it waits, without locking the
+    // household's PIN: the panel's admin still uses it.
+    for _ in 0..3 {
+        let wrong = try_call(
+            &mut member,
+            &Method::POST,
+            "/api/v1/phone-check",
+            Some(&ask(Some("11111111"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong.error(), Some("pin_wrong"));
+    }
+    let locked = try_call(
+        &mut member,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(Some("73519264"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(locked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked.error(), Some("pin_locked"));
+    let mut by_admin = http(&link, ADMIN).await;
+    let admin_check = try_call(
+        &mut by_admin,
+        &Method::POST,
+        "/api/v1/phone-check",
+        Some(&ask(Some("73519264"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admin_check.status, StatusCode::OK);
+    drop(hub);
+}
+
 /// The admins hear when a phone first uses the home from away.
 #[tokio::test]
 async fn admins_hear_a_phones_first_use_from_away() {

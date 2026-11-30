@@ -9,6 +9,7 @@
 //! | Sensitive commands (unlock, open a door, gate or garage; see [`Command::is_sensitive`]) | yes | yes | **no** |
 //! | See the scenes: `GET /api/v1/scenes` | yes | yes | yes |
 //! | Activate a scene: `POST /api/v1/scenes/{id}/activate` | yes | yes | **no** |
+//! | Set up a phone's face or fingerprint check, at home: `POST /api/v1/phone-check` (`phone_check.rs`) | yes | yes | **no** |
 //! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`, naming the home and finishing its first run: `PATCH /api/v1/home`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
 //!
@@ -65,8 +66,9 @@ const HOME: [&str; 5] = [
 const HOME_USE: [&str; 1] = ["/api/v1/commands"];
 
 /// Routes for the household, admins and members but not guests: using
-/// what the household set up for itself. Only `POST`.
-const HOUSEHOLD: [&str; 1] = ["/api/v1/scenes/{id}/activate"];
+/// what the household set up for itself, and setting up a phone's check
+/// before a door. Only `POST`.
+const HOUSEHOLD: [&str; 2] = ["/api/v1/scenes/{id}/activate", "/api/v1/phone-check"];
 
 /// What a route needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

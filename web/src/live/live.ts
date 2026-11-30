@@ -16,6 +16,7 @@ import { bindConnectionStore } from '@/lib/ws/connection-store'
 import { sameOriginSocketUrl } from '@/lib/ws/url'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 
+import { noteTieFromDoor } from '@/phone/tie-store'
 import { confirmOnThisDevice } from '@/platform/phone'
 
 function showCommandFailure(failure: CommandFailure): void {
@@ -34,10 +35,13 @@ function unlocks(command: Command): boolean {
  * sensitive command, in the person's language; elsewhere (a browser, the
  * wall panel, a computer) `unavailable`: the "yes" on screen confirms.
  */
-function confirmWithPhone(request: CommandRequest, label: string | undefined): Promise<ConfirmOutcome> {
+async function confirmWithPhone(request: CommandRequest, label: string | undefined): Promise<ConfirmOutcome> {
   const name = label ?? i18n.t('widget.unknownDevice')
   const prompt = i18n.t(unlocks(request.command) ? 'phoneConfirm.unlock' : 'phoneConfirm.open', { name })
-  return confirmOnThisDevice(invoke, isTauri(), prompt, i18n.t('phoneConfirm.cancel'), request)
+  const outcome = await confirmOnThisDevice(invoke, isTauri(), prompt, i18n.t('phoneConfirm.cancel'), request)
+  // The phone's own notice, with its button, shows what to do next.
+  if (outcome.outcome === 'not_tied' || outcome.outcome === 'changed') noteTieFromDoor(outcome.outcome)
+  return outcome
 }
 
 let client: LiveClient | null = null

@@ -111,6 +111,13 @@ describe('live client', () => {
     expect(commandErrorKey({ ...away, rejectReason: 'not_allowed' })).toBe('commandError.notAllowed')
   })
 
+  it('says why the phone itself sent nothing: not tied yet, or its faces or fingerprints changed', () => {
+    const phone = { reason: 'not_confirmed', command: { capability: 'cover', action: 'open' } } as const
+    expect(commandErrorKey({ ...phone, phoneRefusal: 'not_tied' })).toBe('commandError.phoneNotTied')
+    expect(commandErrorKey({ ...phone, phoneRefusal: 'changed' })).toBe('commandError.phoneChanged')
+    expect(commandErrorKey({ ...phone, phoneRefusal: 'not_allowed' })).toBe('commandError.notAllowed')
+  })
+
   it('passes the reason for rejected commands', async () => {
     const { sockets, client } = setup()
     const outcome = client.sendCommand('garage_door/main', { capability: 'cover', action: 'open' })

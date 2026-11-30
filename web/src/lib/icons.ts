@@ -42,6 +42,7 @@ import {
   Eye,
   Fan,
   Fence,
+  FingerprintPattern,
   FlaskConical,
   Gauge,
   Hourglass,
@@ -205,6 +206,8 @@ export const ICONS = {
   unlock: LockOpen,
   schedule: CalendarClock,
   more_controls: SlidersHorizontal,
+  /** The phone checks it's the person (face or fingerprint) before a door. */
+  confirm_its_you: FingerprintPattern,
 
   // Fallback for names this version does not know
   unknown: CircleQuestionMark,

@@ -94,6 +94,7 @@ mod invitations;
 mod json_text;
 mod memory_link;
 mod notices;
+mod phone_check;
 mod phones;
 mod pin;
 mod qr;

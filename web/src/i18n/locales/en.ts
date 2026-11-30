@@ -101,6 +101,8 @@ export const en = {
       atHomeOnly: "This can only be changed at home, on the wall panel or on this phone on the home's Wi-Fi.",
     },
     usedAway: '{{name}} was just used away from home for the first time.',
+    phoneCheckAgain: 'The settings PIN was typed on {{name}} so it can open doors again.',
+    phoneCheckWrongPin: 'A wrong settings PIN was typed on {{name}}.',
     title: 'Phones',
     description: 'Phones and tablets that can use your home.',
     add: 'Add a phone',
@@ -406,6 +408,9 @@ export const en = {
       "{{name}} wasn't opened: your home needs an update before doors can be opened from this phone. You can still do this from the wall panel.",
     atHomeOnly: '{{name}} can only be opened at home.',
     phonePromptRequired: 'To open {{name}} from away, use the VESTA app on your phone: it checks it’s you first.',
+    phoneNotTied: "{{name}} wasn't opened: this phone hasn't confirmed it's you yet. Do it once at home, on its Wi-Fi.",
+    phoneChanged:
+      "{{name}} wasn't opened: the faces or fingerprints set up on this phone changed. To open doors from it again, confirm it's you at home, with the settings PIN.",
   },
   // The sentence in the phone's own face or fingerprint prompt.
   phoneConfirm: {
@@ -917,6 +922,36 @@ export const en = {
       homeOnlyAdmin: 'To use {{name}} from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones.',
     },
     longWay: 'Reaching {{name}} the long way. It may be a little slower.',
+    // The phone's check before a door, tied to the faces and fingerprints
+    // set up on it (away-from-home.md, section 3).
+    tie: {
+      notTiedTitle: "One more step: confirm it's you",
+      notTiedBody:
+        "So that only you can open doors and gates from this phone, confirm it's you with your face or fingerprint. Do it at home, on its Wi-Fi.",
+      changedTitle: 'Doors stay shut from this phone',
+      changedBody:
+        "The faces or fingerprints set up on this phone changed. To open doors from it again, confirm it's you here at home, with the settings PIN.",
+      confirm: "Confirm it's me",
+      later: 'Not now',
+      prompt: "Confirm it's you to open doors from this phone",
+      pinTitle: "Confirm it's you again",
+      pinBody: "Type the settings PIN, then confirm it's you with your face or fingerprint.",
+      said: {
+        done: "Done: this phone checks it's you before opening doors.",
+        atHomeOnly: 'Do this at home, on its Wi-Fi.',
+        notAllowed: "This phone can't open doors.",
+        pinUnknown: "The settings PIN can't be checked right now. Try again later, or open doors from the wall panel.",
+        pinNotSet: 'Choose a settings PIN on the wall panel first.',
+        notSetUp: "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then try again.",
+        noScreenLock: "This phone can't confirm it's you: set a screen lock in its settings, then try again.",
+        lockedOut: 'Too many tries. Unlock this phone with its code, then try again.',
+        notRecognised: "This phone didn't recognise you. Please try again.",
+        cannotCheck:
+          "This phone couldn't confirm it's you. Check in the phone's settings that VESTA may use face or fingerprint unlock.",
+        homeTooOld: 'Your home needs an update before this can be done.',
+        failed: "That didn't work. Please try again.",
+      },
+    },
     settingUp: {
       title: '{{name}} is still being set up',
       body: 'Finish setting it up on the wall panel, then come back.',

@@ -132,10 +132,6 @@ keepawake = "0.6"
 # Tauri's own QR scanner for the phone's app (Android and iOS only). The 2.x
 # line, for tauri 2.12; Apache-2.0 OR MIT.
 tauri-plugin-barcode-scanner = "2.5"
-# Tauri's own biometric prompt for the phone's app (Android and iOS only),
-# before a sensitive command. The 2.x line, for tauri 2.12; Apache-2.0 OR
-# MIT.
-tauri-plugin-biometric = "2.5"
 # The macOS keychain for the phone's app on a Mac (already in the build
 # through rustls' platform verifier).
 security-framework = { version = "3.7", default-features = false }

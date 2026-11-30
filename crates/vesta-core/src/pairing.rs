@@ -355,6 +355,15 @@ pub enum PairingAlertKind {
     /// Some notices could not be kept (the Hub fell behind): what it says
     /// may be missing something.
     NoticesMissed,
+    /// The settings PIN was typed on a phone, at home, so it can open
+    /// doors again after its faces or fingerprints changed: "The settings
+    /// PIN was typed on <name> so it can open doors again". `phone` says
+    /// which.
+    PhoneCheckAgain,
+    /// A wrong settings PIN was typed on a phone, to set up its check
+    /// again: "A wrong settings PIN was typed on <name>". `phone` says
+    /// which.
+    PhoneCheckWrongPin,
 }
 
 /// WebSocket: something about pairing (or the settings PIN) the people at

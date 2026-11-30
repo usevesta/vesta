@@ -19,6 +19,8 @@ export type CommandErrorKey =
   | 'commandError.homeTooOld'
   | 'commandError.atHomeOnly'
   | 'commandError.phonePromptRequired'
+  | 'commandError.phoneNotTied'
+  | 'commandError.phoneChanged'
   | 'ev.hours.saveFailed'
 
 /** Plain-language message for why a command did not happen. */
@@ -64,6 +66,12 @@ function phoneRefusalKey(refusal: PhoneRefusal | undefined): CommandErrorKey {
       return 'commandError.phoneNotRecognised'
     case 'home_too_old':
       return 'commandError.homeTooOld'
+    case 'not_tied':
+      return 'commandError.phoneNotTied'
+    case 'changed':
+      return 'commandError.phoneChanged'
+    case 'not_allowed':
+      return 'commandError.notAllowed'
     case 'cannot_check':
     case undefined:
       return 'commandError.phoneCannotCheck'

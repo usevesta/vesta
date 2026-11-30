@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import type { PhoneState } from '@/api/generated/phone-shell'
-import { confirmOnThisDevice, decodeConfirmOutcome, probePhone, shellPhone } from '@/platform/phone'
+import {
+  confirmOnThisDevice,
+  decodeConfirmOutcome,
+  decodeTieOutcome,
+  decodeTieState,
+  probePhone,
+  shellPhone,
+} from '@/platform/phone'
 import type { Invoke } from '@/platform/platform'
 
 const STATE: PhoneState = {
@@ -235,11 +242,63 @@ describe('the phone’s own check before a sensitive command', () => {
       'locked_out',
       'not_recognised',
       'cannot_check',
+      'not_tied',
+      'changed',
+      'not_allowed',
       'not_sent',
       'home_too_old',
       'unanswered',
     ] as const) {
       expect(decodeConfirmOutcome({ outcome })).toEqual({ outcome })
+    }
+  })
+
+  it('asks the app whether the check is tied for a home, and ties it with what it takes', async () => {
+    const phone = fakeInvoke((command) =>
+      command === 'phone_tie_status' ? 'changed' : { outcome: 'refused', error: 'pin_locked', retry_after: 30 },
+    )
+    const shell = shellPhone(phone.invoke)
+    expect(await shell.tieStatus('h1')).toBe('changed')
+    expect(await shell.tie('h1', '2468', 'Confirm it’s you to open doors from this phone', 'Cancel')).toEqual({
+      outcome: 'refused',
+      error: 'pin_locked',
+      retry_after: 30,
+    })
+    expect(phone.calls).toEqual([
+      ['phone_tie_status', { id: 'h1' }],
+      ['phone_tie', { id: 'h1', pin: '2468', prompt: 'Confirm it’s you to open doors from this phone', cancel: 'Cancel' }],
+    ])
+    const failing = shellPhone(fakeInvoke(() => refuse('no')).invoke)
+    expect(await failing.tieStatus('h1')).toBe('tied')
+    expect(await failing.tie('h1', null, 'x', 'Cancel')).toEqual({ outcome: 'failed' })
+  })
+
+  it('reads the tie strictly: nothing it does not know shows a notice or counts as tied', () => {
+    for (const state of ['tied', 'not_tied', 'changed', 'not_needed', 'unavailable'] as const) {
+      expect(decodeTieState(state)).toBe(state)
+    }
+    for (const odd of [null, 'maybe', 3, {}]) expect(decodeTieState(odd)).toBe('tied')
+    for (const outcome of ['tied', 'not_needed', 'home_too_old', 'failed'] as const) {
+      expect(decodeTieOutcome({ outcome })).toEqual({ outcome })
+    }
+    expect(decodeTieOutcome({ outcome: 'not_confirmed', why: { outcome: 'cancelled' } })).toEqual({
+      outcome: 'not_confirmed',
+      why: { outcome: 'cancelled' },
+    })
+    expect(decodeTieOutcome({ outcome: 'not_confirmed', why: 'odd' })).toEqual({
+      outcome: 'not_confirmed',
+      why: { outcome: 'cannot_check' },
+    })
+    expect(decodeTieOutcome({ outcome: 'refused', error: 'at_home_only' })).toEqual({
+      outcome: 'refused',
+      error: 'at_home_only',
+    })
+    expect(decodeTieOutcome({ outcome: 'refused', error: 'pin_locked', retry_after: -1 })).toEqual({
+      outcome: 'refused',
+      error: 'pin_locked',
+    })
+    for (const odd of [null, 'tied', {}, { outcome: 'refused' }, { outcome: 'odd' }]) {
+      expect(decodeTieOutcome(odd)).toEqual({ outcome: 'failed' })
     }
   })
 

@@ -26,6 +26,7 @@ use crate::commands::{self, CommandsState};
 use crate::dashboard::{self, Dashboards};
 use crate::devices;
 use crate::home::{self, HomeState};
+use crate::phone_check;
 use crate::phones::{self, Phones};
 use crate::runtime::Runtime;
 use crate::scenes::{self, SceneBook};
@@ -70,6 +71,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(crate::invitations::routes(Arc::clone(&state.phones)))
         .merge(crate::notices::routes(Arc::clone(&state.notices)))
+        .merge(phone_check::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
         .merge(devices::routes(
             Arc::clone(&state.runtime),

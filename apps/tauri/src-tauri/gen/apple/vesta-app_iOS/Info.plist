@@ -49,5 +49,7 @@
 	<string>VESTA uses your home network to connect to your home.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>VESTA uses the camera to scan the code shown on the wall panel.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>VESTA uses Face ID to make sure it&apos;s you before opening or unlocking anything.</string>
 </dict>
 </plist>
