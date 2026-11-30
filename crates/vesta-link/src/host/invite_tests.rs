@@ -375,11 +375,20 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
         &drain(&mut events)[..],
         [InvitationEvent::LetIn { .. }]
     ));
-    let mut added_event = false;
+    // Announced as the invitation's own (the Hub's notice), never as
+    // `PhoneAdded`, which the panel takes for the phone that scanned its
+    // code; the list changed.
+    let mut changed = false;
     while let Ok(event) = link_events.try_recv() {
-        added_event |= matches!(event, LinkEvent::PhoneAdded(ref phone) if phone.id == added.id);
+        assert!(!matches!(event, LinkEvent::PhoneAdded(_)), "{event:?}");
+        changed |= matches!(event, LinkEvent::PhonesChanged);
+        if let LinkEvent::Invitation(notice) = &event
+            && notice.kind == vesta_core::PairingAlertKind::InvitationLetIn
+        {
+            assert_eq!(notice.phone.as_ref().map(|p| &p.id), Some(&added.id));
+        }
     }
-    assert!(added_event, "announced as any addition");
+    assert!(changed, "the list of phones changed");
 
     let Status::LetIn(joined) = invitation::status(&claimed.claim, &key, &phone(&relays))
         .await
@@ -1902,5 +1911,100 @@ async fn a_cancel_that_cannot_be_saved_still_closes_the_door() {
             .contains(&made.id)
     })
     .await;
+    home.stop().await;
+}
+
+/// The Hub's view (`PhoneLink`, `LinkEvent::Invitation`) of the whole
+/// story on the real link: made (with who made it), answered, a second
+/// phone, let in; the phone listed as invited from the panel; and what
+/// happened while nobody listened (at start) goes to the first receiver.
+#[tokio::test]
+async fn the_hub_sees_an_invitation_through_the_link() {
+    use vesta_core::{InviteRequest, LinkEvent, PairingAlertKind};
+
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let dir = temp_dir("seam");
+    std::fs::write(dir.join(crate::store::INVITATIONS_FILE), b"{ damaged").unwrap();
+    let host = LinkHost::start(options(&relays, dir.clone()))
+        .await
+        .unwrap();
+    let home = Home { host, dir };
+    // Raised at start, before anyone listened: kept for the Hub.
+    let mut events = PhoneLink::subscribe(&home.host);
+    type Told = Vec<(PairingAlertKind, Option<Inviter>, Option<String>)>;
+    fn take(events: &mut tokio::sync::broadcast::Receiver<LinkEvent>) -> Told {
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let LinkEvent::Invitation(notice) = event {
+                told.push((notice.kind, notice.by, notice.phone.map(|p| p.id)));
+            }
+        }
+        told
+    }
+    assert_eq!(
+        take(&mut events),
+        [(PairingAlertKind::InvitationsLost, None, None)]
+    );
+
+    let made = PhoneLink::invite(
+        &home.host,
+        InviteRequest {
+            name: "Sam".to_owned(),
+            role: PhoneRole::Member,
+            guest_until: None,
+            by: Inviter::Panel,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(made.link.starts_with("https://pair.usevesta.com/p#"));
+    assert_eq!(made.invitation.by, Inviter::Panel);
+    let listed = PhoneLink::invitations(&home.host).await.invitations;
+    assert_eq!(listed, std::slice::from_ref(&made.invitation));
+
+    let (_, claimed) = answer(&made.link, &relays).await;
+    let (_, number) = claimed.unwrap();
+    let (_, second) = answer(&made.link, &relays).await;
+    assert_eq!(second.unwrap_err(), InvitationError::Used);
+    let wrong =
+        PhoneLink::let_in(&home.host, &made.invitation.id, "000 000", &Inviter::Panel).await;
+    let number = number.unwrap().to_string();
+    if number != "000 000" {
+        assert_eq!(
+            wrong.unwrap(),
+            vesta_core::LetInResult::WrongNumber { tries_left: 2 }
+        );
+    }
+    let vesta_core::LetInResult::LetIn { phone } =
+        PhoneLink::let_in(&home.host, &made.invitation.id, &number, &Inviter::Panel)
+            .await
+            .unwrap()
+    else {
+        panic!("let in");
+    };
+    assert_eq!(phone.invited_by, Some(Inviter::Panel));
+    let phones = PhoneLink::phones(&home.host).await;
+    assert_eq!(phones[0].invited_by, Some(Inviter::Panel));
+    assert_eq!(
+        PhoneLink::let_in(&home.host, "no such", &number, &Inviter::Panel)
+            .await
+            .unwrap_err(),
+        vesta_core::LinkError::UnknownInvitation
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let kinds = take(&mut events);
+    let seen: Vec<PairingAlertKind> = kinds.iter().map(|(kind, ..)| *kind).collect();
+    assert_eq!(
+        seen,
+        [
+            PairingAlertKind::InvitationMade,
+            PairingAlertKind::InvitationAnswered,
+            PairingAlertKind::InvitationTriedAgain,
+            PairingAlertKind::InvitationLetIn,
+        ]
+    );
+    assert_eq!(kinds[0].1, Some(Inviter::Panel), "who made it");
+    assert_eq!(kinds[3].2.as_deref(), Some(phone.id.as_str()));
     home.stop().await;
 }

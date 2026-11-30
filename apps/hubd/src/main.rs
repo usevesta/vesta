@@ -92,7 +92,7 @@ use tracing_subscriber::EnvFilter;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
-use vesta_hub::{AWAY_FILE, AwayChoice, read_away_choice};
+use vesta_hub::{AWAY_FILE, AwayChoice, NOTICES_FILE, read_away_choice};
 use vesta_hub::{
     ApiAuth, HomeFolder, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage,
     UiFiles, bind_loopback,
@@ -291,6 +291,15 @@ fn driver_state(args: &Args) -> StateStorage {
 /// The phones of the simulated home: enough to try the list, renaming and
 /// removing before anyone "joins".
 fn dev_phones() -> MemoryLink {
+    let link = dev_phone_list();
+    // Use away from home offered and on, as in a release: invitations need
+    // it (`POST /api/v1/dev/invitations/{id}/answer` plays the invited
+    // phone).
+    link.offer_away(true);
+    link
+}
+
+fn dev_phone_list() -> MemoryLink {
     let now = Timestamp::now();
     let days_ago = |days: u64| {
         now.checked_sub(Duration::from_secs(days * 24 * 60 * 60))
@@ -305,6 +314,8 @@ fn dev_phones() -> MemoryLink {
             expires_at: None,
             last_seen_at: Some(now),
             connected: true,
+            invited_by: None,
+            let_in_by: None,
         },
         Phone {
             id: "tablet-kitchen".to_owned(),
@@ -314,6 +325,8 @@ fn dev_phones() -> MemoryLink {
             expires_at: None,
             last_seen_at: Some(days_ago(2)),
             connected: false,
+            invited_by: None,
+            let_in_by: None,
         },
     ])
 }
@@ -343,7 +356,13 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
     // simulated one with `--dev` alone; otherwise phones cannot be added
     // and the panel says so.
     Ok(if args.dev && args.data_dir.is_none() {
-        options.with_simulated_phones(dev_phones())
+        // Simulated phones only (no household can be behind them): the
+        // invitations' routes are on, for building their screens. Every
+        // other hub keeps them off until rule 8 changes.
+        HubOptions {
+            invitations: true,
+            ..options.with_simulated_phones(dev_phones())
+        }
     } else {
         options
     })
@@ -656,6 +675,7 @@ async fn start_from_files(
             }
             options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
             options.away_file = Some(dir.join(AWAY_FILE));
+            options.notices_file = Some(dir.join(NOTICES_FILE));
             Some(link)
         }
         None => None,

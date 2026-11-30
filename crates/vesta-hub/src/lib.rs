@@ -72,7 +72,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use axum::Router;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use vesta_core::AccountProvider;
 use vesta_core::{Dashboard, EventBus, HubConfig, PhoneLink, Scenes};
@@ -90,8 +90,10 @@ mod devices;
 mod folder;
 mod home;
 mod http;
+mod invitations;
 mod json_text;
 mod memory_link;
+mod notices;
 mod phone_check;
 mod phones;
 mod pin;
@@ -112,6 +114,7 @@ use dashboard::Dashboards;
 pub use dashboard::{DashboardStore, JsonFileStore, MemoryStore};
 pub use folder::HomeFolder;
 pub use memory_link::MemoryLink;
+pub use notices::NOTICES_FILE;
 pub use phones::MAX_GUEST_STAY_WITHOUT_PIN;
 use phones::Phones;
 pub use pin::{JsonPinFile, MAX_PIN_DIGITS, MIN_PIN_DIGITS, MemoryPinStore, PinRecord, PinStore};
@@ -164,6 +167,17 @@ pub struct HubOptions {
     /// choice ([`AwayChoice::on`]). `None`: in memory, on, doors from away
     /// too.
     pub away_file: Option<PathBuf>,
+    /// Where the household's notices are kept (`notices.json` in the
+    /// home's folder: invitations, a phone's first use from away), until
+    /// each viewer has seen them. `None`: in memory.
+    pub notices_file: Option<PathBuf>,
+    /// Whether admins may invite someone who isn't here
+    /// (`docs/architecture/invitations.md`). **Off**: every
+    /// `/api/v1/invitations` route answers `404 invitations_off`. No hub
+    /// with a real link turns it on until the step that changes
+    /// `AGENTS.md` rule 8 (which still says pairing is at home only); tests
+    /// and `vesta-hubd --dev`'s simulated phones do.
+    pub invitations: bool,
 }
 
 impl HubOptions {
@@ -191,6 +205,8 @@ impl fmt::Debug for HubOptions {
             .field("phone_link", &self.phone_link.is_some())
             .field("simulated_phones", &self.simulated_phones.is_some())
             .field("away_file", &self.away_file)
+            .field("notices_file", &self.notices_file)
+            .field("invitations", &self.invitations)
             .finish_non_exhaustive()
     }
 }
@@ -212,6 +228,8 @@ impl Default for HubOptions {
             phone_link: None,
             simulated_phones: None,
             away_file: None,
+            notices_file: None,
+            invitations: false,
         }
     }
 }
@@ -226,6 +244,8 @@ pub struct Hub {
     scenes: Arc<SceneBook>,
     /// "Use it away from home" and "Open doors only at home".
     away: Arc<away::AwaySettings>,
+    /// What the household must see about phones and invitations.
+    notices: Arc<notices::Notices>,
     roles: access::Roles,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
@@ -259,6 +279,11 @@ impl Hub {
             options.phone_link.clone(),
             options.simulated_phones.clone(),
         ));
+        phones.set_invitations(options.invitations);
+        let notices = Arc::new(notices::Notices::default());
+        if let Some(path) = options.notices_file.clone() {
+            notices.load(path);
+        }
         let ui = options.ui.clone().map(assets::UiService::new).transpose()?;
         let mut tasks = JoinSet::new();
         let runtime = Runtime::start(config, registry, &options, &mut tasks);
@@ -273,6 +298,29 @@ impl Hub {
             runtime.set_doors_only_at_home(choice.doors_only_at_home);
         }
         let (shutdown, _) = watch::channel(false);
+        // The first to listen to the link, before any session: what it told
+        // while nobody listened (at start) is kept too. It only puts notices
+        // in memory; another task writes the file, so this one keeps up.
+        tasks.spawn(Arc::clone(&notices).keep_saving(shutdown.subscribe()));
+        if let Some(mut events) = phones.subscribe() {
+            let notices = Arc::clone(&notices);
+            let mut stop = shutdown.subscribe();
+            tasks.spawn(async move {
+                loop {
+                    tokio::select! {
+                        event = events.recv() => match event {
+                            Ok(event) => notices.record(&event, vesta_core::Timestamp::now()),
+                            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                                tracing::warn!(missed, "some notices about phones were missed");
+                                notices.record_missed(vesta_core::Timestamp::now());
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        },
+                        _ = stop.changed() => return,
+                    }
+                }
+            });
+        }
         let mut hub = Self {
             runtime,
             dashboards,
@@ -280,6 +328,7 @@ impl Hub {
             accounts,
             scenes: Arc::new(SceneBook::new()),
             away,
+            notices,
             roles: access::Roles::new(options.phone_link.clone()),
             auth,
             ui,
@@ -427,6 +476,7 @@ impl Hub {
             accounts: Arc::clone(&self.accounts),
             scenes: Arc::clone(&self.scenes),
             away: Arc::clone(&self.away),
+            notices: Arc::clone(&self.notices),
             roles: self.roles.clone(),
             shutdown: self.shutdown.subscribe(),
         })

@@ -5,11 +5,11 @@
 //! |---|---|
 //! | `GET /api/v1/phones` | `PhoneList` |
 //! | `PATCH /api/v1/phones/{id}` | `PhoneUpdate` → `Phone` · `404 unknown_phone` · `422 invalid_name` · the PIN's refusals |
-//! | `DELETE /api/v1/phones/{id}` | optional `RemovePhone` → `204` · `404 unknown_phone` · the PIN's refusals |
+//! | `DELETE /api/v1/phones/{id}` | optional `RemovePhone` → `204` · `404 unknown_phone` · the PIN's refusals. With `invited_too`, also every phone it invited ("Remove them too?"); the PIN if any of them is not a guest |
 //! | `GET /api/v1/pairing` | `PairingStatus` |
 //! | `POST /api/v1/pairing` | `PairingStatus` with the window · the PIN's refusals · `422 invalid_grant` · `503 unavailable` |
 //! | `DELETE /api/v1/pairing` | `204` |
-//! | `PUT /api/v1/settings-pin` | `204` · `403 pin_wrong`, `pin_unknown` · `422 pin_invalid` · `429 pin_locked` |
+//! | `PUT /api/v1/settings-pin` | `204` · `403 pin_panel_only` (from a phone: the PIN is changed only at the panel, the owner's decision 4) · `403 pin_wrong`, `pin_unknown` · `422 pin_invalid` · `429 pin_locked` |
 //!
 //! The PIN's refusals: `403 pin_not_set` (none chosen yet), `pin_required`
 //! (none sent), `pin_wrong`, `pin_unknown` (this Hub cannot check it, see
@@ -49,6 +49,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::Extension;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -69,7 +71,7 @@ use vesta_core::{
     PhonesChanged, RemovePhone, ServerMessage, SetPin, Timestamp, typed_phone_name,
 };
 
-use crate::auth::{Identity, Role};
+use crate::auth::{Identity, IdentityKind, Role};
 use crate::dashboard::{error, is_json};
 use crate::memory_link::MemoryLink;
 use crate::pin::{PinError, PinState, Pins};
@@ -93,6 +95,9 @@ pub(crate) struct Phones {
     /// The home keeps phones that no link lists right now (its link could
     /// not start): see [`crate::Hub::with_unlisted_phones`].
     unlisted: AtomicBool,
+    /// Admins may invite someone who isn't here
+    /// ([`crate::HubOptions::invitations`]).
+    invitations: AtomicBool,
     /// Wrong settings PINs each phone typed to set up its check again
     /// (`phone_check.rs`).
     pub(crate) check_tries: crate::phone_check::WrongTries,
@@ -105,8 +110,18 @@ impl Phones {
             pins: Pins::default(),
             simulated,
             unlisted: AtomicBool::new(false),
+            invitations: AtomicBool::new(false),
             check_tries: crate::phone_check::WrongTries::default(),
         }
+    }
+
+    /// See [`crate::HubOptions::invitations`].
+    pub(crate) fn set_invitations(&self, on: bool) {
+        self.invitations.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn invitations_on(&self) -> bool {
+        self.invitations.load(Ordering::Relaxed)
     }
 
     /// See [`crate::Hub::with_unlisted_phones`].
@@ -203,16 +218,26 @@ pub(crate) fn message_for(event: LinkEvent) -> ServerMessage {
         LinkEvent::CodeReused { first } => PairingAlert {
             kind: PairingAlertKind::CodeReused,
             phone: first,
+            invitation: None,
         }
         .into(),
         LinkEvent::WindowClosed => PairingAlert {
             kind: PairingAlertKind::WindowClosed,
             phone: None,
+            invitation: None,
         }
         .into(),
         LinkEvent::UsedAway(phone) => PairingAlert {
             kind: PairingAlertKind::UsedAway,
             phone: Some(phone),
+            invitation: None,
+        }
+        .into(),
+        // Never the link: the link event carries none.
+        LinkEvent::Invitation(notice) => PairingAlert {
+            kind: notice.kind,
+            phone: notice.phone,
+            invitation: notice.invitation,
         }
         .into(),
     }
@@ -234,6 +259,7 @@ pub(crate) async fn next_pin_alert(
         Err(broadcast::error::RecvError::Lagged(_)) => PairingAlert {
             kind: PairingAlertKind::PinChanged,
             phone: None,
+            invitation: None,
         },
         Err(broadcast::error::RecvError::Closed) => {
             *alerts = None;
@@ -261,7 +287,11 @@ where
     if dev {
         router = router
             .route("/api/v1/dev/phone-joined", post(dev_phone_joined))
-            .route("/api/v1/dev/code-reused", post(dev_code_reused));
+            .route("/api/v1/dev/code-reused", post(dev_code_reused))
+            .route(
+                "/api/v1/dev/invitations/{id}/answer",
+                post(dev_invitation_answered),
+            );
     }
     router
         .route_layer(middleware::from_fn(admins_only))
@@ -272,7 +302,7 @@ where
 /// Phones and pairing are settings: admins only. The role comes from the
 /// identity the auth layer attached to this request; without one (which
 /// the auth layer never lets through) the answer is the same.
-async fn admins_only(request: Request, next: Next) -> Response {
+pub(crate) async fn admins_only(request: Request, next: Next) -> Response {
     let admin = request
         .extensions()
         .get::<Identity>()
@@ -306,7 +336,7 @@ impl IntoResponse for PinRefused {
 
 /// A refusal that is only a status and a code: never a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Refusal(StatusCode, &'static str);
+pub(crate) struct Refusal(pub(crate) StatusCode, pub(crate) &'static str);
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
@@ -317,7 +347,7 @@ impl IntoResponse for Refusal {
 /// A JSON body. Errors never carry serde's message: it can quote the
 /// offending value, and that value may be a PIN. `invalid` is the route's
 /// code for JSON that is not what the route takes.
-fn body<T: DeserializeOwned>(
+pub(crate) fn body<T: DeserializeOwned>(
     headers: &HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
     invalid: &'static str,
@@ -359,7 +389,7 @@ fn unknown_phone() -> Response {
     error(StatusCode::NOT_FOUND, "unknown_phone", None)
 }
 
-fn link_error(link_error: LinkError) -> Response {
+pub(crate) fn link_error(link_error: LinkError) -> Response {
     match link_error {
         LinkError::UnknownPhone => unknown_phone(),
         LinkError::InvalidName => error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name", None),
@@ -368,6 +398,16 @@ fn link_error(link_error: LinkError) -> Response {
         LinkError::Storage => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", None),
         LinkError::Unavailable => unavailable(),
         LinkError::AwayNotOffered => error(StatusCode::CONFLICT, "away_not_offered", None),
+        LinkError::UnknownInvitation => error(StatusCode::NOT_FOUND, "unknown_invitation", None),
+        LinkError::TooManyInvitations => error(StatusCode::CONFLICT, "too_many_invitations", None),
+        LinkError::InvitationsUnavailable => {
+            error(StatusCode::CONFLICT, "invitations_unavailable", None)
+        }
+        LinkError::GuestsAtHomeOnly => error(StatusCode::CONFLICT, "guests_at_home_only", None),
+        LinkError::NotAnswered => error(StatusCode::CONFLICT, "not_answered", None),
+        LinkError::InvitationEnded => error(StatusCode::CONFLICT, "invitation_ended", None),
+        LinkError::InvitationDecided => error(StatusCode::CONFLICT, "invitation_decided", None),
+        LinkError::NotANumber => error(StatusCode::UNPROCESSABLE_ENTITY, "number_invalid", None),
     }
 }
 
@@ -468,16 +508,66 @@ async fn remove(
     let Some(phone) = link.phone(&id).await else {
         return unknown_phone();
     };
-    if let Err(refused) = phones.may_change(&phone, request.pin.as_deref()).await {
+    // "Remove them too?": the phones it invited, as listed now.
+    let mut invited = Vec::new();
+    if request.invited_too == Some(true) {
+        for invited_id in link.invited(&id).await {
+            if let Some(invited_phone) = link.phone(&invited_id).await {
+                invited.push(invited_phone);
+            }
+        }
+    }
+    // The PIN if any of them is not a guest: asked once, before anything.
+    let any_not_guest = std::iter::once(&phone)
+        .chain(&invited)
+        .any(|phone| phone.role != PhoneRole::Guest);
+    if any_not_guest && let Err(refused) = phones.require_pin(request.pin.as_deref()).await {
         return refused.into_response();
     }
+    let pin_checked = any_not_guest;
+    // A removal that could not be saved has still happened (the link cuts
+    // the phone off first): carry on, and say so at the end.
+    let mut unsaved = false;
     match link.remove_phone(&id).await {
-        Ok(()) => {
-            tracing::info!("a phone was removed from this home");
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(refused) => link_error(refused),
+        Ok(()) => {}
+        Err(LinkError::Storage) => unsaved = true,
+        Err(refused) => return link_error(refused),
     }
+    tracing::info!("a phone was removed from this home");
+    if request.invited_too == Some(true) {
+        // Looked at again now that it is gone (its open invitations end
+        // with it, so nobody new can join through it): a phone it let in
+        // while the PIN was being checked is removed as well. Every one of
+        // them was covered by the PIN asked above, which an inviting phone
+        // (an admin's) always needs.
+        let mut ids: Vec<String> = invited.into_iter().map(|phone| phone.id).collect();
+        for late in link.invited(&id).await {
+            if ids.contains(&late) {
+                continue;
+            }
+            // Never someone who lives here without the PIN.
+            let guest = link
+                .phone(&late)
+                .await
+                .is_some_and(|phone| phone.role == PhoneRole::Guest);
+            if pin_checked || guest {
+                ids.push(late);
+            }
+        }
+        for invited_id in ids {
+            match link.remove_phone(&invited_id).await {
+                // Gone already (its time ended, or someone else removed it).
+                Ok(()) | Err(LinkError::UnknownPhone) => {}
+                Err(LinkError::Storage) => unsaved = true,
+                Err(refused) => return link_error(refused),
+            }
+            tracing::info!("a phone it had invited or let in was removed too");
+        }
+    }
+    if unsaved {
+        return link_error(LinkError::Storage);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// The window as the panel shows it. The link goes in, a QR code comes out.
@@ -575,9 +665,17 @@ async fn close_pairing(State(phones): State<Arc<Phones>>) -> StatusCode {
 /// `PUT /api/v1/settings-pin`. Every admin hears about it (`pin.rs`).
 async fn set_pin(
     State(phones): State<Arc<Phones>>,
+    Extension(identity): Extension<Identity>,
     headers: HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Response {
+    // Changed only at the panel (the owner's decision 4): otherwise a
+    // thief with an admin's phone and the PIN could change it from away,
+    // and the household could no longer remove what the thief let in.
+    // Refused before the body is read: nothing is checked or counted.
+    if matches!(identity.kind, IdentityKind::Phone { .. }) {
+        return error(StatusCode::FORBIDDEN, "pin_panel_only", None);
+    }
     let request: SetPin = match body(&headers, bytes, "pin_invalid") {
         Ok(request) => request,
         Err(refused) => return refused.into_response(),
@@ -637,6 +735,26 @@ async fn dev_code_reused(State(phones): State<Arc<Phones>>) -> Response {
         StatusCode::NO_CONTENT.into_response()
     } else {
         error(StatusCode::CONFLICT, "no_window", None)
+    }
+}
+
+/// `POST /api/v1/dev/invitations/{id}/answer`: a phone answers the
+/// invitation. `200 {"number": "481273"}`, the number that phone shows; or
+/// `409 not_open` when it is gone, over or answered already (then the
+/// admins hear that someone else tried).
+async fn dev_invitation_answered(
+    State(phones): State<Arc<Phones>>,
+    id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Some(link) = &phones.simulated else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(id) = phone_id(id) else {
+        return error(StatusCode::CONFLICT, "not_open", None);
+    };
+    match link.answer(&id) {
+        Some(number) => Json(serde_json::json!({ "number": number })).into_response(),
+        None => error(StatusCode::CONFLICT, "not_open", None),
     }
 }
 
@@ -707,6 +825,7 @@ mod tests {
             .send(PairingAlert {
                 kind: PairingAlertKind::PinChosen,
                 phone: None,
+                invitation: None,
             })
             .unwrap();
         let message = next_pin_alert(&mut receiver).await.unwrap();
@@ -719,12 +838,14 @@ mod tests {
             .send(PairingAlert {
                 kind: PairingAlertKind::PinChosen,
                 phone: None,
+                invitation: None,
             })
             .unwrap();
         alerts
             .send(PairingAlert {
                 kind: PairingAlertKind::PinChosen,
                 phone: None,
+                invitation: None,
             })
             .unwrap();
         let message = next_pin_alert(&mut receiver).await.unwrap();

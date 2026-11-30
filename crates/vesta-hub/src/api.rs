@@ -44,6 +44,8 @@ pub(crate) struct AppState {
     pub(crate) scenes: Arc<SceneBook>,
     /// The household's switches for away from home.
     pub(crate) away: Arc<AwaySettings>,
+    /// What the household must see about phones and invitations.
+    pub(crate) notices: Arc<crate::notices::Notices>,
     /// A caller's role now (a phone's can change while it is connected).
     pub(crate) roles: Roles,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
@@ -67,6 +69,8 @@ pub(crate) fn router(state: AppState) -> Router {
             roles: state.roles.clone(),
         }))
         .merge(phones::routes(Arc::clone(&state.phones)))
+        .merge(crate::invitations::routes(Arc::clone(&state.phones)))
+        .merge(crate::notices::routes(Arc::clone(&state.notices)))
         .merge(phone_check::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
         .merge(devices::routes(
