@@ -19,9 +19,10 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
   - nothing is published, and phones learn the home's relay at home;
   - an admin switches it on ("Use it away from home");
   - strangers are ignored before the handshake;
-  - pairing stays home-only.
+  - pairing with the code on the panel stays home-only.
 
   Waiting on the owner's decisions listed there. The first pull request (the gate before the handshake) needs none.
+- Inviting someone who isn't here: an admin sends an invitation through any messenger, and the person's phone is let in once an admin types the number shown on it, without ever coming to the panel. It also covers devices without a camera. Status: designed, not built (`docs/architecture/invitations.md`); it proposes a change to `AGENTS.md` rule 8 and waits on the owner's decisions listed there, then on the first steps of reaching the home away from home.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
 
