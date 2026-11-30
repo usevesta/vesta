@@ -460,7 +460,9 @@ pub(crate) fn is_iroh_mapped(ip: IpAddr) -> bool {
 
 /// `ip` is a global IPv6 address in the same /64 as one of `own` (a home
 /// network with global IPv6 addresses: its devices share that prefix, and
-/// nobody outside has an address in it).
+/// nobody outside has an address in it). The home's guests and the
+/// phone's network both ask it; a build with neither side does not.
+#[cfg(any(feature = "hub", feature = "client"))]
 pub(crate) fn in_own_prefix(ip: IpAddr, own: &[IpAddr]) -> bool {
     let IpAddr::V6(ip) = ip else {
         return false;
