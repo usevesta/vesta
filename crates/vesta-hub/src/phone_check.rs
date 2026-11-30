@@ -173,7 +173,11 @@ async fn announce(phones: &Phones, id: &str, kind: PairingAlertKind) {
         Some(link) => link.phones().await.into_iter().find(|phone| phone.id == id),
         None => None,
     };
-    phones.announce(PairingAlert { kind, phone });
+    phones.announce(PairingAlert {
+        kind,
+        phone,
+        invitation: None,
+    });
 }
 
 /// This phone's wrong PINs are used up: `pin_locked`, with when to try

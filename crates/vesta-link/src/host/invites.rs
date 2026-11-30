@@ -134,18 +134,20 @@ pub enum InvitationEvent {
     /// Another phone (or the same one again) tried it after it was
     /// answered. Raised once per invitation, however often it is tried.
     TriedAgain { id: String, name: String },
-    /// An admin let the phone in.
+    /// An admin let the phone in (`by`: the panel or which admin phone).
     LetIn {
         id: String,
         name: String,
         phone: Phone,
+        by: Option<Inviter>,
     },
     /// The phone was not let in: an admin said no, or the third number was
-    /// wrong (`wrong_numbers`).
+    /// wrong (`wrong_numbers`); `by` whoever did.
     NotLetIn {
         id: String,
         name: String,
         wrong_numbers: bool,
+        by: Option<Inviter>,
     },
     /// Its time is over: nobody answered it, or (`answered`) the phone that
     /// did was not let in in time.
@@ -158,6 +160,8 @@ pub enum InvitationEvent {
         id: String,
         name: String,
         why: CancelReason,
+        /// Who cancelled it, when someone did.
+        by: Option<Inviter>,
     },
     /// `invitations.json` could not be read when the home started
     /// (damaged, or written by a newer version): every invitation in it is
@@ -207,6 +211,168 @@ pub enum LetInOutcome {
     WrongNumber { tries_left: u8 },
     /// The third wrong number: the phone was not let in.
     NotLetIn,
+}
+
+// The Hub's view (`vesta_core::PhoneLink`): the same things in its API
+// types.
+
+impl Invitation {
+    /// As the Hub's API shows it.
+    pub(super) fn api(&self) -> vesta_core::Invitation {
+        vesta_core::Invitation {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            role: self.role,
+            guest_until: self.guest_until,
+            by: self.by.clone(),
+            made_at: self.made_at,
+            ends_at: self.ends_at,
+            state: match &self.state {
+                InvitationState::Open => vesta_core::InvitationState::Open,
+                InvitationState::Answered { at } => {
+                    vesta_core::InvitationState::Answered { at: *at }
+                }
+                InvitationState::LetIn { phone_id } => vesta_core::InvitationState::LetIn {
+                    phone_id: phone_id.clone(),
+                },
+                InvitationState::NotLetIn => vesta_core::InvitationState::NotLetIn,
+            },
+        }
+    }
+}
+
+impl InvitationEvent {
+    /// What the Hub is told (`LinkEvent::Invitation`).
+    pub(super) fn notice(&self) -> vesta_core::InvitationNotice {
+        use vesta_core::{InvitationAlert, InvitationReason, PairingAlertKind};
+        let alert = |id: &str, name: &str, reason| {
+            Some(InvitationAlert {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                reason,
+            })
+        };
+        let (kind, invitation, phone) = match self {
+            Self::Answered { id, name } => (
+                PairingAlertKind::InvitationAnswered,
+                alert(id, name, None),
+                None,
+            ),
+            Self::TriedAgain { id, name } => (
+                PairingAlertKind::InvitationTriedAgain,
+                alert(id, name, None),
+                None,
+            ),
+            Self::LetIn {
+                id, name, phone, ..
+            } => (
+                PairingAlertKind::InvitationLetIn,
+                alert(id, name, None),
+                Some(phone.clone()),
+            ),
+            Self::NotLetIn {
+                id,
+                name,
+                wrong_numbers,
+                ..
+            } => (
+                PairingAlertKind::InvitationNotLetIn,
+                alert(
+                    id,
+                    name,
+                    Some(if *wrong_numbers {
+                        InvitationReason::WrongNumbers
+                    } else {
+                        InvitationReason::Refused
+                    }),
+                ),
+                None,
+            ),
+            Self::Ended { id, name, answered } => (
+                PairingAlertKind::InvitationEnded,
+                alert(
+                    id,
+                    name,
+                    Some(if *answered {
+                        InvitationReason::NotLetInInTime
+                    } else {
+                        InvitationReason::Unanswered
+                    }),
+                ),
+                None,
+            ),
+            Self::Cancelled { id, name, why, .. } => (
+                PairingAlertKind::InvitationCancelled,
+                alert(
+                    id,
+                    name,
+                    Some(match why {
+                        CancelReason::ByAdmin => InvitationReason::ByAdmin,
+                        CancelReason::InviterRemoved => InvitationReason::InviterRemoved,
+                        CancelReason::AwayOff => InvitationReason::AwayOff,
+                    }),
+                ),
+                None,
+            ),
+            Self::Lost => (PairingAlertKind::InvitationsLost, None, None),
+        };
+        vesta_core::InvitationNotice {
+            kind,
+            invitation,
+            phone,
+            by: self.by(),
+        }
+    }
+
+    /// Who did it, when someone did.
+    fn by(&self) -> Option<Inviter> {
+        match self {
+            Self::LetIn { by, .. } | Self::NotLetIn { by, .. } | Self::Cancelled { by, .. } => {
+                by.clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// The same, done by `who`.
+    pub(super) fn done_by(mut self, who: Option<Inviter>) -> Self {
+        match &mut self {
+            Self::LetIn { by, .. } | Self::NotLetIn { by, .. } | Self::Cancelled { by, .. } => {
+                *by = who;
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+impl From<InviteError> for vesta_core::LinkError {
+    fn from(err: InviteError) -> Self {
+        use vesta_core::LinkError;
+        match err {
+            InviteError::Unavailable => LinkError::InvitationsUnavailable,
+            InviteError::TooMany => LinkError::TooManyInvitations,
+            InviteError::InvalidGrant => LinkError::InvalidGrant,
+            InviteError::GuestsAtHomeOnly => LinkError::GuestsAtHomeOnly,
+            InviteError::InvalidName => LinkError::InvalidName,
+            InviteError::Storage => LinkError::Storage,
+            InviteError::Unknown => LinkError::UnknownInvitation,
+            InviteError::NotAnswered => LinkError::NotAnswered,
+            InviteError::Ended => LinkError::InvitationEnded,
+            InviteError::Decided => LinkError::InvitationDecided,
+            InviteError::NotANumber => LinkError::NotANumber,
+        }
+    }
+}
+
+impl From<LetInOutcome> for vesta_core::LetInResult {
+    fn from(outcome: LetInOutcome) -> Self {
+        match outcome {
+            LetInOutcome::LetIn(phone) => Self::LetIn { phone },
+            LetInOutcome::WrongNumber { tries_left } => Self::WrongNumber { tries_left },
+            LetInOutcome::NotLetIn => Self::NotLetIn,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -397,6 +563,8 @@ pub(super) enum StatusNow {
 
 /// What a number typed for an invitation decided, before the phone is
 /// added.
+// Made once per number typed and taken apart at once: never stored.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Typed {
     /// The right number: add this key with this grant.
     Right {
@@ -772,6 +940,7 @@ impl Book {
                     id: entry.stored.id.clone(),
                     name: entry.stored.name.clone(),
                     wrong_numbers: true,
+                    by: None,
                 }),
             )
         } else {
@@ -831,6 +1000,7 @@ impl Book {
             id: entry.stored.id.clone(),
             name: entry.stored.name.clone(),
             wrong_numbers: false,
+            by: None,
         };
         if let Err(err) = self.save() {
             tracing::warn!("could not save an invitation not let in: {err}");
@@ -848,6 +1018,7 @@ impl Book {
             id: stored.id,
             name: stored.name,
             why,
+            by: None,
         })
     }
 

@@ -631,6 +631,7 @@ impl Pins {
             let _ = inner.alerts.send(PairingAlert {
                 kind: alert,
                 phone: None,
+                invitation: None,
             });
             Ok(change)
         })

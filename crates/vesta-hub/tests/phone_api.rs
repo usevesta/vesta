@@ -70,6 +70,8 @@ fn phone(id: &str, role: PhoneRole, expires_at: Option<Timestamp>) -> Phone {
         expires_at,
         last_seen_at: None,
         connected: false,
+        invited_by: None,
+        let_in_by: None,
     }
 }
 
@@ -116,6 +118,8 @@ async fn start_home(
     let options = HubOptions {
         phone_link: Some(std::sync::Arc::new(link.clone())),
         away_file,
+        // The panel's origin, for `panel_sets_pin` (no socket here).
+        allowed_origins: vec![PANEL_ORIGIN.to_owned()],
         ..HubOptions::default()
     };
     let hub = Hub::start(
@@ -751,22 +755,57 @@ async fn the_phones_own_prompt_confirms_a_sensitive_command() {
     assert!(rejected(&result, "confirmation_required"), "{result}");
 }
 
-/// Chooses the settings PIN with an admin phone; the home starts without
-/// one in these tests.
-async fn choose_pin(hub: Hub, link: &MemoryLink) -> Hub {
+/// Chooses the settings PIN at the panel (it is changed only there); the
+/// home starts without one in these tests.
+async fn choose_pin(hub: Hub, _link: &MemoryLink) -> Hub {
     let hub = hub.with_pin_store(MemoryPinStore::cleared());
-    let mut admin = http(link, ADMIN).await;
-    let chosen = try_call(
-        &mut admin,
-        &Method::PUT,
-        "/api/v1/settings-pin",
-        Some(&json!({ "new": "73519264" })),
-    )
-    .await
-    .unwrap();
-    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        panel_sets_pin(&hub, &json!({ "new": "73519264" })).await,
+        StatusCode::NO_CONTENT
+    );
     hub
 }
+
+/// The panel, signed in on the loopback listener, sends `body` to
+/// `PUT /api/v1/settings-pin`.
+async fn panel_sets_pin(hub: &Hub, body: &Value) -> StatusCode {
+    let code = hub.login_codes().unwrap().issue().unwrap();
+    let signed_in = hub
+        .router()
+        .oneshot(
+            Request::get(code.login_path())
+                .header(HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    let cookie = signed_in.headers()[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let response = hub
+        .router()
+        .oneshot(
+            Request::put("/api/v1/settings-pin")
+                .header(HOST, "127.0.0.1:8080")
+                .header(ORIGIN, PANEL_ORIGIN)
+                .header(COOKIE, cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    response.status()
+}
+
+/// Where the panel's page comes from in these tests.
+const PANEL_ORIGIN: &str = "http://127.0.0.1:8080";
 
 /// From away, a door, gate or garage opens only with the phone's own
 /// prompt: a "yes" on a screen is not enough there (`phone_prompt_required`),
@@ -1120,8 +1159,9 @@ async fn only_admin_phones_hear_that_the_settings_pin_changed() {
     let mut member = Socket::open(&link, MEMBER).await;
     let mut guest = Socket::open(&link, GUEST).await;
 
-    // Only an admin may choose it, from a phone as from the panel.
-    for id in [MEMBER, GUEST] {
+    // Only at the panel (the owner's decision 4): from a phone, an admin's
+    // included, it is refused before anything is read or counted.
+    for id in [MEMBER, GUEST, ADMIN] {
         let mut phone = http(&link, id).await;
         let body = json!({ "new": "73519264" });
         let reply = try_call(
@@ -1132,19 +1172,17 @@ async fn only_admin_phones_hear_that_the_settings_pin_changed() {
         )
         .await
         .unwrap();
-        assert!(reply.refused(), "{id}: {} {}", reply.status, reply.json);
+        if id == ADMIN {
+            assert_eq!(reply.status, StatusCode::FORBIDDEN);
+            assert_eq!(reply.json, json!({ "error": "pin_panel_only" }));
+        } else {
+            assert!(reply.refused(), "{id}: {} {}", reply.status, reply.json);
+        }
     }
-    let mut phone = http(&link, ADMIN).await;
-    let body = json!({ "new": "73519264" });
-    let chosen = try_call(
-        &mut phone,
-        &Method::PUT,
-        "/api/v1/settings-pin",
-        Some(&body),
-    )
-    .await
-    .unwrap();
-    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        panel_sets_pin(&_hub, &json!({ "new": "73519264" })).await,
+        StatusCode::NO_CONTENT
+    );
 
     assert_eq!(
         admin.news_within(Duration::from_millis(500)).await,
@@ -1162,15 +1200,7 @@ async fn only_admin_phones_hear_that_the_settings_pin_changed() {
     // A member made admin while connected hears the next one.
     link.set_role(MEMBER, PhoneRole::Admin, None).unwrap();
     let body = json!({ "current": "73519264", "new": "20481357" });
-    let changed = try_call(
-        &mut phone,
-        &Method::PUT,
-        "/api/v1/settings-pin",
-        Some(&body),
-    )
-    .await
-    .unwrap();
-    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    assert_eq!(panel_sets_pin(&_hub, &body).await, StatusCode::NO_CONTENT);
     let pin_news = |news: Vec<Value>| -> Vec<Value> {
         news.into_iter()
             .filter(|message| message["type"] == "pairing_alert")
@@ -1199,17 +1229,11 @@ async fn an_admin_phone_also_needs_the_pin_to_remove_someone_who_lives_here() {
     // window: an admin phone is not trusted more than the panel yet.
     let (hub, link) = home().await;
     let _hub = hub.with_pin_store(MemoryPinStore::cleared());
+    assert_eq!(
+        panel_sets_pin(&_hub, &json!({ "new": "73519264" })).await,
+        StatusCode::NO_CONTENT
+    );
     let mut admin = http(&link, ADMIN).await;
-    let body = json!({ "new": "73519264" });
-    let chosen = try_call(
-        &mut admin,
-        &Method::PUT,
-        "/api/v1/settings-pin",
-        Some(&body),
-    )
-    .await
-    .unwrap();
-    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
 
     let path = format!("/api/v1/phones/{MEMBER}");
     let refused = call(&mut admin, Method::DELETE, &path).await;

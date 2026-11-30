@@ -199,6 +199,7 @@ impl HomeFolder {
         let options = HubOptions {
             driver_state: self.driver_state(),
             away_file: Some(self.away_path()),
+            notices_file: Some(self.dir.join(crate::notices::NOTICES_FILE)),
             ..options
         };
         // The stores write next to their files: the folder must exist.

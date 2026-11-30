@@ -23,9 +23,9 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
   - pairing with the code on the panel stays home-only.
 
   Built: the gate before the handshake, the home reachable away, the phone's side (home network first, the relay as plan B), the phone's biometric prompt before a sensitive command (biometrics only, the owner's decision), and the switch and the words, and the phone's check tied to the faces and fingers set up when it joined (a new one keeps doors shut from that phone until the settings PIN is typed on it at home). On by default in release builds; an admin switches it off in Settings, Phones, and can keep doors for use at home. Next: the owner's real test (its steps: `docs/architecture/away-from-home-real-test.md`).
-- Inviting someone who isn't here: an admin sends an invitation through any messenger, and the person's phone is let in once an admin types the number shown on it, without ever coming to the panel. It also covers devices without a camera. Status: designed and decided (`docs/architecture/invitations.md`; the owner, 2026-11-30, every decision as recommended); being built, `vesta-link` first. Not usable by a household until the step that also changes `AGENTS.md` rule 8 as the document words it.
+- Inviting someone who isn't here: an admin sends an invitation through any messenger, and the person's phone is let in once an admin types the number shown on it, without ever coming to the panel. It also covers devices without a camera. Status: designed and decided (`docs/architecture/invitations.md`; the owner, 2026-11-30, every decision as recommended); being built: the link and the hub's routes and notices are done and switched off; the screens and the invited phone's app come next. Not usable by a household until the step that also changes `AGENTS.md` rule 8 as the document words it.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
-- Push notifications via ntfy.
+- Push notifications via ntfy. Status: designed, waiting for the owner's decisions (`docs/architecture/notifications.md`). Admins are told of additions, invitations answered, refusals and a phone's first use from away. On Android, VESTA receives them through the ntfy app (UnifiedPush), encrypted end to end for each phone. iPhones cannot receive ntfy's pushes in VESTA's own app, so they need the project's own push relay (decision 1).
 
 ### v2 — Doorbell, door access & energy
 - Video doorbell: live WebRTC video, two-way audio, ring event, wake the panel.
@@ -38,7 +38,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 - Headless hub as a product (Docker image, `.deb`) + iPad wall panel (Guided Access / Single App Mode).
 - Matter bridge: expose VESTA devices to Apple Home and Google Home.
 - Optional Home Assistant bridge driver; MQTT / Zigbee2MQTT driver.
-- APNs relay for iOS push.
+- APNs relay for iOS push: the only way an iPhone gets VESTA's notifications by itself (`docs/architecture/notifications.md`, section 3).
 
 ## Challenges & Risks
 
@@ -52,7 +52,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 | Remote access behind CGNAT | Direct connection may fail; free relays are best-effort (n0 calls its public relays "suitable for development and testing") | Relay as plan B; WebRTC peer-to-peer for media. Which connections stay on plan B behind carrier-grade NAT is for the first real test to measure (`docs/architecture/away-from-home.md`, section 7) |
 | Doorbell hardware | Few models offer two-way audio that `go2rtc` supports natively | Pick a model only after a spike |
 | iPad as a wall panel | Apps can't turn the screen off; kiosk relies on Guided Access | Dim + black overlay; wake on device events |
-| iOS push | APNs keys can't be distributed in an open-source repo | ntfy first; relay later |
+| iOS push | APNs keys can't be distributed in an open-source repo, and only ntfy's own iOS app can receive ntfy's pushes (subscribed by hand) | Android first through ntfy (UnifiedPush); a project-run push relay for iPhones (`docs/architecture/notifications.md`) |
 | Solar inverters without a local API | Some inverters only expose data through the vendor cloud | Dedicated power meter instead (e.g. a Shelly Pro EM on the inverter's line, `role: solar`) |
 | Settings only a vendor cloud can change (e.g. a charger's hours) | Needs internet, an account and a key; undocumented details | Store the setting in the device, so it works offline; use the cloud only when the person saves or opens the editor (rate-limited), never for daily operation or on a timer; closed list of requests, tested |
 | Homes with several routers | Extra routers left in router mode create separate networks (double NAT): the hub cannot discover or reach devices behind them, and phones on that network cannot find the hub | Setup runs a network check (several gateways or subnets, devices that never answer) and explains the fix in plain words, e.g. "put this router in bridge mode" |

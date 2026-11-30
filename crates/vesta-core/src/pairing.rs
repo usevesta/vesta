@@ -20,6 +20,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc};
 use ts_rs::TS;
 
+use crate::invitation::{
+    InvitationAlert, InvitationList, InvitationMade, InvitationNotice, InviteRequest, Inviter,
+    LetInResult,
+};
+
 /// Longest name of a phone, in characters ("Móvil de la abuela").
 pub const MAX_PHONE_NAME_CHARS: usize = 40;
 
@@ -81,6 +86,13 @@ pub struct Phone {
     pub last_seen_at: Option<Timestamp>,
     /// Connected to the home right now.
     pub connected: bool,
+    /// Joined by invitation, from away: who invited it ("invited from …").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_by: Option<Inviter>,
+    /// Joined by invitation: who typed the number that let it in (the
+    /// panel or an admin's phone; it may differ from who invited it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_in_by: Option<Inviter>,
 }
 
 /// `GET /api/v1/phones`.
@@ -117,12 +129,18 @@ impl fmt::Debug for PhoneUpdate {
 pub struct RemovePhone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// "Remove them too?": also every phone this one invited or let in and
+    /// that is still listed. The PIN is needed if any of them is not a
+    /// guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_too: Option<bool>,
 }
 
 impl fmt::Debug for RemovePhone {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemovePhone")
             .field("pin", &self.pin.as_ref().map(|_| "<redacted>"))
+            .field("invited_too", &self.invited_too)
             .finish()
     }
 }
@@ -312,6 +330,31 @@ pub enum PairingAlertKind {
     /// A phone used the home from away for the first time: "<name> was
     /// just used away from home for the first time". `phone` says which.
     UsedAway,
+    /// An admin made an invitation (`invitation`, and `by` in a notice).
+    InvitationMade,
+    /// A phone answered an invitation: "A phone opened {{name}}'s
+    /// invitation". Never who: the home cannot know.
+    InvitationAnswered,
+    /// Another phone tried an invitation that was already answered:
+    /// "Someone else tried to use {{name}}'s invitation". Once per
+    /// invitation.
+    InvitationTriedAgain,
+    /// The phone was let in (`phone`).
+    InvitationLetIn,
+    /// The phone was not let in (`reason`: refused, or three wrong
+    /// numbers).
+    InvitationNotLetIn,
+    /// Its time ran out (`reason`: unanswered, or not let in in time).
+    InvitationEnded,
+    /// Cancelled (`reason`: by an admin, its phone removed, away switched
+    /// off).
+    InvitationCancelled,
+    /// The home could not read its invitations when it started: every
+    /// open one is gone.
+    InvitationsLost,
+    /// Some notices could not be kept (the Hub fell behind): what it says
+    /// may be missing something.
+    NoticesMissed,
     /// The settings PIN was typed on a phone, at home, so it can open
     /// doors again after its faces or fingerprints changed: "The settings
     /// PIN was typed on <name> so it can open doors again". `phone` says
@@ -333,6 +376,9 @@ pub struct PairingAlert {
     /// offer to remove it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<Phone>,
+    /// The `invitation_*` kinds: which invitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<InvitationAlert>,
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +424,9 @@ pub enum LinkEvent {
     /// A phone reached the home from away for the first time (through the
     /// home's endpoint for away). Told once per phone.
     UsedAway(Phone),
+    /// Something happened to an invitation (answered, let in, not let in,
+    /// tried again, ended, cancelled, or all lost at start).
+    Invitation(InvitationNotice),
 }
 
 /// Whether the home can be used away from home (`away-from-home.md`,
@@ -409,6 +458,28 @@ pub enum LinkError {
     /// switched on.
     #[error("this home cannot be used away from home in this build")]
     AwayNotOffered,
+    #[error("no such invitation")]
+    UnknownInvitation,
+    /// At most 4 at once.
+    #[error("too many open invitations")]
+    TooManyInvitations,
+    /// Invitations need the home to be usable away from home (or its
+    /// relay could not be reached just now).
+    #[error("invitations need the home to be usable away from home")]
+    InvitationsUnavailable,
+    /// A home that keeps guests at home makes no guest invitation.
+    #[error("guests cannot use this home from away")]
+    GuestsAtHomeOnly,
+    #[error("nobody has answered this invitation yet")]
+    NotAnswered,
+    #[error("this invitation has ended")]
+    InvitationEnded,
+    /// Let in or not let in already.
+    #[error("this invitation has been decided already")]
+    InvitationDecided,
+    /// Not six digits: never counted as a wrong number.
+    #[error("that is not a number of six digits")]
+    NotANumber,
 }
 
 /// The secure link, as the Hub's API uses it: the list of paired phones
@@ -481,6 +552,49 @@ pub trait PhoneLink: Send + Sync + 'static {
     /// switch.
     async fn switch_away(&self, _on: bool) -> Result<(), LinkError> {
         Err(LinkError::AwayNotOffered)
+    }
+
+    /// Makes an invitation (`invitations.md`) and opens its door. The
+    /// Hub has checked who asks and the settings PIN. The link is in the
+    /// answer only. The default: this link makes none.
+    async fn invite(&self, _request: InviteRequest) -> Result<InvitationMade, LinkError> {
+        Err(LinkError::InvitationsUnavailable)
+    }
+
+    /// The open invitations, oldest first. The default: none.
+    async fn invitations(&self) -> InvitationList {
+        InvitationList::default()
+    }
+
+    /// Cancels an invitation, whatever its state; its door closes at once.
+    /// `by`: who cancels, for the notice.
+    async fn cancel_invitation(&self, _id: &str, _by: &Inviter) -> Result<(), LinkError> {
+        Err(LinkError::UnknownInvitation)
+    }
+
+    /// Lets in the phone that answered invitation `id` if `number` is the
+    /// one shown on it. The Hub has checked the PIN first. Three wrong
+    /// numbers and that phone is not let in. `by`: who typed it, kept with
+    /// the phone and in the notice.
+    async fn let_in(
+        &self,
+        _id: &str,
+        _number: &str,
+        _by: &Inviter,
+    ) -> Result<LetInResult, LinkError> {
+        Err(LinkError::UnknownInvitation)
+    }
+
+    /// Does not let in the phone that answered invitation `id`. `by`: who
+    /// refused, for the notice.
+    async fn refuse_invitation(&self, _id: &str, _by: &Inviter) -> Result<(), LinkError> {
+        Err(LinkError::UnknownInvitation)
+    }
+
+    /// The ids of the phones the phone `id` invited or let in, and that
+    /// are still listed. The default: none.
+    async fn invited(&self, _id: &str) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -607,6 +721,7 @@ mod tests {
         assert!(printed.contains("Hall phone") && !printed.contains("2468"));
         let remove = RemovePhone {
             pin: Some("2468".to_owned()),
+            invited_too: Some(true),
         };
         assert!(!format!("{remove:?}").contains("2468"));
     }

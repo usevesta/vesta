@@ -248,6 +248,12 @@ describe('phones', () => {
     }
     expect(decodeServerMessage({ type: 'pairing_alert', kind: 'something_new' })).toBeNull()
     expect(decodeServerMessage({ type: 'pairing_alert' })).toBeNull()
+    // Invitations' alerts wait for their screens (step 3): dropped, never
+    // shown as something else.
+    const invitation = { id: 'inv-1', name: 'Sam' }
+    for (const kind of ['invitation_made', 'invitation_answered', 'invitation_let_in', 'invitations_lost'] as const) {
+      expect(decodeServerMessage({ type: 'pairing_alert', kind, invitation })).toBeNull()
+    }
   })
 
   it('accepts only codes that can be drawn', () => {

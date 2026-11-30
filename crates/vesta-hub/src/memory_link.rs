@@ -9,6 +9,14 @@
 //! play the phone's part instead, and [`MemoryLink::open_stream`] plays a
 //! paired phone opening a stream to the home: the Hub serves its API on it
 //! exactly as on a real link's streams.
+//!
+//! Invitations follow the real link's rules as the Hub sees them: made only
+//! while use away from home is on and by a phone still listed, at most 4
+//! open (a decided one counts until it ends, as a real door stays open
+//! until its phone is told), cancelled when the phone that made one is
+//! removed or away is switched off, three wrong numbers; and they announce
+//! the same events. Nobody can answer one: [`MemoryLink::answer`] plays the
+//! invited phone, and says the number it would show.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -20,8 +28,10 @@ use tokio::io::DuplexStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use vesta_core::{
-    AwayState, LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, PAIRING_SECRET_ROTATION_SECS,
-    PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream, Timestamp, async_trait,
+    AwayState, Invitation, InvitationAlert, InvitationList, InvitationMade, InvitationNotice,
+    InvitationReason, InvitationState, InviteRequest, Inviter, LetInResult, LinkError, LinkEvent,
+    MAX_PAIRING_WINDOW_SECS, PAIRING_SECRET_ROTATION_SECS, PairingAlertKind, PairingGrant,
+    PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream, Timestamp, async_trait,
     clean_phone_name, typed_phone_name,
 };
 
@@ -31,11 +41,17 @@ const LINK_PREFIX: &str = "https://pair.vesta.invalid/p#";
 const WINDOW: Duration = Duration::from_secs(MAX_PAIRING_WINDOW_SECS);
 const ROTATION: Duration = Duration::from_secs(PAIRING_SECRET_ROTATION_SECS);
 const SECRET_BYTES: usize = 16;
-const EVENTS_BUFFERED: usize = 32;
+const EVENTS_BUFFERED: usize = 1024;
 /// Streams waiting for the Hub, like the real link's backlog.
 const STREAMS_BUFFERED: usize = 64;
 /// Bytes in flight each way on one in-memory stream.
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// Invitations open at once, as on the real link.
+const MAX_INVITATIONS: usize = 4;
+/// How long an invitation can be answered, then wait for an admin.
+const INVITATION_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Wrong numbers before the phone that answered is not let in.
+const MAX_WRONG_NUMBERS: u8 = 3;
 
 fn random<const N: usize>() -> Result<[u8; N], LinkError> {
     let mut bytes = [0; N];
@@ -91,6 +107,46 @@ struct State {
     /// Use away from home: `None` when this link offers none (the default),
     /// otherwise whether it is on.
     away: Option<bool>,
+    invitations: Vec<Simulated>,
+    next_invitation: u64,
+}
+
+/// An invitation and what only the link knows about it.
+struct Simulated {
+    invitation: Invitation,
+    /// The number on the phone that answered.
+    number: Option<String>,
+    wrong: u8,
+    tried_again: bool,
+}
+
+impl Simulated {
+    fn over(&self, now: Timestamp) -> bool {
+        now >= self.invitation.ends_at
+    }
+
+    fn alert(&self, reason: Option<InvitationReason>) -> Option<InvitationAlert> {
+        Some(InvitationAlert {
+            id: self.invitation.id.clone(),
+            name: self.invitation.name.clone(),
+            reason,
+        })
+    }
+}
+
+/// The event for something that happened to an invitation.
+fn invitation_event(
+    kind: PairingAlertKind,
+    invitation: Option<InvitationAlert>,
+    phone: Option<Phone>,
+    by: Option<Inviter>,
+) -> LinkEvent {
+    LinkEvent::Invitation(InvitationNotice {
+        kind,
+        invitation,
+        phone,
+        by,
+    })
 }
 
 struct Shared {
@@ -265,6 +321,8 @@ impl MemoryLink {
             expires_at: grant.guest_until.filter(|_| grant.role == PhoneRole::Guest),
             last_seen_at: Some(now),
             connected: true,
+            invited_by: None,
+            let_in_by: None,
         };
         state.phones.push(phone.clone());
         state.joined = Some(phone.id.clone());
@@ -297,6 +355,76 @@ impl MemoryLink {
     }
 }
 
+impl MemoryLink {
+    /// Plays a phone answering invitation `id` (or another phone, when one
+    /// already has): the number it would show, or `None` when it is gone,
+    /// over or answered already (then the admins hear "someone else tried",
+    /// once).
+    pub fn answer(&self, id: &str) -> Option<String> {
+        let now = Timestamp::now();
+        let mut state = self.shared.state();
+        let simulated = state
+            .invitations
+            .iter_mut()
+            .find(|simulated| simulated.invitation.id == id && !simulated.over(now))?;
+        if simulated.invitation.state != InvitationState::Open {
+            let first = !simulated.tried_again;
+            simulated.tried_again = true;
+            let alert = simulated.alert(None);
+            drop(state);
+            if first {
+                self.shared.tell(invitation_event(
+                    PairingAlertKind::InvitationTriedAgain,
+                    alert,
+                    None,
+                    None,
+                ));
+            }
+            return None;
+        }
+        let digits = random::<4>().ok()?;
+        let number = format!("{:06}", u32::from_be_bytes(digits) % 1_000_000);
+        simulated.number = Some(number.clone());
+        simulated.invitation.state = InvitationState::Answered { at: now };
+        simulated.invitation.ends_at = later(now, INVITATION_DAY)
+            .min(simulated.invitation.guest_until.unwrap_or(Timestamp::MAX));
+        let alert = simulated.alert(None);
+        drop(state);
+        self.shared.tell(invitation_event(
+            PairingAlertKind::InvitationAnswered,
+            alert,
+            None,
+            None,
+        ));
+        Some(number)
+    }
+
+    /// Cancels every invitation `matches` picks, telling why (and who).
+    fn cancel_where(
+        &self,
+        why: InvitationReason,
+        by: Option<&Inviter>,
+        matches: impl Fn(&Invitation) -> bool,
+    ) {
+        let cancelled: Vec<Simulated> = {
+            let mut state = self.shared.state();
+            let (gone, kept) = std::mem::take(&mut state.invitations)
+                .into_iter()
+                .partition(|simulated| matches(&simulated.invitation));
+            state.invitations = kept;
+            gone
+        };
+        for simulated in cancelled {
+            self.shared.tell(invitation_event(
+                PairingAlertKind::InvitationCancelled,
+                simulated.alert(Some(why)),
+                None,
+                by.cloned(),
+            ));
+        }
+    }
+}
+
 fn listed(phone: &Phone, now: Timestamp) -> bool {
     phone.expires_at.is_none_or(|until| until > now)
 }
@@ -311,14 +439,232 @@ impl PhoneLink for MemoryLink {
     }
 
     async fn switch_away(&self, on: bool) -> Result<(), LinkError> {
-        let mut state = self.shared.state();
-        match state.away {
-            None => Err(LinkError::AwayNotOffered),
-            Some(_) => {
-                state.away = Some(on);
-                Ok(())
+        {
+            let mut state = self.shared.state();
+            if state.away.is_none() {
+                return Err(LinkError::AwayNotOffered);
             }
+            state.away = Some(on);
         }
+        if !on {
+            self.cancel_where(InvitationReason::AwayOff, None, |_| true);
+        }
+        Ok(())
+    }
+
+    async fn invite(&self, request: InviteRequest) -> Result<InvitationMade, LinkError> {
+        let now = Timestamp::now();
+        let name = clean_phone_name(&request.name).ok_or(LinkError::InvalidName)?;
+        let guest_until = match request.role {
+            PhoneRole::Admin => return Err(LinkError::InvalidGrant),
+            PhoneRole::Member => None,
+            PhoneRole::Guest => Some(
+                request
+                    .guest_until
+                    .filter(|until| *until > now)
+                    .ok_or(LinkError::InvalidGrant)?,
+            ),
+        };
+        let secret = random::<16>()?;
+        let made = {
+            let mut state = self.shared.state();
+            if state.away != Some(true) {
+                return Err(LinkError::InvitationsUnavailable);
+            }
+            // As the real link: a phone removed meanwhile invites nobody.
+            if let Inviter::Phone { id } = &request.by
+                && !state
+                    .phones
+                    .iter()
+                    .any(|phone| phone.id == *id && listed(phone, now))
+            {
+                return Err(LinkError::InvitationsUnavailable);
+            }
+            state.invitations.retain(|simulated| !simulated.over(now));
+            if state.invitations.len() >= MAX_INVITATIONS {
+                return Err(LinkError::TooManyInvitations);
+            }
+            state.next_invitation += 1;
+            let invitation = Invitation {
+                id: format!("invitation-{}", state.next_invitation),
+                name,
+                role: request.role,
+                guest_until,
+                by: request.by.clone(),
+                made_at: now,
+                ends_at: later(now, INVITATION_DAY).min(guest_until.unwrap_or(Timestamp::MAX)),
+                state: InvitationState::Open,
+            };
+            state.invitations.push(Simulated {
+                invitation: invitation.clone(),
+                number: None,
+                wrong: 0,
+                tried_again: false,
+            });
+            let mut payload = vec![2u8];
+            payload.extend_from_slice(&secret);
+            InvitationMade {
+                invitation,
+                link: format!("{LINK_PREFIX}{}", URL_SAFE_NO_PAD.encode(payload)),
+            }
+        };
+        self.shared.tell(invitation_event(
+            PairingAlertKind::InvitationMade,
+            Some(InvitationAlert {
+                id: made.invitation.id.clone(),
+                name: made.invitation.name.clone(),
+                reason: None,
+            }),
+            None,
+            Some(request.by),
+        ));
+        Ok(made)
+    }
+
+    async fn invitations(&self) -> InvitationList {
+        let now = Timestamp::now();
+        InvitationList {
+            invitations: self
+                .shared
+                .state()
+                .invitations
+                .iter()
+                .filter(|simulated| !simulated.over(now))
+                .map(|simulated| simulated.invitation.clone())
+                .collect(),
+        }
+    }
+
+    async fn cancel_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
+        if !self
+            .shared
+            .state()
+            .invitations
+            .iter()
+            .any(|simulated| simulated.invitation.id == id)
+        {
+            return Err(LinkError::UnknownInvitation);
+        }
+        self.cancel_where(InvitationReason::ByAdmin, Some(by), |invitation| {
+            invitation.id == id
+        });
+        Ok(())
+    }
+
+    async fn let_in(&self, id: &str, number: &str, by: &Inviter) -> Result<LetInResult, LinkError> {
+        let typed: String = number.chars().filter(|c| !c.is_whitespace()).collect();
+        if typed.len() != 6 || !typed.chars().all(|c| c.is_ascii_digit()) {
+            return Err(LinkError::NotANumber);
+        }
+        let now = Timestamp::now();
+        let mut state = self.shared.state();
+        let at = state
+            .invitations
+            .iter()
+            .position(|simulated| simulated.invitation.id == id)
+            .ok_or(LinkError::UnknownInvitation)?;
+        let simulated = &mut state.invitations[at];
+        match simulated.invitation.state {
+            InvitationState::Answered { .. } if simulated.over(now) => {
+                return Err(LinkError::InvitationEnded);
+            }
+            InvitationState::Answered { .. } => {}
+            InvitationState::Open => return Err(LinkError::NotAnswered),
+            _ => return Err(LinkError::InvitationDecided),
+        }
+        if simulated.number.as_deref() != Some(typed.as_str()) {
+            simulated.wrong += 1;
+            if simulated.wrong < MAX_WRONG_NUMBERS {
+                return Ok(LetInResult::WrongNumber {
+                    tries_left: MAX_WRONG_NUMBERS - simulated.wrong,
+                });
+            }
+            simulated.invitation.state = InvitationState::NotLetIn;
+            let alert = simulated.alert(Some(InvitationReason::WrongNumbers));
+            drop(state);
+            self.shared.tell(invitation_event(
+                PairingAlertKind::InvitationNotLetIn,
+                alert,
+                None,
+                Some(by.clone()),
+            ));
+            return Ok(LetInResult::NotLetIn);
+        }
+        state.next_phone += 1;
+        let id_number = state.next_phone;
+        let simulated = &mut state.invitations[at];
+        let phone = Phone {
+            id: format!("phone-{id_number}"),
+            name: simulated.invitation.name.clone(),
+            role: simulated.invitation.role,
+            added_at: now,
+            expires_at: simulated.invitation.guest_until,
+            last_seen_at: None,
+            connected: false,
+            invited_by: Some(simulated.invitation.by.clone()),
+            let_in_by: Some(by.clone()),
+        };
+        simulated.invitation.state = InvitationState::LetIn {
+            phone_id: phone.id.clone(),
+        };
+        let alert = simulated.alert(None);
+        state.phones.push(phone.clone());
+        drop(state);
+        // Never `PhoneAdded`: the panel reads that as the phone that
+        // scanned its code. The invitation's own alert announces it.
+        self.shared.tell(LinkEvent::PhonesChanged);
+        self.shared.tell(invitation_event(
+            PairingAlertKind::InvitationLetIn,
+            alert,
+            Some(phone.clone()),
+            Some(by.clone()),
+        ));
+        Ok(LetInResult::LetIn { phone })
+    }
+
+    async fn refuse_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
+        let now = Timestamp::now();
+        let alert = {
+            let mut state = self.shared.state();
+            let simulated = state
+                .invitations
+                .iter_mut()
+                .find(|simulated| simulated.invitation.id == id)
+                .ok_or(LinkError::UnknownInvitation)?;
+            match simulated.invitation.state {
+                InvitationState::Answered { .. } if simulated.over(now) => {
+                    return Err(LinkError::InvitationEnded);
+                }
+                InvitationState::Answered { .. } => {}
+                InvitationState::Open => return Err(LinkError::NotAnswered),
+                _ => return Err(LinkError::InvitationDecided),
+            }
+            simulated.invitation.state = InvitationState::NotLetIn;
+            simulated.alert(Some(InvitationReason::Refused))
+        };
+        self.shared.tell(invitation_event(
+            PairingAlertKind::InvitationNotLetIn,
+            alert,
+            None,
+            Some(by.clone()),
+        ));
+        Ok(())
+    }
+
+    async fn invited(&self, id: &str) -> Vec<String> {
+        let now = Timestamp::now();
+        let inviter = Inviter::Phone { id: id.to_owned() };
+        self.shared
+            .state()
+            .phones
+            .iter()
+            .filter(|phone| {
+                listed(phone, now)
+                    && (phone.invited_by.as_ref() == Some(&inviter)
+                        || phone.let_in_by.as_ref() == Some(&inviter))
+            })
+            .map(|phone| phone.id.clone())
+            .collect()
     }
 
     async fn phones(&self) -> Vec<Phone> {
@@ -419,6 +765,11 @@ impl PhoneLink for MemoryLink {
             state.phones.remove(index);
         }
         self.shared.tell(LinkEvent::PhonesChanged);
+        // Its open invitations end with it, as on the real link.
+        let inviter = Inviter::Phone { id: id.to_owned() };
+        self.cancel_where(InvitationReason::InviterRemoved, None, |invitation| {
+            invitation.by == inviter
+        });
         Ok(())
     }
 
@@ -598,6 +949,8 @@ mod tests {
             expires_at,
             last_seen_at: None,
             connected: false,
+            invited_by: None,
+            let_in_by: None,
         };
         let link = MemoryLink::with_phones(vec![
             phone("gone", Some(later(now, Duration::ZERO))),
