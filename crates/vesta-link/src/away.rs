@@ -6,9 +6,10 @@
 //!   message the home sends after every connection and on every change),
 //!   and in the phone's `homes.json`.
 //! - As bytes, for a payload: `count (1) ‖ for each relay: length (1) ‖
-//!   host[:port]`, `https://` implied. An invitation (designed separately)
-//!   can carry a home's relays this way; nothing in the link puts them in a
-//!   pairing code, which stays home-network addresses only.
+//!   host[:port]`, `https://` implied. An invitation carries a home's
+//!   relays this way (`docs/architecture/invitations.md`); nothing in the
+//!   link puts them in a pairing code, which stays home-network addresses
+//!   only.
 //!
 //! Every relay is checked the same way whichever form it came in: an
 //! `https` URL with a host (a name or an address), an optional port and
@@ -22,6 +23,11 @@
 //! home must not make a phone send requests into whatever network it is on
 //! later. A relay on the phone's own loopback is kept only from a home that
 //! is itself on loopback (development and tests).
+//!
+//! The payload form is only ever read from a link someone sent, so reading
+//! it ([`RelayList::from_bytes`]) applies the same rule, strictly: a relay
+//! inside a network is an error there, loopback included. No reader of a
+//! link can skip the rule, and none added later can forget it.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -59,6 +65,9 @@ pub enum RelayListError {
     TooMany,
     #[error("the list of relays could not be read")]
     Malformed,
+    /// A relay that points inside a network (read from a payload).
+    #[error("a relay that is not on the internet")]
+    Inside,
 }
 
 /// A home's relays, the one it is on first. Empty means none: the home
@@ -177,8 +186,19 @@ impl RelayList {
     }
 
     /// Reads the payload form, strictly: the count must match, every relay
-    /// must pass the same check as a URL, and nothing may be left over.
+    /// must pass the same check as a URL, none may point inside a network
+    /// (the rule of [`RelayList::received`], loopback included), and nothing
+    /// may be left over. The list may be empty; a reader for which that
+    /// means nothing (an invitation) refuses it itself.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RelayListError> {
+        Self::from_bytes_on(bytes, false)
+    }
+
+    /// [`RelayList::from_bytes`], with relays on this device's loopback
+    /// accepted when `loopback_ok`: iroh's relay for tests is on
+    /// 127.0.0.1, and only this crate's own unit tests pass `true`
+    /// (`payload::LOOPBACK_RELAYS_IN_LINKS`).
+    pub(crate) fn from_bytes_on(bytes: &[u8], loopback_ok: bool) -> Result<Self, RelayListError> {
         let (&count, mut rest) = bytes.split_first().ok_or(RelayListError::Malformed)?;
         if usize::from(count) > MAX_RELAYS {
             return Err(RelayListError::TooMany);
@@ -205,6 +225,9 @@ impl RelayList {
                 .map_err(|_| RelayListError::BadRelay)?;
             if relay_host(&url)? != host {
                 return Err(RelayListError::BadRelay);
+            }
+            if !reachable_from_anywhere(&url, loopback_ok) {
+                return Err(RelayListError::Inside);
             }
             urls.push(url);
             rest = tail;
@@ -523,11 +546,22 @@ mod tests {
         for list in [
             RelayList::default(),
             default_relays(),
-            RelayList::parse(["https://relay.example:8443", "https://[::1]:4433"]).unwrap(),
+            RelayList::parse(["https://relay.example:8443", "https://[2a00:1450::1]:4433"])
+                .unwrap(),
         ] {
             let bytes = list.to_bytes();
             assert_eq!(RelayList::from_bytes(&bytes).unwrap(), list, "{list:?}");
         }
+        // On loopback only when the caller says so (this crate's tests).
+        let local = RelayList::parse(["https://127.0.0.1:4433", "https://[::1]:4433"]).unwrap();
+        assert_eq!(
+            RelayList::from_bytes(&local.to_bytes()),
+            Err(RelayListError::Inside)
+        );
+        assert_eq!(
+            RelayList::from_bytes_on(&local.to_bytes(), true).unwrap(),
+            local
+        );
         assert_eq!(
             RelayList::parse(["https://a.example:7"])
                 .unwrap()
@@ -553,5 +587,63 @@ mod tests {
         assert!(refused(b"\x02\x09a.example\x09a.example"), "twice");
         assert!(refused(b"\x01\x02\xff\xfe"), "not text");
         assert!(!refused(b"\x01\x09a.example"));
+    }
+
+    /// A link can never send a phone to a relay inside a network: the rule
+    /// of a list a phone receives from its home is part of reading the
+    /// payload form, and there it is an error, never a relay dropped.
+    #[test]
+    fn the_payload_form_refuses_relays_inside_a_network() {
+        let one = |host: &str| {
+            let mut bytes = vec![1, u8::try_from(host.len()).unwrap()];
+            bytes.extend_from_slice(host.as_bytes());
+            RelayList::from_bytes(&bytes)
+        };
+        for inside in [
+            "192.168.1.1",
+            "10.0.0.1:4433",
+            "172.16.0.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "127.0.0.1:4433",
+            "0.0.0.0",
+            "[::1]:4433",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[2001:db8::1]",
+            "[::ffff:192.168.1.1]",
+            "[64:ff9b::c0a8:101]",
+            "192.0.2.1",
+            "localhost",
+            "relay.localhost",
+            "router",
+            "nas.local",
+            "hub.home.arpa",
+            "box.internal",
+            "box.lan",
+        ] {
+            // Refused as inside a network, or as not written the way the
+            // URL would write it (`[::ffff:c0a8:101]`): refused either way.
+            assert!(one(inside).is_err(), "{inside}");
+        }
+        assert_eq!(one("192.168.1.1"), Err(RelayListError::Inside));
+        assert_eq!(one("[::ffff:c0a8:101]"), Err(RelayListError::Inside));
+        assert_eq!(one("nas.local"), Err(RelayListError::Inside));
+        for outside in [
+            "relay.example.org",
+            "relay.example.org:8443",
+            "8.8.4.4",
+            "[2a00:1450::1]:4433",
+            "use1-1.relay.n0.iroh.link.",
+        ] {
+            assert!(one(outside).is_ok(), "{outside}");
+        }
+        // One relay inside is enough to refuse the whole list.
+        let mut both = RelayList::parse(["https://relay.example.org"])
+            .unwrap()
+            .to_bytes();
+        both[0] = 2;
+        both.extend_from_slice(b"\x0b192.168.1.1");
+        assert_eq!(RelayList::from_bytes(&both), Err(RelayListError::Inside));
     }
 }

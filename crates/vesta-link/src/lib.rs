@@ -42,6 +42,7 @@
 //! never forwarded by a router).
 
 pub mod away;
+pub mod invite;
 pub mod lookup;
 pub mod payload;
 mod wire;

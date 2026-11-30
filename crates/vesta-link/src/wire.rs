@@ -4,10 +4,15 @@
 // Each side uses its half of this module.
 #![cfg_attr(not(all(feature = "hub", feature = "client")), allow(dead_code))]
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use iroh::EndpointId;
+use iroh::endpoint::{RecvStream, SendStream};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use vesta_core::pairing::PhoneRole;
 
+use crate::invite::{VALUE_LEN, Value};
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingSecret, SECRET_LEN};
 
@@ -15,6 +20,9 @@ use crate::payload::{PairingSecret, SECRET_LEN};
 pub const ALPN_PAIR: &[u8] = b"vesta/pair/1";
 /// A paired phone talking to its home.
 pub const ALPN_API: &[u8] = b"vesta/api/1";
+/// A phone holding an invitation, talking to the invitation's door
+/// (`docs/architecture/invitations.md`, section 4). Only a door accepts it.
+pub const ALPN_INVITE: &[u8] = b"vesta/invite/1";
 
 /// Application close codes. The phone turns them into plain sentences;
 /// none of them says anything about the secret.
@@ -40,6 +48,173 @@ pub(crate) mod close {
     /// it off. The phone keeps that, even if what the home told it first
     /// did not arrive.
     pub const AWAY_OFF: u32 = 8;
+}
+
+/// `vesta/invite/1`: one bidirectional stream per request, framed both
+/// ways as `length (2 bytes, big endian) ‖ body`.
+///
+/// - Requests are bytes, never text: `kind (1) ‖ …`, so the secret has no
+///   text form to leak. [`Request::Look`] and [`Request::Claim`] carry the
+///   invitation's secret; [`Request::Status`] carries nothing (the door
+///   knows the phone that answered by the key TLS proved);
+///   [`Request::Nonce`] carries the phone's value, on a claim's stream.
+/// - Answers are JSON ([`DoorAnswer`]).
+pub(crate) mod invite {
+    pub const LOOK: u8 = 1;
+    pub const CLAIM: u8 = 2;
+    pub const STATUS: u8 = 3;
+    pub const NONCE: u8 = 4;
+    /// Longest request body.
+    pub const MAX_REQUEST: usize = 1 + 16;
+    /// Longest answer body.
+    pub const MAX_ANSWER: usize = 4096;
+}
+
+/// A request to a door.
+pub(crate) enum Request {
+    Look(PairingSecret),
+    Claim(PairingSecret),
+    Status,
+    Nonce(Value),
+}
+
+impl Request {
+    #[cfg(feature = "client")]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(invite::MAX_REQUEST);
+        match self {
+            Self::Look(secret) => {
+                out.push(invite::LOOK);
+                out.extend_from_slice(secret.expose());
+            }
+            Self::Claim(secret) => {
+                out.push(invite::CLAIM);
+                out.extend_from_slice(secret.expose());
+            }
+            Self::Status => out.push(invite::STATUS),
+            Self::Nonce(value) => {
+                out.push(invite::NONCE);
+                out.extend_from_slice(value);
+            }
+        }
+        out
+    }
+
+    /// Strict: the kind, and exactly the bytes that kind carries.
+    #[cfg(feature = "hub")]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        match kind {
+            invite::LOOK | invite::CLAIM => {
+                let secret: [u8; SECRET_LEN] = rest.try_into().ok()?;
+                let secret = PairingSecret::from_bytes(secret);
+                Some(if kind == invite::LOOK {
+                    Self::Look(secret)
+                } else {
+                    Self::Claim(secret)
+                })
+            }
+            invite::STATUS if rest.is_empty() => Some(Self::Status),
+            invite::NONCE => Some(Self::Nonce(rest.try_into().ok()?)),
+            _ => None,
+        }
+    }
+}
+
+/// A door's answer, as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(crate) enum DoorAnswer {
+    /// What the invitation is for. Uses nothing up.
+    Offer {
+        /// `invite::home_tag` of the home's opaque id and the door.
+        home_tag: Bytes<32>,
+        home_name: String,
+        role: PhoneRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_until: Option<Timestamp>,
+        /// When it can no longer be answered.
+        ends_at: Timestamp,
+    },
+    /// The door's commitment to its value, before it sees the phone's.
+    Committed { commit: Bytes<32> },
+    /// The door's value, once the claim is saved.
+    Revealed { value: Bytes<VALUE_LEN> },
+    /// The phone that answered is waiting for an admin; the door's value
+    /// again, for a phone that lost [`DoorAnswer::Revealed`].
+    Waiting { value: Bytes<VALUE_LEN> },
+    /// Let in: what a phone needs to use the home, sent to the phone that
+    /// answered only. The first time it learns the home's key.
+    LetIn {
+        home: EndpointId,
+        home_id: String,
+        home_name: String,
+        role: PhoneRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_until: Option<Timestamp>,
+        lookup: LookupSecret,
+        /// The home's relays, read leniently like a pairing answer's.
+        relays: Vec<String>,
+    },
+    /// An admin did not let it in, or three numbers were wrong.
+    NotLetIn,
+    /// Another phone answered it first (or this one already did).
+    Used,
+    /// Its time is over.
+    Ended,
+    /// Not for this key (one of the home's phones, or a removed one).
+    Refused,
+}
+
+/// Fixed-length bytes as base64url text in JSON.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> std::fmt::Debug for Bytes<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Bytes<{N}>(<redacted>)")
+    }
+}
+
+impl<const N: usize> Serialize for Bytes<N> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(self.0))
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)?;
+        let bytes: [u8; N] = bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("wrong length"))?;
+        Ok(Self(bytes))
+    }
+}
+
+/// Writes one frame.
+pub(crate) async fn write_frame(send: &mut SendStream, body: &[u8]) -> Option<()> {
+    let len = u16::try_from(body.len()).ok()?;
+    let mut frame = Vec::with_capacity(2 + body.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(body);
+    send.write_all(&frame).await.ok()
+}
+
+/// Reads one frame of at most `max` bytes.
+pub(crate) async fn read_frame(recv: &mut RecvStream, max: usize) -> Option<Vec<u8>> {
+    let mut len = [0u8; 2];
+    recv.read_exact(&mut len).await.ok()?;
+    let len = usize::from(u16::from_be_bytes(len));
+    if len > max {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.ok()?;
+    Some(body)
 }
 
 /// Longest suggested name on the wire, in bytes. The hub trims it to

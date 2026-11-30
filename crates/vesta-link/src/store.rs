@@ -1,8 +1,9 @@
 //! What the home keeps on disk (`pairing.md`, "Data at rest"):
 //!
 //! - `clients.json`: the phones of this home. Public keys only, plus name,
-//!   role and created/expires/last-seen times. No pairing secret is ever
-//!   written.
+//!   role and created/expires/last-seen times, and for a phone that joined
+//!   by invitation, who invited it. No pairing secret is ever written.
+//! - `invitations.json`: the open invitations (`host/invites.rs`).
 //! - `identity.key`: the home's secret key (32 raw bytes), made on first
 //!   start.
 //! - `link.json`: the port the link listened on, so the next start listens
@@ -36,6 +37,8 @@ pub const LINK_FILE: &str = "link.json";
 pub const LINK_SCHEMA_VERSION: u32 = 1;
 /// The secret the home's name on the home network is derived from.
 pub const LOOKUP_FILE: &str = "lookup.key";
+/// The home's open invitations.
+pub const INVITATIONS_FILE: &str = "invitations.json";
 /// Held (an OS file lock) by the one hub that uses the data directory.
 pub const LOCK_FILE: &str = "clients.lock";
 /// Version of `clients.json`.
@@ -106,6 +109,21 @@ struct StoredPhone {
     expires_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen_at: Option<Timestamp>,
+    /// Joined by invitation, from away: who invited it. Optional, so a hub
+    /// of an older version reads the file (and writes it back without).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invited_by: Option<Inviter>,
+}
+
+/// Who made an invitation, and so who invited a phone that joined by it:
+/// the panel, or one of the home's phones by its opaque id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Inviter {
+    /// Someone at the wall panel.
+    Panel,
+    /// An admin's phone.
+    Phone { id: String },
 }
 
 impl StoredPhone {
@@ -273,6 +291,33 @@ impl PhoneStore {
         self.file.phones.iter().find(|p| p.id == id).map(|p| p.key)
     }
 
+    /// Whether `key` is in the file at all, a guest whose time is over
+    /// included: an invitation never makes or changes such a phone.
+    pub fn has_key(&self, key: &EndpointId) -> bool {
+        self.file.phones.iter().any(|p| p.key == *key)
+    }
+
+    /// Who invited the phone with this id, if it joined by invitation.
+    pub fn invited_by(&self, id: &str) -> Option<Inviter> {
+        self.file
+            .phones
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.invited_by.clone())
+    }
+
+    /// The ids of the phones that `inviter` invited and that are still
+    /// listed: what "Remove them too?" offers when it is removed.
+    pub fn invited(&mut self, inviter: &Inviter, clock: Timestamp) -> Vec<String> {
+        let now = self.observe(clock);
+        self.file
+            .phones
+            .iter()
+            .filter(|p| !p.expired(now) && p.invited_by.as_ref() == Some(inviter))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
     /// Keys of guests that must not be connected now: their time is over,
     /// or the clock cannot be trusted.
     pub fn expired_keys(&mut self, clock: Timestamp) -> Vec<EndpointId> {
@@ -351,12 +396,50 @@ impl PhoneStore {
                 added_at: now.at,
                 expires_at,
                 last_seen_at: None,
+                invited_by: None,
             };
             next.phones.push(stored.clone());
             stored
         };
         self.commit(next)?;
         Ok(phone.phone(false))
+    }
+
+    /// Adds a phone an admin let in by invitation, with the invitation's
+    /// grant, and who invited it. Unlike [`PhoneStore::add`] it never
+    /// touches an entry that exists: a key already in the file (a guest
+    /// whose time is over included) is [`AddInvitedError::Exists`], and
+    /// nothing changes.
+    pub fn add_invited(
+        &mut self,
+        key: EndpointId,
+        name: &str,
+        grant: PairingGrant,
+        invited_by: Inviter,
+        clock: Timestamp,
+    ) -> Result<Phone, AddInvitedError> {
+        if self.has_key(&key) {
+            return Err(AddInvitedError::Exists);
+        }
+        let now = self.observe(clock);
+        let mut next = self.file.clone();
+        let expires_at = match grant.role {
+            PhoneRole::Guest => grant.guest_until,
+            _ => None,
+        };
+        let stored = StoredPhone {
+            id: opaque_id()?,
+            key,
+            name: clean_name(name).unwrap_or_else(|| "Phone".to_owned()),
+            role: grant.role,
+            added_at: now.at,
+            expires_at,
+            last_seen_at: None,
+            invited_by: Some(invited_by),
+        };
+        next.phones.push(stored.clone());
+        self.commit(next)?;
+        Ok(stored.phone(false))
     }
 
     /// `None`: no such phone. `Some(Err)`: the name is not acceptable or
@@ -474,12 +557,34 @@ fn sweep_temp_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = [CLIENTS_FILE, IDENTITY_FILE, LINK_FILE, LOOKUP_FILE]
-            .iter()
-            .any(|file| name.starts_with(&format!(".{file}.")));
+        let ours = [
+            CLIENTS_FILE,
+            IDENTITY_FILE,
+            INVITATIONS_FILE,
+            LINK_FILE,
+            LOOKUP_FILE,
+        ]
+        .iter()
+        .any(|file| name.starts_with(&format!(".{file}.")));
         if ours && name.ends_with(".tmp") {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Why a phone let in by invitation was not added.
+#[derive(Debug, thiserror::Error)]
+pub enum AddInvitedError {
+    /// The key is already in the list: an invitation never changes a phone.
+    #[error("this key is already one of the home's phones")]
+    Exists,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<RandomError> for AddInvitedError {
+    fn from(err: RandomError) -> Self {
+        Self::Store(StoreError::Random(err))
     }
 }
 
