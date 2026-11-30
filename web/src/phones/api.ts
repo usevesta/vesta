@@ -123,6 +123,9 @@ export type LetInProblem =
 
 export type LetInAnswer = { readonly ok: true; readonly result: LetInResult } | Refused<LetInProblem>
 
+/** "Don't let in": `gone` when it was decided or ended meanwhile (nobody left to refuse). */
+export type RefuseResult = 'done' | 'gone' | 'failed'
+
 /** The open invitations, or that this home does not offer them; null when the home could not be asked. */
 export type InvitationsAnswer =
   | { readonly offered: true; readonly invitations: readonly Invitation[] }
@@ -175,12 +178,15 @@ export interface PhonesApi {
   invitations: () => Promise<InvitationsAnswer | null>
   /** Invite someone who isn't here; always takes the settings PIN. The link is in the answer only. */
   invite: (request: MakeInvitation) => Promise<InviteResult>
-  /** Cancel an invitation (no PIN). True once it is gone (also when it already was). */
+  /**
+   * Cancel an invitation (no PIN). True once it is gone (also when it
+   * already was, or when the home cancelled it but could not save that).
+   */
   cancelInvitation: (id: string) => Promise<boolean>
   /** The settings PIN, then the number on the phone that answered. */
   letIn: (id: string, number: string, pin: string) => Promise<LetInAnswer>
   /** Don't let in the phone that answered (no PIN). */
-  refuseInvitation: (id: string) => Promise<boolean>
+  refuseInvitation: (id: string) => Promise<RefuseResult>
   /** What the household must see, newest first, with this viewer's "seen"; null when it could not be asked. */
   notices: () => Promise<Notice[] | null>
   /** Mark these notices (all when absent) seen, for this viewer only. */

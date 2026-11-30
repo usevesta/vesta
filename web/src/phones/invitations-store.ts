@@ -15,9 +15,10 @@ import { toast } from 'sonner'
 import { create } from 'zustand'
 
 import type { Invitation, InvitationMade, Notice, Phone } from '@/api/generated'
-import type { InviteResult, LetInAnswer, PhonesApi, PhonesEvent, PinRefusal, SetPinProblem } from '@/phones/api'
+import { useViewerStore } from '@/app/viewer'
+import type { InviteResult, LetInAnswer, PhonesApi, PhonesEvent, PinRefusal, RefuseResult, SetPinProblem } from '@/phones/api'
 import { guestUntil, type GuestStay } from '@/phones/logic'
-import type { PinProblem } from '@/phones/phones-store'
+import { usePhonesStore, type PinProblem } from '@/phones/phones-store'
 
 /** At most this many invitations wait at once (the home's limit, `invitations.md` decision 5). */
 export const MAX_OPEN_INVITATIONS = 4
@@ -52,6 +53,8 @@ export type InviteFlow =
     }
   /** The home cannot check its settings PIN, so nobody can be invited. */
   | { readonly step: 'pin_unknown'; readonly draft: InviteDraft }
+  /** No settings PIN yet, and a phone cannot choose one: the panel does. */
+  | { readonly step: 'pin_on_panel'; readonly draft: InviteDraft }
   /** Made: "Send" and "Copy". The link is only here, and only until the screen closes. */
   | { readonly step: 'send'; readonly made: InvitationMade }
 
@@ -72,6 +75,8 @@ export type LetInStep =
   /** `wrong`: that was not the number on the person's phone (the home counts 3). */
   | { readonly step: 'number'; readonly busy: boolean; readonly problem: 'wrong' | 'failed' | null }
   | { readonly step: 'pin_unknown' }
+  /** No settings PIN yet, and a phone cannot choose one. */
+  | { readonly step: 'pin_on_panel' }
   /** The third wrong number. */
   | { readonly step: 'not_let_in' }
   | { readonly step: 'let_in'; readonly phone: Phone }
@@ -119,10 +124,53 @@ let watchers = 0
 let letInPin: string | null = null
 /** The number typed, kept while the PIN is asked again so it is not typed twice. */
 let letInNumber: string | null = null
+/** Decided elsewhere (an alert) while this screen's request was on its way. */
+let decidedMeanwhile: string | null = null
+/** The home answered `GET /api/v1/pairing` at least once: its PIN's state is known. */
+let pinKnown = false
+/** Reads on their way: an answer older than the last read, or than a change made here, is dropped. */
+let invitationsRead = 0
+let noticesRead = 0
 
 function forgetLetIn(): void {
   letInPin = null
   letInNumber = null
+  decidedMeanwhile = null
+}
+
+/** Viewed on a phone (an admin's): a phone never chooses the settings PIN. */
+function onPhone(): boolean {
+  return useViewerStore.getState().role !== null
+}
+
+/** Where the PIN pad starts, from what the home last said about its PIN. */
+type FirstPin =
+  | { readonly kind: 'pad'; readonly mode: 'enter' | 'choose'; readonly problem: PinProblem | null; readonly retryAt: string | null }
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'on_panel' }
+
+function firstPin(): FirstPin {
+  if (!pinKnown) return { kind: 'pad', mode: 'enter', problem: null, retryAt: null }
+  const { pinSet, pinUnknown, pinLocked, pinRetryAt } = usePhonesStore.getState()
+  if (pinUnknown) return { kind: 'unknown' }
+  if (!pinSet) return onPhone() ? { kind: 'on_panel' } : { kind: 'pad', mode: 'choose', problem: null, retryAt: null }
+  if (pinLocked) return { kind: 'pad', mode: 'enter', problem: 'locked', retryAt: pinRetryAt }
+  return { kind: 'pad', mode: 'enter', problem: null, retryAt: null }
+}
+
+/** Ask the home about its settings PIN (set, unknown, locked), for where the pad starts. */
+async function refreshPin(current: PhonesApi): Promise<void> {
+  const status = await current.pairingStatus()
+  if (status === null || api !== current) return
+  pinKnown = true
+  const locked = status.pin_retry_at !== undefined
+  usePhonesStore.setState((state) => ({
+    pinSet: status.pin_set,
+    pinUnknown: status.pin_unknown,
+    pinLocked: locked,
+    // Only this screen's own clock counts down; the home's time only says "locked".
+    pinRetryAt: locked ? state.pinRetryAt : null,
+  }))
 }
 
 function setInvite(invite: InviteFlow | null): void {
@@ -167,6 +215,7 @@ export function connectInvitations(next: PhonesApi): () => void {
     unsubscribe()
     if (api !== next) return
     forgetLetIn()
+    pinKnown = false
     api = null
     useInvitationsStore.setState(INITIAL, true)
   }
@@ -174,9 +223,11 @@ export function connectInvitations(next: PhonesApi): () => void {
 
 export async function loadInvitations(): Promise<void> {
   if (api === null) return
+  invitationsRead += 1
+  const read = invitationsRead
   const answer = await api.invitations()
-  // Could not ask: keep what is on screen.
-  if (answer === null) return
+  // Could not ask (keep what is on screen), or a newer read or change came meanwhile.
+  if (answer === null || read !== invitationsRead) return
   if (!answer.offered) {
     useInvitationsStore.setState({ offered: false, invitations: [] })
     return
@@ -193,6 +244,7 @@ export function watchNotices(): () => void {
   watchers += 1
   void loadNotices()
   void loadInvitations()
+  if (api !== null) void refreshPin(api)
   return () => {
     watchers -= 1
   }
@@ -200,14 +252,18 @@ export function watchNotices(): () => void {
 
 export async function loadNotices(): Promise<void> {
   if (api === null) return
+  noticesRead += 1
+  const read = noticesRead
   const notices = await api.notices()
-  if (notices !== null) useInvitationsStore.setState({ notices })
+  if (notices !== null && read === noticesRead) useInvitationsStore.setState({ notices })
 }
 
 /** "Seen", for this viewer only (the panel, or this admin's phone). No PIN. */
 export async function seeNotices(ids: readonly string[]): Promise<void> {
   if (api === null || ids.length === 0) return
   const seen = new Set(ids)
+  // A read already on its way says they are unseen: it is dropped.
+  noticesRead += 1
   useInvitationsStore.setState((state) => ({
     notices: state.notices?.map((notice) => (seen.has(notice.id) ? { ...notice, seen: true } : notice)) ?? null,
   }))
@@ -226,9 +282,11 @@ export async function openInviteFlow(): Promise<void> {
   }
   const loading: InviteFlow = { step: 'loading' }
   setInvite(loading)
-  const [away, answer] = await Promise.all([current.away(), current.invitations()])
+  invitationsRead += 1
+  const read = invitationsRead
+  const [away, answer] = await Promise.all([current.away(), current.invitations(), refreshPin(current)])
   if (useInvitationsStore.getState().invite !== loading) return
-  if (answer !== null) {
+  if (answer !== null && read === invitationsRead) {
     useInvitationsStore.setState(
       answer.offered ? { offered: true, invitations: answer.invitations } : { offered: false, invitations: [] },
     )
@@ -251,16 +309,21 @@ export function closeInviteFlow(): void {
 /** From the PIN back to "Who is it for?", with what was typed. */
 export function inviteBack(): void {
   const { invite } = useInvitationsStore.getState()
-  if (invite?.step === 'pin' || invite?.step === 'pin_unknown') {
+  // Not while the PIN is being checked: the invitation may be made all the same.
+  if ((invite?.step === 'pin' && !invite.busy) || invite?.step === 'pin_unknown' || invite?.step === 'pin_on_panel') {
     setInvite({ step: 'who', draft: invite.draft, failed: false })
   }
 }
 
-/** "Next" on "Who is it for?": the settings PIN, always. */
+/** "Next" on "Who is it for?": the settings PIN, always (or why it cannot be asked). */
 export function chooseInvitee(draft: InviteDraft): void {
   const { invite } = useInvitationsStore.getState()
   if (invite?.step !== 'who' || draft.name.trim() === '') return
-  setInvite({ step: 'pin', draft: { ...draft, name: draft.name.trim() }, mode: 'enter', busy: false, problem: null, retryAt: null })
+  const trimmed = { ...draft, name: draft.name.trim() }
+  const first = firstPin()
+  if (first.kind === 'unknown') setInvite({ step: 'pin_unknown', draft: trimmed })
+  else if (first.kind === 'on_panel') setInvite({ step: 'pin_on_panel', draft: trimmed })
+  else setInvite({ step: 'pin', draft: trimmed, mode: first.mode, busy: false, problem: first.problem, retryAt: first.retryAt })
 }
 
 function inviteRefused(draft: InviteDraft, result: Exclude<InviteResult, { ok: true }>, mode: 'enter' | 'choose'): InviteFlow {
@@ -274,7 +337,8 @@ function inviteRefused(draft: InviteDraft, result: Exclude<InviteResult, { ok: t
   })
   switch (result.problem) {
     case 'pin_not_set':
-      return pin(null, null, 'choose')
+      usePhonesStore.setState({ pinSet: false })
+      return onPhone() ? { step: 'pin_on_panel', draft } : pin(null, null, 'choose')
     case 'pin_required':
       return pin(null, null, 'enter')
     case 'pin_wrong':
@@ -327,7 +391,11 @@ export async function submitInvitePin(pin: string): Promise<void> {
     ...(draft.role === 'guest' ? { guest_until: guestUntil(draft.stay, new Date()).toISOString() } : {}),
     pin,
   })
-  if (!still()) return
+  if (!still()) {
+    // Closed meanwhile: made, and shown to nobody. It must not wait a day for someone.
+    if (result.ok) void current.cancelInvitation(result.made.invitation.id).then(() => loadInvitations())
+    return
+  }
   if (result.ok) {
     setInvite({ step: 'send', made: result.made })
     void loadInvitations()
@@ -341,6 +409,8 @@ export async function cancelInvitation(invitation: Pick<Invitation, 'id'>): Prom
   if (api === null) return false
   const done = await api.cancelInvitation(invitation.id)
   if (done) {
+    // A read already on its way still lists it: dropped.
+    invitationsRead += 1
     useInvitationsStore.setState((state) => ({
       invitations: state.invitations.filter((other) => other.id !== invitation.id),
     }))
@@ -354,7 +424,10 @@ export async function cancelInvitation(invitation: Pick<Invitation, 'id'>): Prom
 /** "Enter the number": the settings PIN first, then the number. */
 export function startLetIn(invitation: Answered): void {
   forgetLetIn()
-  setLetIn({ invitation, step: 'pin', mode: 'enter', busy: false, problem: null, retryAt: null })
+  const first = firstPin()
+  if (first.kind === 'unknown') setLetIn({ invitation, step: 'pin_unknown' })
+  else if (first.kind === 'on_panel') setLetIn({ invitation, step: 'pin_on_panel' })
+  else setLetIn({ invitation, step: 'pin', mode: first.mode, busy: false, problem: first.problem, retryAt: first.retryAt })
 }
 
 export function closeLetIn(): void {
@@ -372,6 +445,13 @@ async function sendNumber(flow: LetInFlow, busy: LetInFlow): Promise<void> {
   setLetIn(busy)
   const answer: LetInAnswer = await current.letIn(invitation.id, number, pin)
   if (!still()) return
+  if (!answer.ok && decidedMeanwhile === invitation.id) {
+    // Let in, refused, cancelled or ended from somewhere else while this was on its way.
+    forgetLetIn()
+    setLetIn({ invitation, step: 'gone' })
+    void loadInvitations()
+    return
+  }
   if (answer.ok) {
     const { result } = answer
     if (result.result === 'wrong_number') {
@@ -391,7 +471,13 @@ async function sendNumber(flow: LetInFlow, busy: LetInFlow): Promise<void> {
   }
   switch (answer.problem) {
     case 'pin_not_set':
-      pinStep(null, null, 'choose')
+      usePhonesStore.setState({ pinSet: false })
+      if (onPhone()) {
+        forgetLetIn()
+        setLetIn({ invitation, step: 'pin_on_panel' })
+      } else {
+        pinStep(null, null, 'choose')
+      }
       return
     case 'pin_required':
       pinStep(null)
@@ -432,6 +518,11 @@ export async function submitLetInPin(pin: string): Promise<void> {
     setLetIn(busy)
     const chosen = await current.setPin({ new: pin })
     if (useInvitationsStore.getState().letIn !== busy) return
+    if (decidedMeanwhile === flow.invitation.id) {
+      forgetLetIn()
+      setLetIn({ invitation: flow.invitation, step: 'gone' })
+      return
+    }
     if (!chosen.ok) {
       setLetIn(
         chosen.problem === 'pin_unknown'
@@ -458,14 +549,17 @@ export async function submitLetInNumber(number: string): Promise<void> {
   await sendNumber(flow, { ...flow, busy: true, problem: null })
 }
 
-/** "Don't let in": no PIN, it only takes access away. True once the home has refused it. */
-export async function refuseInvitation(invitation: Answered): Promise<boolean> {
-  if (api === null) return false
-  const done = await api.refuseInvitation(invitation.id)
+/**
+ * "Don't let in": no PIN, it only takes access away. `gone`: decided or
+ * ended meanwhile, so there was nobody left to refuse.
+ */
+export async function refuseInvitation(invitation: Answered): Promise<RefuseResult> {
+  if (api === null) return 'failed'
+  const result = await api.refuseInvitation(invitation.id)
   const { letIn } = useInvitationsStore.getState()
-  if (done && letIn?.invitation.id === invitation.id) closeLetIn()
+  if (result !== 'failed' && letIn?.invitation.id === invitation.id) closeLetIn()
   void loadInvitations()
-  return done
+  return result
 }
 
 // --- What the home says -------------------------------------------------------
@@ -489,13 +583,13 @@ function onEvent(event: PhonesEvent): void {
   if (invitation === undefined) return
   const { name } = invitation
 
-  if (
-    ENDS_LETTING_IN.has(kind) &&
-    letIn?.invitation.id === invitation.id &&
-    (letIn.step === 'pin' || letIn.step === 'number') &&
-    // Its own end (the third wrong number) is said by the answer itself.
-    !letIn.busy
-  ) {
+  if (ENDS_LETTING_IN.has(kind) && letIn?.invitation.id === invitation.id && (letIn.step === 'pin' || letIn.step === 'number')) {
+    if (letIn.busy) {
+      // Its own end (let in, or the third wrong number) is said by the
+      // answer itself; if the answer is a failure, this alert is why.
+      decidedMeanwhile = invitation.id
+      return
+    }
     forgetLetIn()
     setLetIn({ invitation: letIn.invitation, step: 'gone' })
     return

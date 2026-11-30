@@ -39,6 +39,13 @@ use crate::wire::Bytes;
 /// Invitations open at once, per home: each is a door, an endpoint with a
 /// connection to a relay.
 pub const MAX_OPEN_INVITATIONS: usize = 4;
+
+/// At most this many invitations kept at once, decided ones included: a
+/// decided one keeps its door until its phone has read the answer (or for
+/// a day), and only waiting ones count toward [`MAX_OPEN_INVITATIONS`], so
+/// without this bound an admin's session with the PIN could keep making,
+/// answering and refusing invitations, each leaving a door running.
+pub const MAX_KEPT_INVITATIONS: usize = 2 * MAX_OPEN_INVITATIONS;
 /// How long an invitation can be answered.
 pub const ANSWER_WITHIN: SignedDuration = SignedDuration::from_hours(24);
 /// How long the phone that answered waits for an admin, from its answer.
@@ -676,6 +683,18 @@ impl Book {
             .count()
     }
 
+    /// Room for one more: fewer than [`MAX_OPEN_INVITATIONS`] waiting, and
+    /// fewer than [`MAX_KEPT_INVITATIONS`] kept, decided ones included.
+    pub fn has_room(&self, clock: Timestamp, mono: Duration) -> bool {
+        let now = self.floor.map_or(clock, |floor| floor.max(clock));
+        let kept = self
+            .entries
+            .iter()
+            .filter(|e| !self.over(e, now, mono))
+            .count();
+        self.waiting(clock, mono) < MAX_OPEN_INVITATIONS && kept < MAX_KEPT_INVITATIONS
+    }
+
     fn over(&self, entry: &Entry, now: Timestamp, mono: Duration) -> bool {
         now >= entry.stored.end() || mono >= entry.mono_end
     }
@@ -1272,6 +1291,39 @@ mod tests {
             Typed::Right { key, .. } if key == phone
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only waiting invitations count toward the 4 the household sees, and
+    /// decided ones still keeping a door are bounded too: making, answering
+    /// and refusing over and over cannot keep more than 8 doors running.
+    #[test]
+    fn room_counts_waiting_ones_and_bounds_the_doors() {
+        let (decided, waiting) = (dir(), dir());
+        let now = t("2026-12-01T12:00:00Z");
+        let (mut book, _) = Book::open(&decided, now, MONO, None);
+        for _ in 0..MAX_KEPT_INVITATIONS {
+            assert!(book.has_room(now, MONO));
+            let (stored, _) = invitation(&mut book, now);
+            let phone = SecretKey::generate().public();
+            assert!(matches!(
+                book.claim(&stored.id, phone, [[1; 16], [2; 16]], false, now, MONO),
+                ClaimSaved::Saved(_)
+            ));
+            book.refuse(&stored.id, now, MONO).unwrap();
+        }
+        assert_eq!(book.waiting(now, MONO), 0);
+        assert!(!book.has_room(now, MONO), "8 doors still kept");
+        let _ = std::fs::remove_dir_all(&decided);
+
+        // Four waiting: no room, whatever else is kept.
+        let (mut book, _) = Book::open(&waiting, now, MONO, None);
+        for _ in 0..MAX_OPEN_INVITATIONS {
+            assert!(book.has_room(now, MONO));
+            invitation(&mut book, now);
+        }
+        assert_eq!(book.waiting(now, MONO), MAX_OPEN_INVITATIONS);
+        assert!(!book.has_room(now, MONO));
+        let _ = std::fs::remove_dir_all(&waiting);
     }
 
     /// One claim per invitation: a second gets `Used`, the same key

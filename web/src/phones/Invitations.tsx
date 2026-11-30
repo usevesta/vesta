@@ -57,9 +57,10 @@ export function AnsweredInvitation({ invitation }: { invitation: Pick<Invitation
 
   const refuse = () => {
     setBusy(true)
-    void refuseInvitation(invitation).then((done) => {
+    void refuseInvitation(invitation).then((result) => {
       setBusy(false)
-      if (done) toast(t('phones.letIn.notLetIn', { name }))
+      if (result === 'done') toast(t('phones.letIn.notLetIn', { name }))
+      else if (result === 'gone') toast(t('phones.letIn.gone', { name }))
       else toast.error(t('phones.letIn.refuseFailed'))
     })
   }

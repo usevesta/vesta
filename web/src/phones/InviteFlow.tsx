@@ -137,10 +137,10 @@ function SendStep({ made }: { made: InvitationMade }) {
 
   const send = () => {
     setSharing(true)
-    void shareText(message).then((outcome) => {
+    void shareText(message).then(async (outcome) => {
+      // No share sheet after all: copy it instead.
+      if (outcome === 'failed') setCopied((await copyText(message)) ? 'copied' : 'failed')
       setSharing(false)
-      // No share sheet after all: copying still works.
-      if (outcome === 'failed') setCopied('failed')
     })
   }
 
@@ -256,6 +256,14 @@ function Step({ flow }: { flow: Flow }) {
           </Button>
         </Message>
       )
+    case 'pin_on_panel':
+      return (
+        <Message icon="can_change_settings" title={t('phones.invite.pinOnPanel')}>
+          <Button className="h-auto min-h-16 w-full max-w-md text-xl" onClick={closeInviteFlow}>
+            {t('phones.letIn.ok')}
+          </Button>
+        </Message>
+      )
     case 'send':
       return <SendStep made={flow.made} />
   }
@@ -275,7 +283,8 @@ function focusKey(flow: Flow | null): string | null {
 export function InviteFlow() {
   const { t } = useTranslation()
   const flow = useInvitationsStore((state) => state.invite)
-  const canGoBack = flow?.step === 'pin' || flow?.step === 'pin_unknown'
+  // Not while the PIN is being checked: the invitation may be made all the same.
+  const canGoBack = (flow?.step === 'pin' && !flow.busy) || flow?.step === 'pin_unknown'
   return (
     <FullScreenFlow
       open={flow !== null}

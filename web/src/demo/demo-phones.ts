@@ -335,7 +335,7 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
     invite: () => Promise.resolve({ ok: false, problem: 'invitations_off' }),
     cancelInvitation: () => Promise.resolve(true),
     letIn: () => Promise.resolve({ ok: false, problem: 'unknown_invitation' }),
-    refuseInvitation: () => Promise.resolve(true),
+    refuseInvitation: () => Promise.resolve('gone' as const),
     notices: () => Promise.resolve([]),
     seeNotices: () => Promise.resolve(true),
 

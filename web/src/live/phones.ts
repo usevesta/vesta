@@ -33,6 +33,7 @@ import {
   type LetInAnswer,
   type LetInProblem,
   type OpenPairingProblem,
+  type RefuseResult,
   type OpenPairingResult,
   type PhonesApi,
   type RemoveResult,
@@ -247,8 +248,11 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
 
     async cancelInvitation(id) {
       const response = await request('DELETE', `/invitations/${encodeURIComponent(id)}`)
+      if (response === null) return false
       // Already gone is as good as cancelled.
-      return response !== null && (response.ok || response.status === 404)
+      if (response.ok || response.status === 404) return true
+      // Cancelled at once even when it could not be saved (the home tries again).
+      return response.status === 500 && (await errorCode(response)) === 'save_failed'
     },
 
     async letIn(id, number, pin): Promise<LetInAnswer> {
@@ -262,9 +266,16 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return refused(response, isLetInProblem, now)
     },
 
-    async refuseInvitation(id) {
+    async refuseInvitation(id): Promise<RefuseResult> {
       const response = await request('POST', `/invitations/${encodeURIComponent(id)}/refuse`)
-      return response?.ok === true
+      if (response === null) return 'failed'
+      if (response.ok) return 'done'
+      const code = await errorCode(response)
+      // Refused at once even when it could not be saved (the home tries again).
+      if (response.status === 500 && code === 'save_failed') return 'done'
+      // Let in, refused, cancelled or ended meanwhile: nobody left to refuse.
+      if (response.status === 404 || response.status === 409) return 'gone'
+      return 'failed'
     },
 
     async notices() {

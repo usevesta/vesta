@@ -242,6 +242,7 @@ export const es: Translation = {
       unavailableTitle: 'Ahora mismo no se pueden enviar invitaciones',
       tooMany: 'Puedes tener 4 invitaciones abiertas a la vez. Cancela una antes.',
       pinBody: 'Solo quien lo sabe puede invitar a alguien.',
+      pinOnPanel: 'Primero elige un PIN de ajustes en la pantalla.',
       name: 'Su nombre',
       namePlaceholder: 'Sam',
       noAdmin: 'Para que alguien pueda cambiar ajustes, añade su móvil en la pantalla.',

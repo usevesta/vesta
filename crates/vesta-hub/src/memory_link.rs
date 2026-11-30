@@ -48,6 +48,8 @@ const STREAMS_BUFFERED: usize = 64;
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 /// Invitations open at once, as on the real link.
 const MAX_INVITATIONS: usize = 4;
+/// Decided ones included, as the real link bounds the doors it keeps.
+const MAX_KEPT_INVITATIONS: usize = 2 * MAX_INVITATIONS;
 /// How long an invitation can be answered, then wait for an admin.
 const INVITATION_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wrong numbers before the phone that answered is not let in.
@@ -492,7 +494,7 @@ impl PhoneLink for MemoryLink {
                     )
                 })
                 .count();
-            if waiting >= MAX_INVITATIONS {
+            if waiting >= MAX_INVITATIONS || state.invitations.len() >= MAX_KEPT_INVITATIONS {
                 return Err(LinkError::TooManyInvitations);
             }
             state.next_invitation += 1;

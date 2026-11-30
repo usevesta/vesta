@@ -11,15 +11,18 @@ const toasts = vi.hoisted(() => {
 vi.mock('sonner', () => ({ toast: toasts.toast }))
 vi.mock('i18next', () => ({ default: { t: (key: string) => key } }))
 
-import type { Invitation, InvitationMade, LetInResult, Notice, Phone, UseAway } from '@/api/generated'
+import type { Invitation, InvitationMade, LetInResult, Notice, PairingStatus, Phone, UseAway } from '@/api/generated'
+import { setViewerRole } from '@/app/viewer'
 import type { InvitationsAnswer, InviteResult, LetInAnswer, PhonesApi, PhonesEvent } from '@/phones/api'
 import {
   cancelInvitation,
   chooseInvitee,
+  closeInviteFlow,
   closeLetIn,
   connectInvitations,
   inviteBack,
   loadInvitations,
+  loadNotices,
   NEW_DRAFT,
   openInviteFlow,
   refuseInvitation,
@@ -32,6 +35,7 @@ import {
   watchNotices,
 } from '@/phones/invitations-store'
 import { invitedThrough } from '@/phones/logic'
+import { usePhonesStore } from '@/phones/phones-store'
 
 const AWAY_ON: UseAway = { offered: true, on: true, doors_only_at_home: false }
 
@@ -68,7 +72,7 @@ function scripted(overrides: Partial<PhonesApi> = {}) {
     invite: vi.fn(() => Promise.resolve<InviteResult>({ ok: true, made: MADE })),
     cancelInvitation: vi.fn(() => Promise.resolve(true)),
     letIn: vi.fn(() => Promise.resolve<LetInAnswer>(fail)),
-    refuseInvitation: vi.fn(() => Promise.resolve(true)),
+    refuseInvitation: vi.fn(() => Promise.resolve('done' as const)),
     notices: vi.fn(() => Promise.resolve<Notice[] | null>([])),
     seeNotices: vi.fn(() => Promise.resolve(true)),
     subscribe: (next) => {
@@ -95,7 +99,11 @@ let disconnect: () => void = () => undefined
 afterEach(() => {
   disconnect()
   toasts.said.length = 0
+  setViewerRole(null)
+  usePhonesStore.setState({ pinSet: false, pinUnknown: false, pinLocked: false, pinRetryAt: null })
 })
+
+const status = (over: Partial<PairingStatus> = {}): PairingStatus => ({ available: true, pin_set: true, pin_unknown: false, ...over })
 
 describe('inviting someone who is not here', () => {
   it('asks who, then the PIN, then offers to send it, with the guest\'s end worked out when it is made', async () => {
@@ -206,6 +214,33 @@ describe('inviting someone who is not here', () => {
     }
   })
 
+  it('cancels an invitation made after the screen was left, and keeps Back away while the PIN is checked', async () => {
+    let made: (result: InviteResult) => void = () => undefined
+    const home = scripted({
+      invite: vi.fn(
+        () =>
+          new Promise<InviteResult>((resolve) => {
+            made = resolve
+          }),
+      ),
+    })
+    disconnect = connectInvitations(home.api)
+    await openInviteFlow()
+    chooseInvitee({ ...NEW_DRAFT, name: 'Sam' })
+    const asking = submitInvitePin('2468')
+    inviteBack()
+    expect(invite()).toMatchObject({ step: 'pin', busy: true })
+
+    closeInviteFlow()
+    made({ ok: true, made: MADE })
+    await asking
+    // Shown to nobody: it must not wait a day for someone.
+    await vi.waitFor(() => {
+      expect(home.api.cancelInvitation).toHaveBeenCalledWith('inv-1')
+    })
+    expect(invite()).toBeNull()
+  })
+
   it('cancels an invitation without the PIN', async () => {
     const home = scripted({
       invitations: vi.fn(() => Promise.resolve({ offered: true as const, invitations: [invitation('inv-1', 'Sam')] })),
@@ -214,6 +249,36 @@ describe('inviting someone who is not here', () => {
     await loadInvitations()
     expect(await cancelInvitation({ id: 'inv-1' })).toBe(true)
     expect(home.api.cancelInvitation).toHaveBeenCalledWith('inv-1')
+  })
+})
+
+describe('the settings PIN, as the home last said', () => {
+  async function inviteWith(pairing: PairingStatus) {
+    disconnect = connectInvitations(scripted({ pairingStatus: () => Promise.resolve(pairing) }).api)
+    await openInviteFlow()
+    chooseInvitee({ ...NEW_DRAFT, name: 'Sam' })
+    const flow = invite()
+    disconnect()
+    return flow
+  }
+
+  it('starts the pad where the home is: a PIN to choose, unknown, locked, or there', async () => {
+    expect(await inviteWith(status({ pin_set: false }))).toMatchObject({ step: 'pin', mode: 'choose' })
+    expect(await inviteWith(status({ pin_unknown: true }))).toMatchObject({ step: 'pin_unknown' })
+    expect(await inviteWith(status({ pin_retry_at: '2026-01-10T12:05:00Z' }))).toMatchObject({ step: 'pin', problem: 'locked' })
+    expect(await inviteWith(status())).toMatchObject({ step: 'pin', mode: 'enter', problem: null })
+  })
+
+  it('sends an admin\'s phone to the wall panel when no PIN was chosen, as a phone cannot choose one', async () => {
+    setViewerRole('admin')
+    expect(await inviteWith(status({ pin_set: false }))).toMatchObject({ step: 'pin_on_panel' })
+
+    // The same when only the home's refusal says so.
+    disconnect = connectInvitations(scripted({ letIn: answers({ ok: false, problem: 'pin_not_set' }) }).api)
+    startLetIn({ id: 'inv-1', name: 'Sam' })
+    await submitLetInPin('2468')
+    await submitLetInNumber('481273')
+    expect(letIn()).toMatchObject({ step: 'pin_on_panel' })
   })
 })
 
@@ -251,6 +316,52 @@ describe('letting in the phone that answered', () => {
     await submitLetInPin('2468')
     expect(letInCall).toHaveBeenLastCalledWith('inv-1', '481273', '2468')
     expect(letIn()?.step).toBe('let_in')
+  })
+
+  it('never sends a number or a PIN typed before the screen was closed', async () => {
+    const letInCall = answers({ ok: false, problem: 'pin_wrong' })
+    disconnect = connectInvitations(scripted({ letIn: letInCall }).api)
+    startLetIn(SAM)
+    await submitLetInPin('1111')
+    await submitLetInNumber('481273')
+    expect(letIn()).toMatchObject({ step: 'pin', problem: 'wrong' })
+    closeLetIn()
+
+    startLetIn(SAM)
+    await submitLetInPin('2468')
+    // The number is asked for again, not sent from before.
+    expect(letIn()).toMatchObject({ step: 'number', problem: null })
+    expect(letInCall).toHaveBeenCalledTimes(1)
+  })
+
+  it('says its own let-in even when the alert arrives first, and "no longer waiting" when another screen decided', async () => {
+    let home = scripted()
+    home = scripted({
+      letIn: vi.fn(() => {
+        home.send({ type: 'pairing_alert', kind: 'invitation_let_in', invitation: SAM })
+        return Promise.resolve(ok({ result: 'let_in', phone: JOINED }))
+      }),
+    })
+    disconnect = connectInvitations(home.api)
+    startLetIn(SAM)
+    await submitLetInPin('2468')
+    await submitLetInNumber('481273')
+    expect(letIn()).toMatchObject({ step: 'let_in' })
+    disconnect()
+
+    // Decided elsewhere while this screen's request was on its way, which then failed.
+    let other = scripted()
+    other = scripted({
+      letIn: vi.fn(() => {
+        other.send({ type: 'pairing_alert', kind: 'invitation_not_let_in', invitation: { ...SAM, reason: 'refused' } })
+        return Promise.resolve<LetInAnswer>({ ok: false, problem: 'failed' })
+      }),
+    })
+    disconnect = connectInvitations(other.api)
+    startLetIn(SAM)
+    await submitLetInPin('2468')
+    await submitLetInNumber('481273')
+    expect(letIn()).toEqual({ invitation: SAM, step: 'gone' })
   })
 
   it('says the phone was not let in after the third wrong number', async () => {
@@ -291,13 +402,17 @@ describe('letting in the phone that answered', () => {
     expect(letIn()?.step).toBe('pin')
   })
 
-  it('refuses without the PIN', async () => {
+  it('refuses without the PIN, and says when there was nobody left to refuse', async () => {
     const home = scripted()
     disconnect = connectInvitations(home.api)
     startLetIn(SAM)
-    expect(await refuseInvitation(SAM)).toBe(true)
+    expect(await refuseInvitation(SAM)).toBe('done')
     expect(home.api.refuseInvitation).toHaveBeenCalledWith('inv-1')
     expect(letIn()).toBeNull()
+    disconnect()
+
+    disconnect = connectInvitations(scripted({ refuseInvitation: () => Promise.resolve('gone' as const) }).api)
+    expect(await refuseInvitation(SAM)).toBe('gone')
   })
 
   it('announces a phone answering, with a way to enter the number', () => {
@@ -327,6 +442,23 @@ describe('notices', () => {
     expect(notices).toHaveBeenCalledTimes(2)
     expect(useInvitationsStore.getState().notices).toEqual([NOTICE])
     stop()
+  })
+
+  it('never lets an older read bring back a notice marked seen', async () => {
+    let reply: (notices: Notice[]) => void = () => undefined
+    const notices = vi.fn(
+      () =>
+        new Promise<Notice[] | null>((resolve) => {
+          reply = resolve
+        }),
+    )
+    disconnect = connectInvitations(scripted({ notices }).api)
+    useInvitationsStore.setState({ notices: [NOTICE] })
+    const reading = loadNotices()
+    await seeNotices(['n1'])
+    reply([NOTICE])
+    await reading
+    expect(useInvitationsStore.getState().notices).toEqual([{ ...NOTICE, seen: true }])
   })
 
   it('reads them again after a reconnection while the banner is on screen', async () => {

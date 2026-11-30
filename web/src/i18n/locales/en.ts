@@ -243,6 +243,7 @@ export const en = {
       unavailableTitle: "Invitations can't be sent right now",
       tooMany: 'You can have 4 invitations open at once. Cancel one first.',
       pinBody: 'Only people who know it can invite someone.',
+      pinOnPanel: 'Choose a settings PIN on the wall panel first.',
       name: 'Their name',
       namePlaceholder: 'Sam',
       noAdmin: 'To let someone change settings, add their phone at the wall panel.',

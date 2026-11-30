@@ -63,6 +63,8 @@ let api: PhonesApi | undefined
 let disconnect: () => void = () => undefined
 let stopWatching: () => void = () => undefined
 const heard: PhonesEvent[] = []
+/** The first invitation's link, to look for where it must never be. */
+let link = ''
 
 function home(): PhonesApi {
   if (api === undefined) throw new Error('not connected')
@@ -126,8 +128,7 @@ describe.skipIf(!OWN_HUB)('invitations in the simulated home, end to end', () =>
     expect(useInvitationsStore.getState()).toMatchObject({ offered: true, invite: { step: 'who' } })
     chooseInvitee({ ...NEW_DRAFT, name: 'Jordan' })
 
-    // The simulated home has no PIN yet: it is chosen, then the invitation made.
-    await submitInvitePin(PIN)
+    // The simulated home has no PIN yet: the pad asks to choose one, then the invitation is made.
     expect(useInvitationsStore.getState().invite).toMatchObject({ step: 'pin', mode: 'choose' })
     await submitInvitePin(PIN)
     const sent = useInvitationsStore.getState().invite
@@ -138,9 +139,11 @@ describe.skipIf(!OWN_HUB)('invitations in the simulated home, end to end', () =>
 
     await waitUntil(() => heardAlert('invitation_made', 'Jordan'))
     await loadInvitations()
+    await waitUntil(() => openInvitations(useInvitationsStore.getState().invitations).some((one) => one.name === 'Jordan'))
     expect(openInvitations(useInvitationsStore.getState().invitations).map((one) => one.name)).toEqual(['Jordan'])
     const listed = await fetch(`${hub?.baseUrl ?? ''}/api/v1/invitations`).then((response) => response.text())
     expect(listed).not.toContain(sent.made.link)
+    link = sent.made.link
   })
 
   it('lets the phone in after the PIN and the number; a wrong PIN never counts as a wrong number', async () => {
@@ -190,6 +193,11 @@ describe.skipIf(!OWN_HUB)('invitations in the simulated home, end to end', () =>
     expect(notices.find((notice) => notice.kind === 'invitation_made')?.by).toEqual({ by: 'panel' })
     expect(notices.every((notice) => !notice.seen)).toBe(true)
 
+    // The link is never in an alert or a notice.
+    expect(link).not.toBe('')
+    expect(JSON.stringify(heard)).not.toContain(link)
+    expect(JSON.stringify(await home().notices())).not.toContain(link)
+
     await seeNotices(notices.map((notice) => notice.id))
     const again = await home().notices()
     expect(again?.filter((notice) => notices.some((seen) => seen.id === notice.id)).every((notice) => notice.seen)).toBe(true)
@@ -220,9 +228,10 @@ describe.skipIf(!OWN_HUB)('invitations in the simulated home, end to end', () =>
     expect(second.status).toBe(409)
     await waitUntil(() => heardAlert('invitation_tried_again', 'Ana'))
     await answer(ids[1] ?? '')
-    expect(await refuseInvitation({ id: ids[1] ?? '', name: 'Ben' })).toBe(true)
+    expect(await refuseInvitation({ id: ids[1] ?? '', name: 'Ben' })).toBe('done')
+    // The newest read wins: wait for it rather than for this one.
     await loadInvitations()
-    expect(invitationNamed('Ben')?.state).toEqual({ state: 'not_let_in' })
+    await waitUntil(() => invitationNamed('Ben')?.state.state === 'not_let_in')
   })
 
   it('removes a phone and the phones it invited, with the PIN', async () => {

@@ -38,8 +38,8 @@ use tokio::time::Instant;
 use vesta_core::pairing::PhoneRole;
 
 use super::invites::{
-    ANSWER_WITHIN, ClaimSaved, Invite, InviteError, MAX_INVITED_GUEST_STAY, MAX_OPEN_INVITATIONS,
-    MadeInvitation, Seen, StatusNow, Stored,
+    ANSWER_WITHIN, ClaimSaved, Invite, InviteError, MAX_INVITED_GUEST_STAY, MadeInvitation, Seen,
+    StatusNow, Stored,
 };
 use super::{GuestReach, Sender, Shared, SourceSlot, Sources, State, handshake, reject};
 use crate::away::RelayList;
@@ -249,7 +249,7 @@ impl InviteCtl {
             return Err(InviteError::Unavailable);
         }
         let mono = self.shared.clock.monotonic();
-        if self.shared.lock().invites.waiting(now, mono) >= MAX_OPEN_INVITATIONS {
+        if !self.shared.lock().invites.has_room(now, mono) {
             return Err(InviteError::TooMany);
         }
         let door_key = crate::new_secret_key().map_err(|_| InviteError::Unavailable)?;
@@ -520,7 +520,7 @@ fn keep_new(
     now: jiff::Timestamp,
     mono: Duration,
 ) -> Result<(Stored, jiff::Timestamp), InviteError> {
-    if state.invites.waiting(now, mono) >= MAX_OPEN_INVITATIONS {
+    if !state.invites.has_room(now, mono) {
         return Err(InviteError::TooMany);
     }
     let made_at = state.invites.observe(now);

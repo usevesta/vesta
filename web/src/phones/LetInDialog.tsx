@@ -94,6 +94,9 @@ export function LetInDialog() {
     case 'pin_unknown':
       content = <Outcome icon="warning" tone="warning" text={t('phones.pinUnknown.title')} button={t('phones.letIn.ok')} />
       break
+    case 'pin_on_panel':
+      content = <Outcome icon="can_change_settings" tone="muted" text={t('phones.invite.pinOnPanel')} button={t('phones.letIn.ok')} />
+      break
     case 'not_let_in':
       content = <Outcome icon="warning" tone="warning" text={t('phones.letIn.notLetIn', { name })} button={t('phones.letIn.ok')} />
       break
