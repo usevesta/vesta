@@ -329,6 +329,7 @@ Notes:
   ```
 - On mobile they require biometric confirmation (Face ID / fingerprint) before sending. The phone app shows the system's prompt and, only on success, sends the command itself as `POST /api/v1/commands` (the same request, answered with its `command_result`) with the header `vesta-confirmed-by: biometrics` (`biometrics-or-code` if the phone's screen-lock code is ever allowed). Only the app's own code can send that header: the phone's proxy removes every `vesta-` header the page sends, and the Hub reads it only on a phone's link (`vesta_core::Confirmation`; [`away-from-home.md`](away-from-home.md), "Sensitive commands from away").
 - Elsewhere (the wall panel, a computer, a browser) the request carries `"confirmed": true` after a "yes" on screen.
+- From away (a phone's connection through the home's endpoint for away), a "yes" on screen is not enough: the Hub refuses with `rejected` / `phone_prompt_required` unless the phone's own prompt confirmed it with a face or a finger (`biometrics`; not the phone's code), and with `at_home_only` whenever an admin keeps doors for use at home ("Open doors only at home"; [`away-from-home.md`](away-from-home.md), section 3).
 - The Hub enforces this (role check, and `rejected` / `confirmation_required` without a confirmation); the frontend only provides the confirmation UX. The phone's prompt is the app's word: the Hub cannot verify it until a hardware-bound confirmation exists.
 
 ### Scenes
