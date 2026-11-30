@@ -366,6 +366,17 @@ pub(super) enum Seen {
     },
 }
 
+/// What became of a claim at step 4 of the exchange.
+pub(super) enum ClaimSaved {
+    /// Saved: the door may reveal its value; the admins are told.
+    Saved(InvitationEvent),
+    /// Not this one's: what the door answers instead, and maybe an event.
+    Refused(Seen, Option<InvitationEvent>),
+    /// The save failed: the door reveals nothing, the invitation stays
+    /// open.
+    NotSaved,
+}
+
 /// What a door answers the phone that answered, asking for its status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StatusNow {
@@ -582,25 +593,22 @@ impl Book {
 
     /// Saves `remote` as the phone that answered `id`, with both values,
     /// **before** the door reveals its own. The first claim to get here
-    /// wins; any later one is [`Seen::Used`]. `Err` carries what the door
-    /// answers instead (and an event), or `None` when the save failed (the
-    /// door then reveals nothing and the invitation stays open).
+    /// wins; any later one is [`Seen::Used`].
     pub fn claim(
         &mut self,
         id: &str,
         remote: EndpointId,
-        door_value: Value,
-        phone_value: Value,
+        [door_value, phone_value]: [Value; 2],
         refused: bool,
         clock: Timestamp,
         mono: Duration,
-    ) -> Result<InvitationEvent, Option<(Seen, Option<InvitationEvent>)>> {
+    ) -> ClaimSaved {
         let now = self.observe(clock);
         let Some(at) = self.find(id) else {
-            return Err(Some((Seen::Ended, None)));
+            return ClaimSaved::Refused(Seen::Ended, None);
         };
         if self.over(&self.entries[at], now, mono) {
-            return Err(Some((Seen::Ended, None)));
+            return ClaimSaved::Refused(Seen::Ended, None);
         }
         let entry = &mut self.entries[at];
         if entry.stored.claim.is_some() {
@@ -611,10 +619,10 @@ impl Book {
                     name: entry.stored.name.clone(),
                 }
             });
-            return Err(Some((Seen::Used, event)));
+            return ClaimSaved::Refused(Seen::Used, event);
         }
         if refused {
-            return Err(Some((Seen::Refused, None)));
+            return ClaimSaved::Refused(Seen::Refused, None);
         }
         let before = entry.mono_end;
         entry.stored.claim = Some(Claim {
@@ -634,9 +642,9 @@ impl Book {
             let entry = &mut self.entries[at];
             entry.stored.claim = None;
             entry.mono_end = before;
-            return Err(None);
+            return ClaimSaved::NotSaved;
         }
-        Ok(event)
+        ClaimSaved::Saved(event)
     }
 
     /// What the phone `remote` is told about `id`.
@@ -978,8 +986,10 @@ mod tests {
         let phone = SecretKey::generate().public();
         let (seen, _) = book.seen(&stored.id, &secret, false, now, MONO);
         assert!(matches!(seen, Seen::Offer { .. }));
-        book.claim(&stored.id, phone, [1; 16], [2; 16], false, now, MONO)
-            .unwrap();
+        assert!(matches!(
+            book.claim(&stored.id, phone, [[1; 16], [2; 16]], false, now, MONO),
+            ClaimSaved::Saved(_)
+        ));
         let text = std::fs::read_to_string(dir.join(INVITATIONS_FILE)).unwrap();
         let b64 = |bytes: &[u8]| {
             use base64::Engine;
@@ -1036,12 +1046,14 @@ mod tests {
         let (stored, secret) = invitation(&mut book, now);
         let first = SecretKey::generate().public();
         let second = SecretKey::generate().public();
-        book.claim(&stored.id, first, [1; 16], [2; 16], false, now, MONO)
-            .unwrap();
-        let again = book.claim(&stored.id, first, [3; 16], [4; 16], false, now, MONO);
+        assert!(matches!(
+            book.claim(&stored.id, first, [[1; 16], [2; 16]], false, now, MONO),
+            ClaimSaved::Saved(_)
+        ));
+        let again = book.claim(&stored.id, first, [[3; 16], [4; 16]], false, now, MONO);
         assert!(matches!(
             again,
-            Err(Some((Seen::Used, Some(InvitationEvent::TriedAgain { .. }))))
+            ClaimSaved::Refused(Seen::Used, Some(InvitationEvent::TriedAgain { .. }))
         ));
         let (seen, event) = book.seen(&stored.id, &secret, false, now, MONO);
         assert_eq!((seen, event), (Seen::Used, None));
@@ -1100,16 +1112,17 @@ mod tests {
         let (mut book, _) = Book::open(&dir, now, MONO);
         let (stored, _) = invitation(&mut book, now);
         let later = t("2026-12-02T11:00:00Z");
-        book.claim(
-            &stored.id,
-            SecretKey::generate().public(),
-            [1; 16],
-            [2; 16],
-            false,
-            later,
-            MONO,
-        )
-        .unwrap();
+        assert!(matches!(
+            book.claim(
+                &stored.id,
+                SecretKey::generate().public(),
+                [[1; 16], [2; 16]],
+                false,
+                later,
+                MONO,
+            ),
+            ClaimSaved::Saved(_)
+        ));
         let listed = book.list(later, MONO);
         assert_eq!(listed[0].ends_at, t("2026-12-03T11:00:00Z"));
         assert!(matches!(listed[0].state, InvitationState::Answered { .. }));
@@ -1165,8 +1178,10 @@ mod tests {
         let (mut book, _) = Book::open(&dir, now, MONO);
         let (stored, _) = invitation(&mut book, now);
         let phone = SecretKey::generate().public();
-        book.claim(&stored.id, phone, [1; 16], [2; 16], false, now, MONO)
-            .unwrap();
+        assert!(matches!(
+            book.claim(&stored.id, phone, [[1; 16], [2; 16]], false, now, MONO),
+            ClaimSaved::Saved(_)
+        ));
         let right = invite::number(&stored.door(), &phone, &[1; 16], &[2; 16]);
         let wrong = (0..3)
             .map(|n| Number::parse(&format!("00000{n}")).unwrap())

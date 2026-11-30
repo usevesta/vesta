@@ -1477,7 +1477,7 @@ impl LinkHost {
     }
 
     /// Tests only: the door of invitation `id`, while it is open.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "client"))]
     pub(crate) async fn door_endpoint(&self, id: &str) -> Option<Endpoint> {
         self.invites.door_endpoint(id).await
     }

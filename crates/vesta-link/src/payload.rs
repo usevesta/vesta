@@ -401,6 +401,7 @@ pub(crate) fn unix_minutes(at: Timestamp) -> u32 {
 }
 
 /// `at` rounded down to a whole minute, as an invitation carries it.
+#[cfg(any(test, feature = "hub"))]
 pub(crate) fn to_minute(at: Timestamp) -> Timestamp {
     Timestamp::from_second(i64::from(unix_minutes(at)) * 60).unwrap_or(at)
 }

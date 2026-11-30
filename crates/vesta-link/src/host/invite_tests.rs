@@ -62,7 +62,7 @@ impl TestClock {
 
     fn advance(&self, by: Duration) {
         let mut now = self.0.lock().unwrap();
-        now.0 = now.0 + SignedDuration::try_from(by).unwrap();
+        now.0 += SignedDuration::try_from(by).unwrap();
         now.1 += by;
     }
 
@@ -380,9 +380,9 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
     assert_eq!(joined.home.home_id, home.home_id());
     assert_eq!(joined.home.role, PhoneRole::Member);
     let told_relays = joined.home.relays.clone().unwrap();
-    assert_eq!(told_relays.urls(), [relay.clone()]);
+    assert_eq!(told_relays.urls(), std::slice::from_ref(&relay));
     let home_entry = joined.home.clone();
-    let entry = homes.add_invited(joined, &invitation.door()).unwrap();
+    let entry = homes.add_invited(*joined, &invitation.door()).unwrap();
     assert_eq!(entry.home.hub, home.host.id());
     assert!(homes.claims().is_empty());
     assert!(matches!(
@@ -1108,7 +1108,7 @@ async fn a_door_that_misbehaves_gets_one_value_and_no_home() {
                 }
                 match last {
                     Ok(Some(Status::LetIn(joined))) => {
-                        match homes.add_invited(joined, &claim.door()) {
+                        match homes.add_invited(*joined, &claim.door()) {
                             Err(HomesError::AlreadyHere) => Err(InvitationError::Broken),
                             other => panic!("{behaviour:?}: {other:?}"),
                         }

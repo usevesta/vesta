@@ -6,6 +6,9 @@
 //! Standard primitives only (SHA-256, HMAC-SHA256), each input prefixed
 //! with its purpose and version, as `lookup` does.
 
+// The home and the phone each use their half of it.
+#![cfg_attr(not(all(feature = "hub", feature = "client")), allow(dead_code))]
+
 use std::fmt;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -28,7 +31,7 @@ const HOME: &[u8] = b"vesta invite home v1";
 
 /// A fresh value from the operating system's CSPRNG.
 pub(crate) fn random_value() -> Result<Value, RandomError> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "client"))]
     if let Some(value) = fixed::next() {
         return Ok(value);
     }
@@ -42,7 +45,7 @@ pub(crate) fn random_value() -> Result<Value, RandomError> {
 /// current-thread runtime runs the door and the phone there), so a test
 /// of a party in the middle is decided by its inputs, not by one chance in
 /// a million.
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub(crate) mod fixed {
     use std::cell::RefCell;
     use std::collections::VecDeque;

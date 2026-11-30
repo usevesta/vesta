@@ -193,7 +193,7 @@ pub enum Status {
     /// replaces a home already here.
     ///
     /// [`Homes::add_invited`]: crate::homes::Homes::add_invited
-    LetIn(Joined),
+    LetIn(Box<Joined>),
     /// An admin did not let it in, or three numbers were wrong.
     NotLetIn,
     /// Its time is over.
@@ -372,7 +372,7 @@ pub async fn status(
             if !tag_is(&claim.home_tag, &claim.door, &home_id) {
                 return Err(InvitationError::Broken);
             }
-            Ok(Status::LetIn(Joined {
+            Ok(Status::LetIn(Box::new(Joined {
                 home: Home {
                     hub: home,
                     home_id,
@@ -385,7 +385,7 @@ pub async fn status(
                     relays: Some(RelayList::received(&relays, LOOPBACK_RELAYS_IN_LINKS)),
                 },
                 key: key.clone(),
-            }))
+            })))
         }
         DoorAnswer::NotLetIn => Ok(Status::NotLetIn),
         DoorAnswer::Ended => Ok(Status::Ended),

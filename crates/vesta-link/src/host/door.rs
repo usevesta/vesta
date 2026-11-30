@@ -38,7 +38,7 @@ use tokio::time::Instant;
 use vesta_core::pairing::PhoneRole;
 
 use super::invites::{
-    ANSWER_WITHIN, Invite, InviteError, MAX_INVITED_GUEST_STAY, MAX_OPEN_INVITATIONS,
+    ANSWER_WITHIN, ClaimSaved, Invite, InviteError, MAX_INVITED_GUEST_STAY, MAX_OPEN_INVITATIONS,
     MadeInvitation, Seen, StatusNow, Stored,
 };
 use super::{GuestReach, Sender, Shared, SourceSlot, Sources, State, handshake, reject};
@@ -274,43 +274,20 @@ impl InviteCtl {
             endpoint.close().await;
             return Err(InviteError::Unavailable);
         }
-        let (stored, ends_at) = {
+        // Kept under the home's lock, nothing awaited while it is held.
+        let kept = {
             let mono = self.shared.clock.monotonic();
             let mut state = self.shared.lock();
-            if state.invites.len() >= MAX_OPEN_INVITATIONS {
-                drop(state);
+            keep_new(
+                &mut state, &id, &door_key, &secret, &invite, &relays, now, mono,
+            )
+        };
+        let (stored, ends_at) = match kept {
+            Ok(kept) => kept,
+            Err(err) => {
                 endpoint.close().await;
-                return Err(InviteError::TooMany);
+                return Err(err);
             }
-            let made_at = state.invites.observe(now);
-            let mut until = made_at
-                .checked_add(ANSWER_WITHIN)
-                .map_err(|_| InviteError::InvalidGrant)?;
-            if let Some(guest_until) = invite.guest_until {
-                until = until.min(guest_until);
-            }
-            let answer_by = to_minute(until);
-            if answer_by <= made_at {
-                drop(state);
-                endpoint.close().await;
-                return Err(InviteError::InvalidGrant);
-            }
-            let stored = Stored::new(
-                id.clone(),
-                &door_key,
-                &secret,
-                &invite,
-                made_at,
-                answer_by,
-                relays.clone(),
-            );
-            if let Err(err) = state.invites.insert(stored.clone(), made_at, mono) {
-                tracing::warn!("could not save an invitation: {err}");
-                drop(state);
-                endpoint.close().await;
-                return Err(InviteError::Storage);
-            }
-            (stored, answer_by)
         };
         self.start(stored.id.clone(), endpoint, door).await;
         self.shared.tell(Vec::new());
@@ -402,7 +379,7 @@ impl InviteCtl {
     }
 
     /// Tests only: the endpoint of the door of `id`, while it runs.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "client"))]
     pub(super) async fn door_endpoint(&self, id: &str) -> Option<Endpoint> {
         let doors = self.doors.lock().await;
         doors
@@ -488,6 +465,52 @@ impl InviteCtl {
         };
         builder.bind().await.map_err(|err| err.to_string())
     }
+}
+
+/// Puts a new invitation in the book, if there is room: its end is a day
+/// from now, or the guest's end if sooner, in whole minutes.
+#[allow(clippy::too_many_arguments)]
+fn keep_new(
+    state: &mut State,
+    id: &str,
+    door_key: &SecretKey,
+    secret: &PairingSecret,
+    invite: &Invite,
+    relays: &RelayList,
+    now: jiff::Timestamp,
+    mono: Duration,
+) -> Result<(Stored, jiff::Timestamp), InviteError> {
+    if state.invites.len() >= MAX_OPEN_INVITATIONS {
+        return Err(InviteError::TooMany);
+    }
+    let made_at = state.invites.observe(now);
+    let mut until = made_at
+        .checked_add(ANSWER_WITHIN)
+        .map_err(|_| InviteError::InvalidGrant)?;
+    if let Some(guest_until) = invite.guest_until {
+        until = until.min(guest_until);
+    }
+    let answer_by = to_minute(until);
+    if answer_by <= made_at {
+        return Err(InviteError::InvalidGrant);
+    }
+    let stored = Stored::new(
+        id.to_owned(),
+        door_key,
+        secret,
+        invite,
+        made_at,
+        answer_by,
+        relays.clone(),
+    );
+    state
+        .invites
+        .insert(stored.clone(), made_at, mono)
+        .map_err(|err| {
+            tracing::warn!("could not save an invitation: {err}");
+            InviteError::Storage
+        })?;
+    Ok((stored, answer_by))
 }
 
 /// Accepts at the door until its invitation leaves the book.
@@ -669,15 +692,14 @@ async fn claim(
         state.invites.claim(
             &door.id,
             remote,
-            door_value,
-            phone_value,
+            [door_value, phone_value],
             refused,
             now,
             mono,
         )
     };
     match saved {
-        Ok(event) => {
+        ClaimSaved::Saved(event) => {
             door.set_claimant(Some(remote));
             shared.tell([event]);
             answer(
@@ -689,14 +711,14 @@ async fn claim(
             .await?;
             send.finish().ok()
         }
-        Err(Some((seen, event))) => {
+        ClaimSaved::Refused(seen, event) => {
             shared.tell(event);
             let reply = seen_answer(shared, door, seen)?;
             answer(&mut send, &reply).await?;
             send.finish().ok()
         }
         // Not saved: nothing revealed, and the invitation stays open.
-        Err(None) => None,
+        ClaimSaved::NotSaved => None,
     }
 }
 
@@ -821,13 +843,13 @@ impl Shared {
 }
 
 /// Tests only: a door with no endpoint, for its gate and its refusals.
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub(super) fn tests_door(id: &str, key: EndpointId) -> Door {
     Door::new(id.to_owned(), key, None)
 }
 
 /// Tests only: the phone that answered, as the gate sees it.
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub(super) fn tests_set_claimant(door: &Door, key: EndpointId) {
     door.set_claimant(Some(key));
 }
