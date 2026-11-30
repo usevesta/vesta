@@ -17,11 +17,18 @@ pub(crate) struct Http {
 
 impl Http {
     pub(crate) fn new(timeout: Duration) -> Result<Self, DriverError> {
+        Self::with_waits(timeout.min(Duration::from_secs(2)), timeout)
+    }
+
+    /// `connect` to open the connection, `timeout` for the whole request:
+    /// a search gives up quickly on an address where nothing listens, and
+    /// still gives a charger that does listen its usual time to answer.
+    pub(crate) fn with_waits(connect: Duration, timeout: Duration) -> Result<Self, DriverError> {
         let client = reqwest::Client::builder()
             // Plain HTTP on the LAN; the library still wants a TLS set-up.
             .tls_backend_preconfigured(crate::cloud::tls_config()?)
             .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(2)))
+            .connect_timeout(connect.min(timeout))
             .pool_max_idle_per_host(0)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

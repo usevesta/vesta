@@ -11,7 +11,27 @@ use crate::config::Address;
 use crate::http::Http;
 
 /// Addresses asked at the same time.
-const PARALLEL: usize = 16;
+pub(crate) const PARALLEL: usize = 16;
+
+/// Every other address of this machine's own network (its `/24`) on the
+/// charger's usual port, when that network is a home's: a private one
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Nothing otherwise,
+/// so a hub with a public address never asks anyone else's machines. At
+/// most 253 addresses, whatever the size of the network.
+pub(crate) fn home_network(local: Option<Ipv4Addr>) -> Vec<Address> {
+    let Some(local) = local.filter(Ipv4Addr::is_private) else {
+        return Vec::new();
+    };
+    let [a, b, c, _] = local.octets();
+    (1..=254)
+        .map(|d| Ipv4Addr::new(a, b, c, d))
+        .filter(|ip| *ip != local)
+        .map(|ip| Address {
+            host: ip.to_string(),
+            port: Address::DEFAULT_PORT,
+        })
+        .collect()
+}
 
 /// The other addresses of the `/24` networks to look in: the charger's old
 /// one and the one this machine is on now (they differ after a network
@@ -96,5 +116,32 @@ mod tests {
         let named = Address::parse("charger.local").unwrap();
         assert!(candidates(&named, None).is_empty());
         assert!(candidates(&named, Some(Ipv4Addr::LOCALHOST)).is_empty());
+    }
+
+    #[test]
+    fn the_home_network_is_one_private_slash_24_at_most() {
+        let home = home_network(Some(Ipv4Addr::new(192, 168, 1, 77)));
+        assert_eq!(home.len(), 253);
+        assert_eq!(home[0].to_string(), "192.168.1.1");
+        assert_eq!(home[252].to_string(), "192.168.1.254");
+        assert!(!home.iter().any(|a| a.to_string() == "192.168.1.77"));
+        assert!(home.iter().all(|a| a.port == 80));
+        // A big network is still asked only around this machine.
+        assert_eq!(home_network(Some(Ipv4Addr::new(10, 20, 30, 40))).len(), 253);
+        assert_eq!(home_network(Some(Ipv4Addr::new(172, 16, 5, 1))).len(), 253);
+        // Not a home's network: nothing is asked.
+        for not_home in [
+            Ipv4Addr::new(192, 0, 2, 10),
+            Ipv4Addr::new(203, 0, 113, 7),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(169, 254, 3, 4),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(172, 32, 0, 1),
+        ] {
+            assert!(home_network(Some(not_home)).is_empty(), "{not_home}");
+        }
+        assert!(home_network(None).is_empty());
     }
 }

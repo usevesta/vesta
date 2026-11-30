@@ -7,7 +7,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# A pretend charger on loopback (`mock`), for tests outside this crate (a
+# charger added through a real Hub). Never part of a hub.
+mock = ["dep:axum"]
+
 [dependencies]
+axum = { workspace = true, optional = true, features = ["http1", "original-uri", "tokio"] }
 # The local API is plain HTTP; TLS is only for V2C's cloud (saving hours).
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls.workspace = true

@@ -11,7 +11,6 @@ use axum::Router;
 use axum::extract::{OriginalUri, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -23,152 +22,10 @@ use vesta_core::{
 
 use super::*;
 
-const CHARGING: &str = include_str!("../fixtures/realtime-charging.json");
+pub(crate) use crate::mock::MockCharger as Mock;
 
 pub(crate) fn sample() -> Value {
-    serde_json::from_str(CHARGING).unwrap()
-}
-
-#[derive(Default)]
-pub(crate) struct MockState {
-    data: Mutex<Value>,
-    /// Every request, as `METHOD /path`.
-    requests: Mutex<Vec<String>>,
-    writes: Mutex<Vec<String>>,
-    reads: AtomicUsize,
-    delay_ms: AtomicUsize,
-    failing: AtomicBool,
-    /// Apply `Key=Value` writes to `data`, like the charger does.
-    applies_writes: AtomicBool,
-    write_reply: Mutex<String>,
-}
-
-pub(crate) struct Mock {
-    addr: SocketAddr,
-    state: Arc<MockState>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Mock {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Mock {
-    pub(crate) async fn start(data: Value) -> Self {
-        let state = Arc::new(MockState {
-            data: Mutex::new(data),
-            write_reply: Mutex::new("OK".to_owned()),
-            applies_writes: AtomicBool::new(true),
-            ..MockState::default()
-        });
-        let app = Router::new()
-            .route("/RealTimeData", get(realtime))
-            .route("/write/{rest}", get(write))
-            .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&state),
-                record_request,
-            ))
-            .with_state(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        Self { addr, state, task }
-    }
-
-    pub(crate) fn host(&self) -> String {
-        self.addr.to_string()
-    }
-
-    pub(crate) fn set(&self, key: &str, value: Value) {
-        self.state.data.lock().unwrap()[key] = value;
-    }
-
-    /// Its state, to change while something else holds the mock.
-    pub(crate) fn shared(&self) -> Arc<MockState> {
-        Arc::clone(&self.state)
-    }
-
-    /// Every request it got, as `METHOD /path`.
-    pub(crate) fn requests(&self) -> Vec<String> {
-        self.state.requests.lock().unwrap().clone()
-    }
-
-    pub(crate) fn writes(&self) -> Vec<String> {
-        self.state.writes.lock().unwrap().clone()
-    }
-
-    fn reads(&self) -> usize {
-        self.state.reads.load(Ordering::SeqCst)
-    }
-
-    fn set_delay(&self, ms: usize) {
-        self.state.delay_ms.store(ms, Ordering::SeqCst);
-    }
-
-    fn set_failing(&self, failing: bool) {
-        self.state.failing.store(failing, Ordering::SeqCst);
-    }
-}
-
-impl MockState {
-    pub(crate) fn set(&self, key: &str, value: Value) {
-        self.data.lock().unwrap()[key] = value;
-    }
-}
-
-async fn record_request(
-    State(state): State<Arc<MockState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    state
-        .requests
-        .lock()
-        .unwrap()
-        .push(format!("{} {}", request.method(), request.uri().path()));
-    next.run(request).await
-}
-
-async fn pause(state: &MockState) {
-    let ms = state.delay_ms.load(Ordering::SeqCst);
-    if ms > 0 {
-        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
-    }
-}
-
-async fn realtime(State(state): State<Arc<MockState>>) -> Response {
-    state.reads.fetch_add(1, Ordering::SeqCst);
-    pause(&state).await;
-    if state.failing.load(Ordering::SeqCst) {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    let body = state.data.lock().unwrap().to_string();
-    ([("content-type", "application/json")], body).into_response()
-}
-
-async fn write(State(state): State<Arc<MockState>>, OriginalUri(uri): OriginalUri) -> Response {
-    let path = uri.path().to_owned();
-    state.writes.lock().unwrap().push(path.clone());
-    pause(&state).await;
-    if state.failing.load(Ordering::SeqCst) {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    if state.applies_writes.load(Ordering::SeqCst)
-        && let Some((key, value)) = path.trim_start_matches("/write/").split_once('=')
-        && let Ok(value) = value.parse::<i64>()
-    {
-        state.data.lock().unwrap()[key] = json!(value);
-        // Like the charger: pausing stops the power.
-        if key == "Paused" && value == 1 {
-            state.data.lock().unwrap()["ChargePower"] = json!(0.0);
-        }
-    }
-    state.write_reply.lock().unwrap().clone().into_response()
+    Mock::sample()
 }
 
 fn fast_timing() -> Timing {
@@ -807,14 +664,14 @@ async fn commands_need_a_reading_and_the_right_endpoint() {
 #[tokio::test]
 async fn writes_the_charger_does_not_accept_are_errors() {
     let (mock, charger, _running) = connected(json!({}), sample()).await;
-    *mock.state.write_reply.lock().unwrap() = "ERROR".to_owned();
+    mock.set_write_reply("ERROR");
     assert!(matches!(
         charger
             .execute(&charger_ep(), ev(EvChargerCommand::Lock))
             .await,
         Err(DriverError::Protocol(_))
     ));
-    *mock.state.write_reply.lock().unwrap() = "OK".to_owned();
+    mock.set_write_reply("OK");
     mock.set_failing(true);
     assert!(matches!(
         charger

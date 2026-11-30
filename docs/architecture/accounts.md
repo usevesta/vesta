@@ -183,6 +183,16 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
   on. There is no sign-in: it finds the devices on the home network (multicast DNS), asks for a
   device's password only when one is set, and lists what it found
   ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md)).
+- **V2C needs nothing either.** `account_providers()` includes it whenever the `v2c` feature is
+  on. The charger does not announce itself, so the provider asks the home network for it:
+  - who: the chargers already in the home, then the hub's own private `/24`;
+  - what: `GET /RealTimeData` once each, 16 at a time, within 45 s;
+  - result: what it found, as new entries with the charger's address and ID.
+
+  Something on the home network that answers like a charger is listed like one, under the
+  provider's own name ("Car charger"), never one it chooses. Details in
+  [`crates/drivers/vesta-driver-v2c/README.md`](../../crates/drivers/vesta-driver-v2c/README.md),
+  "Adding it from the panel".
 - **Tuya needs a registration.** Its service identifies the calling project by a client ID and a
   "schema" that Tuya issues per integrator. VESTA must use its own, never another project's, and
   has none yet, so the repository holds none. `account_providers()` includes the Tuya app only
