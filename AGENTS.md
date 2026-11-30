@@ -99,7 +99,8 @@ Open-source (Apache-2.0), local-first smart home wall panel built with **Tauri v
 - **Run it on a device or emulator:** `adb install -r apps/tauri/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk && adb shell am start -n com.usevesta.app/.MainActivity`, logs with `adb logcat -s RustStdoutStderr:V Tauri/Console:V`. `pnpm tauri android dev` does not work with `hub` (README explains why).
 - **Lint the Android build:** `cargo clippy -p vesta-app --target aarch64-linux-android --features hub -- -D warnings`
 - **Android native code:** `apps/tauri/plugins/panel` (Tauri plugin, Kotlin). `apps/tauri/src-tauri/gen/android` is CLI output: regenerate it (`pnpm tauri android init`), never hand-edit it.
-- **Build Mobile Client (iOS, not set up yet):** `cd apps/tauri && pnpm tauri ios build` (without `hub`)
+- **Build the iOS/iPadOS client (never `hub`):** `cd apps/tauri && ./scripts/ios-build.sh --debug --target aarch64-sim`, then `xcrun simctl install <sim> src-tauri/gen/apple/build/arm64-sim/VESTA.app` and `SIMCTL_CHILD_VESTA_DEV_LINKS=1 xcrun simctl launch <sim> com.usevesta.app` (`tauri ios dev` does not work for the phone's app); for a device `APPLE_DEVELOPMENT_TEAM=<team> ./scripts/ios-build.sh --debug` (the team only from the environment, never committed: the script puts the Xcode project back and never lets `xcodebuild` change the Apple account; see README "iOS and iPadOS"). Lint it with `cargo clippy -p vesta-app --target aarch64-apple-ios-sim -- -D warnings`.
+- **iOS native code:** `apps/tauri/plugins/panel/ios` (Swift). `apps/tauri/src-tauri/gen/apple` is CLI output: regenerate it (`pnpm tauri ios init`, README), never hand-edit it.
 
 ## PR & Contribution Guidelines
 - Keep PRs focused: one driver, one widget, or one theme per PR.

@@ -22,7 +22,7 @@
     "shortDescription": "Smart home wall panel",
     "iOS": {
       "minimumSystemVersion": "16.4",
-      "template": "ios-project.yml"
+      "template": "src-tauri/ios-project.yml"
     },
     "macOS": {
       "files": {
