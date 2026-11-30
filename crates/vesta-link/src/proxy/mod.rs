@@ -198,8 +198,9 @@ pub struct ProxyOptions {
     /// changes through [`PhoneProxy::set_network`].
     pub network: NetworkKind,
     /// The measurement log of the owner's real test ([`crate::measure`]):
-    /// a line about the path in use every 10 s. Off unless asked, never in
-    /// a release build ([`crate::measure::wanted`]).
+    /// a line about the path in use every 10 s, and one for each attempt to
+    /// reach the home. Off unless asked, never in a release build
+    /// ([`crate::measure::wanted`]).
     pub measure: bool,
 }
 

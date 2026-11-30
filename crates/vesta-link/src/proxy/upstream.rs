@@ -91,6 +91,17 @@ pub enum NetworkKind {
     Unknown,
 }
 
+impl NetworkKind {
+    /// Its word in the measurement log.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Mobile => "mobile",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The latest word from the system about the network, numbered so that the
 /// same kind reported twice still counts as a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -703,7 +714,14 @@ impl Upstream {
                 .get(&home.hub)
                 .map(|entry| entry.home)
                 .unwrap_or_else(|| home.clone());
-            let local = network.borrow_and_update().kind != NetworkKind::Mobile;
+            let kind = network.borrow_and_update().kind;
+            let local = kind != NetworkKind::Mobile;
+            // The owner's real test: when each attempt starts and ends.
+            let said = |way: &'static str, what: &'static str, why: &'static str| {
+                if measure {
+                    crate::measure::log_attempt(way, what, why, kind.word(), started.elapsed());
+                }
+            };
             let relays = current.relays.clone().unwrap_or_default();
             if relays.is_empty() {
                 // Switched off (or never told): no relay hears from this
@@ -720,9 +738,11 @@ impl Upstream {
                 if !local {
                     return Err(ConnectError::Unreachable);
                 }
+                said("home-network", "started", "-");
                 let mut result =
                     client::connect_within(&current, key.clone(), &client, connect_timeout).await;
                 if result.is_err() {
+                    said("home-network", "failed", "-");
                     home_failed.notify_one();
                 }
                 // Nobody answered where the home used to be: look for it,
@@ -731,6 +751,7 @@ impl Upstream {
                     && let (Some(finder), Some(secret)) = (&finder, &current.lookup)
                     && lookups.due(&lookup_retry, waiting)
                 {
+                    said("home-network", "looking-up", "-");
                     let found = look_up(finder.as_ref(), secret, lookup_timeout).await;
                     if !found.is_empty() {
                         result =
@@ -747,15 +768,22 @@ impl Upstream {
                 if relays.is_empty() || !plan_b.due(waiting) {
                     return Err(ConnectError::Unreachable);
                 }
-                if local {
+                let why = if local {
                     tokio::select! {
-                        () = tokio::time::sleep(head_start) => {}
-                        () = home_failed.notified() => {}
+                        () = tokio::time::sleep(head_start) => "head-start-over",
+                        () = home_failed.notified() => "home-network-failed",
                     }
-                }
-                plan_b
+                } else {
+                    "mobile-data"
+                };
+                said("plan-b", "started", why);
+                let result = plan_b
                     .connect(&current, &key, &client, &relays, connect_timeout)
-                    .await
+                    .await;
+                if result.is_err() {
+                    said("plan-b", "failed", "-");
+                }
+                result
             };
             let attempt = first_ok(at_home, away);
             let result = if local {
@@ -764,6 +792,7 @@ impl Upstream {
                     // On mobile data now: nothing more goes to the home
                     // network or asks for its name; plan B at once.
                     () = on_mobile_data(&mut network) => {
+                        said("-", "interrupted", "mobile-data");
                         plan_b.reset();
                         continue;
                     }
@@ -772,6 +801,11 @@ impl Upstream {
                 attempt.await
             };
             waiting = false;
+            match &result {
+                Ok(conn) if conn.through_relay() => said("plan-b", "connected", "-"),
+                Ok(_) => said("home-network", "connected", "-"),
+                Err(_) => said("-", "none", "-"),
+            }
             match result {
                 Ok(conn) => {
                     failures = 0;
