@@ -39,6 +39,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The link alone and the hub's side alone: items only one side uses
+      # warn in the other's build, which the all-features run never sees.
+      - name: Clippy, the link without its features and with the hub's alone
+        run: |
+          cargo clippy -p vesta-link --locked -- -D warnings
+          cargo clippy -p vesta-link --features hub --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-features --locked
       # Checked here too, before the phone's app exports its own: the

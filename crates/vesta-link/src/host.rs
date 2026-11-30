@@ -1575,8 +1575,9 @@ impl LinkHost {
         }
     }
 
-    /// Tests only: the second endpoint, while it runs.
-    #[cfg(test)]
+    /// Tests only: the second endpoint, while it runs. Its tests all need
+    /// the phone's side too.
+    #[cfg(all(test, feature = "client"))]
     pub(crate) async fn away_endpoint(&self) -> Option<Endpoint> {
         match &*self.away.state.lock().await {
             away_endpoint::State::On { away, .. } => Some(away.endpoint.clone()),
