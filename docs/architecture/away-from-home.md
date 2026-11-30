@@ -306,7 +306,7 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 "Not answering" is still said only after 20 s, counted from whichever notices first, as now.
 
 ## 6. What does not work away from home, and says so
-- **Adding a phone.** Pairing is accepted on the home network only, and that does not change. The phone says "You need to be at home, on the same Wi-Fi". The roadmap's invite links (v1.1) are meant for devices without a camera; if they are also meant to work from away, they collide with this rule and need their own design.
+- **Adding a phone with the code on the panel.** Pairing is accepted on the home network only, and that does not change. The phone says "You need to be at home, on the same Wi-Fi". Inviting someone who isn't here is designed separately, in [`invitations.md`](invitations.md), for the owner's decision: an admin sends an invitation that opens a door of its own, reachable only through the home's relays, and the phone that answers it is let in once an admin types the number shown on it. It proposes a change to `AGENTS.md` rule 8, and leaves this section's rule for the code as it is.
 - **Video.** Not in the link today. Its open question is in `pairing.md` ("Remote video when no direct path exists") and belongs to the doorbell spike (v2). Over plan B, n0's public relays are rate-limited, so even a low-quality stream through the link would be at their mercy.
 - **Finding the home by its name on the network.** Multicast DNS never leaves a network, so away the phone relies on the relay it learned.
 - **A home with no internet:** nothing reaches it from away, and the phone says so in the words above. At home it keeps working, with nothing outside needed.

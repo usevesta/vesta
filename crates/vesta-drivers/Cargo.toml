@@ -35,6 +35,8 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 # A Shelly device added through the Hub's session API and switched, end to
 # end (tests/shelly_hub.rs): the Hub, and the driver's pretend device.
 vesta-driver-shelly = { workspace = true, features = ["mock"] }
+# The same for a V2C charger (tests/v2c_hub.rs): its pretend charger.
+vesta-driver-v2c = { workspace = true, features = ["mock"] }
 vesta-hub.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
@@ -44,6 +46,10 @@ tower = { workspace = true, features = ["util"] }
 [[test]]
 name = "shelly_hub"
 required-features = ["shelly"]
+
+[[test]]
+name = "v2c_hub"
+required-features = ["v2c"]
 
 [lints]
 workspace = true

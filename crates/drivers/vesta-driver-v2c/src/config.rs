@@ -157,6 +157,13 @@ impl Address {
         self.host.parse().ok()
     }
 
+    /// This machine itself (`127.0.0.0/8` or `localhost`).
+    #[cfg(test)]
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.ipv4().is_some_and(|ip| ip.is_loopback())
+            || self.host.eq_ignore_ascii_case("localhost")
+    }
+
     pub(crate) fn with_host(&self, host: Ipv4Addr) -> Self {
         Self {
             host: host.to_string(),

@@ -23,6 +23,98 @@ feature). Config key: `"driver": "v2c"`.
 | `solar` | `meter` (`solar`) | solar production (only with `meters.solar`) | — |
 | `battery` | `meter` (`battery`) | home battery (only with `meters.battery`) | — |
 
+## Adding it from the panel
+
+Settings → **Connect an app** → **V2C** (`src/account.rs`, the "connect an app" seam of
+[`docs/architecture/accounts.md`](../../../docs/architecture/accounts.md)). Nothing to sign in
+to and nothing to type: VESTA looks for chargers on the home network, lists what it found, and
+adds the chosen ones as ordinary entries. Nobody edits `config.json` (AGENTS.md rule 5).
+
+**How it looks.** The charger does not announce itself, as far as any source says:
+
+- V2C's documents mention no announcement on the network: the API sheet, the
+  `Trydan_Modbus_TCP` README (re-checked 2026-11: nothing on multicast DNS or finding the charger).
+- Integrations ask for the address: Home Assistant's `v2c` integration (`manifest.json`
+  declares no `zeroconf`, `dhcp` or `ssdp`; its `config_flow.py` has only a user step with a
+  required host), `pytrydan` (`IP_OF_TRYDAN`), evcc (a host field).
+
+So VESTA asks, gently, with the request the driver makes every few seconds anyway:
+
+- **Who is asked.** The chargers already in the home, at their saved addresses, then every other
+  address of the hub's own network: its `/24`, found from the route this machine would use (a
+  UDP socket that is connected and sends nothing), and only when that is a private network
+  (`10/8`, `172.16/12`, `192.168/16`). A hub with a public address asks no one else's machines.
+- **What is sent.** `GET /RealTimeData` to each, once per attempt: never a write, never another
+  path. Only an answer with the charger's `ID` and `ChargeState` counts. Anything else at that
+  path (a router's page, an error, other JSON, an answer over 64 KiB) is not a charger.
+- **How gently.** 16 addresses at a time, 1 s to connect, 3 s to answer, the whole search cut off
+  after 45 s. In practice it takes up to about 15 s, because most addresses have nobody to
+  connect to. When the person leaves (closes the screen, the sign-in times out or is pushed
+  out), the search stops.
+- **What it costs on a large network.** The same as on a small one: at most 253 addresses (plus
+  the home's own chargers, 300 at most), never the whole network. A `/16` home network is asked
+  only around the hub. A charger outside the hub's `/24` (another subnet, behind a router that
+  separates networks) is not found. The search then ends with "nothing to add", and only
+  editing the config by hand adds it today.
+
+**What it lists**, in order:
+
+| Status | When |
+|---|---|
+| `ready` | A charger answered that the home does not have. Named "Car charger" (then "Car charger 2", …; the household can rename it). |
+| `already_added` | A charger answered whose ID is one in the home: saved in its entry, or answered at its saved address. Listed under the home's name for it. |
+| `not_found` | A charger in the home that did not answer this time ("check it is plugged in"). |
+
+Nothing at all: "nothing to add" (`failed: nothing_found`). The same charger answering at two
+addresses is listed once.
+
+**What is added**: an ordinary entry, the same as one written by hand:
+
+```json
+{ "id": "car_charger", "name": "Car charger", "driver": "v2c",
+  "config": { "host": "<the address it answered at>", "charger_id": "<its ID from the reading>" } }
+```
+
+The default readings (the grid and the house; see `meters` below) and the default behaviour:
+not monitoring-only, and it follows the charger to a new address. With its ID saved, it finds
+the charger again even when its address changed while VESTA was off. There is no key, so the
+charging hours are switched on and off from the panel and set in V2C's app.
+
+**Solar panels and a home battery.** The charger cannot say whether the home has them. Its
+readings for both are just 0 without them, and also at night or with the battery idle. So the
+search does not guess, and does not ask during the search either. The household is to say so
+later, in the charger's settings on the panel, in plain words ("Solar panels at home", "A home
+battery"). That is the next piece of work: the settings a driver lets the household change from
+the screen, the cloud key among them. Until then a home with solar panels gets the grid and the
+house only.
+
+**Words.** The brand's name, the one-line summary and the "looking" title are the provider's,
+in English and Spanish. Nothing on screen names an address, a network or an ID; the panel's
+own words cover the statuses and "nothing to add".
+
+**Never against the real network from a test.** There is a real charger on the network this is
+developed on, so:
+
+- Every test of the search asks pretend chargers on `127.0.0.1` (`src/mock.rs`; the `mock`
+  feature for tests outside this crate).
+- In this crate's tests, `begin` refuses to search the home network or any address that is not
+  `127.0.0.1`. Two tests prove it panics before anything is sent.
+- The hub-level test (`crates/vesta-drivers/tests/v2c_hub.rs`) gives the provider exactly two
+  loopback addresses.
+- `vesta-drivers`' own test reads the provider's name and never starts a search.
+- A development hub (`vesta-hubd --dev`) does not offer it at all: the Hub offers real apps only
+  where what they add is saved.
+- The end-to-end suite runs `--dev`. Its one `--home` run opens only the made-up app.
+
+**Limits.**
+
+- A charger written by hand without its `charger_id`, which does not answer at its address
+  during the search, cannot be recognised elsewhere. It shows as `not_found`, and the same charger
+  at a new address as `ready`. Adding it would make a second entry for it: take the old one out
+  in "Things in your home".
+- Two chargers are told apart only by their order: they are named "Car charger" and "Car
+  charger 2", and the household renames them after seeing which is which.
+
 ## Config
 
 ```json

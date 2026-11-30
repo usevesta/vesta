@@ -20,16 +20,17 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
   - on by default; an admin can switch it off ("Use it away from home");
   - guests and sensitive commands (with the phone's biometric prompt) work from away too;
   - strangers are ignored before the handshake;
-  - pairing stays home-only.
+  - pairing with the code on the panel stays home-only.
 
-  Built: the gate before the handshake. Next: the home reachable away, the phone's side, the switch and the words.
+  Built: the gate before the handshake. Next: the home reachable away, the phone's side, the phone's biometric prompt, the switch and the words.
+- Inviting someone who isn't here: an admin sends an invitation through any messenger, and the person's phone is let in once an admin types the number shown on it, without ever coming to the panel. It also covers devices without a camera. Status: designed, not built (`docs/architecture/invitations.md`); it proposes a change to `AGENTS.md` rule 8 and waits on the owner's decisions listed there, then on the first steps of reaching the home away from home.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
 
 ### v2 — Doorbell, door access & energy
 - Video doorbell: live WebRTC video, two-way audio, ring event, wake the panel.
 - Door opening: motorized smart lock (stateful lock) or electric strike (momentary trigger), with biometric confirmation.
-- Energy: EV chargers with a local API (V2C Trydan driver and the energy-flow charger widget: done; charging hours editable from the panel, stored in the charger, saved through V2C's cloud with an optional key, read from it when the hours editor opens and kept across restarts: done, tested against mocks only; a supervised check for the live test, `vesta-hubd v2c-hours` (reads; watches; a write experiment that changes one timer by a minute and puts it back, or with no timer set stores one only while the charger's schedule is off and says how to clear it; driver README, "The live check"): done, tested against mocks only; the live test itself: pending, until the owner has run it), power meters (e.g. Shelly Pro EM: the Shelly driver reads the Pro EM, Pro 3EM, EM Gen3 and Plus PM Mini as `power_meter` endpoints: done, tested against mocked devices only; no screen shows a meter on its own yet, only next to a charger).
+- Energy: EV chargers with a local API (V2C Trydan driver and the energy-flow charger widget: done; added from the panel by finding it on the home network ("Connect an app" → V2C; the charger does not announce itself, so the hub's own network is asked, gently): done, tested against mocked chargers only; charging hours editable from the panel, stored in the charger, saved through V2C's cloud with an optional key, read from it when the hours editor opens and kept across restarts: done, tested against mocks only; a supervised check for the live test, `vesta-hubd v2c-hours` (reads; watches; a write experiment that changes one timer by a minute and puts it back, or with no timer set stores one only while the charger's schedule is off and says how to clear it; driver README, "The live check"): done, tested against mocks only; the live test itself: pending, until the owner has run it), power meters (e.g. Shelly Pro EM: the Shelly driver reads the Pro EM, Pro 3EM, EM Gen3 and Plus PM Mini as `power_meter` endpoints: done, tested against mocked devices only; no screen shows a meter on its own yet, only next to a charger).
 - Full Android kiosk: Device Owner provisioning, LockTask, silent OTA.
 - Shelly driver (Gen2 and later: relays, plugs, dimmers, covers, energy meters; push channel with polling as the fallback; added from the panel by finding them on the home network, a password asked only when one is set): done, tested against mocked devices only (`crates/drivers/vesta-driver-shelly/README.md`, "Unverified without real hardware"). Not yet: colour lights, sensors, door strikes (a pulse on a relay).
 

@@ -27,12 +27,15 @@
 //! { "host": "192.0.2.10", "read_only": false, "meters": { "solar": true } }
 //! ```
 
+pub mod account;
 mod api;
 mod cloud;
 mod config;
 mod discovery;
 pub mod hours_check;
 mod http;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +55,7 @@ use vesta_core::{
     async_trait,
 };
 
+pub use crate::account::V2cChargers;
 use crate::api::{HW_MAX_A, HW_MIN_A, Reading, SWITCHABLE_MODES, SolarMode, Write, intensity_for};
 use crate::cloud::{CLOUD_BASE, Cloud, CloudRequest, ReportedTimer, TIMER_IDS};
 use crate::config::Address;
