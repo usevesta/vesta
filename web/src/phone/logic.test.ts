@@ -11,12 +11,21 @@ import {
   type FailedJoin,
   QUIET_MS,
   sayNotAnswering,
+  sayLongWay,
   screenOf,
   showingHome,
+  unreachableWords,
+  LONG_WAY_MS,
 } from '@/phone/logic'
 
-const CASA: PhoneHome = { id: 'a1', name: 'Casa', role: 'member' }
-const PUEBLO: PhoneHome = { id: 'b2', name: 'Pueblo', role: 'guest', guest_until: '2026-12-01T18:00:00Z' }
+const CASA: PhoneHome = { id: 'a1', name: 'Casa', role: 'member', reach: 'anywhere' }
+const PUEBLO: PhoneHome = {
+  id: 'b2',
+  name: 'Pueblo',
+  role: 'guest',
+  guest_until: '2026-12-01T18:00:00Z',
+  reach: 'anywhere',
+}
 
 function state(patch: Partial<PhoneState> = {}): PhoneState {
   return {
@@ -26,6 +35,7 @@ function state(patch: Partial<PhoneState> = {}): PhoneState {
     join: { status: 'idle' },
     camera: 'system',
     dev_join: false,
+    long_way: false,
     ...patch,
   }
 }
@@ -141,5 +151,22 @@ describe('who may change settings', () => {
     expect(canChangeSettings('admin')).toBe(true)
     expect(canChangeSettings('member')).toBe(false)
     expect(canChangeSettings('guest')).toBe(false)
+  })
+})
+
+describe('away from home, on the phone', () => {
+  it('says to check the internet when the home can be reached from anywhere, and "only at home" when it cannot', () => {
+    expect(unreachableWords({ reach: 'anywhere', role: 'admin' })).toEqual({ body: 'body', adminHint: false })
+    expect(unreachableWords({ reach: 'home_only', role: 'admin' })).toEqual({ body: 'homeOnly', adminHint: false })
+    // Switched off by an admin: an admin's phone also hears how to turn it on.
+    expect(unreachableWords({ reach: 'switched_off', role: 'admin' })).toEqual({ body: 'homeOnly', adminHint: true })
+    expect(unreachableWords({ reach: 'switched_off', role: 'member' })).toEqual({ body: 'homeOnly', adminHint: false })
+    expect(unreachableWords({ reach: 'switched_off', role: 'guest' })).toEqual({ body: 'homeOnly', adminHint: false })
+  })
+
+  it('says "the long way" only once it has lasted a while', () => {
+    expect(sayLongWay(null, 100_000)).toBe(false)
+    expect(sayLongWay(100_000, 100_000 + LONG_WAY_MS - 1)).toBe(false)
+    expect(sayLongWay(100_000, 100_000 + LONG_WAY_MS)).toBe(true)
   })
 })

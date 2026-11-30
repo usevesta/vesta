@@ -13,6 +13,7 @@ import type { IconName } from '@/lib/icons'
 import { useNow } from '@/lib/use-now'
 import { formatDay, formatWhen } from '@/phones/format'
 import { MAX_PHONE_NAME_CHARS, roleWording, seenWording } from '@/phones/logic'
+import { AwaySwitches } from '@/phones/AwaySwitches'
 import { loadPhones, openAddFlow, removePhone, renamePhone, usePhonesStore } from '@/phones/phones-store'
 
 const ROLE_ICONS: Readonly<Record<Phone['role'], IconName>> = {
@@ -248,6 +249,7 @@ export function PhonesSection() {
           })
         }}
       />
+      <AwaySwitches />
     </section>
   )
 }

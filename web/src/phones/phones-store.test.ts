@@ -12,7 +12,7 @@ vi.mock('sonner', () => ({ toast: toasts.toast }))
 // Keys instead of words: what is said, not how.
 vi.mock('i18next', () => ({ default: { t: (key: string) => key } }))
 
-import type { PairingStatus, Phone } from '@/api/generated'
+import type { PairingStatus, Phone, UseAway } from '@/api/generated'
 import { createDemoPhonesApi, DEMO_CODES } from '@/demo/demo-phones'
 import type { OpenPairingResult, PhonesApi, PhonesEvent } from '@/phones/api'
 import {
@@ -29,6 +29,8 @@ import {
   showCodeAgain,
   submitPin,
   submitPromptPin,
+  changeAway as changeAwaySetting,
+  loadAway,
   usePhonesStore,
 } from '@/phones/phones-store'
 
@@ -51,6 +53,8 @@ function scripted(overrides: Partial<PhonesApi> = {}) {
     openPairing: vi.fn(() => Promise.resolve({ ok: false as const, problem: 'failed' as const })),
     closePairing: vi.fn(() => Promise.resolve()),
     setPin: vi.fn(() => Promise.resolve({ ok: true as const })),
+    away: vi.fn(() => Promise.resolve<UseAway | null>({ offered: true, on: true, doors_only_at_home: false })),
+    changeAway: vi.fn(() => Promise.resolve({ ok: false as const, problem: 'failed' as const })),
     subscribe: (next) => {
       listener = next
       return () => {
@@ -287,6 +291,36 @@ describe('adding a phone', () => {
     await chooseGrant({ role: 'guest', until: GUEST_UNTIL })
     expect(flow()).toEqual({ step: 'who', busy: false, failed: true })
   })
+
+  it('switches away from home with the settings PIN, through the same prompt', async () => {
+    const off = { offered: true, on: false, doors_only_at_home: false }
+    const changeAway = vi
+      .fn<PhonesApi['changeAway']>()
+      .mockResolvedValueOnce({ ok: false, problem: 'pin_required' })
+      .mockResolvedValueOnce({ ok: true, away: off })
+    const { api } = scripted({ changeAway })
+    disconnect = connectPhones(api)
+    await loadAway()
+    expect(usePhonesStore.getState().away).toEqual({ offered: true, on: true, doors_only_at_home: false })
+
+    expect(await changeAwaySetting({ on: false })).toBe('asking')
+    expect(usePhonesStore.getState().pinPrompt?.action).toEqual({ kind: 'away', change: { on: false } })
+    await submitPromptPin('2468')
+    expect(changeAway).toHaveBeenLastCalledWith({ on: false, pin: '2468' })
+    expect(usePhonesStore.getState().away).toEqual(off)
+    expect(usePhonesStore.getState().pinPrompt).toBeNull()
+  })
+
+  it('says a change that can only be made at home, without asking for the PIN', async () => {
+    const changeAway = vi.fn<PhonesApi['changeAway']>().mockResolvedValueOnce({ ok: false, problem: 'at_home_only' })
+    const { api } = scripted({ changeAway })
+    disconnect = connectPhones(api)
+    await loadAway()
+    expect(await changeAwaySetting({ on: false })).toBe('at_home_only')
+    expect(usePhonesStore.getState().pinPrompt).toBeNull()
+    expect(usePhonesStore.getState().away).toEqual({ offered: true, on: true, doors_only_at_home: false })
+  })
+
 })
 
 describe('renaming and removing the phones of people who live here', () => {
@@ -384,6 +418,16 @@ describe('renaming and removing the phones of people who live here', () => {
     expect(flow()).toEqual({ step: 'pin_unknown', grant: { role: 'member' } })
     restartAddFlow()
     expect(flow()).toMatchObject({ step: 'who' })
+  })
+
+  it('tells the admins the first time each phone is used from away', () => {
+    toasts.said.length = 0
+    const { api, send } = scripted({})
+    disconnect = connectPhones(api)
+    send({ type: 'pairing_alert', kind: 'used_away', phone: PHONE })
+    // Without the phone there is nobody to name.
+    send({ type: 'pairing_alert', kind: 'used_away' })
+    expect(toasts.said).toEqual(['phones.usedAway'])
   })
 
   it('tells the people at the panel when the PIN was chosen or changed', async () => {

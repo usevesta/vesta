@@ -4,7 +4,15 @@
  * (`src/demo/demo-phones.ts`). Nothing here throws: every outcome the
  * screen must explain is a value.
  */
-import type { OpenPairing, PairingAlertKind, PairingStatus, Phone, SetPin } from '@/api/generated'
+import type {
+  OpenPairing,
+  PairingAlertKind,
+  PairingStatus,
+  Phone,
+  SetPin,
+  UseAway,
+  UseAwayChange,
+} from '@/api/generated'
 
 /** Why the home did not do something that takes the settings PIN. */
 export type PinRefusal =
@@ -61,6 +69,20 @@ export type RenameResult = { readonly ok: true; readonly phone: Phone } | Refuse
 
 export type RemoveResult = { readonly ok: true } | Refused<ChangePhoneProblem>
 
+/** Why "Use it away from home" or "Open doors only at home" could not be changed. */
+export type UseAwayProblem =
+  | PinRefusal
+  /** This build offers no relay: there is nothing to switch on. */
+  | 'away_not_offered'
+  /**
+   * From away, a phone can only make them stricter: switching use away
+   * from home off, or doors from away back on, is done at home.
+   */
+  | 'at_home_only'
+  | 'failed'
+
+export type UseAwayResult = { readonly ok: true; readonly away: UseAway } | Refused<UseAwayProblem>
+
 /** What the home tells the people at the panel while they add a phone. */
 export type PhonesEvent =
   | { readonly type: 'phones_changed'; readonly added?: Phone }
@@ -90,6 +112,10 @@ export interface PhonesApi {
   /** Stop showing the code (leaving the screen). */
   closePairing: (options?: ClosePairingOptions) => Promise<void>
   setPin: (request: SetPin) => Promise<SetPinResult>
+  /** The two switches for away from home; null when the home could not be asked (or is older). */
+  away: () => Promise<UseAway | null>
+  /** Changes either switch; takes the settings PIN. */
+  changeAway: (change: UseAwayChange) => Promise<UseAwayResult>
   /** Returns an unsubscribe function. */
   subscribe: (listener: (event: PhonesEvent) => void) => () => void
 }

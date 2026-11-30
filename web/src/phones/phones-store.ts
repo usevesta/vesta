@@ -7,7 +7,7 @@ import i18n from 'i18next'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 
-import type { PairingWindow, Phone } from '@/api/generated'
+import type { PairingWindow, Phone, UseAway, UseAwayChange } from '@/api/generated'
 import {
   isPinRefusal,
   type OpenPairingResult,
@@ -17,6 +17,7 @@ import {
   type RemoveResult,
   type RenameResult,
   type SetPinResult,
+  type UseAwayResult,
 } from '@/phones/api'
 import { rotationDelayMs } from '@/phones/logic'
 
@@ -52,10 +53,11 @@ export type AddFlow =
   /** A second phone tried a code that was already used. */
   | { readonly step: 'reused'; readonly phone: Phone | null }
 
-/** Renaming or removing a phone of someone who lives here, waiting for the settings PIN. */
+/** Renaming or removing a phone of someone who lives here, or switching away from home, waiting for the settings PIN. */
 export type PinAction =
   | { readonly kind: 'remove'; readonly phone: Phone }
   | { readonly kind: 'rename'; readonly phone: Phone; readonly name: string }
+  | { readonly kind: 'away'; readonly change: Readonly<Omit<UseAwayChange, 'pin'>> }
 
 export interface PinPrompt {
   readonly action: PinAction
@@ -84,6 +86,8 @@ export interface PhonesState {
   readonly pinRetryAt: string | null
   /** null: no PIN is being asked for outside "Add a phone". */
   readonly pinPrompt: PinPrompt | null
+  /** "Use it away from home" and "Open doors only at home"; null until asked (or an older home). */
+  readonly away: UseAway | null
 }
 
 const INITIAL: PhonesState = {
@@ -95,6 +99,7 @@ const INITIAL: PhonesState = {
   pinLocked: false,
   pinRetryAt: null,
   pinPrompt: null,
+  away: null,
 }
 
 export const usePhonesStore = create<PhonesState>()(() => INITIAL)
@@ -211,18 +216,31 @@ function replacePhone(phone: Phone): void {
 
 /**
  * `asking`: the phone is someone's who lives here, so the settings PIN
- * prompt took over; it says itself how it went.
+ * prompt took over; it says itself how it went. `at_home_only`: a phone
+ * away from home cannot make this change (the switches for away).
  */
-export type ChangeOutcome = 'done' | 'failed' | 'asking'
+export type ChangeOutcome = 'done' | 'failed' | 'asking' | 'at_home_only'
 
-async function perform(action: PinAction, pin: string | undefined): Promise<RenameResult | RemoveResult | null> {
+async function perform(
+  action: PinAction,
+  pin: string | undefined,
+): Promise<RenameResult | RemoveResult | UseAwayResult | null> {
   if (api === null) return null
-  return action.kind === 'remove' ? api.remove(action.phone.id, pin) : api.rename(action.phone.id, action.name, pin)
+  switch (action.kind) {
+    case 'remove':
+      return api.remove(action.phone.id, pin)
+    case 'rename':
+      return api.rename(action.phone.id, action.name, pin)
+    case 'away':
+      return api.changeAway({ ...action.change, ...(pin === undefined ? {} : { pin }) })
+  }
 }
 
-function performed(action: PinAction, result: RenameResult | RemoveResult): void {
+function performed(action: PinAction, result: RenameResult | RemoveResult | UseAwayResult): void {
   usePhonesStore.setState({ pinLocked: false, pinRetryAt: null })
-  if (action.kind === 'remove') {
+  if ('away' in result) {
+    usePhonesStore.setState({ away: result.away })
+  } else if (action.kind === 'remove') {
     usePhonesStore.setState((state) => ({ phones: state.phones.filter((phone) => phone.id !== action.phone.id) }))
   } else if ('phone' in result) {
     replacePhone(result.phone)
@@ -247,12 +265,13 @@ function noteRefusal(refusal: PinRefusal, retryAt: string | null): void {
 }
 
 async function change(action: PinAction): Promise<ChangeOutcome> {
-  const result = await perform(action, pinFor(action.phone))
+  const result = await perform(action, action.kind === 'away' ? undefined : pinFor(action.phone))
   if (result === null) return 'failed'
   if (result.ok) {
     performed(action, result)
     return 'done'
   }
+  if (result.problem === 'at_home_only') return 'at_home_only'
   if (!isPinRefusal(result.problem)) return 'failed'
   // A guest's phone never gets here; an older home never says this.
   noteRefusal(result.problem, result.retryAt ?? null)
@@ -271,6 +290,10 @@ export function removePhone(phone: Phone): Promise<ChangeOutcome> {
 }
 
 function toastOutcome(action: PinAction, done: boolean): void {
+  if (action.kind === 'away') {
+    if (!done) toast.error(i18n.t('phones.away.failed'))
+    return
+  }
   const { name } = action.phone
   if (action.kind === 'remove') {
     if (done) toast.success(i18n.t('phones.removed', { name }))
@@ -311,7 +334,8 @@ export async function submitPromptPin(pin: string): Promise<void> {
     toastOutcome(prompt.action, true)
     const { flow } = usePhonesStore.getState()
     // The phone this screen was about is gone.
-    if (prompt.action.kind === 'remove' && (flow?.step === 'added' || flow?.step === 'reused') && flow.phone?.id === prompt.action.phone.id) {
+    const { action } = prompt
+    if (action.kind === 'remove' && (flow?.step === 'added' || flow?.step === 'reused') && flow.phone?.id === action.phone.id) {
       closeAddFlow()
     }
     return
@@ -328,6 +352,21 @@ export async function submitPromptPin(pin: string): Promise<void> {
 /** Leave the PIN prompt without doing anything. */
 export function closePinPrompt(): void {
   usePhonesStore.setState({ pinPrompt: null })
+}
+
+/** Read the two switches for away from home (the "Phones" settings opening). */
+export async function loadAway(): Promise<void> {
+  if (api === null) return
+  const away = await api.away()
+  usePhonesStore.setState({ away })
+}
+
+/**
+ * Switch "Use it away from home" or "Open doors only at home". Takes the
+ * settings PIN: the prompt takes over and says itself how it went.
+ */
+export function changeAway(next: Omit<UseAwayChange, 'pin'>): Promise<ChangeOutcome> {
+  return change({ kind: 'away', change: next })
 }
 
 /**
@@ -679,6 +718,13 @@ function onEvent(event: PhonesEvent): void {
     toast(i18n.t(event.kind === 'pin_chosen' ? 'phones.pinAlert.chosen' : 'phones.pinAlert.changed'), {
       id: `pin-alert:${event.kind}`,
     })
+    return
+  }
+  if (event.kind === 'used_away') {
+    // Every admin hears the first time each phone is used from away.
+    if (event.phone !== undefined) {
+      toast(i18n.t('phones.usedAway', { name: event.phone.name }), { id: `used-away:${event.phone.id}` })
+    }
     return
   }
   if (event.kind === 'code_reused') {

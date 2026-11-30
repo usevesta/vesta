@@ -3,7 +3,7 @@
  * and the two WebSocket messages the home sends to the people at the panel
  * (`phones_changed`, `pairing_alert`).
  */
-import type { OpenPairing, RemovePhone, ServerMessage, SetPin } from '@/api/generated'
+import type { OpenPairing, RemovePhone, ServerMessage, SetPin, UseAway, UseAwayChange } from '@/api/generated'
 import { API_BASE_PATH, type RequestOptions } from '@/api/http'
 import { decodePairingStatus, decodePhone, decodePhoneList } from '@/api/protocol'
 import { liveClient } from '@/live/live'
@@ -17,6 +17,8 @@ import {
   type RenameResult,
   type SetPinProblem,
   type SetPinResult,
+  type UseAwayProblem,
+  type UseAwayResult,
 } from '@/phones/api'
 import { connectPhones, leavePhonesForGood } from '@/phones/phones-store'
 
@@ -72,6 +74,16 @@ async function refused<Problem extends string>(
 }
 
 const isOpenProblem = (code: string): code is OpenPairingProblem => code === 'unavailable' || isPinRefusal(code)
+const isAwayProblem = (code: string): code is UseAwayProblem =>
+  code === 'away_not_offered' || code === 'at_home_only' || isPinRefusal(code)
+
+/** The home's answer about away from home, read strictly. */
+export function decodeUseAway(value: unknown): UseAway | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { offered, on, doors_only_at_home: doorsOnlyAtHome } = value as Record<string, unknown>
+  if (typeof offered !== 'boolean' || typeof on !== 'boolean' || typeof doorsOnlyAtHome !== 'boolean') return null
+  return { offered, on, doors_only_at_home: doorsOnlyAtHome }
+}
 const isSetPinProblem = (code: string): code is SetPinProblem => (SET_PIN_PROBLEMS as readonly string[]).includes(code)
 const isChangeProblem = (code: string): code is ChangePhoneProblem => code === 'invalid_name' || isPinRefusal(code)
 
@@ -151,6 +163,21 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       if (response === null) return { ok: false, problem: 'failed' }
       if (response.ok) return { ok: true }
       return refused(response, isSetPinProblem, now)
+    },
+
+    async away() {
+      const response = await request('GET', '/away')
+      if (response?.ok !== true) return null
+      return decodeUseAway(await json(response))
+    },
+
+    async changeAway(change: UseAwayChange): Promise<UseAwayResult> {
+      // The PIN travels in the body, never in the address.
+      const response = await request('PUT', '/away', change)
+      if (response === null) return { ok: false, problem: 'failed' }
+      if (!response.ok) return refused(response, isAwayProblem, now)
+      const away = decodeUseAway(await json(response))
+      return away === null ? { ok: false, problem: 'failed' } : { ok: true, away }
     },
 
     subscribe(listener) {
