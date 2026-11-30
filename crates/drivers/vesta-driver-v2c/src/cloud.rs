@@ -104,44 +104,157 @@ pub(crate) enum ReportedTimer {
     NotSet,
 }
 
+/// The names of one timer's fields in `/device/reported`, before the
+/// `_00` / `_01` that says which timer.
+pub(crate) const TIMER_FIELDS: [&str; 5] = [
+    "hourstart",
+    "minutestart",
+    "hourend",
+    "minuteend",
+    "daysofweek",
+];
+
+/// `hourstart_00`, `daysofweek_01`, ...
+pub(crate) fn timer_field(name: &str, slot: usize) -> String {
+    format!("{name}_{slot:02}")
+}
+
+/// How the object with the charger's state came in `/device/reported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Wrapping {
+    /// As text inside a JSON string (JSON encoded twice).
+    pub as_text: bool,
+    pub outer: Outer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outer {
+    /// The object itself.
+    Object,
+    /// The first item of a list.
+    List,
+    /// The object's `data` field.
+    Data,
+}
+
+/// Why `/device/reported` holds no object to read the timers from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoObject {
+    NotJson,
+    /// A JSON string whose text is not JSON.
+    TextNotJson,
+    EmptyList,
+    /// Where the object should be there is this JSON type instead.
+    Not(&'static str),
+}
+
+/// The name of a JSON value's type.
+pub(crate) fn json_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "list",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// The object `/device/reported` carries, and how it came: as is, or as
+/// text inside a JSON string, and wrapped in a list or a `data` field.
+pub(crate) fn reported_object(
+    body: &[u8],
+) -> Result<(Wrapping, serde_json::Map<String, serde_json::Value>), NoObject> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| NoObject::NotJson)?;
+    // Some answers carry the JSON object as text inside a JSON string.
+    let (as_text, value) = match value {
+        serde_json::Value::String(text) => (
+            true,
+            serde_json::from_str(&text).map_err(|_| NoObject::TextNotJson)?,
+        ),
+        other => (false, other),
+    };
+    // Some answers wrap the object in a list or a `data` field.
+    let (outer, object) = match &value {
+        serde_json::Value::Array(items) => (Outer::List, items.first().ok_or(NoObject::EmptyList)?),
+        other => match other.get("data") {
+            Some(data) => (Outer::Data, data),
+            None => (Outer::Object, other),
+        },
+    };
+    let object = object
+        .as_object()
+        .ok_or_else(|| NoObject::Not(json_type(object)))?;
+    Ok((Wrapping { as_text, outer }, object.clone()))
+}
+
+/// Why one timer cannot be read from the object: the fields that are
+/// missing and those whose value is not usable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TimerProblem {
+    pub missing: Vec<String>,
+    pub unreadable: Vec<String>,
+}
+
+/// Timer `slot` (0 or 1) from the object `/device/reported` carries.
+pub(crate) fn timer_in(
+    object: &serde_json::Map<String, serde_json::Value>,
+    slot: usize,
+) -> Result<ReportedTimer, TimerProblem> {
+    let mut problem = TimerProblem::default();
+    let days_name = timer_field("daysofweek", slot);
+    let days = object.get(&days_name);
+    if days.is_some_and(|days| whole(days) == Some(8)) {
+        return Ok(ReportedTimer::NotSet);
+    }
+    let mut number = |name: &str, below: u8| -> Option<u8> {
+        let name = timer_field(name, slot);
+        let Some(value) = object.get(&name) else {
+            problem.missing.push(name);
+            return None;
+        };
+        let number = whole(value)
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| *n < below);
+        if number.is_none() {
+            problem.unreadable.push(name);
+        }
+        number
+    };
+    let start = (number("hourstart", 24), number("minutestart", 60));
+    let end = (number("hourend", 24), number("minuteend", 60));
+    let days = match days {
+        None => {
+            problem.missing.push(days_name);
+            None
+        }
+        Some(days) => {
+            let parsed = parse_days(days);
+            if parsed.is_none() {
+                problem.unreadable.push(days_name);
+            }
+            parsed
+        }
+    };
+    let time = |(hour, minute): (Option<u8>, Option<u8>)| TimeOfDay::new(hour?, minute?).ok();
+    match (time(start), time(end), days) {
+        (Some(start), Some(end), Some(days)) => {
+            Ok(ReportedTimer::Set(ChargingWindow { start, end, days }))
+        }
+        _ => Err(problem),
+    }
+}
+
 /// The charger's timers from `/device/reported` (fields `hourstart_00`,
 /// `minutestart_00`, `hourend_00`, `minuteend_00`, `daysofweek_00`, and
 /// `_01`; days "8" = not set). `None` when the answer does not say: the
 /// fields are not documented and may be missing. Nothing else in the
 /// answer is used.
 pub(crate) fn reported_timers(body: &[u8]) -> Option<Vec<ReportedTimer>> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    // Some answers carry the JSON object as text inside a JSON string.
-    let value = match value {
-        serde_json::Value::String(text) => serde_json::from_str(&text).ok()?,
-        other => other,
-    };
-    // Some answers wrap the object in a list or a `data` field.
-    let object = match &value {
-        serde_json::Value::Array(items) => items.first()?,
-        other => other.get("data").unwrap_or(other),
-    }
-    .as_object()?;
-    let mut timers = Vec::new();
-    for slot in 0..TIMER_IDS.len() {
-        let field = |name: &str| object.get(&format!("{name}_{slot:02}"));
-        let days = field("daysofweek")?;
-        if whole(days) == Some(8) {
-            timers.push(ReportedTimer::NotSet);
-            continue;
-        }
-        let time = |hour: &str, minute: &str| {
-            let hour = u8::try_from(whole(field(hour)?)?).ok()?;
-            let minute = u8::try_from(whole(field(minute)?)?).ok()?;
-            TimeOfDay::new(hour, minute).ok()
-        };
-        timers.push(ReportedTimer::Set(ChargingWindow {
-            start: time("hourstart", "minutestart")?,
-            end: time("hourend", "minuteend")?,
-            days: parse_days(days)?,
-        }));
-    }
-    Some(timers)
+    let (_, object) = reported_object(body).ok()?;
+    (0..TIMER_IDS.len())
+        .map(|slot| timer_in(&object, slot).ok())
+        .collect()
 }
 
 /// The TLS set-up for the cloud (and, unused, for the local client: the
@@ -204,8 +317,45 @@ impl Cloud {
         device_id: &str,
         request: &CloudRequest,
     ) -> Result<Vec<u8>, DriverError> {
+        let path = request.path();
+        let reply = self
+            .exchange(device_id, request)
+            .await
+            .map_err(|failure| failure.into_error(path))?;
+        match reply.status {
+            200..=299 => {}
+            status @ (401 | 403) => {
+                return Err(DriverError::Protocol(format!(
+                    "{path}: the cloud did not accept the API key (HTTP {status})"
+                )));
+            }
+            429 => {
+                return Err(DriverError::Protocol(format!(
+                    "{path}: the cloud's daily limit is reached (HTTP 429); try again tomorrow"
+                )));
+            }
+            status => {
+                return Err(DriverError::Protocol(format!(
+                    "{path}: the cloud answered HTTP {status}"
+                )));
+            }
+        }
+        if let Some(remaining) = reply.calls_left {
+            tracing::debug!(path, remaining, "cloud calls left today");
+        }
+        Ok(reply.body)
+    }
+
+    /// Sends one request and returns whatever the cloud answered: its
+    /// status, how many calls are left today, and the body when the status
+    /// is a success (never read otherwise). `Err` when there was no answer.
+    pub(crate) async fn exchange(
+        &self,
+        device_id: &str,
+        request: &CloudRequest,
+    ) -> Result<Reply, Unanswered> {
         let mut url = reqwest::Url::parse(&format!("{}{}", self.base, request.path()))
-            .map_err(|e| DriverError::InvalidConfig(format!("cloud address: {e}")))?;
+            .map_err(|_| Unanswered::Other("the cloud's address is not valid".to_owned()))?;
         url.query_pairs_mut().append_pair("deviceId", device_id);
         let builder = match request {
             CloudRequest::Timer { slot, window } => {
@@ -222,63 +372,87 @@ impl Cloud {
             .header("apikey", self.key.clone())
             .send()
             .await
-            .map_err(cloud_error)?;
-        let status = response.status().as_u16();
-        let path = request.path();
-        match status {
-            200..=299 => {}
-            401 | 403 => {
-                return Err(DriverError::Protocol(format!(
-                    "{path}: the cloud did not accept the API key (HTTP {status})"
-                )));
-            }
-            429 => {
-                return Err(DriverError::Protocol(format!(
-                    "{path}: the cloud's daily limit is reached (HTTP 429); try again tomorrow"
-                )));
-            }
-            _ => {
-                return Err(DriverError::Protocol(format!(
-                    "{path}: the cloud answered HTTP {status}"
-                )));
-            }
+            .map_err(Unanswered::from)?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        };
+        let mut reply = Reply {
+            status: response.status().as_u16(),
+            body: Vec::new(),
+            calls_left: header("ratelimit-remaining"),
+            calls_per_day: header("ratelimit-limit"),
+        };
+        if !(200..=299).contains(&reply.status) {
+            return Ok(reply);
         }
-        if let Some(remaining) = response
-            .headers()
-            .get("ratelimit-remaining")
-            .and_then(|value| value.to_str().ok())
-        {
-            tracing::debug!(path, remaining, "cloud calls left today");
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(cloud_error)? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(DriverError::Protocol(format!(
-                    "{path}: the cloud answered too much"
-                )));
+        while let Some(chunk) = response.chunk().await.map_err(Unanswered::from)? {
+            if reply.body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(Unanswered::TooLarge);
             }
-            body.extend_from_slice(&chunk);
+            reply.body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok(reply)
     }
 }
 
-/// Never `Offline`: that would say the charger is not responding, while
-/// it is the internet (or the cloud) that is not there.
-fn cloud_error(error: reqwest::Error) -> DriverError {
-    if error.is_timeout() {
-        DriverError::Protocol("the cloud did not answer in time".to_owned())
-    } else if error.is_connect() {
-        DriverError::Protocol("cannot reach the cloud (no internet?)".to_owned())
-    } else {
-        // Without the URL: it carries the charger's ID.
-        DriverError::Protocol(format!("cloud request failed: {}", error.without_url()))
+/// What the cloud answered to one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reply {
+    pub status: u16,
+    /// Only read when `status` is a success; empty otherwise.
+    pub body: Vec<u8>,
+    /// `RateLimit-Remaining`: calls left today, when the cloud says.
+    pub calls_left: Option<u64>,
+    /// `RateLimit-Limit`: calls allowed per day, when the cloud says.
+    pub calls_per_day: Option<u64>,
+}
+
+/// Why a request got no (usable) answer. Never quotes the URL: it carries
+/// the charger's ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// No answer in time.
+    Timeout,
+    /// The cloud could not be reached (no internet?).
+    Unreachable,
+    /// The answer was larger than we accept.
+    TooLarge,
+    /// Anything else, without the URL.
+    Other(String),
+}
+
+impl From<reqwest::Error> for Unanswered {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Unreachable
+        } else {
+            Self::Other(error.without_url().to_string())
+        }
+    }
+}
+
+impl Unanswered {
+    /// Never `Offline`: that would say the charger is not responding,
+    /// while it is the internet (or the cloud) that is not there.
+    fn into_error(self, path: &str) -> DriverError {
+        DriverError::Protocol(match self {
+            Self::Timeout => "the cloud did not answer in time".to_owned(),
+            Self::Unreachable => "cannot reach the cloud (no internet?)".to_owned(),
+            Self::TooLarge => format!("{path}: the cloud answered too much"),
+            Self::Other(error) => format!("cloud request failed: {error}"),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -367,6 +541,46 @@ mod tests {
             assert_eq!(reported_timers(body.to_string().as_bytes()), None, "{body}");
         }
         assert_eq!(reported_timers(b"not json"), None);
+    }
+
+    #[test]
+    fn says_how_the_answer_came_and_what_a_timer_lacks() {
+        let object = json!({ "daysofweek_00": "8", "daysofweek_01": "8" });
+        let cases = [
+            (object.clone(), false, Outer::Object),
+            (json!([object.clone()]), false, Outer::List),
+            (json!({ "data": object.clone() }), false, Outer::Data),
+            (json!(object.to_string()), true, Outer::Object),
+            (
+                json!(json!([object.clone()]).to_string()),
+                true,
+                Outer::List,
+            ),
+        ];
+        for (body, as_text, outer) in cases {
+            let (wrapping, found) = reported_object(body.to_string().as_bytes()).unwrap();
+            assert_eq!(wrapping, Wrapping { as_text, outer }, "{body}");
+            assert_eq!(Value::Object(found), object);
+        }
+        assert_eq!(reported_object(b"nope"), Err(NoObject::NotJson));
+        assert_eq!(reported_object(b"\"nope\""), Err(NoObject::TextNotJson));
+        assert_eq!(reported_object(b"[]"), Err(NoObject::EmptyList));
+        assert_eq!(reported_object(b"[1]"), Err(NoObject::Not("number")));
+
+        let timer = json!({ "hourstart_01": 25, "minutestart_01": "x", "hourend_01": 6,
+                            "daysofweek_01": "19" });
+        let problem = timer_in(timer.as_object().unwrap(), 1).unwrap_err();
+        assert_eq!(problem.missing, ["minuteend_01"]);
+        assert_eq!(
+            problem.unreadable,
+            ["hourstart_01", "minutestart_01", "daysofweek_01"]
+        );
+        // "8" needs nothing else.
+        let unset = json!({ "daysofweek_00": 8 });
+        assert_eq!(
+            timer_in(unset.as_object().unwrap(), 0),
+            Ok(ReportedTimer::NotSet)
+        );
     }
 
     #[test]

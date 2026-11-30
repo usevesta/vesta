@@ -25,13 +25,15 @@ use super::*;
 
 const CHARGING: &str = include_str!("../fixtures/realtime-charging.json");
 
-fn sample() -> Value {
+pub(crate) fn sample() -> Value {
     serde_json::from_str(CHARGING).unwrap()
 }
 
 #[derive(Default)]
-struct MockState {
+pub(crate) struct MockState {
     data: Mutex<Value>,
+    /// Every request, as `METHOD /path`.
+    requests: Mutex<Vec<String>>,
     writes: Mutex<Vec<String>>,
     reads: AtomicUsize,
     delay_ms: AtomicUsize,
@@ -41,7 +43,7 @@ struct MockState {
     write_reply: Mutex<String>,
 }
 
-struct Mock {
+pub(crate) struct Mock {
     addr: SocketAddr,
     state: Arc<MockState>,
     task: JoinHandle<()>,
@@ -54,7 +56,7 @@ impl Drop for Mock {
 }
 
 impl Mock {
-    async fn start(data: Value) -> Self {
+    pub(crate) async fn start(data: Value) -> Self {
         let state = Arc::new(MockState {
             data: Mutex::new(data),
             write_reply: Mutex::new("OK".to_owned()),
@@ -64,6 +66,11 @@ impl Mock {
         let app = Router::new()
             .route("/RealTimeData", get(realtime))
             .route("/write/{rest}", get(write))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                record_request,
+            ))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -73,15 +80,25 @@ impl Mock {
         Self { addr, state, task }
     }
 
-    fn host(&self) -> String {
+    pub(crate) fn host(&self) -> String {
         self.addr.to_string()
     }
 
-    fn set(&self, key: &str, value: Value) {
+    pub(crate) fn set(&self, key: &str, value: Value) {
         self.state.data.lock().unwrap()[key] = value;
     }
 
-    fn writes(&self) -> Vec<String> {
+    /// Its state, to change while something else holds the mock.
+    pub(crate) fn shared(&self) -> Arc<MockState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Every request it got, as `METHOD /path`.
+    pub(crate) fn requests(&self) -> Vec<String> {
+        self.state.requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn writes(&self) -> Vec<String> {
         self.state.writes.lock().unwrap().clone()
     }
 
@@ -96,6 +113,25 @@ impl Mock {
     fn set_failing(&self, failing: bool) {
         self.state.failing.store(failing, Ordering::SeqCst);
     }
+}
+
+impl MockState {
+    pub(crate) fn set(&self, key: &str, value: Value) {
+        self.data.lock().unwrap()[key] = value;
+    }
+}
+
+async fn record_request(
+    State(state): State<Arc<MockState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push(format!("{} {}", request.method(), request.uri().path()));
+    next.run(request).await
 }
 
 async fn pause(state: &MockState) {
@@ -256,7 +292,7 @@ fn charger_ep() -> EndpointId {
 }
 
 /// A port nobody listens on.
-async fn dead_host() -> String {
+pub(crate) async fn dead_host() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -916,7 +952,7 @@ fn the_current_is_only_set_when_the_charger_lets_it() {
 // Charging hours, saved through the cloud (mocked: never V2C's real cloud)
 // ---------------------------------------------------------------------------
 
-const CLOUD_KEY: &str = "test-key-not-real";
+pub(crate) const CLOUD_KEY: &str = "test-key-not-real";
 
 fn window(start: &str, end: &str, days: &[Weekday]) -> ChargingWindow {
     ChargingWindow {
@@ -937,30 +973,69 @@ fn night() -> ChargingWindow {
 
 /// One request the mocked cloud received.
 #[derive(Debug, Clone, PartialEq)]
-struct CloudCall {
-    method: String,
-    path: String,
-    query: Vec<(String, String)>,
-    key: Option<String>,
-    body: Option<Value>,
+pub(crate) struct CloudCall {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub key: Option<String>,
+    pub body: Option<Value>,
 }
 
+impl CloudCall {
+    pub(crate) fn query(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// How the mocked cloud wraps the object `/device/reported` answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Wrap {
+    #[default]
+    Plain,
+    List,
+    Data,
+    /// As text inside a JSON string.
+    Text,
+}
+
+/// A write the mocked cloud accepted: the fields it changes, and when they
+/// show in `/device/reported`.
+type Pending = (tokio::time::Instant, Vec<(String, Value)>);
+
 #[derive(Default)]
-struct CloudState {
+pub(crate) struct CloudState {
     calls: Mutex<Vec<CloudCall>>,
     /// What `/device/reported` answers (the timers, as the cloud names them).
-    reported: Mutex<Value>,
+    pub reported: Mutex<Value>,
     /// Timer writes change `reported`, like the real charger.
-    applies: AtomicBool,
+    pub applies: AtomicBool,
     /// Answer every request with this status instead (0: normal).
     status: AtomicUsize,
     /// Answer `/device/reported` with nothing useful.
-    silent: AtomicBool,
+    pub silent: AtomicBool,
+    /// The `timerId` of the first timer: 0 (ids 0 and 1) or 1 (ids 1 and
+    /// 2). Others are refused with 400, or ignored with `ignores_bad_ids`.
+    pub first_timer_id: AtomicUsize,
+    pub ignores_bad_ids: AtomicBool,
+    /// A write shows in `reported` only this long after it was accepted.
+    pub lag_ms: AtomicUsize,
+    /// A write changes both timers.
+    pub writes_both: AtomicBool,
+    /// After this many timer writes, the internet is gone: later requests
+    /// never get an answer (0: never).
+    pub down_after_writes: AtomicUsize,
+    timer_writes: AtomicUsize,
+    /// Changes accepted but not shown yet, and when they show.
+    pending: Mutex<Vec<Pending>>,
+    pub wrap: Mutex<Wrap>,
 }
 
-struct CloudMock {
+pub(crate) struct CloudMock {
     addr: SocketAddr,
-    state: Arc<CloudState>,
+    pub state: Arc<CloudState>,
     task: JoinHandle<()>,
 }
 
@@ -971,7 +1046,7 @@ impl Drop for CloudMock {
 }
 
 impl CloudMock {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let state = Arc::new(CloudState {
             reported: Mutex::new(json!({
                 "programed": 0, "daysofweek_00": "8", "daysofweek_01": "8",
@@ -992,15 +1067,21 @@ impl CloudMock {
         Self { addr, state, task }
     }
 
-    fn base(&self) -> String {
+    pub(crate) fn base(&self) -> String {
         format!("http://{}/kong/v2c_service", self.addr)
     }
 
-    fn calls(&self) -> Vec<CloudCall> {
+    pub(crate) fn calls(&self) -> Vec<CloudCall> {
         self.state.calls.lock().unwrap().clone()
     }
 
-    fn set_status(&self, status: u16) {
+    /// The timers' fields as `/device/reported` shows them now.
+    pub(crate) fn reported(&self) -> Value {
+        apply_due(&self.state);
+        self.state.reported.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_status(&self, status: u16) {
         self.state
             .status
             .store(usize::from(status), Ordering::SeqCst);
@@ -1036,6 +1117,12 @@ async fn cloud_handler(
         body: serde_json::from_slice(&body).ok(),
     };
     state.calls.lock().unwrap().push(call.clone());
+    let down_after = state.down_after_writes.load(Ordering::SeqCst);
+    if down_after > 0 && state.timer_writes.load(Ordering::SeqCst) >= down_after {
+        // The internet is gone: no answer, ever.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let forced = state.status.load(Ordering::SeqCst);
     if forced != 0 {
         return StatusCode::from_u16(u16::try_from(forced).unwrap())
@@ -1045,15 +1132,28 @@ async fn cloud_handler(
     if call.key.as_deref() != Some(CLOUD_KEY) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let left = 1000usize.saturating_sub(state.calls.lock().unwrap().len());
+    let limits = [
+        ("ratelimit-limit", "1000".to_owned()),
+        ("ratelimit-remaining", left.to_string()),
+    ];
     match (method.as_str(), path.as_str()) {
         ("POST", "/device/timer") => {
-            let slot = query
+            let id = query
                 .iter()
                 .find(|(k, _)| k == "timerId")
-                .and_then(|(_, v)| v.parse::<u8>().ok());
-            let (Some(slot @ 0..=1), Some(body)) = (slot, call.body) else {
+                .and_then(|(_, v)| v.parse::<usize>().ok());
+            let first = state.first_timer_id.load(Ordering::SeqCst);
+            let slot = id
+                .and_then(|id| id.checked_sub(first))
+                .filter(|slot| *slot <= 1);
+            let (Some(slot), Some(body)) = (slot, call.body) else {
+                if id.is_some() && state.ignores_bad_ids.load(Ordering::SeqCst) {
+                    return (limits, "Command executed successfully").into_response();
+                }
                 return StatusCode::BAD_REQUEST.into_response();
             };
+            state.timer_writes.fetch_add(1, Ordering::SeqCst);
             if state.applies.load(Ordering::SeqCst) {
                 let time = |field: &str| {
                     let text = body[field].as_str().unwrap().to_owned();
@@ -1062,25 +1162,67 @@ async fn cloud_handler(
                 };
                 let (hs, ms) = time("timeStart");
                 let (he, me) = time("timeEnd");
-                let mut reported = state.reported.lock().unwrap();
-                reported[format!("hourstart_0{slot}")] = json!(hs);
-                reported[format!("minutestart_0{slot}")] = json!(ms);
-                reported[format!("hourend_0{slot}")] = json!(he);
-                reported[format!("minuteend_0{slot}")] = json!(me);
-                reported[format!("daysofweek_0{slot}")] = body["daysOfWeek"].clone();
-                reported["programed"] = json!(1);
+                let slots = if state.writes_both.load(Ordering::SeqCst) {
+                    vec![0, 1]
+                } else {
+                    vec![slot]
+                };
+                let mut changes = Vec::new();
+                for slot in slots {
+                    changes.push((format!("hourstart_0{slot}"), json!(hs)));
+                    changes.push((format!("minutestart_0{slot}"), json!(ms)));
+                    changes.push((format!("hourend_0{slot}"), json!(he)));
+                    changes.push((format!("minuteend_0{slot}"), json!(me)));
+                    changes.push((format!("daysofweek_0{slot}"), body["daysOfWeek"].clone()));
+                }
+                changes.push(("programed".to_owned(), json!(1)));
+                let lag = Duration::from_millis(state.lag_ms.load(Ordering::SeqCst) as u64);
+                state
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .push((tokio::time::Instant::now() + lag, changes));
             }
-            "Command executed successfully".into_response()
+            (limits, "Command executed successfully").into_response()
         }
         ("GET", "/device/reported") => {
             if state.silent.load(Ordering::SeqCst) {
                 return "{}".into_response();
             }
-            let body = state.reported.lock().unwrap().to_string();
-            ([("content-type", "application/json")], body).into_response()
+            apply_due(&state);
+            let reported = state.reported.lock().unwrap().clone();
+            let wrap = *state.wrap.lock().unwrap();
+            let body = match wrap {
+                Wrap::Plain => reported,
+                Wrap::List => json!([reported]),
+                Wrap::Data => json!({ "data": reported }),
+                Wrap::Text => json!(reported.to_string()),
+            };
+            (
+                limits,
+                [("content-type", "application/json")],
+                body.to_string(),
+            )
+                .into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Shows the accepted writes whose time has come.
+fn apply_due(state: &CloudState) {
+    let now = tokio::time::Instant::now();
+    let mut pending = state.pending.lock().unwrap();
+    let mut reported = state.reported.lock().unwrap();
+    pending.retain(|(at, changes)| {
+        if *at > now {
+            return true;
+        }
+        for (key, value) in changes {
+            reported[key.as_str()] = value.clone();
+        }
+        false
+    });
 }
 
 /// A running driver with a cloud key, connected to a mocked charger and a
@@ -1397,6 +1539,36 @@ async fn a_cloud_that_never_answers_gives_up_within_the_budget() {
     hold.abort();
 }
 
+/// The cloud's closed list (`cloud::CloudRequest`), for the driver and for
+/// `vesta-hubd v2c-hours` alike: timer writes (with `timer_ids`) and
+/// `/device/reported`, with exactly their query keys and body fields, and
+/// always the `key`. Nothing else ever reaches the cloud.
+pub(crate) fn assert_only_the_closed_list(calls: &[CloudCall], timer_ids: &[&str], key: &str) {
+    for call in calls {
+        let mut query: Vec<&str> = call.query.iter().map(|(k, _)| k.as_str()).collect();
+        query.sort_unstable();
+        assert_eq!(call.key.as_deref(), Some(key));
+        match (call.method.as_str(), call.path.as_str()) {
+            ("POST", "/device/timer") => {
+                assert_eq!(query, ["deviceId", "timerId"], "{call:?}");
+                assert!(
+                    timer_ids.contains(&call.query("timerId").unwrap()),
+                    "{call:?}"
+                );
+                let body = call.body.as_ref().unwrap().as_object().unwrap();
+                let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["daysOfWeek", "timeEnd", "timeStart"], "{call:?}");
+            }
+            ("GET", "/device/reported") => {
+                assert_eq!(query, ["deviceId"], "{call:?}");
+                assert!(call.body.is_none(), "{call:?}");
+            }
+            other => panic!("the cloud got {other:?}"),
+        }
+    }
+}
+
 /// AGENTS.md rule 7 for the cloud: whatever is asked, the only requests
 /// that ever reach it are timer writes, the read-back after them, and the
 /// read someone asks for (`refresh_charging_schedule`). Never the
@@ -1481,25 +1653,7 @@ async fn the_cloud_only_ever_gets_timers() {
 
     let calls = cloud.calls();
     assert_eq!(calls.len(), saves.len() * 2 * 3 + reads, "{calls:?}");
-    for call in &calls {
-        let mut query: Vec<&str> = call.query.iter().map(|(k, _)| k.as_str()).collect();
-        query.sort_unstable();
-        assert_eq!(call.key.as_deref(), Some(CLOUD_KEY));
-        match (call.method.as_str(), call.path.as_str()) {
-            ("POST", "/device/timer") => {
-                assert_eq!(query, ["deviceId", "timerId"]);
-                let body = call.body.as_ref().unwrap().as_object().unwrap();
-                let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
-                keys.sort_unstable();
-                assert_eq!(keys, ["daysOfWeek", "timeEnd", "timeStart"]);
-            }
-            ("GET", "/device/reported") => {
-                assert_eq!(query, ["deviceId"]);
-                assert!(call.body.is_none());
-            }
-            other => panic!("the cloud got {other:?}"),
-        }
-    }
+    assert_only_the_closed_list(&calls, &["0", "1"], CLOUD_KEY);
     // Locally, still only the allowed writes, and reading the hours wrote
     // nothing.
     for path in mock.writes() {
