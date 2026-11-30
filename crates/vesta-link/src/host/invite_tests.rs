@@ -375,11 +375,20 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
         &drain(&mut events)[..],
         [InvitationEvent::LetIn { .. }]
     ));
-    let mut added_event = false;
+    // Announced as the invitation's own (the Hub's notice), never as
+    // `PhoneAdded`, which the panel takes for the phone that scanned its
+    // code; the list changed.
+    let mut changed = false;
     while let Ok(event) = link_events.try_recv() {
-        added_event |= matches!(event, LinkEvent::PhoneAdded(ref phone) if phone.id == added.id);
+        assert!(!matches!(event, LinkEvent::PhoneAdded(_)), "{event:?}");
+        changed |= matches!(event, LinkEvent::PhonesChanged);
+        if let LinkEvent::Invitation(notice) = &event
+            && notice.kind == vesta_core::PairingAlertKind::InvitationLetIn
+        {
+            assert_eq!(notice.phone.as_ref().map(|p| &p.id), Some(&added.id));
+        }
     }
-    assert!(added_event, "announced as any addition");
+    assert!(changed, "the list of phones changed");
 
     let Status::LetIn(joined) = invitation::status(&claimed.claim, &key, &phone(&relays))
         .await
@@ -1957,7 +1966,8 @@ async fn the_hub_sees_an_invitation_through_the_link() {
     let (_, number) = claimed.unwrap();
     let (_, second) = answer(&made.link, &relays).await;
     assert_eq!(second.unwrap_err(), InvitationError::Used);
-    let wrong = PhoneLink::let_in(&home.host, &made.invitation.id, "000 000").await;
+    let wrong =
+        PhoneLink::let_in(&home.host, &made.invitation.id, "000 000", &Inviter::Panel).await;
     let number = number.unwrap().to_string();
     if number != "000 000" {
         assert_eq!(
@@ -1966,7 +1976,7 @@ async fn the_hub_sees_an_invitation_through_the_link() {
         );
     }
     let vesta_core::LetInResult::LetIn { phone } =
-        PhoneLink::let_in(&home.host, &made.invitation.id, &number)
+        PhoneLink::let_in(&home.host, &made.invitation.id, &number, &Inviter::Panel)
             .await
             .unwrap()
     else {
@@ -1976,7 +1986,7 @@ async fn the_hub_sees_an_invitation_through_the_link() {
     let phones = PhoneLink::phones(&home.host).await;
     assert_eq!(phones[0].invited_by, Some(Inviter::Panel));
     assert_eq!(
-        PhoneLink::let_in(&home.host, "no such", &number)
+        PhoneLink::let_in(&home.host, "no such", &number, &Inviter::Panel)
             .await
             .unwrap_err(),
         vesta_core::LinkError::UnknownInvitation

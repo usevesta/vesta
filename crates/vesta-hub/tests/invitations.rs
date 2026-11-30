@@ -49,6 +49,7 @@ fn phone(id: &str, role: PhoneRole) -> Phone {
         last_seen_at: None,
         connected: false,
         invited_by: None,
+        let_in_by: None,
     }
 }
 
@@ -583,7 +584,17 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
     let delete = home.panel(Method::DELETE, "/api/v1/notices", None).await;
     assert_eq!(delete.status, StatusCode::METHOD_NOT_ALLOWED);
 
-    // Across a restart, with each viewer's marks.
+    // Across a restart, with each viewer's marks: written by the Hub a
+    // moment after each change.
+    for _ in 0..100 {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if text.matches(r#""viewer": "panel""#).count() == 1
+            && text.matches(r#""viewer": "phone""#).count() == 4
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     drop(home);
     let home = Home {
         hub: Hub::start(
@@ -714,4 +725,89 @@ impl Socket {
         }
         alerts
     }
+}
+
+/// Who acted is kept: who let a phone in (on the phone and in the
+/// notice), who refused, who cancelled. "Remove them too?" also takes the
+/// phones a phone let in, not only those it invited.
+#[tokio::test]
+async fn who_acted_is_kept() {
+    let home = home(true, None).await;
+    let made = home
+        .panel(
+            Method::POST,
+            "/api/v1/invitations",
+            Some(json!({ "name": "Sam", "role": "member", "pin": PIN })),
+        )
+        .await;
+    let id = made.json["invitation"]["id"].as_str().unwrap().to_owned();
+    let number = home.link.answer(&id).unwrap();
+    let right = home
+        .phone(
+            ADMIN,
+            Method::POST,
+            &format!("/api/v1/invitations/{id}/let-in"),
+            Some(json!({ "pin": PIN, "number": number })),
+        )
+        .await;
+    let phone_id = right.json["phone"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(right.json["phone"]["invited_by"], json!({ "by": "panel" }));
+    assert_eq!(
+        right.json["phone"]["let_in_by"],
+        json!({ "by": "phone", "id": ADMIN })
+    );
+
+    let refused = home.invite_from(ADMIN2).await;
+    let refused = refused["invitation"]["id"].as_str().unwrap().to_owned();
+    home.link.answer(&refused).unwrap();
+    home.phone(
+        ADMIN,
+        Method::POST,
+        &format!("/api/v1/invitations/{refused}/refuse"),
+        None,
+    )
+    .await;
+    let cancelled = home.invite_from(ADMIN2).await;
+    let cancelled = cancelled["invitation"]["id"].as_str().unwrap().to_owned();
+    home.phone(
+        ADMIN,
+        Method::DELETE,
+        &format!("/api/v1/invitations/{cancelled}"),
+        None,
+    )
+    .await;
+
+    let by_admin = json!({ "by": "phone", "id": ADMIN });
+    let mut notices = Value::Null;
+    for _ in 0..50 {
+        notices = home.panel(Method::GET, "/api/v1/notices", None).await.json;
+        if notices["notices"].as_array().unwrap().len() >= 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let by_kind = |kind: &str| -> Vec<Value> {
+        notices["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|notice| notice["kind"] == kind)
+            .map(|notice| notice["by"].clone())
+            .collect()
+    };
+    assert_eq!(by_kind("invitation_let_in"), [by_admin.clone()]);
+    assert_eq!(by_kind("invitation_not_let_in"), [by_admin.clone()]);
+    assert_eq!(by_kind("invitation_cancelled"), [by_admin.clone()]);
+
+    // The phone ADMIN let in goes with ADMIN, though the panel invited it.
+    let removed = home
+        .panel(
+            Method::DELETE,
+            &format!("/api/v1/phones/{ADMIN}"),
+            Some(json!({ "invited_too": true, "pin": PIN })),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let phones = home.panel(Method::GET, "/api/v1/phones", None).await;
+    assert!(!phones.json.to_string().contains(&phone_id));
 }

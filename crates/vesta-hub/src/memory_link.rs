@@ -10,11 +10,13 @@
 //! paired phone opening a stream to the home: the Hub serves its API on it
 //! exactly as on a real link's streams.
 //!
-//! Invitations behave like the real link's as the Hub sees them (made only
-//! while use away from home is on, at most 4, cancelled when the phone that
-//! made one is removed or away is switched off, three wrong numbers), and
-//! announce the same events. Nobody can answer one: [`MemoryLink::answer`]
-//! plays the invited phone, and says the number it would show.
+//! Invitations follow the real link's rules as the Hub sees them: made only
+//! while use away from home is on and by a phone still listed, at most 4
+//! open (a decided one counts until it ends, as a real door stays open
+//! until its phone is told), cancelled when the phone that made one is
+//! removed or away is switched off, three wrong numbers; and they announce
+//! the same events. Nobody can answer one: [`MemoryLink::answer`] plays the
+//! invited phone, and says the number it would show.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -39,7 +41,7 @@ const LINK_PREFIX: &str = "https://pair.vesta.invalid/p#";
 const WINDOW: Duration = Duration::from_secs(MAX_PAIRING_WINDOW_SECS);
 const ROTATION: Duration = Duration::from_secs(PAIRING_SECRET_ROTATION_SECS);
 const SECRET_BYTES: usize = 16;
-const EVENTS_BUFFERED: usize = 32;
+const EVENTS_BUFFERED: usize = 1024;
 /// Streams waiting for the Hub, like the real link's backlog.
 const STREAMS_BUFFERED: usize = 64;
 /// Bytes in flight each way on one in-memory stream.
@@ -320,6 +322,7 @@ impl MemoryLink {
             last_seen_at: Some(now),
             connected: true,
             invited_by: None,
+            let_in_by: None,
         };
         state.phones.push(phone.clone());
         state.joined = Some(phone.id.clone());
@@ -396,8 +399,13 @@ impl MemoryLink {
         Some(number)
     }
 
-    /// Cancels every invitation `matches` picks, telling why.
-    fn cancel_where(&self, why: InvitationReason, matches: impl Fn(&Invitation) -> bool) {
+    /// Cancels every invitation `matches` picks, telling why (and who).
+    fn cancel_where(
+        &self,
+        why: InvitationReason,
+        by: Option<&Inviter>,
+        matches: impl Fn(&Invitation) -> bool,
+    ) {
         let cancelled: Vec<Simulated> = {
             let mut state = self.shared.state();
             let (gone, kept) = std::mem::take(&mut state.invitations)
@@ -411,7 +419,7 @@ impl MemoryLink {
                 PairingAlertKind::InvitationCancelled,
                 simulated.alert(Some(why)),
                 None,
-                None,
+                by.cloned(),
             ));
         }
     }
@@ -439,7 +447,7 @@ impl PhoneLink for MemoryLink {
             state.away = Some(on);
         }
         if !on {
-            self.cancel_where(InvitationReason::AwayOff, |_| true);
+            self.cancel_where(InvitationReason::AwayOff, None, |_| true);
         }
         Ok(())
     }
@@ -461,6 +469,15 @@ impl PhoneLink for MemoryLink {
         let made = {
             let mut state = self.shared.state();
             if state.away != Some(true) {
+                return Err(LinkError::InvitationsUnavailable);
+            }
+            // As the real link: a phone removed meanwhile invites nobody.
+            if let Inviter::Phone { id } = &request.by
+                && !state
+                    .phones
+                    .iter()
+                    .any(|phone| phone.id == *id && listed(phone, now))
+            {
                 return Err(LinkError::InvitationsUnavailable);
             }
             state.invitations.retain(|simulated| !simulated.over(now));
@@ -518,7 +535,7 @@ impl PhoneLink for MemoryLink {
         }
     }
 
-    async fn cancel_invitation(&self, id: &str) -> Result<(), LinkError> {
+    async fn cancel_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
         if !self
             .shared
             .state()
@@ -528,11 +545,13 @@ impl PhoneLink for MemoryLink {
         {
             return Err(LinkError::UnknownInvitation);
         }
-        self.cancel_where(InvitationReason::ByAdmin, |invitation| invitation.id == id);
+        self.cancel_where(InvitationReason::ByAdmin, Some(by), |invitation| {
+            invitation.id == id
+        });
         Ok(())
     }
 
-    async fn let_in(&self, id: &str, number: &str) -> Result<LetInResult, LinkError> {
+    async fn let_in(&self, id: &str, number: &str, by: &Inviter) -> Result<LetInResult, LinkError> {
         let typed: String = number.chars().filter(|c| !c.is_whitespace()).collect();
         if typed.len() != 6 || !typed.chars().all(|c| c.is_ascii_digit()) {
             return Err(LinkError::NotANumber);
@@ -567,7 +586,7 @@ impl PhoneLink for MemoryLink {
                 PairingAlertKind::InvitationNotLetIn,
                 alert,
                 None,
-                None,
+                Some(by.clone()),
             ));
             return Ok(LetInResult::NotLetIn);
         }
@@ -583,6 +602,7 @@ impl PhoneLink for MemoryLink {
             last_seen_at: None,
             connected: false,
             invited_by: Some(simulated.invitation.by.clone()),
+            let_in_by: Some(by.clone()),
         };
         simulated.invitation.state = InvitationState::LetIn {
             phone_id: phone.id.clone(),
@@ -590,17 +610,19 @@ impl PhoneLink for MemoryLink {
         let alert = simulated.alert(None);
         state.phones.push(phone.clone());
         drop(state);
-        self.shared.tell(LinkEvent::PhoneAdded(phone.clone()));
+        // Never `PhoneAdded`: the panel reads that as the phone that
+        // scanned its code. The invitation's own alert announces it.
+        self.shared.tell(LinkEvent::PhonesChanged);
         self.shared.tell(invitation_event(
             PairingAlertKind::InvitationLetIn,
             alert,
             Some(phone.clone()),
-            None,
+            Some(by.clone()),
         ));
         Ok(LetInResult::LetIn { phone })
     }
 
-    async fn refuse_invitation(&self, id: &str) -> Result<(), LinkError> {
+    async fn refuse_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
         let now = Timestamp::now();
         let alert = {
             let mut state = self.shared.state();
@@ -624,7 +646,7 @@ impl PhoneLink for MemoryLink {
             PairingAlertKind::InvitationNotLetIn,
             alert,
             None,
-            None,
+            Some(by.clone()),
         ));
         Ok(())
     }
@@ -636,7 +658,11 @@ impl PhoneLink for MemoryLink {
             .state()
             .phones
             .iter()
-            .filter(|phone| listed(phone, now) && phone.invited_by.as_ref() == Some(&inviter))
+            .filter(|phone| {
+                listed(phone, now)
+                    && (phone.invited_by.as_ref() == Some(&inviter)
+                        || phone.let_in_by.as_ref() == Some(&inviter))
+            })
             .map(|phone| phone.id.clone())
             .collect()
     }
@@ -741,7 +767,7 @@ impl PhoneLink for MemoryLink {
         self.shared.tell(LinkEvent::PhonesChanged);
         // Its open invitations end with it, as on the real link.
         let inviter = Inviter::Phone { id: id.to_owned() };
-        self.cancel_where(InvitationReason::InviterRemoved, |invitation| {
+        self.cancel_where(InvitationReason::InviterRemoved, None, |invitation| {
             invitation.by == inviter
         });
         Ok(())
@@ -924,6 +950,7 @@ mod tests {
             last_seen_at: None,
             connected: false,
             invited_by: None,
+            let_in_by: None,
         };
         let link = MemoryLink::with_phones(vec![
             phone("gone", Some(later(now, Duration::ZERO))),

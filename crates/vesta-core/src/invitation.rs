@@ -188,7 +188,8 @@ pub struct InvitationNotice {
     pub invitation: Option<InvitationAlert>,
     /// [`PairingAlertKind::InvitationLetIn`]: the phone let in.
     pub phone: Option<Phone>,
-    /// [`PairingAlertKind::InvitationMade`]: who made it.
+    /// Who did it, when someone did: who made it, let the phone in,
+    /// refused it or cancelled it (the panel or an admin's phone).
     pub by: Option<Inviter>,
 }
 

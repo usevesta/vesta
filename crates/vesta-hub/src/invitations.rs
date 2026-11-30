@@ -23,8 +23,10 @@
 //!   else**: never in a list, a log line or a WebSocket message.
 //! - **Off until the household may use them** ([`crate::HubOptions::invitations`]):
 //!   every route answers `404 invitations_off`. `AGENTS.md` rule 8 still
-//!   says pairing is at home only, so no build turns them on until the
-//!   step that changes it (`invitations.md`, the plan's step 5); tests do.
+//!   says pairing is at home only, so no hub with a real link turns them on
+//!   until the step that changes it (`invitations.md`, the plan's step 5);
+//!   tests do, and so does `vesta-hubd --dev` with its simulated phones
+//!   (no household behind them), for building the screens.
 
 use std::sync::Arc;
 
@@ -74,7 +76,8 @@ async fn switched_on(State(phones): State<Arc<Phones>>, request: Request, next: 
     next.run(request).await
 }
 
-/// Who is inviting: someone at the panel, or an admin's phone.
+/// Who is acting (inviting, letting in, refusing, cancelling): someone at
+/// the panel, or an admin's phone.
 fn inviter(identity: &Identity) -> Inviter {
     match &identity.kind {
         IdentityKind::Phone { id, .. } => Inviter::Phone { id: id.clone() },
@@ -175,6 +178,7 @@ async fn make(
 /// `DELETE /api/v1/invitations/{id}`. No PIN: it only takes access away.
 async fn cancel(
     State(phones): State<Arc<Phones>>,
+    Extension(identity): Extension<Identity>,
     id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let Some(link) = phones.link() else {
@@ -183,7 +187,7 @@ async fn cancel(
     let Some(id) = invitation_id(id) else {
         return unknown_invitation();
     };
-    match link.cancel_invitation(&id).await {
+    match link.cancel_invitation(&id, &inviter(&identity)).await {
         Ok(()) => {
             tracing::info!("an invitation was cancelled");
             StatusCode::NO_CONTENT.into_response()
@@ -216,6 +220,7 @@ async fn decidable(phones: &Phones, id: &str) -> Result<(), Refusal> {
 /// `POST /api/v1/invitations/{id}/let-in`: the PIN, then the number.
 async fn let_in(
     State(phones): State<Arc<Phones>>,
+    Extension(identity): Extension<Identity>,
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
@@ -240,7 +245,7 @@ async fn let_in(
     if let Err(refused) = phones.require_pin(request.pin.as_deref()).await {
         return refused.into_response();
     }
-    match link.let_in(&id, &request.number).await {
+    match link.let_in(&id, &request.number, &inviter(&identity)).await {
         Ok(result) => {
             tracing::info!("a number was typed for an invitation");
             Json(result).into_response()
@@ -253,6 +258,7 @@ async fn let_in(
 /// away.
 async fn refuse(
     State(phones): State<Arc<Phones>>,
+    Extension(identity): Extension<Identity>,
     id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let Some(link) = phones.link() else {
@@ -261,7 +267,7 @@ async fn refuse(
     let Some(id) = invitation_id(id) else {
         return unknown_invitation();
     };
-    match link.refuse_invitation(&id).await {
+    match link.refuse_invitation(&id, &inviter(&identity)).await {
         Ok(()) => {
             tracing::info!("a phone that answered an invitation was not let in");
             StatusCode::NO_CONTENT.into_response()

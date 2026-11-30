@@ -7,7 +7,8 @@
  */
 export type RemovePhone = { pin?: string, 
 /**
- * "Remove them too?": also every phone this one invited and that is
- * still listed. The PIN is needed if any of them is not a guest.
+ * "Remove them too?": also every phone this one invited or let in and
+ * that is still listed. The PIN is needed if any of them is not a
+ * guest.
  */
 invited_too?: boolean, };

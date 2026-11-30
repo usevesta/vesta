@@ -172,9 +172,10 @@ pub struct HubOptions {
     pub notices_file: Option<PathBuf>,
     /// Whether admins may invite someone who isn't here
     /// (`docs/architecture/invitations.md`). **Off**: every
-    /// `/api/v1/invitations` route answers `404 invitations_off`. No build
-    /// turns it on until the step that changes `AGENTS.md` rule 8 (which
-    /// still says pairing is at home only); tests do.
+    /// `/api/v1/invitations` route answers `404 invitations_off`. No hub
+    /// with a real link turns it on until the step that changes
+    /// `AGENTS.md` rule 8 (which still says pairing is at home only); tests
+    /// and `vesta-hubd --dev`'s simulated phones do.
     pub invitations: bool,
 }
 
@@ -297,7 +298,9 @@ impl Hub {
         }
         let (shutdown, _) = watch::channel(false);
         // The first to listen to the link, before any session: what it told
-        // while nobody listened (at start) is kept too.
+        // while nobody listened (at start) is kept too. It only puts notices
+        // in memory; another task writes the file, so this one keeps up.
+        tasks.spawn(Arc::clone(&notices).keep_saving(shutdown.subscribe()));
         if let Some(mut events) = phones.subscribe() {
             let notices = Arc::clone(&notices);
             let mut stop = shutdown.subscribe();
@@ -308,6 +311,7 @@ impl Hub {
                             Ok(event) => notices.record(&event, vesta_core::Timestamp::now()),
                             Err(broadcast::error::RecvError::Lagged(missed)) => {
                                 tracing::warn!(missed, "some notices about phones were missed");
+                                notices.record_missed(vesta_core::Timestamp::now());
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         },

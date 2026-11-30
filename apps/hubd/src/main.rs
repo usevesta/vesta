@@ -291,6 +291,15 @@ fn driver_state(args: &Args) -> StateStorage {
 /// The phones of the simulated home: enough to try the list, renaming and
 /// removing before anyone "joins".
 fn dev_phones() -> MemoryLink {
+    let link = dev_phone_list();
+    // Use away from home offered and on, as in a release: invitations need
+    // it (`POST /api/v1/dev/invitations/{id}/answer` plays the invited
+    // phone).
+    link.offer_away(true);
+    link
+}
+
+fn dev_phone_list() -> MemoryLink {
     let now = Timestamp::now();
     let days_ago = |days: u64| {
         now.checked_sub(Duration::from_secs(days * 24 * 60 * 60))
@@ -306,6 +315,7 @@ fn dev_phones() -> MemoryLink {
             last_seen_at: Some(now),
             connected: true,
             invited_by: None,
+            let_in_by: None,
         },
         Phone {
             id: "tablet-kitchen".to_owned(),
@@ -316,6 +326,7 @@ fn dev_phones() -> MemoryLink {
             last_seen_at: Some(days_ago(2)),
             connected: false,
             invited_by: None,
+            let_in_by: None,
         },
     ])
 }
@@ -345,7 +356,13 @@ fn options(args: &Args) -> anyhow::Result<HubOptions> {
     // simulated one with `--dev` alone; otherwise phones cannot be added
     // and the panel says so.
     Ok(if args.dev && args.data_dir.is_none() {
-        options.with_simulated_phones(dev_phones())
+        // Simulated phones only (no household can be behind them): the
+        // invitations' routes are on, for building their screens. Every
+        // other hub keeps them off until rule 8 changes.
+        HubOptions {
+            invitations: true,
+            ..options.with_simulated_phones(dev_phones())
+        }
     } else {
         options
     })

@@ -18,16 +18,25 @@
 //!   request says, so marking a notice seen on one never clears it on
 //!   another: a thief with an admin's phone can clear that phone's own
 //!   notices and nobody else's. Nothing removes a notice on request.
-//! - **30 days**, whatever anyone marks. At most [`MAX_NOTICES`]: past that
-//!   the oldest of the kinds anyone with the PIN can make many of (made,
-//!   cancelled, ended, tried again) go first, so a flood of those never
-//!   pushes out who was let in, who answered or who first used the home
-//!   from away.
+//! - **30 days**, whatever anyone marks; a phone let in, a first use from
+//!   away, invitations lost and notices missed stay longer while the panel
+//!   has not seen them (a clock jumping ahead cannot wipe them). At most
+//!   [`MAX_NOTICES`]: past that the oldest of the other kinds go, and those
+//!   four never do, so a flood of what anyone with the PIN can make many of
+//!   (made, answered, not let in, cancelled…) cannot push them out.
+//! - **Who did it** (`by`): who made an invitation, let a phone in,
+//!   refused it or cancelled it, the panel or an admin's phone.
+//! - **Recorded at once, written apart**: the task that hears the link only
+//!   puts a notice in memory; another writes the file when something
+//!   changed (one write at a time, always the latest list). If the Hub
+//!   ever falls behind the link, it keeps a `notices_missed` notice.
 //! - Admins hear each one live as a `pairing_alert` (from the link's event,
 //!   as for every admin session); this module only keeps them.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::watch;
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -104,15 +113,18 @@ impl Stored {
         }
     }
 
-    /// Kinds anyone with the PIN can make many of: the first to go when
-    /// there are too many.
-    fn cheap(&self) -> bool {
+    /// Kinds never pushed out by too many others: who was let in, a
+    /// phone's first use from away, invitations lost, notices missed. Each
+    /// happens at most once per phone or per event the household must see;
+    /// every other kind (made, answered, tried again, not let in, ended,
+    /// cancelled) anyone with the PIN can make as many of as they like.
+    fn kept(&self) -> bool {
         matches!(
             self.kind,
-            PairingAlertKind::InvitationMade
-                | PairingAlertKind::InvitationCancelled
-                | PairingAlertKind::InvitationEnded
-                | PairingAlertKind::InvitationTriedAgain
+            PairingAlertKind::InvitationLetIn
+                | PairingAlertKind::UsedAway
+                | PairingAlertKind::InvitationsLost
+                | PairingAlertKind::NoticesMissed
         )
     }
 }
@@ -129,39 +141,108 @@ struct Inner {
     notices: Vec<Stored>,
 }
 
-/// The home's notices.
-#[derive(Default)]
-pub(crate) struct Notices(Mutex<Inner>);
+/// The home's notices: kept in memory at once, written to their file by
+/// [`Notices::keep_saving`], off the path that records them.
+pub(crate) struct Notices {
+    inner: Mutex<Inner>,
+    /// Counts up with every change, for the writer.
+    changes: watch::Sender<u64>,
+}
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            changes: watch::channel(0).0,
+        }
+    }
+}
 
 impl Notices {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Keeps notices in `path` from now on, starting from what it holds. A
     /// file this version cannot read is set aside as `notices.json.damaged`
-    /// (never silently lost) and the list starts empty.
+    /// (never silently lost) and the list starts empty; a file that cannot
+    /// be read at all (permissions, a disk error) is left alone, and the
+    /// notices are kept in memory only.
     pub(crate) fn load(&self, path: PathBuf) {
-        let notices = match std::fs::read(&path) {
+        let (notices, path) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<NoticesFile>(&bytes) {
-                Ok(file) if file.schema_version <= NOTICES_SCHEMA_VERSION => file.notices,
+                Ok(file) if file.schema_version <= NOTICES_SCHEMA_VERSION => {
+                    (file.notices, Some(path))
+                }
                 _ => {
                     tracing::warn!(
                         "{NOTICES_FILE} could not be read: set aside, starting a new list"
                     );
                     let _ = std::fs::rename(&path, path.with_extension("json.damaged"));
-                    Vec::new()
+                    (Vec::new(), Some(path))
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Some(path)),
             Err(err) => {
-                tracing::warn!("could not read {NOTICES_FILE} ({err}): starting a new list");
-                Vec::new()
+                tracing::warn!(
+                    "could not read {NOTICES_FILE} ({err}): it is left as it is, and notices are \
+                     kept in memory only until the hub starts again"
+                );
+                (Vec::new(), None)
             }
         };
         let mut inner = self.lock();
         inner.notices = notices;
-        inner.path = Some(path);
+        inner.path = path;
+    }
+
+    /// Writes the notices whenever they change, one write at a time (each
+    /// with the latest list), until `stop` says the Hub is going; then once
+    /// more. Runs as one of the Hub's tasks.
+    pub(crate) async fn keep_saving(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = stop.changed() => {
+                    self.save_now();
+                    return;
+                }
+            }
+            let notices = Arc::clone(&self);
+            let _ = tokio::task::spawn_blocking(move || notices.save_now()).await;
+        }
+    }
+
+    /// Writes the list now, when there is a file. A failed write is logged;
+    /// the list in memory stays as it is and is written with the next
+    /// change.
+    pub(crate) fn save_now(&self) {
+        let (path, file) = {
+            let inner = self.lock();
+            let Some(path) = inner.path.clone() else {
+                return;
+            };
+            let file = NoticesFile {
+                schema_version: NOTICES_SCHEMA_VERSION,
+                notices: inner.notices.clone(),
+            };
+            (path, file)
+        };
+        let written = serde_json::to_vec_pretty(&file)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_private(&path, &bytes));
+        if let Err(err) = written {
+            tracing::warn!("could not save {}: {err}", file_name(&path));
+        }
     }
 
     /// Keeps what the link reported, if it is something to keep.
@@ -190,6 +271,17 @@ impl Notices {
         }
     }
 
+    /// Some of what the link reported was missed (the Hub fell behind):
+    /// said so, once until someone has seen it.
+    pub(crate) fn record_missed(&self, now: Timestamp) {
+        let already = self.lock().notices.last().is_some_and(|last| {
+            last.kind == PairingAlertKind::NoticesMissed && last.seen_by.is_empty()
+        });
+        if !already {
+            self.add(PairingAlertKind::NoticesMissed, None, None, None, now);
+        }
+    }
+
     fn add(
         &self,
         kind: PairingAlertKind,
@@ -202,51 +294,59 @@ impl Notices {
             tracing::warn!("could not make an id for a notice; it was not kept");
             return;
         };
-        let mut inner = self.lock();
-        inner.notices.push(Stored {
-            id,
-            kind,
-            at: now,
-            invitation,
-            phone,
-            by,
-            seen_by: Vec::new(),
-        });
-        prune(&mut inner.notices, now);
-        save(&inner);
+        {
+            let mut inner = self.lock();
+            inner.notices.push(Stored {
+                id,
+                kind,
+                at: now,
+                invitation,
+                phone,
+                by,
+                seen_by: Vec::new(),
+            });
+            prune(&mut inner.notices, now);
+        }
+        self.changed();
     }
 
     /// The notices as `viewer` sees them, newest first.
     fn list(&self, viewer: &Viewer, now: Timestamp) -> NoticeList {
-        let mut inner = self.lock();
-        let before = inner.notices.len();
-        prune(&mut inner.notices, now);
-        if inner.notices.len() != before {
-            save(&inner);
+        let (list, pruned) = {
+            let mut inner = self.lock();
+            let before = inner.notices.len();
+            prune(&mut inner.notices, now);
+            let list = NoticeList {
+                notices: inner
+                    .notices
+                    .iter()
+                    .rev()
+                    .map(|notice| notice.for_viewer(viewer))
+                    .collect(),
+            };
+            (list, inner.notices.len() != before)
+        };
+        if pruned {
+            self.changed();
         }
-        NoticeList {
-            notices: inner
-                .notices
-                .iter()
-                .rev()
-                .map(|notice| notice.for_viewer(viewer))
-                .collect(),
-        }
+        list
     }
 
     /// Marks `ids` (every notice when `None`) seen by `viewer` only.
     fn seen(&self, viewer: &Viewer, ids: Option<&[String]>) {
-        let mut inner = self.lock();
         let mut changed = false;
-        for notice in &mut inner.notices {
-            let wanted = ids.is_none_or(|ids| ids.contains(&notice.id));
-            if wanted && !notice.seen_by.contains(viewer) {
-                notice.seen_by.push(viewer.clone());
-                changed = true;
+        {
+            let mut inner = self.lock();
+            for notice in &mut inner.notices {
+                let wanted = ids.is_none_or(|ids| ids.contains(&notice.id));
+                if wanted && !notice.seen_by.contains(viewer) {
+                    notice.seen_by.push(viewer.clone());
+                    changed = true;
+                }
             }
         }
         if changed {
-            save(&inner);
+            self.changed();
         }
     }
 
@@ -271,32 +371,21 @@ fn notice_id() -> Option<String> {
 }
 
 /// Drops what is older than [`KEEP_FOR`], then, past [`MAX_NOTICES`], the
-/// oldest cheap ones first.
+/// oldest that are not [`Stored::kept`]. A kept kind the panel has not
+/// seen is never dropped for its age: a clock that jumps ahead cannot wipe
+/// who was let in before anyone at home saw it.
 fn prune(notices: &mut Vec<Stored>, now: Timestamp) {
     if let Ok(oldest) = now.checked_sub(KEEP_FOR) {
-        notices.retain(|notice| notice.at >= oldest);
+        notices.retain(|notice| {
+            notice.at >= oldest || (notice.kept() && !notice.seen_by.contains(&Viewer::Panel))
+        });
     }
     while notices.len() > MAX_NOTICES {
-        let at = notices.iter().position(Stored::cheap).unwrap_or(0);
+        let at = notices
+            .iter()
+            .position(|notice| !notice.kept())
+            .unwrap_or(0);
         notices.remove(at);
-    }
-}
-
-/// Writes the list, when there is a file. A failed write is logged; the
-/// list in memory stays as it is and is written with the next change.
-fn save(inner: &Inner) {
-    let Some(path) = &inner.path else {
-        return;
-    };
-    let file = NoticesFile {
-        schema_version: NOTICES_SCHEMA_VERSION,
-        notices: inner.notices.clone(),
-    };
-    let written = serde_json::to_vec_pretty(&file)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| write_private(path, &bytes));
-    if let Err(err) = written {
-        tracing::warn!("could not save {}: {err}", file_name(path));
     }
 }
 
@@ -369,6 +458,7 @@ mod tests {
             last_seen_at: None,
             connected: false,
             invited_by: None,
+            let_in_by: None,
         }
     }
 
@@ -409,28 +499,76 @@ mod tests {
         assert_eq!(list[1].phone.as_ref().unwrap().id, "new");
     }
 
-    /// Kept 30 days whatever anyone marks; past the cap a flood of cheap
-    /// kinds never pushes out who was let in.
+    /// Kept 30 days whatever anyone marks; past the cap a flood of what
+    /// anyone with the PIN can repeat (made, answered, not let in,
+    /// cancelled) never pushes out who was let in; a clock jumping ahead
+    /// never wipes a let-in the panel has not seen.
     #[test]
-    fn old_and_cheap_notices_go_first() {
+    fn a_flood_never_pushes_out_who_was_let_in() {
         let notices = Notices::default();
         let now = Timestamp::now();
         let long_ago = now
             .checked_sub(std::time::Duration::from_secs(31 * 24 * 60 * 60))
             .unwrap();
-        notices.record(&invitation(PairingAlertKind::InvitationLetIn), long_ago);
+        notices.record(&invitation(PairingAlertKind::InvitationAnswered), long_ago);
         assert_eq!(notices.list(&Viewer::Panel, now).notices.len(), 0);
 
         notices.record(&invitation(PairingAlertKind::InvitationLetIn), now);
-        for _ in 0..MAX_NOTICES + 50 {
-            notices.record(&invitation(PairingAlertKind::InvitationMade), now);
+        notices.record(&LinkEvent::UsedAway(phone("p")), now);
+        for _ in 0..MAX_NOTICES {
+            for kind in [
+                PairingAlertKind::InvitationMade,
+                PairingAlertKind::InvitationAnswered,
+                PairingAlertKind::InvitationNotLetIn,
+                PairingAlertKind::InvitationCancelled,
+            ] {
+                notices.record(&invitation(kind), now);
+            }
         }
         assert_eq!(notices.len(), MAX_NOTICES);
-        let list = notices.list(&Viewer::Panel, now).notices;
-        assert!(
-            list.iter()
-                .any(|n| n.kind == PairingAlertKind::InvitationLetIn)
+        let kinds: Vec<PairingAlertKind> = notices
+            .list(&Viewer::Panel, now)
+            .notices
+            .iter()
+            .map(|notice| notice.kind)
+            .collect();
+        assert!(kinds.contains(&PairingAlertKind::InvitationLetIn));
+        assert!(kinds.contains(&PairingAlertKind::UsedAway));
+
+        // The clock jumps two months ahead: what the panel has not seen of
+        // the kept kinds stays; the rest goes.
+        let later = now
+            .checked_add(std::time::Duration::from_secs(60 * 24 * 60 * 60))
+            .unwrap();
+        let kinds: Vec<PairingAlertKind> = notices
+            .list(&Viewer::Panel, later)
+            .notices
+            .iter()
+            .map(|notice| notice.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                PairingAlertKind::UsedAway,
+                PairingAlertKind::InvitationLetIn
+            ]
         );
+        // Once the panel has seen them, their 30 days hold.
+        notices.seen(&Viewer::Panel, None);
+        assert!(notices.list(&Viewer::Panel, later).notices.is_empty());
+    }
+
+    /// Falling behind the link is said, once until someone has seen it.
+    #[test]
+    fn missed_notices_are_said_once() {
+        let notices = Notices::default();
+        let now = Timestamp::now();
+        notices.record_missed(now);
+        notices.record_missed(now);
+        assert_eq!(notices.len(), 1);
+        notices.seen(&Viewer::Panel, None);
+        notices.record_missed(now);
+        assert_eq!(notices.len(), 2);
     }
 
     /// Kept across a restart, marks included; a damaged file is set aside.
@@ -444,6 +582,7 @@ mod tests {
         first.load(path.clone());
         first.record(&invitation(PairingAlertKind::InvitationAnswered), now);
         first.seen(&Viewer::Panel, None);
+        first.save_now();
         let again = Notices::default();
         again.load(path.clone());
         assert!(again.list(&Viewer::Panel, now).notices[0].seen);

@@ -134,18 +134,20 @@ pub enum InvitationEvent {
     /// Another phone (or the same one again) tried it after it was
     /// answered. Raised once per invitation, however often it is tried.
     TriedAgain { id: String, name: String },
-    /// An admin let the phone in.
+    /// An admin let the phone in (`by`: the panel or which admin phone).
     LetIn {
         id: String,
         name: String,
         phone: Phone,
+        by: Option<Inviter>,
     },
     /// The phone was not let in: an admin said no, or the third number was
-    /// wrong (`wrong_numbers`).
+    /// wrong (`wrong_numbers`); `by` whoever did.
     NotLetIn {
         id: String,
         name: String,
         wrong_numbers: bool,
+        by: Option<Inviter>,
     },
     /// Its time is over: nobody answered it, or (`answered`) the phone that
     /// did was not let in in time.
@@ -158,6 +160,8 @@ pub enum InvitationEvent {
         id: String,
         name: String,
         why: CancelReason,
+        /// Who cancelled it, when someone did.
+        by: Option<Inviter>,
     },
     /// `invitations.json` could not be read when the home started
     /// (damaged, or written by a newer version): every invitation in it is
@@ -259,7 +263,9 @@ impl InvitationEvent {
                 alert(id, name, None),
                 None,
             ),
-            Self::LetIn { id, name, phone } => (
+            Self::LetIn {
+                id, name, phone, ..
+            } => (
                 PairingAlertKind::InvitationLetIn,
                 alert(id, name, None),
                 Some(phone.clone()),
@@ -268,6 +274,7 @@ impl InvitationEvent {
                 id,
                 name,
                 wrong_numbers,
+                ..
             } => (
                 PairingAlertKind::InvitationNotLetIn,
                 alert(
@@ -294,7 +301,7 @@ impl InvitationEvent {
                 ),
                 None,
             ),
-            Self::Cancelled { id, name, why } => (
+            Self::Cancelled { id, name, why, .. } => (
                 PairingAlertKind::InvitationCancelled,
                 alert(
                     id,
@@ -313,8 +320,29 @@ impl InvitationEvent {
             kind,
             invitation,
             phone,
-            by: None,
+            by: self.by(),
         }
+    }
+
+    /// Who did it, when someone did.
+    fn by(&self) -> Option<Inviter> {
+        match self {
+            Self::LetIn { by, .. } | Self::NotLetIn { by, .. } | Self::Cancelled { by, .. } => {
+                by.clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// The same, done by `who`.
+    pub(super) fn done_by(mut self, who: Option<Inviter>) -> Self {
+        match &mut self {
+            Self::LetIn { by, .. } | Self::NotLetIn { by, .. } | Self::Cancelled { by, .. } => {
+                *by = who;
+            }
+            _ => {}
+        }
+        self
     }
 }
 
@@ -912,6 +940,7 @@ impl Book {
                     id: entry.stored.id.clone(),
                     name: entry.stored.name.clone(),
                     wrong_numbers: true,
+                    by: None,
                 }),
             )
         } else {
@@ -971,6 +1000,7 @@ impl Book {
             id: entry.stored.id.clone(),
             name: entry.stored.name.clone(),
             wrong_numbers: false,
+            by: None,
         };
         if let Err(err) = self.save() {
             tracing::warn!("could not save an invitation not let in: {err}");
@@ -988,6 +1018,7 @@ impl Book {
             id: stored.id,
             name: stored.name,
             why,
+            by: None,
         })
     }
 

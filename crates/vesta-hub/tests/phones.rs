@@ -168,6 +168,7 @@ fn phone(id: &str, role: PhoneRole) -> Phone {
         last_seen_at: None,
         connected: false,
         invited_by: None,
+        let_in_by: None,
     }
 }
 
@@ -1644,8 +1645,9 @@ async fn a_session_that_falls_behind_is_told_to_reload_the_list() {
         StatusCode::OK
     );
 
-    // More than the link buffers, without letting the session run.
-    for n in 0..100 {
+    // More than the link buffers (1024 events), without letting the
+    // session run.
+    for n in 0..1100 {
         link.join(&format!("Phone {n}")).unwrap();
     }
     let first = next_about_phones(&mut panel).await;

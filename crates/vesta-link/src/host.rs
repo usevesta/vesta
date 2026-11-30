@@ -99,6 +99,8 @@ const STREAM_BACKLOG: usize = 64;
 const TICK: Duration = Duration::from_millis(500);
 /// Invitation events kept while nobody listens.
 const MAX_WAITING_EVENTS: usize = 32;
+/// Events buffered for each of the Hub's receivers.
+const LINK_EVENTS_BUFFERED: usize = 1024;
 
 /// Time. Injected so tests can move it.
 pub trait Clock: Send + Sync + 'static {
@@ -1249,7 +1251,9 @@ impl LinkHost {
             .await
             .map_err(|err| LinkHostError::Bind(err.to_string()))??;
 
-        let (events, _) = broadcast::channel(64);
+        // Room for what the Hub's notices must not miss while it saves one
+        // (`LinkEvent::Invitation`, `UsedAway`), between the chatty ones.
+        let (events, _) = broadcast::channel(LINK_EVENTS_BUFFERED);
         let (invite_events, _) = broadcast::channel(64);
         let (streams_tx, streams_rx) = mpsc::channel(STREAM_BACKLOG);
         let shared = Arc::new(Shared {
@@ -1430,13 +1434,19 @@ impl LinkHost {
     /// closed all the same, the save is tried again on every tick, and the
     /// caller is told ([`InviteError::Storage`]).
     pub fn cancel_invitation(&self, id: &str) -> Result<(), InviteError> {
+        self.cancel_invitation_as(id, None)
+    }
+
+    /// [`LinkHost::cancel_invitation`], by `by` (the panel or an admin's
+    /// phone), for the admins' notice.
+    pub fn cancel_invitation_as(&self, id: &str, by: Option<Inviter>) -> Result<(), InviteError> {
         let (event, unsaved) = {
             let mut state = self.shared.lock();
             let event = state
                 .invites
                 .cancel(id, CancelReason::ByAdmin)
                 .ok_or(InviteError::Unknown)?;
-            (event, state.invites.unsaved())
+            (event.done_by(by), state.invites.unsaved())
         };
         self.shared.tell([event]);
         if unsaved {
@@ -1452,15 +1462,29 @@ impl LinkHost {
     /// one of the home's like any other, and gets through its gate at once;
     /// it never replaces or changes a phone the home has.
     pub fn let_in(&self, id: &str, typed: &str) -> Result<LetInOutcome, InviteError> {
+        self.let_in_as(id, typed, None)
+    }
+
+    /// [`LinkHost::let_in`], typed by `by` (the panel or an admin's
+    /// phone): kept with the phone it lets in (`let_in_by`) and in the
+    /// admins' notice. The announcement is the invitation's own: never
+    /// `LinkEvent::PhoneAdded`, which the panel reads as "the phone that
+    /// scanned the code on screen".
+    pub fn let_in_as(
+        &self,
+        id: &str,
+        typed: &str,
+        by: Option<Inviter>,
+    ) -> Result<LetInOutcome, InviteError> {
         let number = crate::invite::Number::parse(typed).ok_or(InviteError::NotANumber)?;
         let now = self.shared.clock.now();
         let mono = self.shared.clock.monotonic();
         let mut guard = self.shared.lock();
         let state = &mut *guard;
-        let (key, name, grant, by) = match state.invites.typed(id, &number, now, mono)? {
+        let (key, name, grant, invited_by) = match state.invites.typed(id, &number, now, mono)? {
             invites::Typed::Wrong(outcome, event) => {
                 drop(guard);
-                self.shared.tell(event);
+                self.shared.tell(event.map(|event| event.done_by(by)));
                 return Ok(outcome);
             }
             invites::Typed::Right {
@@ -1475,14 +1499,16 @@ impl LinkHost {
         let added = if key == self.shared.home_key || state.denied.contains(&key) {
             Err(AddInvitedError::Exists)
         } else {
-            state.store.add_invited(key, &name, grant, by, now)
+            state
+                .store
+                .add_invited(key, &name, grant, invited_by, by.clone(), now)
         };
         let phone = match added {
             Ok(phone) => phone,
             Err(AddInvitedError::Exists) => {
                 let event = state.invites.refuse(id, now, mono).ok();
                 drop(guard);
-                self.shared.tell(event);
+                self.shared.tell(event.map(|event| event.done_by(by)));
                 return Ok(LetInOutcome::NotLetIn);
             }
             Err(AddInvitedError::Store(err)) => {
@@ -1494,11 +1520,12 @@ impl LinkHost {
         state.ended.remove(&key);
         self.shared.refresh_gate(state, now);
         drop(guard);
-        self.shared.emit(LinkEvent::PhoneAdded(phone.clone()));
+        self.shared.emit(LinkEvent::PhonesChanged);
         self.shared.tell([InvitationEvent::LetIn {
             id: id.to_owned(),
             name,
             phone: phone.clone(),
+            by,
         }]);
         Ok(LetInOutcome::LetIn(phone))
     }
@@ -1508,12 +1535,17 @@ impl LinkHost {
     /// Refused at once even when it cannot be saved (then the caller is
     /// told, as for [`LinkHost::cancel_invitation`]).
     pub fn refuse_invitation(&self, id: &str) -> Result<(), InviteError> {
+        self.refuse_invitation_as(id, None)
+    }
+
+    /// [`LinkHost::refuse_invitation`], by `by`, for the admins' notice.
+    pub fn refuse_invitation_as(&self, id: &str, by: Option<Inviter>) -> Result<(), InviteError> {
         let now = self.shared.clock.now();
         let mono = self.shared.clock.monotonic();
         let (event, unsaved) = {
             let mut state = self.shared.lock();
             let event = state.invites.refuse(id, now, mono)?;
-            (event, state.invites.unsaved())
+            (event.done_by(by), state.invites.unsaved())
         };
         self.shared.tell([event]);
         if unsaved {
@@ -1857,18 +1889,25 @@ impl PhoneLink for LinkHost {
         }
     }
 
-    async fn cancel_invitation(&self, id: &str) -> Result<(), LinkError> {
-        LinkHost::cancel_invitation(self, id).map_err(LinkError::from)
+    async fn cancel_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
+        self.cancel_invitation_as(id, Some(by.clone()))
+            .map_err(LinkError::from)
     }
 
-    async fn let_in(&self, id: &str, number: &str) -> Result<vesta_core::LetInResult, LinkError> {
-        LinkHost::let_in(self, id, number)
+    async fn let_in(
+        &self,
+        id: &str,
+        number: &str,
+        by: &Inviter,
+    ) -> Result<vesta_core::LetInResult, LinkError> {
+        self.let_in_as(id, number, Some(by.clone()))
             .map(vesta_core::LetInResult::from)
             .map_err(LinkError::from)
     }
 
-    async fn refuse_invitation(&self, id: &str) -> Result<(), LinkError> {
-        LinkHost::refuse_invitation(self, id).map_err(LinkError::from)
+    async fn refuse_invitation(&self, id: &str, by: &Inviter) -> Result<(), LinkError> {
+        self.refuse_invitation_as(id, Some(by.clone()))
+            .map_err(LinkError::from)
     }
 
     async fn invited(&self, id: &str) -> Vec<String> {
@@ -2061,7 +2100,7 @@ async fn serve_api(shared: &Shared, conn: Connection, away: bool) {
     shared.emit(LinkEvent::PhonesChanged);
     // The admins hear the first time each phone uses the home from away.
     if let Some(phone) = first_away {
-        shared.emit(LinkEvent::UsedAway(phone));
+        shared.tell_hub(LinkEvent::UsedAway(phone));
     }
     // Where the home can be reached from away, so the phone can come back
     // from anywhere.

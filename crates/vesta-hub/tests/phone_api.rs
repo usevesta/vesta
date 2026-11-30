@@ -71,6 +71,7 @@ fn phone(id: &str, role: PhoneRole, expires_at: Option<Timestamp>) -> Phone {
         last_seen_at: None,
         connected: false,
         invited_by: None,
+        let_in_by: None,
     }
 }
 

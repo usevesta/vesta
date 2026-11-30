@@ -517,17 +517,48 @@ async fn remove(
     if any_not_guest && let Err(refused) = phones.require_pin(request.pin.as_deref()).await {
         return refused.into_response();
     }
-    if let Err(refused) = link.remove_phone(&id).await {
-        return link_error(refused);
+    let pin_checked = any_not_guest;
+    // A removal that could not be saved has still happened (the link cuts
+    // the phone off first): carry on, and say so at the end.
+    let mut unsaved = false;
+    match link.remove_phone(&id).await {
+        Ok(()) => {}
+        Err(LinkError::Storage) => unsaved = true,
+        Err(refused) => return link_error(refused),
     }
     tracing::info!("a phone was removed from this home");
-    for invited_phone in invited {
-        match link.remove_phone(&invited_phone.id).await {
-            // Gone already (its time ended, or someone else removed it).
-            Ok(()) | Err(LinkError::UnknownPhone) => {}
-            Err(refused) => return link_error(refused),
+    if request.invited_too == Some(true) {
+        // Looked at again now that it is gone (its open invitations end
+        // with it, so nobody new can join through it): a phone it let in
+        // while the PIN was being checked is removed as well. Every one of
+        // them was covered by the PIN asked above, which an inviting phone
+        // (an admin's) always needs.
+        let mut ids: Vec<String> = invited.into_iter().map(|phone| phone.id).collect();
+        for late in link.invited(&id).await {
+            if ids.contains(&late) {
+                continue;
+            }
+            // Never someone who lives here without the PIN.
+            let guest = link
+                .phone(&late)
+                .await
+                .is_some_and(|phone| phone.role == PhoneRole::Guest);
+            if pin_checked || guest {
+                ids.push(late);
+            }
         }
-        tracing::info!("a phone it had invited was removed too");
+        for invited_id in ids {
+            match link.remove_phone(&invited_id).await {
+                // Gone already (its time ended, or someone else removed it).
+                Ok(()) | Err(LinkError::UnknownPhone) => {}
+                Err(LinkError::Storage) => unsaved = true,
+                Err(refused) => return link_error(refused),
+            }
+            tracing::info!("a phone it had invited or let in was removed too");
+        }
+    }
+    if unsaved {
+        return link_error(LinkError::Storage);
     }
     StatusCode::NO_CONTENT.into_response()
 }

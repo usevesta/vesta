@@ -89,6 +89,10 @@ pub struct Phone {
     /// Joined by invitation, from away: who invited it ("invited from …").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invited_by: Option<Inviter>,
+    /// Joined by invitation: who typed the number that let it in (the
+    /// panel or an admin's phone; it may differ from who invited it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_in_by: Option<Inviter>,
 }
 
 /// `GET /api/v1/phones`.
@@ -125,8 +129,9 @@ impl fmt::Debug for PhoneUpdate {
 pub struct RemovePhone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
-    /// "Remove them too?": also every phone this one invited and that is
-    /// still listed. The PIN is needed if any of them is not a guest.
+    /// "Remove them too?": also every phone this one invited or let in and
+    /// that is still listed. The PIN is needed if any of them is not a
+    /// guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invited_too: Option<bool>,
 }
@@ -347,6 +352,9 @@ pub enum PairingAlertKind {
     /// The home could not read its invitations when it started: every
     /// open one is gone.
     InvitationsLost,
+    /// Some notices could not be kept (the Hub fell behind): what it says
+    /// may be missing something.
+    NoticesMissed,
 }
 
 /// WebSocket: something about pairing (or the settings PIN) the people at
@@ -550,24 +558,32 @@ pub trait PhoneLink: Send + Sync + 'static {
     }
 
     /// Cancels an invitation, whatever its state; its door closes at once.
-    async fn cancel_invitation(&self, _id: &str) -> Result<(), LinkError> {
+    /// `by`: who cancels, for the notice.
+    async fn cancel_invitation(&self, _id: &str, _by: &Inviter) -> Result<(), LinkError> {
         Err(LinkError::UnknownInvitation)
     }
 
     /// Lets in the phone that answered invitation `id` if `number` is the
     /// one shown on it. The Hub has checked the PIN first. Three wrong
-    /// numbers and that phone is not let in.
-    async fn let_in(&self, _id: &str, _number: &str) -> Result<LetInResult, LinkError> {
+    /// numbers and that phone is not let in. `by`: who typed it, kept with
+    /// the phone and in the notice.
+    async fn let_in(
+        &self,
+        _id: &str,
+        _number: &str,
+        _by: &Inviter,
+    ) -> Result<LetInResult, LinkError> {
         Err(LinkError::UnknownInvitation)
     }
 
-    /// Does not let in the phone that answered invitation `id`.
-    async fn refuse_invitation(&self, _id: &str) -> Result<(), LinkError> {
+    /// Does not let in the phone that answered invitation `id`. `by`: who
+    /// refused, for the notice.
+    async fn refuse_invitation(&self, _id: &str, _by: &Inviter) -> Result<(), LinkError> {
         Err(LinkError::UnknownInvitation)
     }
 
-    /// The ids of the phones the phone `id` invited and that are still
-    /// listed. The default: none.
+    /// The ids of the phones the phone `id` invited or let in, and that
+    /// are still listed. The default: none.
     async fn invited(&self, _id: &str) -> Vec<String> {
         Vec::new()
     }

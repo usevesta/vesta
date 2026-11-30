@@ -30,4 +30,9 @@ connected: boolean,
 /**
  * Joined by invitation, from away: who invited it ("invited from …").
  */
-invited_by?: Inviter, };
+invited_by?: Inviter, 
+/**
+ * Joined by invitation: who typed the number that let it in (the
+ * panel or an admin's phone; it may differ from who invited it).
+ */
+let_in_by?: Inviter, };

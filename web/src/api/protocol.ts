@@ -320,6 +320,7 @@ const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, boolean>> = {
   invitation_ended: false,
   invitation_cancelled: false,
   invitations_lost: false,
+  notices_missed: false,
 }
 
 /** One phone of `GET /api/v1/phones` (also inside the two WebSocket messages). */

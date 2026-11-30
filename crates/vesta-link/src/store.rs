@@ -117,6 +117,9 @@ struct StoredPhone {
     /// of an older version reads the file (and writes it back without).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invited_by: Option<Inviter>,
+    /// Joined by invitation: who typed the number that let it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    let_in_by: Option<Inviter>,
 }
 
 /// Who made an invitation, and so who invited a phone that joined by it
@@ -145,6 +148,7 @@ impl StoredPhone {
             last_seen_at: self.last_seen_at,
             connected,
             invited_by: self.invited_by.clone(),
+            let_in_by: self.let_in_by.clone(),
         }
     }
 }
@@ -318,14 +322,18 @@ impl PhoneStore {
             .and_then(|p| p.invited_by.clone())
     }
 
-    /// The ids of the phones that `inviter` invited and that are still
-    /// listed: what "Remove them too?" offers when it is removed.
+    /// The ids of the phones that `inviter` invited or let in and that are
+    /// still listed: what "Remove them too?" offers when it is removed.
     pub fn invited(&mut self, inviter: &Inviter, clock: Timestamp) -> Vec<String> {
         let now = self.observe(clock);
         self.file
             .phones
             .iter()
-            .filter(|p| !p.expired(now) && p.invited_by.as_ref() == Some(inviter))
+            .filter(|p| {
+                !p.expired(now)
+                    && (p.invited_by.as_ref() == Some(inviter)
+                        || p.let_in_by.as_ref() == Some(inviter))
+            })
             .map(|p| p.id.clone())
             .collect()
     }
@@ -409,6 +417,7 @@ impl PhoneStore {
                 expires_at,
                 last_seen_at: None,
                 invited_by: None,
+                let_in_by: None,
                 used_away: false,
             };
             next.phones.push(stored.clone());
@@ -429,6 +438,7 @@ impl PhoneStore {
         name: &str,
         grant: PairingGrant,
         invited_by: Inviter,
+        let_in_by: Option<Inviter>,
         clock: Timestamp,
     ) -> Result<Phone, AddInvitedError> {
         if self.has_key(&key) {
@@ -450,6 +460,7 @@ impl PhoneStore {
             last_seen_at: None,
             used_away: false,
             invited_by: Some(invited_by),
+            let_in_by,
         };
         next.phones.push(stored.clone());
         self.commit(next)?;
