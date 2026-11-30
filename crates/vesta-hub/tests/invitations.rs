@@ -795,9 +795,18 @@ async fn who_acted_is_kept() {
             .map(|notice| notice["by"].clone())
             .collect()
     };
-    assert_eq!(by_kind("invitation_let_in"), [by_admin.clone()]);
-    assert_eq!(by_kind("invitation_not_let_in"), [by_admin.clone()]);
-    assert_eq!(by_kind("invitation_cancelled"), [by_admin.clone()]);
+    assert_eq!(
+        by_kind("invitation_let_in"),
+        std::slice::from_ref(&by_admin)
+    );
+    assert_eq!(
+        by_kind("invitation_not_let_in"),
+        std::slice::from_ref(&by_admin)
+    );
+    assert_eq!(
+        by_kind("invitation_cancelled"),
+        std::slice::from_ref(&by_admin)
+    );
 
     // The phone ADMIN let in goes with ADMIN, though the panel invited it.
     let removed = home
