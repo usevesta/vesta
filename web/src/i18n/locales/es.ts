@@ -706,8 +706,10 @@ export const es: Translation = {
       origin: {
         charger: 'Leídas del cargador {{age}}',
         saved: 'Guardadas desde esta pantalla {{age}}',
+        sent: 'Enviadas desde esta pantalla {{age}}. El cargador aún no las ha confirmado: vuelve a abrirlas en un minuto para comprobarlo.',
         restoredCharger: 'Últimas horas conocidas, leídas del cargador {{age}}',
         restoredSaved: 'Últimas horas conocidas, guardadas desde esta pantalla {{age}}',
+        restoredSent: 'Últimas horas conocidas, enviadas desde esta pantalla {{age}}. El cargador no las había confirmado.',
       },
       justNow: 'ahora mismo',
       checking: 'Consultando las horas del cargador…',
