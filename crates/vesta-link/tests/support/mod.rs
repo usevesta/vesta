@@ -310,6 +310,17 @@ async fn answer(
     });
     match path.as_str() {
         "/api/v1/health" => full(StatusCode::OK, "application/json", r#"{"status":"ok"}"#),
+        // As the Hub answers it: the command's result, for its request id.
+        "/api/v1/commands" => {
+            let body = request.into_body().collect().await.map(|b| b.to_bytes());
+            let id = body
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|json| json["request_id"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let json = serde_json::json!({ "request_id": id, "ok": true });
+            full(StatusCode::OK, "application/json", json.to_string())
+        }
         "/api/v1/echo" => {
             let method = request.method().to_string();
             let body = request.into_body().collect().await.map(|b| b.to_bytes());

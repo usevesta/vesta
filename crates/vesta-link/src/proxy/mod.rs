@@ -77,6 +77,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use vesta_core::{CONFIRMED_BY_HEADER, CommandRequest, CommandResult, Confirmation};
+
 use crate::RandomError;
 use crate::SecretKey;
 use crate::client::{ClientOptions, STEP_TIMEOUT};
@@ -247,6 +249,59 @@ pub enum ProxyError {
     Homes(#[from] HomesError),
     #[error(transparent)]
     Random(#[from] RandomError),
+}
+
+/// Headers only the app's own code sends to the home (the confirmation
+/// header among them): dropped from whatever the page sends.
+const RESERVED_PREFIX: &str = "vesta-";
+
+/// Why a command the app sends itself did not reach the home, or was not
+/// answered ([`PhoneProxy::send_confirmed_command`]). All but
+/// [`CommandSendError::NoAnswer`] mean the home ran nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CommandSendError {
+    /// Nothing that says the phone's prompt confirmed it: never sent.
+    #[error("the command was not confirmed by this phone")]
+    NotConfirmed,
+    /// No home on screen, or another one came on screen since the person
+    /// asked: never sent.
+    #[error("no home is on screen")]
+    NoHome,
+    /// The home does not answer right now: never sent.
+    #[error("the home could not be reached")]
+    Unreachable,
+    /// This phone is no longer part of the home.
+    #[error("this phone is not part of the home any more")]
+    NotPaired,
+    /// The home is busy with this phone's other requests: never sent.
+    #[error("the home is busy")]
+    Busy,
+    /// The home refused the request before running anything.
+    #[error("the home did not take the command")]
+    Refused,
+    /// The home does not know this request yet (it needs an update).
+    #[error("the home needs an update for this")]
+    TooOld,
+    /// Sent, but no usable answer came back: the command may have run.
+    #[error("the home did not answer")]
+    NoAnswer,
+}
+
+/// The home on screen when the person asked for a command
+/// ([`PhoneProxy::home_on_screen`]): a confirmed command goes to it or
+/// nowhere, never to a home that came on screen while the phone was
+/// asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeOnScreen(u64);
+
+impl From<Unavailable> for CommandSendError {
+    fn from(why: Unavailable) -> Self {
+        match why {
+            Unavailable::NoHome => Self::NoHome,
+            Unavailable::Unreachable => Self::Unreachable,
+            Unavailable::NotPaired => Self::NotPaired,
+        }
+    }
 }
 
 /// A one-time sign-in URL for the WebView. `Debug` never prints it.
@@ -437,6 +492,92 @@ impl PhoneProxy {
             report.kind = kind;
             report.seq = report.seq.wrapping_add(1);
         });
+    }
+
+    /// The home on screen now, for a command the person is asking for.
+    pub fn home_on_screen(&self) -> HomeOnScreen {
+        HomeOnScreen(self.inner.target().epoch)
+    }
+
+    /// Sends one command to `home` (still on screen) from the app's own
+    /// code, confirmed by the phone's own prompt as `confirmation` says,
+    /// and returns the home's result (`POST /api/v1/commands` with
+    /// [`CONFIRMED_BY_HEADER`]). Nothing the page sends can carry that
+    /// header (`forwardable_request_headers`), so on a phone only this
+    /// says the prompt was passed. The state change arrives on the page's
+    /// WebSocket, as for any command.
+    pub async fn send_confirmed_command(
+        &self,
+        request: &CommandRequest,
+        confirmation: Confirmation,
+        home: HomeOnScreen,
+    ) -> Result<CommandResult, CommandSendError> {
+        let value = confirmation
+            .header_value()
+            .ok_or(CommandSendError::NotConfirmed)?;
+        let body = serde_json::to_vec(request).map_err(|_| CommandSendError::NotConfirmed)?;
+        let inner = &self.inner;
+        // Another home on screen since: `NoHome`.
+        let upstream = inner.upstream(home.0).map_err(CommandSendError::from)?;
+        let limits = &inner.limits;
+        let place = inner.streams.clone().acquire_owned();
+        let place = match tokio::time::timeout(limits.wait_for_home, place).await {
+            Ok(Ok(place)) => place,
+            _ => return Err(CommandSendError::Busy),
+        };
+        let tunnel: Tunnel = upstream
+            .open(limits.wait_for_home)
+            .await
+            .map_err(CommandSendError::from)?;
+        let mut builder = hyper::client::conn::http1::Builder::new();
+        builder
+            .max_headers(limits.max_headers)
+            .max_header_size(limits.max_header_bytes)
+            .max_buf_size(limits.max_header_bytes.max(MIN_BUF));
+        let (mut sender, connection) = builder
+            .handshake(TokioIo::new(tunnel))
+            .await
+            .map_err(|_| CommandSendError::Unreachable)?;
+        tokio::spawn(async move {
+            let _place = place;
+            let _ = connection.await;
+        });
+        let mut out = Request::new(full(Bytes::from(body)));
+        *out.method_mut() = Method::POST;
+        *out.uri_mut() = Uri::from_static("/api/v1/commands");
+        let headers = out.headers_mut();
+        if let Ok(host) = HeaderValue::from_str(&inner.addr.to_string()) {
+            headers.insert(HOST, host);
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONFIRMED_BY_HEADER, HeaderValue::from_static(value));
+        // From here on the command may have reached the home: whatever goes
+        // wrong is "no answer", never "nothing was sent".
+        let response = tokio::time::timeout(limits.response_timeout, sender.send_request(out))
+            .await
+            .map_err(|_| CommandSendError::NoAnswer)?
+            .map_err(|_| CommandSendError::NoAnswer)?;
+        match response.status() {
+            StatusCode::OK => {}
+            // An older home: no such route (or not for this phone's role
+            // table yet). It ran nothing.
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(CommandSendError::TooOld);
+            }
+            status if status.is_client_error() => return Err(CommandSendError::Refused),
+            _ => return Err(CommandSendError::NoAnswer),
+        }
+        let bytes = Limited::new(response.into_body(), limits.max_response_body)
+            .collect()
+            .await
+            .map_err(|_| CommandSendError::NoAnswer)?
+            .to_bytes();
+        let result: CommandResult =
+            serde_json::from_slice(&bytes).map_err(|_| CommandSendError::NoAnswer)?;
+        if result.request_id != request.request_id {
+            return Err(CommandSendError::NoAnswer);
+        }
+        Ok(result)
     }
 
     /// Where the proxy listens (`127.0.0.1:<port>`).
@@ -1104,7 +1245,9 @@ fn safe_content_type(value: &HeaderValue) -> HeaderValue {
 }
 
 /// What the WebView's request may carry to the home: everything but the
-/// cookie, hop-by-hop headers and whatever `Connection` names.
+/// cookie, hop-by-hop headers, whatever `Connection` names, and every
+/// `vesta-` header: those are the app's own to send
+/// ([`PhoneProxy::send_confirmed_command`]), never the page's.
 fn forwardable_request_headers(headers: &HeaderMap) -> HeaderMap {
     let named: Vec<String> = headers
         .get_all(CONNECTION)
@@ -1126,7 +1269,12 @@ fn forwardable_request_headers(headers: &HeaderMap) -> HeaderMap {
         ) || *name == TE
             || *name == TRAILER
             || *name == TRANSFER_ENCODING;
-        if *name == COOKIE || hop_by_hop || named.iter().any(|token| token == name.as_str()) {
+        let reserved = name.as_str().starts_with(RESERVED_PREFIX);
+        if *name == COOKIE
+            || hop_by_hop
+            || reserved
+            || named.iter().any(|token| token == name.as_str())
+        {
             continue;
         }
         out.append(name.clone(), value.clone());
