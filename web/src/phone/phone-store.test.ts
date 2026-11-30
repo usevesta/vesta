@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { JoinOutcome, PhoneState } from '@/api/generated/phone-shell'
 import { useConnectionStore } from '@/lib/ws/connection-store'
-import type { CameraAccess, PhonePlatform, ScanResult } from '@/platform/phone'
+import type { Camera, CameraAccess, PhonePlatform, ScanResult } from '@/platform/phone'
 import {
   cancelScan,
   checkCamera,
@@ -22,7 +22,7 @@ const BASE: PhoneState = {
   homes: [],
   link: { state: 'no_home' },
   join: { status: 'idle' },
-  camera: true,
+  camera: 'system',
   dev_join: false,
 }
 
@@ -39,6 +39,47 @@ function fakeShell(start: PhoneState = BASE) {
     view = { ...view, ...patch, version: view.version + 1 }
     for (const wake of waiting.splice(0)) wake(view)
   }
+  const joinInShell = (link: string): JoinOutcome => {
+    joined.push(link)
+    const outcome: JoinOutcome = { outcome: 'joined', home: 'h1', name: 'Casa' }
+    change({
+      homes: [{ id: 'h1', name: 'Casa', role: 'member' }],
+      join: { status: 'done', outcome },
+    })
+    return outcome
+  }
+  const camera: Camera = {
+    access: () => Promise.resolve(access),
+    ask: () => {
+      calls.push('ask')
+      access = afterAsking
+      return Promise.resolve(access)
+    },
+    openSettings: () => {
+      calls.push('settings')
+      access = 'granted'
+      return Promise.resolve()
+    },
+    scan: () => {
+      calls.push('scan')
+      return Promise.resolve(scanResult)
+    },
+    cancel: () => {
+      calls.push('cancel')
+      return Promise.resolve()
+    },
+  }
+  // The app's own scanner (Android): the shell reads and joins; the page
+  // only hears that it did.
+  const own: Camera = {
+    ...camera,
+    scan: () => {
+      calls.push('own scan')
+      if (scanResult.kind !== 'read') return Promise.resolve(scanResult)
+      joinInShell(scanResult.text)
+      return Promise.resolve({ kind: 'handed' })
+    },
+  }
   const platform: PhonePlatform = {
     state: (after) =>
       after === undefined || after !== view.version
@@ -46,15 +87,7 @@ function fakeShell(start: PhoneState = BASE) {
         : new Promise((resolve) => {
             waiting.push(resolve)
           }),
-    join: (link) => {
-      joined.push(link)
-      const outcome: JoinOutcome = { outcome: 'joined', home: 'h1', name: 'Casa' }
-      change({
-        homes: [{ id: 'h1', name: 'Casa', role: 'member' }],
-        join: { status: 'done', outcome },
-      })
-      return Promise.resolve(outcome)
-    },
+    join: (link) => Promise.resolve(joinInShell(link)),
     show: (home) => {
       calls.push(`show ${home}`)
       return Promise.resolve(home === 'h1')
@@ -68,27 +101,7 @@ function fakeShell(start: PhoneState = BASE) {
       change({ join: { status: 'idle' } })
       return Promise.resolve()
     },
-    camera: {
-      access: () => Promise.resolve(access),
-      ask: () => {
-        calls.push('ask')
-        access = afterAsking
-        return Promise.resolve(access)
-      },
-      openSettings: () => {
-        calls.push('settings')
-        access = 'granted'
-        return Promise.resolve()
-      },
-      scan: () => {
-        calls.push('scan')
-        return Promise.resolve(scanResult)
-      },
-      cancel: () => {
-        calls.push('cancel')
-        return Promise.resolve()
-      },
-    },
+    cameras: { system: camera, app: own },
   }
   return {
     platform,
@@ -138,6 +151,27 @@ describe('the phone store', () => {
     expect(JSON.stringify(now)).not.toContain('secret')
   })
 
+  it("on Android, the app's own scanner joins in the shell: the page never holds the link", async () => {
+    const android = { ...BASE, camera: 'app' as const }
+    const shell = fakeShell(android)
+    stop = startPhone(shell.platform, android)
+    await scanCode()
+    expect(shell.calls).toEqual(['ask', 'own scan'])
+    // Joined by the shell itself, not through the page's `join`.
+    expect(shell.joined).toEqual(['https://pair.usevesta.com/p#secret'])
+    await settle()
+    const now = usePhoneStore.getState()
+    expect(now.scanning).toBe(false)
+    expect(now.problem).toBeNull()
+    expect(now.state?.join).toEqual({ status: 'done', outcome: { outcome: 'joined', home: 'h1', name: 'Casa' } })
+    expect(JSON.stringify(now)).not.toContain('secret')
+
+    // The camera turned out to be off after all: the screen asks for the settings.
+    shell.setScan({ kind: 'refused' })
+    await scanCode()
+    expect(usePhoneStore.getState().camera).toBe('refused')
+  })
+
   it('after a "no" for good, offers the phone\'s settings and looks again on return', async () => {
     const shell = fakeShell()
     shell.setAccess('refused')
@@ -175,8 +209,8 @@ describe('the phone store', () => {
   })
 
   it('a desktop without a camera never scans', async () => {
-    const shell = fakeShell({ ...BASE, camera: false })
-    stop = startPhone(shell.platform, { ...BASE, camera: false })
+    const shell = fakeShell({ ...BASE, camera: 'none' })
+    stop = startPhone(shell.platform, { ...BASE, camera: 'none' })
     await scanCode()
     await checkCamera()
     expect(shell.calls).toEqual([])

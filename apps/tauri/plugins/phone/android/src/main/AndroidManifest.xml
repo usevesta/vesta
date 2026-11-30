@@ -1,5 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Reading the code on the wall panel with the app's own scanner. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- A camera is never required: a wall tablet (the same app with the
+         home inside) has no use for one, and a phone without one still
+         joins from a link. Tauri's barcode-scanner plugin requires one
+         (`android.hardware.camera.any`), which would hide the app from
+         devices without a camera; this replaces that, and it wins only
+         because this manifest is merged first (build.gradle.kts). Without
+         the other two, the CAMERA permission alone would make stores treat
+         a back camera with autofocus as required. -->
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false"
+        tools:replace="android:required" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+
+    <!-- Whether Play services is on the phone (SystemReader.kt), asked of
+         Android before any of Google's code runs. -->
+    <queries>
+        <package android:name="com.google.android.gms" />
+    </queries>
+
     <!-- Finding the home again on the Wi-Fi when its address changed
          (multicast DNS): many Wi-Fi chips drop multicast packets unless an
          app holds a multicast lock, which the phone does while VESTA is on

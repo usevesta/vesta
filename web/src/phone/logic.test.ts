@@ -24,7 +24,7 @@ function state(patch: Partial<PhoneState> = {}): PhoneState {
     homes: [],
     link: { state: 'no_home' },
     join: { status: 'idle' },
-    camera: true,
+    camera: 'system',
     dev_join: false,
     ...patch,
   }

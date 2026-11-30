@@ -3,7 +3,8 @@
 //! proxy and the real list of homes, with this machine's file key store.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use vesta_core::pairing::PhoneLink;
@@ -14,7 +15,8 @@ use vesta_link::proxy::{PhoneProxy, ProxyOptions, Retry, UiFiles};
 use vesta_link::{EndpointId, SecretKey};
 use vesta_link::{LinkHost, LinkOptions};
 
-use super::state::{HomeLink, JoinOutcome, JoinStatus, PhoneState};
+use super::scan::{CodeReader, Read, SystemReader};
+use super::state::{Camera, CameraAccess, HomeLink, JoinOutcome, JoinStatus, PhoneState, Scan};
 use super::{Phone, PhoneError, Settings};
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -95,7 +97,7 @@ async fn phone_with(dir: &std::path::Path, keys: impl KeyStore + 'static) -> Arc
             client: ClientOptions {
                 bind: Some(loopback()),
             },
-            camera: true,
+            camera: Camera::App,
             dev_join: false,
         },
     );
@@ -137,7 +139,7 @@ async fn joining_with_the_code_and_every_way_it_can_fail() {
     assert_eq!(start.showing, None);
     assert_eq!(start.link, HomeLink::NoHome);
     assert_eq!(start.join, JoinStatus::Idle);
-    assert!(start.camera);
+    assert_eq!(start.camera, Camera::App);
 
     // Not a VESTA code at all.
     assert_eq!(
@@ -290,30 +292,51 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     for command in super::COMMANDS {
         assert!(build.contains(&format!("\"{command}\"")), "{command}");
     }
-    let permissions = super::permissions();
-    let own: Vec<&String> = permissions
+    let common = [
+        "allow-phone-state",
+        "allow-phone-join",
+        "allow-phone-show",
+        "allow-phone-remove",
+        "allow-phone-dismiss",
+    ];
+    let own_scanner = [
+        "allow-phone-camera",
+        "allow-phone-camera-settings",
+        "allow-phone-scan",
+        "allow-phone-scan-cancel",
+    ];
+    // A computer: no camera at all.
+    assert_eq!(super::permissions_with(false, &[]), common);
+    // Android: the app's own scanner, and of the system's only a scan and
+    // its cancel (the camera permission is the app's).
+    let android = super::permissions_with(true, &super::ANDROID_SYSTEM_SCANNER);
+    let expected: Vec<&str> = common
         .iter()
-        .filter(|p| !p.starts_with("barcode-scanner:"))
+        .chain(&own_scanner)
+        .copied()
+        .chain(["barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"])
         .collect();
-    assert_eq!(
-        own,
-        [
-            "allow-phone-state",
-            "allow-phone-join",
-            "allow-phone-show",
-            "allow-phone-remove",
-            "allow-phone-dismiss",
-        ]
-    );
-    // On a phone, the scanner's camera permission and scanning; never its
-    // other commands, never Tauri's own, never the kiosk.
-    for permission in &permissions {
+    assert_eq!(android, expected);
+    // iOS: the system's scanner only, as before.
+    let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
+    assert_eq!(&ios[..5], common);
+    assert_eq!(ios.len(), 10);
+    for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");
         assert_ne!(permission, "barcode-scanner:default");
         assert_ne!(permission, "barcode-scanner:allow-vibrate");
     }
-    assert_eq!(permissions.len(), if cfg!(mobile) { 10 } else { 5 });
+    // This build's own.
+    let here = super::permissions();
+    let expected_here = if cfg!(target_os = "android") {
+        android
+    } else if cfg!(target_os = "ios") {
+        ios
+    } else {
+        super::permissions_with(false, &[])
+    };
+    assert_eq!(here, expected_here);
 }
 
 /// An OS keystore that refuses to keep keys while `refuse` is set (a locked
@@ -393,4 +416,237 @@ async fn a_list_the_phone_cannot_save_after_the_home_accepted_is_said_plainly() 
     home.stop().await;
     drop(phone);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The app's own scanner without a camera: it "reads" what the test hands
+/// it, or waits until cancelled, and says how it was used.
+struct FakeReader {
+    access: CameraAccess,
+    system: SystemReader,
+    /// How long Play services takes to answer.
+    system_delay: Duration,
+    forced: bool,
+    /// What the next read gives; none: it waits until cancelled.
+    next: Mutex<Option<Read>>,
+    /// Scans cancelled up to this ticket.
+    cancelled: (Mutex<u64>, Condvar),
+    asked_system: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl FakeReader {
+    fn new(system: SystemReader, next: Option<Read>) -> Arc<Self> {
+        Arc::new(Self::plain(system, next))
+    }
+
+    fn plain(system: SystemReader, next: Option<Read>) -> Self {
+        Self {
+            access: CameraAccess::Granted,
+            system,
+            system_delay: Duration::ZERO,
+            forced: false,
+            next: Mutex::new(next),
+            cancelled: (Mutex::new(0), Condvar::new()),
+            asked_system: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn reading(&self, next: Read) {
+        *self.next.lock().unwrap() = Some(next);
+    }
+}
+
+impl CodeReader for FakeReader {
+    fn camera(&self, _ask: bool) -> CameraAccess {
+        self.access
+    }
+
+    fn open_settings(&self) -> bool {
+        true
+    }
+
+    fn forced_own(&self) -> bool {
+        self.forced
+    }
+
+    fn system_reader(&self) -> SystemReader {
+        self.asked_system.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.system_delay);
+        self.system
+    }
+
+    fn read(&self, ticket: u64) -> Read {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(read) = self.next.lock().unwrap().take() {
+            return read;
+        }
+        let (cancelled, changed) = &self.cancelled;
+        let mut upto = cancelled.lock().unwrap();
+        while *upto < ticket {
+            upto = changed.wait(upto).unwrap();
+        }
+        Read::Cancelled
+    }
+
+    fn cancel(&self, ticket: u64) {
+        let (cancelled, changed) = &self.cancelled;
+        let mut upto = cancelled.lock().unwrap();
+        *upto = (*upto).max(ticket);
+        changed.notify_all();
+    }
+}
+
+/// Everything logged anywhere in this test binary, from the first call on.
+fn captured_log() -> &'static Arc<Mutex<Vec<u8>>> {
+    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Capture(sink.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("nothing else in this test binary sets a global subscriber");
+        log
+    })
+}
+
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_apps_own_scanner_reads_the_code_into_the_join_and_nowhere_else() {
+    let log = captured_log();
+    let home = TestHome::start("Casa").await;
+    let dir = temp_dir("phone");
+    let phone = phone(&dir).await;
+    let link = home.code(PhoneRole::Member).await;
+
+    // No Play services, or its part not downloaded: the app's own reads.
+    let reader = FakeReader::new(SystemReader::NotDownloaded, Some(Read::Text(link.clone())));
+    let scan = phone.scan(reader.clone(), false).await;
+    let Scan::Read { outcome } = scan else {
+        panic!("not read: {scan:?}");
+    };
+    let id = joined_home(&outcome);
+    assert_eq!(reader.asked_system.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+    let state = until(&phone, |s| s.homes.len() == 1).await;
+    assert_eq!(state.homes[0].id, id);
+    assert_eq!(state.join, JoinStatus::Done { outcome });
+
+    // The same code again: spent. The outcome the page already shows.
+    reader.reading(Read::Text(link.clone()));
+    assert_eq!(
+        phone.scan(reader.clone(), false).await,
+        Scan::Read {
+            outcome: JoinOutcome::CodeUsed
+        }
+    );
+    // Something that is not a code of a home.
+    reader.reading(Read::Text("https://example.invalid/menu".to_owned()));
+    assert_eq!(
+        phone.scan(reader.clone(), false).await,
+        Scan::Read {
+            outcome: JoinOutcome::NotVesta
+        }
+    );
+
+    // Neither the link nor its secret was ever logged, by anything.
+    let secret = link.split('#').nth(1).unwrap();
+    let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(!logged.is_empty(), "the log was captured");
+    assert!(!logged.contains(secret), "the link's secret was logged");
+    assert!(!logged.contains(&link));
+    home.stop().await;
+}
+
+#[tokio::test]
+async fn the_system_reads_only_when_it_can_and_never_after_it_failed() {
+    let dir = temp_dir("phone");
+    let forced_phone = phone(&temp_dir("phone")).await;
+    let phone = phone(&dir).await;
+
+    let ready = FakeReader::new(SystemReader::Ready, None);
+    assert_eq!(phone.scan(ready.clone(), false).await, Scan::UseSystem);
+    assert_eq!(ready.reads.load(Ordering::SeqCst), 0, "the page starts it");
+    assert_eq!(ready.asked_system.load(Ordering::SeqCst), 1);
+
+    // The system's scanner did not start: ours reads at once, and from then
+    // on, without asking Play services again.
+    ready.reading(Read::Failed);
+    assert_eq!(phone.scan(ready.clone(), true).await, Scan::Failed);
+    ready.reading(Read::Refused);
+    assert_eq!(phone.scan(ready.clone(), false).await, Scan::Refused);
+    assert_eq!(ready.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(ready.asked_system.load(Ordering::SeqCst), 1);
+
+    // The debug switch: ours, and Play services is never asked.
+    let forced = Arc::new(FakeReader {
+        forced: true,
+        ..FakeReader::plain(SystemReader::Ready, Some(Read::Refused))
+    });
+    let scan = forced_phone.scan(forced.clone(), false).await;
+    if cfg!(debug_assertions) {
+        assert_eq!(scan, Scan::Refused);
+        assert_eq!(forced.asked_system.load(Ordering::SeqCst), 0);
+    } else {
+        // Release builds have no such switch.
+        assert_eq!(scan, Scan::UseSystem);
+    }
+}
+
+#[tokio::test]
+async fn a_scan_ends_when_cancelled_even_before_the_camera_is_up() {
+    let dir = temp_dir("phone");
+    let phone = phone(&dir).await;
+
+    // Cancelled while it reads.
+    let reader = FakeReader::new(SystemReader::Absent, None);
+    let scanning = {
+        let (phone, reader) = (phone.clone(), reader.clone());
+        tokio::spawn(async move { phone.scan(reader, false).await })
+    };
+    while reader.reads.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    phone.cancel_scan(reader.clone()).await;
+    assert_eq!(scanning.await.unwrap(), Scan::Cancelled);
+
+    // Cancelled while the phone is still asking Play services, before the
+    // camera even started: it never starts.
+    let slow = Arc::new(FakeReader {
+        system_delay: Duration::from_millis(300),
+        ..FakeReader::plain(SystemReader::NotDownloaded, None)
+    });
+    let scanning = {
+        let (phone, slow) = (phone.clone(), slow.clone());
+        tokio::spawn(async move { phone.scan(slow, false).await })
+    };
+    while slow.asked_system.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    phone.cancel_scan(slow.clone()).await;
+    assert_eq!(slow.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(scanning.await.unwrap(), Scan::Cancelled);
+
+    // A camera that may not be used, or does not start: said as such.
+    let refused = FakeReader::new(SystemReader::Absent, Some(Read::Refused));
+    assert_eq!(phone.scan(refused, false).await, Scan::Refused);
+    let broken = FakeReader::new(SystemReader::Absent, Some(Read::Failed));
+    assert_eq!(phone.scan(broken, false).await, Scan::Failed);
+    assert_eq!(phone.state().join, JoinStatus::Idle, "nothing was joined");
 }

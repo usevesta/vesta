@@ -304,9 +304,33 @@ adb shell am start -n com.usevesta.app/.MainActivity
 adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.com/p#…' com.usevesta.app"
 ```
 
-The app's scanner needs the camera permission (asked in plain words first, with the way to the
-phone's settings after a "no") and, on Android, Google Play services: the reading of the code is
-Google's ML Kit, whose model Play services downloads the first time it is used.
+The app reads the code with the camera, after asking for it in plain words (and showing the way to
+the phone's settings after a "no"). On Android two scanners can read it, behind the same screen:
+Google's (ML Kit, through Play services) only when it can read right now, and the app's own
+(CameraX and ZXing, nothing of Google's) in every other case: no Play services, Google's part not
+downloaded yet, no internet, or Google's scanner not starting. Nobody waits for a download
+([`pairing.md`, "Reading the code"](docs/architecture/pairing.md#reading-the-code), with the
+reader's measured limits). iOS reads with Apple's scanner.
+
+**Trying the app's own scanner on a phone.** A debug build has a switch that makes the app's own
+scanner read whatever the phone has (it never asks Play services then). With the phone in
+developer mode and USB debugging on:
+
+```sh
+cd apps/tauri
+pnpm tauri android build --debug --target aarch64 --apk      # the phone's app: without --features hub
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+adb shell setprop debug.vesta.scanner own      # until the phone restarts
+adb shell am start -n com.usevesta.app/.MainActivity
+adb logcat -s RustStdoutStderr:V VestaPhone:V  # "debug.vesta.scanner = own: the app's own scanner reads"
+adb shell setprop debug.vesta.scanner ''       # back to the rule: Google's when it can read right now
+```
+
+Then open "Add a phone" on the wall panel and scan, and try what the tests can only model: from
+arm's length and from about a metre; straight on, then 30 to 45° from the side and from below; the
+panel's screen dim, then bright, with a lamp or a window reflected in it; the panel in its dark
+theme with the room dark. Without the switch, the log says what the phone answered about Google's
+scanner (`the system's scanner state=Ready` reads with Google's; any other state with the app's own).
 
 **Opening the app from the phone's own camera** needs the pairing domain to vouch for the app; until
 then the link opens in the browser. For Android, `https://pair.usevesta.com/.well-known/assetlinks.json`
@@ -583,8 +607,8 @@ iOS pieces:
   any App Transport Security exception (a numeric loopback address).
 
 On an iPhone, a debug build (signed by hand, before the project was generated) has joined a home on a
-Mac by scanning the code on its screen with the app's own scanner, after the camera and Local Network
-questions, and was used there.
+Mac by scanning the code on its screen in the app (Apple's reader, through Tauri's scanner plugin),
+after the camera and Local Network questions, and was used there.
 
 Not on iOS yet, and what each needs:
 
@@ -599,7 +623,7 @@ Not on iOS yet, and what each needs:
   domain (`pair.usevesta.com`) to vouch for the app (Universal Links): an `apple-app-site-association`
   file there with the team and bundle id, and the Associated Domains entitlement
   (`applinks:pair.usevesta.com`), which also needs a profile for the app's own identifier. Until then
-  the Camera app opens the link in Safari, and only the app's own scanner reads it.
+  the Camera app opens the link in Safari, and only scanning in the app reads it.
 - **Landscape** is not verified: Xcode 27's simulator cannot be turned from the command line, and it
   has not been looked at on a phone.
 - **The homes' file is in a backup.** `homes.json` (with each home's lookup secret) sits in
