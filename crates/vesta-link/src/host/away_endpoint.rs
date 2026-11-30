@@ -45,6 +45,8 @@ pub(super) struct Away {
     pub(super) endpoint: Endpoint,
     accept: JoinHandle<()>,
     follow: JoinHandle<()>,
+    /// The measurement log's task, when asked ([`super::LinkOptions::measure`]).
+    measure: Option<JoinHandle<()>>,
     conns: Registry,
 }
 
@@ -62,6 +64,9 @@ impl Away {
     /// Stops listening away from home. The relay follower ends first, so it
     /// can tell nobody anything any more.
     async fn stop(self) {
+        if let Some(measure) = &self.measure {
+            measure.abort();
+        }
         self.follow.abort();
         let _ = self.follow.await;
         self.accept.abort();
@@ -70,6 +75,9 @@ impl Away {
 
     /// For `Drop`: stops what runs for it without waiting.
     pub(super) fn abandon(self) {
+        if let Some(measure) = &self.measure {
+            measure.abort();
+        }
         self.follow.abort();
         self.accept.abort();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -219,10 +227,20 @@ impl AwayCtl {
             relays,
             Arc::downgrade(&self.shared),
         ));
+        // The owner's real test: the home's network report every 10 s,
+        // while this endpoint runs (ended with the relay follower).
+        let measure = self.shared.measure.then(|| {
+            tokio::spawn(crate::measure::follow_endpoint(
+                "home",
+                "away",
+                endpoint.clone(),
+            ))
+        });
         Away {
             endpoint,
             accept,
             follow,
+            measure,
             conns,
         }
     }

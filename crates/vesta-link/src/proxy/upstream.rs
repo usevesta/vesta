@@ -221,6 +221,8 @@ pub(crate) struct Settings {
     pub relay_patience: Duration,
     pub relay_slow_retry: Duration,
     pub network: watch::Receiver<NetworkReport>,
+    /// See [`ProxyOptions::measure`](super::ProxyOptions::measure).
+    pub measure: bool,
 }
 
 /// When the home was last looked up, and how many lookups in a row found
@@ -580,6 +582,7 @@ impl Upstream {
         conn: Arc<HomeConnection>,
         home: &Home,
         homes: &Arc<Homes>,
+        measure: bool,
     ) -> JoinHandle<()> {
         // Where the home answered is saved before anyone hears "connected":
         // the next attempt, and whoever reads the homes, finds it first,
@@ -625,6 +628,28 @@ impl Upstream {
             self.next_write.clone(),
         ));
         self.keep_learner(relays.abort_handle());
+        // The owner's real test: a line about the path in use every 10 s.
+        if measure {
+            let through = if conn.through_relay() {
+                "plan-b"
+            } else {
+                "home-network"
+            };
+            // The network report only for plan B: the endpoint at home has
+            // no relay, so it has none worth reading.
+            let report = conn.through_relay().then(|| conn.endpoint().clone());
+            let endpoint = conn.endpoint().clone();
+            let own: crate::measure::OwnAddrs =
+                Arc::new(move || endpoint.addr().ip_addrs().map(|addr| addr.ip()).collect());
+            let follow = tokio::spawn(crate::measure::follow(
+                "phone",
+                through,
+                report,
+                own,
+                conn.connection().clone(),
+            ));
+            self.keep_learner(follow.abort_handle());
+        }
         // Whether it goes the long way, as its paths change.
         if conn.through_relay() {
             let follow = tokio::spawn(follow_long_way(conn, Arc::downgrade(self)));
@@ -659,6 +684,7 @@ impl Upstream {
             relay_patience,
             relay_slow_retry,
             mut network,
+            measure,
         } = settings;
         let mut failures: u32 = 0;
         let mut lookups = Lookups::default();
@@ -755,7 +781,7 @@ impl Upstream {
                         plan_b.close().await;
                     }
                     let mut conn = Arc::new(conn);
-                    let mut learner = self.take(conn.clone(), &home, &homes).await;
+                    let mut learner = self.take(conn.clone(), &home, &homes, measure).await;
                     // Until the connection ends, the phone leaves the home's
                     // kind of network, or a phone the long way finds itself
                     // at home.
@@ -809,7 +835,7 @@ impl Upstream {
                                             // more.
                                             let old =
                                                 std::mem::replace(&mut conn, Arc::new(at_home));
-                                            learner = self.take(conn.clone(), &home, &homes).await;
+                                            learner = self.take(conn.clone(), &home, &homes, measure).await;
                                             let _ = tokio::spawn(async move { old.close().await })
                                                 .await;
                                             plan_b.close().await;

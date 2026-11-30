@@ -27,6 +27,23 @@ mod android_home;
 mod hub;
 mod kiosk;
 mod panel;
+
+/// Whether this run writes the measurement log of the owner's real test of
+/// away from home (`vesta_link::measure`): a debug build with
+/// `VESTA_MEASURE=1` when it runs, or, on Android and iOS (an app on a
+/// device has no environment of its own), when it was built. Never a
+/// release build.
+pub(crate) fn measure_for_this_build() -> bool {
+    use vesta_link::measure::{MEASURE_ENV, wanted};
+    let requested = std::env::var(MEASURE_ENV).ok();
+    #[cfg(mobile)]
+    let requested = requested.or_else(|| option_env!("VESTA_MEASURE").map(str::to_owned));
+    let on = wanted(cfg!(debug_assertions), requested.as_deref());
+    if on {
+        tracing::info!("the measurement log is on (VESTA_MEASURE): a line every 10 s");
+    }
+    on
+}
 #[cfg(not(feature = "hub"))]
 mod phone;
 
@@ -39,9 +56,10 @@ pub fn run() {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        // On Android the runtime forwards stderr to logcat
-        // (`RustStdoutStderr`), which shows color codes as text.
-        .with_ansi(cfg!(not(target_os = "android")))
+        // Android and iOS forward stderr to the system's log (logcat's
+        // `RustStdoutStderr`, iOS's unified log), which shows colour codes
+        // as text.
+        .with_ansi(cfg!(desktop))
         .with_writer(std::io::stderr)
         .init();
     if let Err(error) = try_run() {

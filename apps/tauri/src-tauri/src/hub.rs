@@ -295,6 +295,7 @@ async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<
         options.announcer = Some(announcer);
         options.away = relays_for_this_build();
         options.away_switched_off = !vesta_hub::read_away_choice(&home.away_path()).on;
+        options.measure = crate::measure_for_this_build();
         LinkHost::start(options)
             .await
             .context("could not start the link for phones")
