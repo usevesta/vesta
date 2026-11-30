@@ -279,6 +279,7 @@ export const en = {
     },
     notices: {
       label: 'What happened with phones',
+      showAll: 'Show all ({{count}})',
       seen: 'Seen',
       made: '{{name}} was invited from {{phone}}',
       madeSomewhere: '{{name}} was invited',

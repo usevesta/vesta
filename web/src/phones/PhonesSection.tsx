@@ -15,6 +15,7 @@ import { formatDay, formatWhen } from '@/phones/format'
 import { Switch } from '@/components/ui/switch'
 import { InvitationsList, InviteChoice } from '@/phones/Invitations'
 import { loadInvitations } from '@/phones/invitations-store'
+import { NoticesList } from '@/phones/NoticesBanner'
 import { invitedThrough, MAX_PHONE_NAME_CHARS, roleWording, seenWording } from '@/phones/logic'
 import { useInviterName } from '@/phones/use-inviter-name'
 import { AwaySwitches } from '@/phones/AwaySwitches'
@@ -297,6 +298,7 @@ export function PhonesSection() {
           setRemoving(null)
         }}
       />
+      <NoticesList />
       <AwaySwitches />
     </section>
   )

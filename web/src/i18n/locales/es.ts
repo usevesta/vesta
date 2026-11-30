@@ -278,6 +278,7 @@ export const es: Translation = {
     },
     notices: {
       label: 'Lo que ha pasado con los móviles',
+      showAll: 'Ver todos ({{count}})',
       seen: 'Visto',
       made: 'Desde {{phone}} se invitó a {{name}}',
       madeSomewhere: 'Se invitó a {{name}}',

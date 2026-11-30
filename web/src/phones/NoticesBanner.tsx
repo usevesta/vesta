@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button'
 import { useNow } from '@/lib/use-now'
 import { formatWhen } from '@/phones/format'
 import { AnsweredInvitation } from '@/phones/Invitations'
-import { answeredInvitations, seeNotices, useInvitationsStore, watchNotices } from '@/phones/invitations-store'
+import { answeredInvitations, loadNotices, seeNotices, useInvitationsStore, watchNotices } from '@/phones/invitations-store'
 import { loadPhones, usePhonesStore } from '@/phones/phones-store'
 import { useInviterName } from '@/phones/use-inviter-name'
 import { useSetupStore } from '@/setup/setup-store'
@@ -68,7 +68,7 @@ function useNoticeWords(): (notice: Notice) => { text: string; by: string | null
   }
 }
 
-function NoticeLine({ notice }: { notice: Notice }) {
+export function NoticeLine({ notice }: { notice: Notice }) {
   const { i18n } = useTranslation()
   const now = useNow('minute')
   const words = useNoticeWords()(notice)
@@ -145,6 +145,50 @@ function Banner() {
         </div>
       )}
     </section>
+  )
+}
+
+/** How many notices "What happened with phones" shows before "Show all". */
+const FIRST_NOTICES = 5
+
+/**
+ * Under "Phones": every notice of the last 30 days, seen or not, newest
+ * first. "Seen" on the main screen never takes one away from here.
+ */
+export function NoticesList() {
+  const { t } = useTranslation()
+  const wordsOf = useNoticeWords()
+  const notices = useInvitationsStore((state) => state.notices)
+  const [all, setAll] = useState(false)
+  useEffect(() => {
+    void loadNotices()
+  }, [])
+  const shown = (notices ?? []).filter((notice) => wordsOf(notice) !== null)
+  if (shown.length === 0) return null
+  const visible = all ? shown : shown.slice(0, FIRST_NOTICES)
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
+      <h3 className="flex items-center gap-2 text-lg font-semibold">
+        <Icon name="notice" className="size-5 text-muted-foreground" />
+        {t('phones.notices.label')}
+      </h3>
+      <ul className="flex flex-col gap-3">
+        {visible.map((notice) => (
+          <NoticeLine key={notice.id} notice={notice} />
+        ))}
+      </ul>
+      {!all && shown.length > FIRST_NOTICES && (
+        <Button
+          variant="secondary"
+          className="h-auto min-h-14 text-base"
+          onClick={() => {
+            setAll(true)
+          }}
+        >
+          {t('phones.notices.showAll', { count: shown.length })}
+        </Button>
+      )}
+    </div>
   )
 }
 
