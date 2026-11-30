@@ -41,6 +41,7 @@
 //! [`PhoneProxy::status`], typed ([`LinkState`]).
 
 mod home_name;
+mod relays;
 mod session;
 mod ui;
 mod upstream;

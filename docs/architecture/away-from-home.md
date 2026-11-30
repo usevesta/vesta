@@ -428,6 +428,7 @@ Each is one pull request with its tests, in this order.
    - **For a household:** nothing yet: the apps do not pass `away`.
    - **Tests:** CI tests 9 to 11, and a home with no internet (relay unreachable, its name not resolving).
    - **Needs the owner:** decision 1 (taken).
+   - **Built** (`pairing.md`, "Implementation status"). The test relay's own access control counts who the relay hears from, so "switched off, the relay never hears from the home" is checked at the relay. With the second endpoint, a connection at home can no longer gain a relayed path, so the guests' path rule of the first pull request only matters for `GuestReach::AtHome`.
 
 3. **The phone: home network first, plan B after.**
    - The head start, and the home network tried on Wi-Fi or Ethernet only.

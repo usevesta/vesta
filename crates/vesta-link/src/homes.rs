@@ -28,6 +28,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
+use crate::away::RelayList;
 use crate::client::{Home, Joined, KeyStore, KeyStoreError, MAX_HOME_NAME_CHARS};
 use crate::lookup::LookupSecret;
 use crate::payload::is_home_network;
@@ -128,6 +129,11 @@ struct StoredHome {
     added_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lookup: Option<LookupSecret>,
+    /// Optional in version 2: an older app reads the file, ignores it and
+    /// writes it back without it; the phone learns it again on its next
+    /// connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relays: Option<RelayList>,
 }
 
 impl StoredHome {
@@ -141,6 +147,7 @@ impl StoredHome {
                 expires_at: self.expires_at,
                 addrs: self.addrs.clone(),
                 lookup: self.lookup.clone(),
+                relays: self.relays.clone(),
             },
             name: self.name.clone(),
             added_at: self.added_at,
@@ -239,6 +246,7 @@ impl Homes {
             addrs: home_addrs(home.addrs.iter().copied()),
             added_at: now,
             lookup: home.lookup,
+            relays: home.relays,
         };
         let entry = stored.entry();
         self.change(|file| {
@@ -410,6 +418,26 @@ impl Homes {
         })
     }
 
+    /// Where the home says it can be reached away from home now: its
+    /// relays, the one it is on first (empty: not now). Nothing is written
+    /// when nothing changed.
+    pub fn learn_relays(&self, hub: &EndpointId, relays: RelayList) -> Result<(), HomesError> {
+        match self.get(hub) {
+            Some(entry) if entry.home.relays.as_ref() == Some(&relays) => return Ok(()),
+            Some(_) => {}
+            None => return Err(HomesError::NotFound),
+        }
+        self.change(|file| {
+            let home = file
+                .homes
+                .iter_mut()
+                .find(|home| home.hub == *hub)
+                .ok_or(HomesError::NotFound)?;
+            home.relays = Some(relays);
+            Ok(())
+        })
+    }
+
     /// Reads the file again under the lock, applies `apply`, writes it, and
     /// only then changes what this process sees.
     fn change(
@@ -530,6 +558,7 @@ mod tests {
                     "203.0.113.7:4000".parse().unwrap(),
                 ],
                 lookup: Some(crate::lookup::LookupSecret::generate().unwrap()),
+                relays: None,
             },
             key: crate::new_secret_key().unwrap(),
         }
@@ -657,6 +686,52 @@ mod tests {
         homes.rename(&hub, "Flat").unwrap();
         let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
         assert!(raw.contains("\"schema_version\": 2"), "written back as 2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The home's relays are kept, an entry from before has none (`None`:
+    /// never told), and an older app of version 2 reads the file, since
+    /// it ignores what it does not know.
+    #[test]
+    fn the_relays_are_an_optional_field_of_version_2() {
+        let dir = temp_dir();
+        let homes = open(&dir);
+        let mut joined = joined("Home", PhoneRole::Member);
+        let relays = RelayList::parse(["https://relay.example"]).unwrap();
+        joined.home.relays = Some(relays.clone());
+        let hub = homes.add(joined).unwrap().home.hub;
+        drop(homes);
+        let homes = open(&dir);
+        assert_eq!(homes.get(&hub).unwrap().home.relays, Some(relays));
+        homes.learn_relays(&hub, RelayList::default()).unwrap();
+        assert_eq!(
+            homes.get(&hub).unwrap().home.relays,
+            Some(RelayList::default())
+        );
+        let raw = std::fs::read_to_string(dir.join(HOMES_FILE)).unwrap();
+        assert!(raw.contains("\"schema_version\": 2"));
+        assert!(raw.contains("\"relays\": []"));
+
+        // How an older app of version 2 reads it: no field for relays.
+        #[derive(Deserialize)]
+        struct Older {
+            schema_version: u32,
+            homes: Vec<OlderHome>,
+        }
+        #[derive(Deserialize)]
+        struct OlderHome {
+            home_name: String,
+        }
+        let older: Older = serde_json::from_str(&raw).unwrap();
+        assert_eq!(older.schema_version, 2);
+        assert_eq!(older.homes[0].home_name, "Home");
+
+        // An entry without the field: never told.
+        let mut file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        file["homes"][0].as_object_mut().unwrap().remove("relays");
+        std::fs::write(dir.join(HOMES_FILE), file.to_string()).unwrap();
+        drop(homes);
+        assert_eq!(open(&dir).get(&hub).unwrap().home.relays, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -275,6 +275,9 @@ impl Upstream {
                         homes.clone(),
                         home.hub,
                     ));
+                    // Where it can be reached away from home, for as long
+                    // as the connection lasts.
+                    tokio::spawn(super::relays::learn(conn.clone(), homes.clone(), home.hub));
                     let why = conn.closed().await;
                     self.conn().take();
                     if why == ConnectError::NotPaired {

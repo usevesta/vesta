@@ -3,23 +3,28 @@
 //! a self-signed certificate, never n0's), a home whose endpoint uses it,
 //! and phones and strangers that reach the home through it.
 //!
-//! A real home has no relay yet (`RelayMode::Disabled`); these tests give
-//! the home one through `LinkOptions::relays`, which exists in tests only.
+//! The home's relay is on its second endpoint, the one for away from home
+//! (`LinkOptions::away`); these tests point it at the relay for tests
+//! through `LinkOptions::relays`, which exists in tests only.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, ConnectionError, ZeroRttStatus, presets};
+use iroh::endpoint::{Connection, ConnectionError, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use jiff::{SignedDuration, Timestamp};
 use vesta_core::pairing::{PairingGrant, PhoneLink, PhoneRole};
 
 use super::{GuestReach, LinkHost, LinkOptions};
+use crate::away::RelayList;
 use crate::payload::{PairingPayload, PairingSecret};
-use crate::wire::{ALPN_API, ALPN_PAIR, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close};
+use crate::wire::{
+    ALPN_API, ALPN_PAIR, LinkInfo, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close,
+};
 
 /// How long a sender waits for any answer before calling it none. The
 /// home answers its phones through the relay on loopback in milliseconds.
@@ -44,14 +49,12 @@ struct Home {
 
 impl Home {
     async fn start(relays: &RelayMap, guests: GuestReach) -> Self {
-        let dir = temp_dir();
-        let mut options = LinkOptions::new(&dir, "Test home");
-        options.bind = Some("127.0.0.1:0".parse().unwrap());
-        options.pair_timeout = Duration::from_secs(2);
+        let mut options = options(relays);
         options.guests = guests;
-        options.relays = Some(relays.clone());
+        let dir = options.data_dir.clone();
         let host = LinkHost::start(options).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), host.endpoint.online())
+        let away = host.away.lock().await.as_ref().unwrap().endpoint.clone();
+        tokio::time::timeout(Duration::from_secs(10), away.online())
             .await
             .expect("the home reaches the test relay");
         Self { host, dir }
@@ -109,6 +112,18 @@ impl Home {
         self.host.shutdown().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// A home's options on loopback, reachable away from home through the
+/// relay for tests.
+fn options(relays: &RelayMap) -> LinkOptions {
+    let dir = temp_dir();
+    let mut options = LinkOptions::new(&dir, "Test home");
+    options.bind = Some("127.0.0.1:0".parse().unwrap());
+    options.pair_timeout = Duration::from_secs(2);
+    options.away = Some(RelayList::new(relays.urls::<Vec<RelayUrl>>()).unwrap());
+    options.relays = Some(relays.clone());
+    options
 }
 
 /// An endpoint that reaches the home through the relay only: no IP
@@ -358,9 +373,10 @@ async fn a_removed_phone_hears_nothing_through_the_relay() {
 
 /// Pairing through the relay never works, on any path: a stranger gets no
 /// answer; one of the home's own phones, whose key the gate lets through,
-/// is refused by the hook ("not on the home network") even though its
-/// endpoint could add a direct path; and the code on screen is still good
-/// for a phone at home afterwards.
+/// fails in the TLS handshake already, since the endpoint for away from
+/// home has no pairing protocol at all (before that, the hook refused it as
+/// "not on the home network"), even though its endpoint could add a direct
+/// path; and the code on screen is still good for a phone at home.
 #[tokio::test]
 async fn pairing_through_the_relay_never_works() {
     let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
@@ -374,10 +390,7 @@ async fn pairing_through_the_relay_never_works() {
 
     let known = relay_and_ip(member, &relays).await;
     let got = pair(&known, home.through(&relay), &secret).await;
-    assert!(
-        matches!(got, Err(Dialled::Refused(code)) if code == u64::from(close::NOT_DIRECT)),
-        "{got:?}"
-    );
+    assert!(matches!(got, Err(Dialled::Failed(_))), "{got:?}");
 
     let newcomer = at_home_endpoint(SecretKey::generate()).await;
     let got = pair(&newcomer, home.at_home(), &secret).await;
@@ -425,13 +438,12 @@ async fn guests_follow_the_homes_rule_through_the_relay() {
     open.stop().await;
 }
 
-/// A guest connected at home keeps its connection when iroh opens a path
-/// elsewhere next to the one at home (here a relayed one, since the phone
-/// knows the relay), as a member does: the guest is still at home. The cut
-/// comes only once no path at home is left (`keep_guest_at_home`; the rule
-/// is unit-tested in `host.rs`, `a_guest_is_at_home_while_one_path_is`).
+/// A phone connected at home, guest or member, that also knows the relay
+/// keeps its connection and never gains a relayed path on it: the endpoint
+/// it reached at home has no relay (the relay is the second endpoint's),
+/// so nothing about a connection at home depends on one.
 #[tokio::test]
-async fn a_guest_at_home_keeps_its_connection_beside_a_path_elsewhere() {
+async fn a_connection_at_home_never_gains_a_relayed_path() {
     let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
     let home = Home::start(&relays, GuestReach::AtHome).await;
     let guest = home.add(PhoneRole::Guest).await;
@@ -446,16 +458,12 @@ async fn a_guest_at_home_keeps_its_connection_beside_a_path_elsewhere() {
     for key in [guest, member] {
         let phone = relay_and_ip(key, &relays).await;
         let conn = dial(&phone, both(&home), ALPN_API).await.open();
-        let relayed = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut paths = conn.paths_stream();
-            paths.wait_any(|path| path.is_relay()).await.is_some()
-        })
-        .await
-        .unwrap_or(false);
-        assert!(relayed, "the connection gained a relayed path");
-        // Longer than the home takes to cut a connection it means to cut.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(conn.close_reason().is_none(), "and stays connected");
+        assert!(conn.close_reason().is_none(), "still connected");
+        assert!(
+            conn.paths().iter().all(|path| path.is_ip()),
+            "only paths at home"
+        );
         phone.close().await;
     }
     home.stop().await;
@@ -463,9 +471,11 @@ async fn a_guest_at_home_keeps_its_connection_beside_a_path_elsewhere() {
 
 /// A pairing request sent as early data (0-RTT) from outside, by one of the
 /// home's own phones (whose key the gate lets through) holding a session
-/// ticket: the hook refuses the connection ("not on the home network")
-/// before anything sent with it is read, nobody joins, and the code on
-/// screen still works at home.
+/// ticket from the endpoint for away from home: that endpoint has no
+/// pairing protocol, so the phone either cannot send early data for it at
+/// all (its ticket is for the other protocol) or sends it into a handshake
+/// that fails. Nobody joins either way, and the code on screen still works
+/// at home.
 #[tokio::test]
 async fn early_data_through_the_relay_never_pairs() {
     let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
@@ -483,30 +493,29 @@ async fn early_data_through_the_relay_never_pairs() {
         .connect_with_opts(home.through(&relay), ALPN_PAIR, Default::default())
         .await
         .unwrap();
-    let Ok(early) = connecting.into_0rtt() else {
-        panic!("the phone holds a ticket, so early data is possible");
-    };
-    let (mut send, mut recv) = early.open_bi().await.unwrap();
     let request = PairRequest {
         secret: secret.clone(),
         suggested_name: "Phone".to_owned(),
     }
     .encode();
-    send.write_all(&request).await.unwrap();
-    send.finish().unwrap();
-    match tokio::time::timeout(NO_ANSWER, early.handshake_completed()).await {
-        // The handshake completed (iroh's TLS takes early data): the hook
-        // then refuses before a byte is read.
-        Ok(Ok(ZeroRttStatus::Accepted(conn) | ZeroRttStatus::Rejected(conn))) => {
-            assert!(recv.read_to_end(MAX_RESPONSE_BYTES).await.is_err());
-            let reason = tokio::time::timeout(NO_ANSWER, conn.closed())
-                .await
-                .expect("the home hangs up");
-            assert_eq!(close_code(&reason), Some(u64::from(close::NOT_DIRECT)));
+    match connecting.into_0rtt() {
+        Ok(early) => {
+            let (mut send, _recv) = early.open_bi().await.unwrap();
+            let _ = send.write_all(&request).await;
+            let _ = send.finish();
+            let done = tokio::time::timeout(NO_ANSWER, early.handshake_completed()).await;
+            assert!(
+                !matches!(done, Ok(Ok(_))),
+                "no handshake for pairing completes there"
+            );
         }
-        // Or the refusal arrived before the phone saw its handshake done.
-        Ok(Err(err)) => assert!(format!("{err:?}").contains("ApplicationClosed"), "{err:?}"),
-        Err(_) => panic!("the home's own phone gets a handshake through the relay"),
+        Err(connecting) => {
+            let done = tokio::time::timeout(NO_ANSWER, connecting).await;
+            assert!(
+                !matches!(done, Ok(Ok(_))),
+                "no handshake for pairing completes there"
+            );
+        }
     }
     assert_eq!(
         PhoneLink::phones(&home.host).await.len(),
@@ -606,4 +615,195 @@ async fn what_iroh_still_answers_before_the_gate() {
     assert_eq!(&got[1..5], &[0, 0, 0, 1], "QUIC v1: the close");
 
     home.stop().await;
+}
+
+/// A home that cannot be reached away from home (no relay given) never
+/// contacts the relay, through joining a phone and using the home; switched
+/// on, it connects to the relay; switched off again, every connected phone
+/// is told it has no relay any more and the relay stops hearing from the
+/// home, while connections at home stay. A removal made just before stays.
+#[tokio::test]
+async fn a_home_switched_off_never_contacts_the_relay() {
+    let seen = Arc::new(Seen::default());
+    let (relays, relay_url, _relay) =
+        iroh::test_utils::run_relay_server_with_access(true, seen.clone())
+            .await
+            .unwrap();
+    let mut options = options(&relays);
+    options.away = None;
+    let dir = options.data_dir.clone();
+    let host = LinkHost::start(options).await.unwrap();
+    let home = Home { host, dir };
+    let member = home.add(PhoneRole::Member).await;
+    let leaving = home.add(PhoneRole::Member).await;
+
+    let phone = at_home_endpoint(member.clone()).await;
+    let conn = dial(&phone, home.at_home(), ALPN_API).await.open();
+    assert_eq!(next_info(&conn).await.relays, RelayList::default());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(seen.count(), 0, "the relay never heard from the home");
+    assert!(!home.host.is_away_on().await);
+
+    // Switched on: the connected phone is told where the home can be
+    // reached, and the home connects to the relay.
+    let list = RelayList::new([relay_url.clone()]).unwrap();
+    home.host.set_away(Some(list.clone())).await.unwrap();
+    assert_eq!(next_info(&conn).await.relays, list);
+    let away = home
+        .host
+        .away
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .endpoint
+        .clone();
+    tokio::time::timeout(Duration::from_secs(10), away.online())
+        .await
+        .unwrap();
+    assert!(seen.count() >= 1);
+
+    // A removal, then switched off: the phone at home stays connected and
+    // is told there is no relay any more; the removed phone stays out.
+    let leaving_id = {
+        let phones = PhoneLink::phones(&home.host).await;
+        phones[phones.len() - 1].id.clone()
+    };
+    PhoneLink::remove_phone(&home.host, &leaving_id)
+        .await
+        .unwrap();
+    home.host.set_away(None).await.unwrap();
+    assert_eq!(next_info(&conn).await.relays, RelayList::default());
+    assert!(
+        conn.close_reason().is_none(),
+        "the connection at home stays"
+    );
+    assert!(!home.host.is_away_on().await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.connected() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the relay stops hearing from the home");
+    let removed = at_home_endpoint(leaving).await;
+    let got = dial(&removed, home.at_home(), ALPN_API).await;
+    assert!(
+        matches!(got, Dialled::Refused(code) if code == u64::from(close::NOT_PAIRED)),
+        "{got:?}"
+    );
+
+    phone.close().await;
+    removed.close().await;
+    home.stop().await;
+}
+
+/// The pairing answer carries the home's relays, so a phone that joins at
+/// home can reach it from away.
+#[tokio::test]
+async fn a_phone_that_joins_is_told_the_relays() {
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    let secret = home.open(PhoneRole::Member).await;
+    let phone = at_home_endpoint(SecretKey::generate()).await;
+    let got = pair(&phone, home.at_home(), &secret).await;
+    let Ok(PairResponse::Paired { relays: told, .. }) = got else {
+        panic!("{got:?}");
+    };
+    let expected = RelayList::new(relays.urls::<Vec<RelayUrl>>()).unwrap();
+    assert_eq!(told, Some(expected));
+    phone.close().await;
+    home.stop().await;
+}
+
+/// A home with no internet: its relay unreachable (nobody listening on its
+/// port), or its relay's name never resolving (a DNS server that never
+/// answers). The home starts as fast as one without relays, its code
+/// carries the same home-network addresses, and phones join and use it at
+/// home.
+#[tokio::test]
+async fn a_home_without_internet_starts_and_works_at_home() {
+    let unreachable = RelayList::parse(["https://127.0.0.1:1"]).unwrap();
+    let unresolvable = RelayList::parse(["https://relay.vesta-test.invalid"]).unwrap();
+    for (away, dns) in [
+        (None, None),
+        (Some(unreachable), None),
+        (
+            Some(unresolvable),
+            // Nothing answers on the discard port: names never resolve, and
+            // no question leaves this machine.
+            Some(iroh::dns::DnsResolver::with_nameserver(
+                "127.0.0.1:9".parse().unwrap(),
+            )),
+        ),
+    ] {
+        let dir = temp_dir();
+        let mut options = LinkOptions::new(&dir, "Test home");
+        options.bind = Some("127.0.0.1:0".parse().unwrap());
+        options.away = away.clone();
+        options.dns = dns;
+        let started = std::time::Instant::now();
+        let host = LinkHost::start(options).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{away:?} took {took:?}");
+        assert_eq!(host.is_away_on().await, away.is_some());
+        let home = Home { host, dir };
+        assert!(
+            home.host
+                .local_addrs()
+                .iter()
+                .all(|addr| addr.ip().is_loopback())
+        );
+
+        let key = home.add(PhoneRole::Member).await;
+        let phone = at_home_endpoint(key).await;
+        dial(&phone, home.at_home(), ALPN_API).await.open();
+        phone.close().await;
+        home.stop().await;
+    }
+}
+
+/// The next [`LinkInfo`] the home sends on `conn`.
+async fn next_info(conn: &Connection) -> LinkInfo {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), conn.accept_uni())
+        .await
+        .expect("the home says where it can be reached")
+        .unwrap();
+    serde_json::from_slice(&stream.read_to_end(4096).await.unwrap()).unwrap()
+}
+
+/// Counts the relay's clients: everyone it admitted, and who is connected.
+#[derive(Debug, Default)]
+struct Seen {
+    admitted: std::sync::atomic::AtomicUsize,
+    gone: std::sync::atomic::AtomicUsize,
+}
+
+impl Seen {
+    fn count(&self) -> usize {
+        self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn connected(&self) -> usize {
+        self.count() - self.gone.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl iroh_relay::server::AccessControl for Seen {
+    async fn on_connect(
+        &self,
+        _request: &iroh_relay::server::ClientRequest,
+    ) -> iroh_relay::server::Access {
+        self.admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        iroh_relay::server::Access::Allow
+    }
+
+    fn on_disconnect(
+        &self,
+        _endpoint_id: iroh::EndpointId,
+        _connection_id: iroh_relay::server::ConnectionId,
+    ) {
+        self.gone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }

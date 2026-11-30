@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
+use crate::away::RelayList;
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingSecret, SECRET_LEN};
 
@@ -100,12 +101,32 @@ pub(crate) enum PairResponse {
         /// understand") rather than join a home it could never find again.
         /// An older phone ignores it and pairs as before.
         lookup: LookupSecret,
+        /// The home's relays, the one it is on first, so the phone can reach
+        /// it away from home (`away-from-home.md`). `None` from a home of an
+        /// older version; empty when the home cannot be reached away (an
+        /// admin switched it off). Optional both ways: an older phone
+        /// ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relays: Option<RelayList>,
     },
     /// Another phone already used this code.
     AlreadyUsed,
     /// Wrong or expired code, or the home could not save the phone.
     Refused,
 }
+
+/// What the home tells a connected phone about itself, as JSON, on a
+/// one-way stream it opens right after admitting the connection and again
+/// whenever it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LinkInfo {
+    /// The home's relays, the one it is on first; empty when it cannot be
+    /// reached away from home.
+    pub relays: RelayList,
+}
+
+/// Longest [`LinkInfo`] on the wire.
+pub(crate) const MAX_INFO_BYTES: usize = 4096;
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +149,7 @@ mod tests {
             role: PhoneRole::Member,
             expires_at: None,
             lookup: LookupSecret::from_bytes([3; 32]),
+            relays: None,
         })
         .unwrap();
         // The answer as an older phone reads it.
