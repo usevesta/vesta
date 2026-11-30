@@ -8,7 +8,6 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
-use crate::away::RelayList;
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingSecret, SECRET_LEN};
 
@@ -37,6 +36,10 @@ pub(crate) mod close {
     /// A guest's phone off the home network, while guests are for use at
     /// home only (`GuestReach::AtHome`).
     pub const HOME_ONLY: u32 = 7;
+    /// The home can no longer be reached away from home: an admin switched
+    /// it off. The phone keeps that, even if what the home told it first
+    /// did not arrive.
+    pub const AWAY_OFF: u32 = 8;
 }
 
 /// Longest suggested name on the wire, in bytes. The hub trims it to
@@ -104,10 +107,11 @@ pub(crate) enum PairResponse {
         /// The home's relays, the one it is on first, so the phone can reach
         /// it away from home (`away-from-home.md`). `None` from a home of an
         /// older version; empty when the home cannot be reached away (an
-        /// admin switched it off). Optional both ways: an older phone
-        /// ignores it.
+        /// admin switched it off). Plain text on the wire: the phone reads it
+        /// leniently (`RelayList::received`), so a list it cannot use never
+        /// fails a pairing. An older phone ignores the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        relays: Option<RelayList>,
+        relays: Option<Vec<String>>,
     },
     /// Another phone already used this code.
     AlreadyUsed,
@@ -120,9 +124,12 @@ pub(crate) enum PairResponse {
 /// whenever it changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LinkInfo {
+    /// Counts up with every change, so a phone that reads two of them out
+    /// of order keeps the later one.
+    pub seq: u64,
     /// The home's relays, the one it is on first; empty when it cannot be
-    /// reached away from home.
-    pub relays: RelayList,
+    /// reached away from home. Read leniently, like the pairing answer's.
+    pub relays: Vec<String>,
 }
 
 /// Longest [`LinkInfo`] on the wire.

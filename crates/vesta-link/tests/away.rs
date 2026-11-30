@@ -23,7 +23,8 @@ use vesta_link::lookup::MemoryNetwork;
 
 /// Waits until this phone's entry for its home satisfies `want`.
 async fn entry_where(phone: &Phone, want: impl Fn(&HomeEntry) -> bool) -> HomeEntry {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The phone writes what the home says at most every 5 s.
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let entry = phone.homes.list().into_iter().next().unwrap();
             if want(&entry) {

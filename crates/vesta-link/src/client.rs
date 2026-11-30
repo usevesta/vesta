@@ -197,6 +197,9 @@ pub async fn pair_prepared(
     let result = pair_on(&endpoint, &payload, suggested_name, STEP_TIMEOUT).await;
     endpoint.close().await;
     let (home_id, home_name, role, expires_at, lookup, relays) = result?;
+    // Read leniently: what this phone cannot use is dropped, never a
+    // reason to fail the pairing the home has already accepted.
+    let relays = relays.map(|relays| RelayList::received(&relays, on_loopback(&payload.addrs)));
     Ok(Joined {
         home: Home {
             hub: payload.hub,
@@ -222,7 +225,7 @@ type Paired = (
     PhoneRole,
     Option<Timestamp>,
     LookupSecret,
-    Option<RelayList>,
+    Option<Vec<String>>,
 );
 
 async fn pair_on(
@@ -308,11 +311,15 @@ impl HomeConnection {
 
     /// The next thing the home says about itself on this connection
     /// ([`LinkInfo`]: where it can be reached away from home). `None` once
-    /// the connection is gone. Anything unreadable is skipped.
+    /// the connection is gone. Anything unreadable, or slower than a few
+    /// seconds to arrive, is skipped.
     pub(crate) async fn next_info(&self) -> Option<LinkInfo> {
         loop {
             let mut stream = self.conn.accept_uni().await.ok()?;
-            let Ok(bytes) = stream.read_to_end(MAX_INFO_BYTES).await else {
+            let read =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(MAX_INFO_BYTES))
+                    .await;
+            let Ok(Ok(bytes)) = read else {
                 continue;
             };
             if let Ok(info) = serde_json::from_slice(&bytes) {
@@ -324,6 +331,14 @@ impl HomeConnection {
     /// Resolves when the connection ends, with why.
     pub async fn closed(&self) -> ConnectError {
         connect_error(&self.conn.closed().await)
+    }
+
+    /// [`HomeConnection::closed`], and whether the home said it can no
+    /// longer be reached away from home (an admin switched it off).
+    pub(crate) async fn ended(&self) -> (ConnectError, bool) {
+        let reason = self.conn.closed().await;
+        let away_off = close_code(&reason) == Some(close::AWAY_OFF);
+        (connect_error(&reason), away_off)
     }
 
     /// Where the home answers on this connection: worth remembering for
@@ -418,6 +433,12 @@ fn close_code(reason: &ConnectionError) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Whether a home answers on this device only (development and tests): a
+/// relay on loopback is accepted only from such a home.
+pub(crate) fn on_loopback(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback())
 }
 
 fn hub_addr(hub: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {

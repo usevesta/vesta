@@ -53,7 +53,7 @@ impl Home {
         options.guests = guests;
         let dir = options.data_dir.clone();
         let host = LinkHost::start(options).await.unwrap();
-        let away = host.away.lock().await.as_ref().unwrap().endpoint.clone();
+        let away = host.away_endpoint().await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), away.online())
             .await
             .expect("the home reaches the test relay");
@@ -639,7 +639,7 @@ async fn a_home_switched_off_never_contacts_the_relay() {
 
     let phone = at_home_endpoint(member.clone()).await;
     let conn = dial(&phone, home.at_home(), ALPN_API).await.open();
-    assert_eq!(next_info(&conn).await.relays, RelayList::default());
+    assert!(next_info(&conn).await.relays.is_empty());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(seen.count(), 0, "the relay never heard from the home");
     assert!(!home.host.is_away_on().await);
@@ -648,16 +648,8 @@ async fn a_home_switched_off_never_contacts_the_relay() {
     // reached, and the home connects to the relay.
     let list = RelayList::new([relay_url.clone()]).unwrap();
     home.host.set_away(Some(list.clone())).await.unwrap();
-    assert_eq!(next_info(&conn).await.relays, list);
-    let away = home
-        .host
-        .away
-        .lock()
-        .await
-        .as_ref()
-        .unwrap()
-        .endpoint
-        .clone();
+    assert_eq!(next_info(&conn).await.relays, list.to_strings());
+    let away = home.host.away_endpoint().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), away.online())
         .await
         .unwrap();
@@ -673,7 +665,7 @@ async fn a_home_switched_off_never_contacts_the_relay() {
         .await
         .unwrap();
     home.host.set_away(None).await.unwrap();
-    assert_eq!(next_info(&conn).await.relays, RelayList::default());
+    assert!(next_info(&conn).await.relays.is_empty());
     assert!(
         conn.close_reason().is_none(),
         "the connection at home stays"
@@ -711,7 +703,7 @@ async fn a_phone_that_joins_is_told_the_relays() {
         panic!("{got:?}");
     };
     let expected = RelayList::new(relays.urls::<Vec<RelayUrl>>()).unwrap();
-    assert_eq!(told, Some(expected));
+    assert_eq!(told, Some(expected.to_strings()));
     phone.close().await;
     home.stop().await;
 }
@@ -806,4 +798,47 @@ impl iroh_relay::server::AccessControl for Seen {
     ) {
         self.gone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// A phone connected through the relay when an admin switches the home's
+/// away side off is told first (and has acknowledged it) and then hears
+/// "switched off" as its connection's close code. The same list again
+/// changes nothing for it.
+#[tokio::test]
+async fn phones_connected_away_hear_a_switch_before_their_connection_ends() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    let key = home.add(PhoneRole::Member).await;
+    let list = RelayList::new([relay.clone()]).unwrap();
+
+    // The same list again: nothing happens to the phone away.
+    let phone = relay_only(key.clone(), &relays).await;
+    let conn = dial(&phone, home.through(&relay), ALPN_API).await.open();
+    assert_eq!(next_info(&conn).await.relays, list.to_strings());
+    home.host.set_away(Some(list.clone())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(conn.close_reason().is_none());
+
+    // Switched off.
+    home.host.set_away(None).await.unwrap();
+    let told = next_info(&conn).await;
+    assert!(told.relays.is_empty());
+    let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .unwrap();
+    assert_eq!(close_code(&reason), Some(u64::from(close::AWAY_OFF)));
+    assert!(!home.host.is_away_on().await);
+    phone.close().await;
+    home.stop().await;
+}
+
+/// The link shut down: the second endpoint never starts again.
+#[tokio::test]
+async fn nothing_starts_after_the_link_is_shut_down() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    home.host.shutdown().await;
+    let list = RelayList::new([relay]).unwrap();
+    assert!(home.host.set_away(Some(list)).await.is_err());
+    assert!(!home.host.is_away_on().await);
 }

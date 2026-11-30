@@ -34,7 +34,7 @@ use iroh::endpoint::{
     AfterHandshakeOutcome, Builder, Connection, EndpointHooks, Incoming, IncomingAddr,
     QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, Watcher};
 use jiff::Timestamp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
@@ -205,6 +205,10 @@ pub enum LinkHostError {
     Store(#[from] StoreError),
     #[error("could not start listening for phones: {0}")]
     Bind(String),
+    #[error("could not start listening for phones away from home: {0}")]
+    Away(String),
+    #[error("the link has been shut down")]
+    ShutDown,
 }
 
 /// One stream opened by a paired phone on `vesta/api/1`: plain bytes in
@@ -280,9 +284,10 @@ struct Shared {
     /// (`follow_own_addrs`): what tells a guest's path at home from one
     /// elsewhere.
     own: Arc<RwLock<Vec<IpAddr>>>,
-    /// The relays phones are told, the one the home is on first; empty
-    /// while the home cannot be reached away from home.
-    relays: RwLock<RelayList>,
+    /// The relays phones are told, the one the home is on first (empty
+    /// while the home cannot be reached away from home), numbered so a
+    /// phone keeps the latest.
+    relays: RwLock<(u64, RelayList)>,
 }
 
 impl Shared {
@@ -306,34 +311,37 @@ impl Shared {
         relayable(until, self.clock.now())
     }
 
-    /// The relays phones are told now.
-    fn relays(&self) -> RelayList {
-        self.relays
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// The relays phones are told now, as [`LinkInfo`].
+    fn relays_info(&self) -> LinkInfo {
+        let current = self.relays.read().unwrap_or_else(PoisonError::into_inner);
+        LinkInfo {
+            seq: current.0,
+            relays: current.1.to_strings(),
+        }
     }
 
-    /// Changes the relays phones are told, and tells every phone connected
-    /// now, wherever it is connected from.
-    fn tell_relays(&self, relays: RelayList) {
-        {
-            let mut current = self.relays.write().unwrap_or_else(PoisonError::into_inner);
-            if *current == relays {
-                return;
-            }
-            *current = relays.clone();
+    /// Makes `relays` what phones are told from now on. `None` when that
+    /// is already what they are told; otherwise what to send them.
+    fn publish(&self, relays: RelayList) -> Option<LinkInfo> {
+        let mut current = self.relays.write().unwrap_or_else(PoisonError::into_inner);
+        if current.1 == relays {
+            return None;
         }
-        let conns: Vec<Connection> = self
-            .lock()
+        current.0 = current.0.wrapping_add(1);
+        current.1 = relays;
+        Some(LinkInfo {
+            seq: current.0,
+            relays: current.1.to_strings(),
+        })
+    }
+
+    /// Every phone connection open now, wherever it came from.
+    fn connections(&self) -> Vec<Connection> {
+        self.lock()
             .conns
             .values()
             .flat_map(|list| list.iter().map(|(_, conn)| conn.clone()))
-            .collect();
-        let info = LinkInfo { relays };
-        for conn in conns {
-            tokio::spawn(send_info(conn, info.clone()));
-        }
+            .collect()
     }
 
     /// The home's own IP addresses right now.
@@ -448,7 +456,7 @@ impl Shared {
             role: phone.role,
             expires_at: phone.expires_at,
             lookup: self.lookup.clone(),
-            relays: Some(self.relays()),
+            relays: Some(self.relays_info().relays),
         }
     }
 
@@ -660,19 +668,8 @@ async fn keep_guest_at_home(conn: Connection, own: Arc<RwLock<Vec<IpAddr>>>) {
 pub struct LinkHost {
     shared: Arc<Shared>,
     endpoint: Endpoint,
-    /// The home's key: the second endpoint, for away, is made with it.
-    secret_key: SecretKey,
-    /// The gate's pools, shared by both endpoints.
-    pools: Arc<Pools>,
-    /// The address the home endpoint was bound to on purpose
-    /// ([`LinkOptions::bind`]); the away endpoint then binds the same IP.
-    bind: Option<SocketAddr>,
-    /// The second endpoint, while the home can be reached away from home.
-    away: tokio::sync::Mutex<Option<Away>>,
-    #[cfg(test)]
-    test_relays: Option<iroh::RelayMap>,
-    #[cfg(test)]
-    test_dns: Option<iroh::dns::DnsResolver>,
+    /// The second endpoint, for use away from home.
+    away: Arc<AwayCtl>,
     pairing_domain: String,
     /// Listens on every interface (the default), not on one address given
     /// in [`LinkOptions::bind`].
@@ -1086,12 +1083,11 @@ impl Drop for LinkHost {
         for task in &self.tasks {
             task.abort();
         }
-        if let Ok(mut away) = self.away.try_lock()
-            && let Some(away) = away.take()
+        if let Ok(mut state) = self.away.state.try_lock()
+            && let away_endpoint::State::On { away, .. } =
+                std::mem::replace(&mut *state, away_endpoint::State::ShutDown)
         {
-            for task in &away.tasks {
-                task.abort();
-            }
+            away.abandon();
         }
     }
 }
@@ -1150,7 +1146,7 @@ impl LinkHost {
             guests,
             relayed: RwLock::new(HashMap::new()),
             own: Arc::new(RwLock::new(Vec::new())),
-            relays: RwLock::new(RelayList::default()),
+            relays: RwLock::new((0, RelayList::default())),
         });
         {
             let now = shared.clock.now();
@@ -1190,7 +1186,12 @@ impl LinkHost {
         let everywhere = bind.is_none_or(|addr| addr.ip().is_unspecified());
         let pools = Arc::new(Pools::new());
         let mut tasks = vec![
-            tokio::spawn(accept_loop(endpoint.clone(), shared.clone(), pools.clone())),
+            tokio::spawn(accept_loop(
+                endpoint.clone(),
+                shared.clone(),
+                pools.clone(),
+                None,
+            )),
             tokio::spawn(tick_loop(shared.clone())),
             tokio::spawn(follow_own_addrs(endpoint.watch_addr(), shared.own.clone())),
         ];
@@ -1199,17 +1200,17 @@ impl LinkHost {
             tasks.push(follow);
             Some(announcement)
         });
+        #[allow(unused_mut)]
+        let mut away_ctl = AwayCtl::new(shared.clone(), pools, secret_key, bind);
+        #[cfg(test)]
+        {
+            away_ctl.test_relays = relays;
+            away_ctl.test_dns = dns;
+        }
         let host = Self {
             shared,
             endpoint,
-            secret_key,
-            pools,
-            bind,
-            away: tokio::sync::Mutex::new(None),
-            #[cfg(test)]
-            test_relays: relays,
-            #[cfg(test)]
-            test_dns: dns,
+            away: Arc::new(away_ctl),
             pairing_domain,
             everywhere,
             streams: Mutex::new(Some(streams_rx)),
@@ -1228,89 +1229,30 @@ impl LinkHost {
 
     /// Starts, changes or stops the second endpoint, the one phones reach
     /// away from home through `relays` (`None` or empty: none, and nothing
-    /// leaves the home network). Connections at home are not touched;
-    /// phones connected away from home reconnect. Every connected phone is
-    /// told the new relays first.
+    /// leaves the home network). The same list again does nothing.
+    /// Connections at home are never touched. Every connected phone is told
+    /// the new relays; those connected through the old endpoint are waited
+    /// for (briefly) before it stops. Runs to its end even if the caller
+    /// gives up.
     pub async fn set_away(&self, relays: Option<RelayList>) -> Result<(), LinkHostError> {
-        let relays = relays.filter(|relays| !relays.is_empty());
-        let mut away = self.away.lock().await;
-        self.shared.tell_relays(relays.clone().unwrap_or_default());
-        if let Some(old) = away.take() {
-            old.stop().await;
-        }
-        let Some(relays) = relays else {
-            return Ok(());
-        };
-        let endpoint = self.away_endpoint(&relays).await?;
-        let tasks = vec![
-            tokio::spawn(accept_loop(
-                endpoint.clone(),
-                self.shared.clone(),
-                self.pools.clone(),
-            )),
-            tokio::spawn(follow_relay(
-                endpoint.watch_addr(),
-                relays,
-                Arc::downgrade(&self.shared),
-            )),
-        ];
-        *away = Some(Away { endpoint, tasks });
-        Ok(())
+        tokio::spawn(self.away.clone().set(relays))
+            .await
+            .map_err(|err| LinkHostError::Away(err.to_string()))?
     }
 
     /// Whether the home can be reached away from home right now: the
     /// second endpoint runs.
     pub async fn is_away_on(&self) -> bool {
-        self.away.lock().await.is_some()
+        self.away.is_on().await
     }
 
-    /// The second endpoint: the home's key, the relays, use only.
-    async fn away_endpoint(&self, relays: &RelayList) -> Result<Endpoint, LinkHostError> {
-        let map = relays.relay_map();
-        #[cfg(test)]
-        let map = self.test_relays.clone().unwrap_or(map);
-        // The system's resolver only: never the public resolvers iroh falls
-        // back on by default.
-        let dns = iroh::dns::DnsResolver::builder()
-            .with_system_defaults()
-            .with_fallback_mode(iroh::dns::FallbackMode::Never)
-            .build();
-        #[cfg(test)]
-        let dns = self.test_dns.clone().unwrap_or(dns);
-        let builder = Endpoint::builder(presets::Minimal)
-            .secret_key(self.secret_key.clone())
-            .relay_mode(RelayMode::Custom(map))
-            .dns_resolver(dns)
-            .clear_address_lookup()
-            // Use only: a pairing here fails in the TLS handshake already.
-            .alpns(vec![ALPN_API.to_vec()])
-            .transport_config(
-                QuicTransportConfig::builder()
-                    .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONN))
-                    .max_concurrent_uni_streams(VarInt::from_u32(0))
-                    .build(),
-            )
-            .hooks(Gate(self.shared.clone()));
-        #[cfg(test)]
-        let builder = if self.test_relays.is_some() {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
-        // Any free port: address discovery with the relays maps this one,
-        // never the home endpoint's. Bound like the home endpoint when that
-        // one was bound to one address on purpose (tests, examples).
-        let builder = match self.bind {
-            Some(addr) if !addr.ip().is_unspecified() => builder
-                .clear_ip_transports()
-                .bind_addr(SocketAddr::new(addr.ip(), 0))
-                .map_err(|err| LinkHostError::Bind(err.to_string()))?,
-            _ => builder,
-        };
-        builder
-            .bind()
-            .await
-            .map_err(|err| LinkHostError::Bind(err.to_string()))
+    /// Tests only: the second endpoint, while it runs.
+    #[cfg(test)]
+    pub(crate) async fn away_endpoint(&self) -> Option<Endpoint> {
+        match &*self.away.state.lock().await {
+            away_endpoint::State::On { away, .. } => Some(away.endpoint.clone()),
+            _ => None,
+        }
     }
 
     /// The home's public key. Semi-secret: only its phones should know it,
@@ -1370,9 +1312,7 @@ impl LinkHost {
         for task in &self.tasks {
             task.abort();
         }
-        if let Some(away) = self.away.lock().await.take() {
-            away.stop().await;
-        }
+        self.away.shut_down().await;
         let announcement = self
             .announcement
             .lock()
@@ -1524,7 +1464,12 @@ impl PhoneLink for LinkHost {
     }
 }
 
-async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>, pools: Arc<Pools>) {
+async fn accept_loop(
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+    pools: Arc<Pools>,
+    registry: Option<away_endpoint::Registry>,
+) {
     while let Some(incoming) = endpoint.accept().await {
         // The gate, first: nothing is computed or sent for a sender before
         // this, not even a Retry.
@@ -1571,6 +1516,7 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>, pools: Arc<Pools>)
             }
         };
         let shared = shared.clone();
+        let registry = registry.clone();
         tokio::spawn(async move {
             let Some(conn) = handshake(incoming).await else {
                 return;
@@ -1582,6 +1528,14 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>, pools: Arc<Pools>)
                 // A paired phone's connection is long-lived: it does not
                 // count as pending.
                 drop(slot);
+                // Through the away endpoint: kept track of, so a switch
+                // can tell these phones first.
+                if let Some(registry) = &registry {
+                    registry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(conn.weak_handle());
+                }
                 serve_api(&shared, conn).await;
             }
         });
@@ -1666,11 +1620,10 @@ async fn serve_api(shared: &Shared, conn: Connection) {
     shared.emit(LinkEvent::PhonesChanged);
     // Where the home can be reached from away, so the phone can come back
     // from anywhere.
-    tokio::spawn(send_info(
+    tokio::spawn(away_endpoint::send_info(
         conn.clone(),
-        LinkInfo {
-            relays: shared.relays(),
-        },
+        shared.relays_info(),
+        false,
     ));
     let at_home = (guest && shared.guests == GuestReach::AtHome)
         .then(|| tokio::spawn(keep_guest_at_home(conn.clone(), shared.own.clone())));
@@ -1749,67 +1702,9 @@ async fn tick_loop(shared: Arc<Shared>) {
     }
 }
 
-/// The second endpoint, for use away from home, and what runs for it.
-struct Away {
-    endpoint: Endpoint,
-    tasks: Vec<JoinHandle<()>>,
-}
+mod away_endpoint;
 
-impl Away {
-    /// Stops listening away from home: the relay connection and every
-    /// connection made through this endpoint end.
-    async fn stop(self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-        self.endpoint.close().await;
-    }
-}
-
-/// Keeps the relays phones are told in step with the relay the away
-/// endpoint is on: that one first. Ends with the link.
-async fn follow_relay(
-    mut addrs: impl Watcher<Value = EndpointAddr>,
-    relays: RelayList,
-    shared: Weak<Shared>,
-) {
-    loop {
-        let current = addrs.get().relay_urls().next().cloned();
-        let ordered = match &current {
-            Some(url) => relays.with_first(url),
-            None => relays.clone(),
-        };
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
-        shared.tell_relays(ordered);
-        drop(shared);
-        if addrs.updated().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Sends `info` to the phone on `conn`, on a one-way stream of its own.
-/// A phone that cannot take it now hears it on its next connection.
-async fn send_info(conn: Connection, info: LinkInfo) {
-    let Ok(json) = serde_json::to_vec(&info) else {
-        return;
-    };
-    let send = async {
-        let mut stream = conn.open_uni().await.ok()?;
-        stream.write_all(&json).await.ok()?;
-        stream.finish().ok()
-    };
-    if tokio::time::timeout(Duration::from_secs(10), send)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        tracing::debug!("could not tell a phone where the home can be reached");
-    }
-}
+use away_endpoint::AwayCtl;
 
 // The phone's side of pairing (`PairRequest::encode`) is the `client`
 // feature's.

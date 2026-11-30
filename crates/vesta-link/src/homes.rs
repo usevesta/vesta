@@ -131,9 +131,10 @@ struct StoredHome {
     lookup: Option<LookupSecret>,
     /// Optional in version 2: an older app reads the file, ignores it and
     /// writes it back without it; the phone learns it again on its next
-    /// connection.
+    /// connection. Kept as text and read leniently, so an entry this
+    /// version cannot use never makes the whole file unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    relays: Option<RelayList>,
+    relays: Option<Vec<String>>,
 }
 
 impl StoredHome {
@@ -147,7 +148,9 @@ impl StoredHome {
                 expires_at: self.expires_at,
                 addrs: self.addrs.clone(),
                 lookup: self.lookup.clone(),
-                relays: self.relays.clone(),
+                relays: self.relays.as_ref().map(|relays| {
+                    RelayList::received(relays, crate::client::on_loopback(&self.addrs))
+                }),
             },
             name: self.name.clone(),
             added_at: self.added_at,
@@ -246,7 +249,7 @@ impl Homes {
             addrs: home_addrs(home.addrs.iter().copied()),
             added_at: now,
             lookup: home.lookup,
-            relays: home.relays,
+            relays: home.relays.map(|relays| relays.to_strings()),
         };
         let entry = stored.entry();
         self.change(|file| {
@@ -433,7 +436,7 @@ impl Homes {
                 .iter_mut()
                 .find(|home| home.hub == *hub)
                 .ok_or(HomesError::NotFound)?;
-            home.relays = Some(relays);
+            home.relays = Some(relays.to_strings());
             Ok(())
         })
     }

@@ -531,6 +531,21 @@ The gate was attacked the same way once built: a reviewer with only the diff, th
 | 4 | Section 3 said too much: noq also answers an Initial with a stale or foreign Retry token (`INVALID_TOKEN`); "no crypto" ignores the Initial keys QUIC derives; carrier neighbours in `10/8` look like the home network | **Corrected** in section 3. The token case needs a token given out over IP in the last 15 s, so it tells nothing new and is not pinned by a test |
 | 5 | Nits: an untyped refusal from `may_pair`; a clippy allowance in the builder | **Typed** (`PairRefusal`). The allowance stays: it keeps the tests' relay out of production code |
 
+### Review of the second pull request's code
+The home reachable away (the second endpoint, the relay list) was attacked the same way: a reviewer with only the diff, this design and iroh's sources. It found no way to pair from outside and no stranger past the gate.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | Phones connected through the relay were never told the switch went off: the news was sent, then the endpoint closed at once, and noq may drop data it has not delivered | **Fixed.** Phones connected through the endpoint that is going are told first and waited for (their acknowledgement, up to 2 s), then their connections close with a code of their own (`AWAY_OFF`) that the phone keeps as "no relay any more" even if the news was lost. Tested with a phone connected through the relay |
+| 2 | The new list was told before the new endpoint existed, nothing undid it if binding failed, a caller giving up halfway left it half done, and the old relay follower could publish after the switch | **Fixed.** Bind first; only a list somebody listens on is told. The follower is stopped before anyone is told. Each change runs in a task of its own under one lock |
+| 3 | One relay entry this version cannot use made the whole `homes.json` unreadable, or failed a pairing the home had already accepted | **Fixed.** Lists a phone receives are kept as text and read leniently (`RelayList::received`): what it cannot use is dropped, never an error. The strict check stays for a list an admin sets and for the payload form |
+| 4 | A list could point inside a network (private or loopback addresses, `localhost`, single-label names), and iroh would send fixed requests there, one of them in plain HTTP (the captive-portal check) | **Fixed.** A received list keeps only relays on the internet (a global address, or a name with a dot that is not a local one); loopback only from a home that is itself on loopback. The captive-portal check is off on the away endpoint. A name that *resolves* to a private address is for the phone's plan-B endpoint to refuse (its DNS answers filtered): the third pull request |
+| 5 | Nothing recorded that the link was shut down, so a later switch could start a second endpoint with the home's key | **Fixed:** a shut-down state that refuses to start |
+| 6 | Two lists sent close together could arrive out of order | **Fixed:** each carries a number; the phone keeps the later one |
+| 7 | A home could keep the phone rewriting `homes.json`, a slow stream could stall the learner, and the learner kept the connection open after the proxy stopped | **Fixed:** at most one write every 5 s (the latest kept), 5 s to read each message, and the learner ends with the home's activation |
+| 8 | "Nothing changes for a household" was not quite true: guests now default to "from away", so the watcher that kept them at home is off today | **As decided** (decision 3). Also fixed: the same list twice no longer restarts the endpoint |
+| — | Nits: a misleading error, a dropped endpoint not closed, a name with and without its final dot counted twice | **Fixed** (`LinkHostError::Away`, a close spawned on drop, one relay) |
+
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.
 

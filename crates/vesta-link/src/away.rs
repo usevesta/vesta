@@ -13,8 +13,18 @@
 //! Every relay is checked the same way whichever form it came in: an
 //! `https` URL with a host (a name or an address), an optional port and
 //! nothing else, at most [`MAX_RELAYS`] of them.
+//!
+//! A list a phone *receives* from a home ([`RelayList::received`]) is read
+//! leniently and narrowed further: what it cannot use is dropped, never an
+//! error (an entry in `homes.json` or a pairing answer must not fail
+//! because of it), and no relay may point inside a network (a private or
+//! local address, `localhost`, a single-label or `.local` name): a fake
+//! home must not make a phone send requests into whatever network it is on
+//! later. A relay on the phone's own loopback is kept only from a home that
+//! is itself on loopback (development and tests).
 
 use std::fmt;
+use std::net::IpAddr;
 
 use iroh::RelayUrl;
 use serde::{Deserialize, Serialize};
@@ -66,12 +76,16 @@ impl fmt::Debug for RelayList {
 }
 
 impl RelayList {
-    /// The relays, checked; duplicates are dropped and the order kept.
+    /// The relays, checked; duplicates are dropped and the order kept (a
+    /// name with and without its final dot is one relay).
     pub fn new(urls: impl IntoIterator<Item = RelayUrl>) -> Result<Self, RelayListError> {
         let mut list: Vec<RelayUrl> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for url in urls {
-            relay_host(&url)?;
-            if !list.contains(&url) {
+            let host = relay_host(&url)?;
+            let same = same_host(&host);
+            if !seen.contains(&same) {
+                seen.push(same);
                 list.push(url);
             }
             if list.len() > MAX_RELAYS {
@@ -79,6 +93,38 @@ impl RelayList {
             }
         }
         Ok(Self(list))
+    }
+
+    /// A list as a phone receives it from a home: every entry this version
+    /// can use and may use is kept, in order, up to [`MAX_RELAYS`];
+    /// anything else is dropped, never an error. No relay inside a network
+    /// (see the module's documentation); one on loopback only when
+    /// `home_on_loopback`.
+    pub fn received(urls: &[String], home_on_loopback: bool) -> Self {
+        let mut list: Vec<RelayUrl> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for url in urls {
+            let Ok(url) = url.parse::<RelayUrl>() else {
+                continue;
+            };
+            let Ok(host) = relay_host(&url) else {
+                continue;
+            };
+            if !reachable_from_anywhere(&url, home_on_loopback) {
+                continue;
+            }
+            let same = same_host(&host);
+            if !seen.contains(&same) && list.len() < MAX_RELAYS {
+                seen.push(same);
+                list.push(url);
+            }
+        }
+        Self(list)
+    }
+
+    /// The URLs as text (what a phone receives and keeps).
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(|url| url.to_string()).collect()
     }
 
     /// Parses and checks URLs such as `https://relay.example.org`.
@@ -207,6 +253,68 @@ pub fn default_relays() -> RelayList {
     RelayList::new(urls).unwrap_or_default()
 }
 
+/// `host[:port]` compared without case or a name's final dot.
+fn same_host(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    match lower.split_once(':').filter(|_| !lower.starts_with('[')) {
+        Some((name, port)) => format!("{}:{port}", name.trim_end_matches('.')),
+        None if lower.starts_with('[') => lower,
+        None => lower.trim_end_matches('.').to_owned(),
+    }
+}
+
+/// Whether a relay a home names can only be somewhere on the internet: a
+/// global address, or a name with a dot that is not `localhost` or a name
+/// of a local network. A loopback address only when `loopback_ok`.
+fn reachable_from_anywhere(url: &RelayUrl, loopback_ok: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return is_global(ip) || (loopback_ok && ip.is_loopback());
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let local = [".localhost", ".local", ".home.arpa", ".internal", ".lan"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    name.contains('.') && name != "localhost" && !local
+}
+
+/// A unicast address that can only be on the internet: not private,
+/// shared (carrier NAT), loopback, link-local, unspecified, multicast,
+/// broadcast, reserved or documentation; IPv6 in `2000::/3` outside the
+/// documentation range.
+pub(crate) fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b))
+                || a >= 240)
+        }
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => is_global(IpAddr::V4(v4)),
+            None => {
+                let [first, second, ..] = ip.segments();
+                (first & 0xe000) == 0x2000 && !(first == 0x2001 && second == 0x0db8)
+            }
+        },
+    }
+}
+
 /// `host[:port]` of an acceptable relay URL: `https`, a host, an optional
 /// port, the path `/` and nothing else.
 fn relay_host(url: &RelayUrl) -> Result<String, RelayListError> {
@@ -320,6 +428,78 @@ mod tests {
     }
 
     /// The payload form: what an invitation can carry.
+    /// What a phone receives from a home is read leniently and narrowed:
+    /// anything unusable or pointing inside a network is dropped, never an
+    /// error.
+    #[test]
+    fn a_received_list_keeps_only_relays_on_the_internet() {
+        let got = |urls: &[&str], loopback: bool| {
+            let urls: Vec<String> = urls.iter().map(|u| (*u).to_owned()).collect();
+            RelayList::received(&urls, loopback).to_strings()
+        };
+        assert_eq!(
+            got(
+                &[
+                    "https://relay.example.org",
+                    "https://8.8.4.4",
+                    "https://[2a00:1450::1]:4433",
+                    "https://relay.example.org.",
+                ],
+                false
+            ),
+            [
+                "https://relay.example.org/",
+                "https://8.8.4.4/",
+                "https://[2a00:1450::1]:4433/"
+            ]
+        );
+        for inside in [
+            "https://192.168.1.1",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://100.64.0.1",
+            "https://169.254.1.1",
+            "https://127.0.0.1:4433",
+            "https://0.0.0.0",
+            "https://[::1]",
+            "https://[fd00::1]",
+            "https://[fe80::1]",
+            "https://[2001:db8::1]",
+            "https://192.0.2.1",
+            "https://localhost",
+            "https://relay.localhost",
+            "https://router",
+            "https://nas.local",
+            "https://hub.home.arpa",
+            "http://relay.example.org",
+            "https://relay.example.org/path",
+            "not a url",
+        ] {
+            assert!(got(&[inside], false).is_empty(), "{inside}");
+        }
+        // Loopback only from a home that is itself on loopback.
+        assert_eq!(
+            got(&["https://127.0.0.1:4433", "https://192.168.1.1"], true),
+            ["https://127.0.0.1:4433/"]
+        );
+        // Too many: the first six are kept, not an error.
+        let many: Vec<String> = (0..9)
+            .map(|n| format!("https://r{n}.example.org"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(got(&many, false).len(), MAX_RELAYS);
+    }
+
+    #[test]
+    fn a_name_with_and_without_its_final_dot_is_one_relay() {
+        let list = RelayList::parse(["https://a.example", "https://a.example."]).unwrap();
+        assert_eq!(list.len(), 1);
+        let list = RelayList::parse(["https://a.example:7", "https://A.example.:7"]).unwrap();
+        assert_eq!(list.len(), 1);
+        let list = RelayList::parse(["https://a.example:7", "https://a.example:8"]).unwrap();
+        assert_eq!(list.len(), 2);
+    }
+
     #[test]
     fn the_payload_form_round_trips() {
         for list in [
