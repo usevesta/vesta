@@ -15,13 +15,14 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 - Safe degradation from day one (see `AGENTS.md`, rule 7).
 
 ### v1.1 — Away from home
-- Remote access over iroh (NAT traversal, relay fallback). Status: designed, not built (`docs/architecture/away-from-home.md`). In short:
-  - nothing is published, and phones learn the home's relay at home;
-  - an admin switches it on ("Use it away from home");
+- Remote access over iroh (NAT traversal, relay fallback). Status: designed, the owner's decisions taken (2026-11-30), being built (`docs/architecture/away-from-home.md`). In short:
+  - nothing is published, and phones learn the home's relays at home (a list an invitation can carry later);
+  - on by default; an admin can switch it off ("Use it away from home");
+  - guests and sensitive commands (with the phone's biometric prompt) work from away too;
   - strangers are ignored before the handshake;
   - pairing stays home-only.
 
-  Waiting on the owner's decisions listed there. The first pull request (the gate before the handshake) needs none.
+  Built: the gate before the handshake. Next: the home reachable away, the phone's side, the switch and the words.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
 
