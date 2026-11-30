@@ -220,7 +220,10 @@ Only these, and nothing else in the answer:
 | `POST /device/timer?deviceId=<ID>&timerId=<N>` | any `2xx` | the write was accepted (then checked by the read above) |
 
 `programed` and every other field are ignored: whether the hours are on comes from the local
-`Timer`. If the timer fields are missing, the read fails and nothing changes.
+`Timer`. If the timer fields are missing, the read fails and nothing changes. On a real charger
+the answer was a plain object with every value a string
+([the first reading](#what-the-live-check-settled-2026-11-30)); the other forms stay
+accepted.
 
 ### The design
 
@@ -273,12 +276,17 @@ That breaks rule 7, so it is not implemented.
 
 ### The key from the panel
 
-**Before the live check has been run, read this.** The key is put in from the panel, and a
-household that does gets the hours editor. Its **Save** has never met V2C's real cloud. The
-timers' numbering (`0/1` or `1/2`) and how soon the cloud's copy shows a write are what
-[the live check](#the-live-check) answers, and the driver may need correcting after it. Nothing
-here hides the editor until then: that is the owner's decision. Reading the hours (opening the
-editor) and the key's check use only `GET /device/reported`.
+**Read this before saving hours from the panel.** The key is put in from the panel, and a
+household that does gets the hours editor. Its **Save** has not been used on a real charger yet.
+[The live check](#what-the-live-check-settled-2026-11-30) (2026-11-30) confirmed the numbering
+Save relies on (`timerId` 0 is the first timer). It also found two things Save must allow for:
+- the cloud's copy shows a write only after 2 to 4 s, so the read-back has to wait for it;
+- V2C's app keeps its own presets and writes the active one into the first timer only, so hours
+  VESTA writes into the second timer may stay in the charger without the app showing them.
+
+The owner does not save hours from the panel until both are settled. Nothing hides the editor:
+that is the owner's decision. Reading the hours (opening the editor) and the key's check use only
+`GET /device/reported`, which the live check has met on a real charger.
 
 The key is made on the **v2c.cloud** website, not in the phone app. Sign in with the charger's
 V2C account, then, as the website reads in each language:
@@ -347,8 +355,9 @@ Hub.
 
 ### The live check
 
-The cloud part has only ever run against mocks. These are not known yet, and the live check
-answers them:
+Until 2026-11-30 the cloud part had only run against mocks. These were not known, and the live
+check answers them. On 2026-11-30 [it answered](#what-the-live-check-settled-2026-11-30) #1,
+#2 and #5, #4 for one charger and #3 in part; #6 is still open:
 
 | # | Not known | Answered by |
 |---|---|---|
@@ -482,6 +491,68 @@ is #2: write it down. To go back to no timer, clear both on the website.
 **7. What to send back**: the tool's output from steps 2 to 4 (plain sentences; read it before
 sending: it holds no key, ID, address or network name) and `reported-shape.json`; your notes from
 steps 5 and 6. Nothing else: not the config file, not screenshots of the website or the app.
+
+#### What the live check settled (2026-11-30)
+
+One real Trydan (firmware 2.5.2) and V2C's real cloud, all on 2026-11-30. Only what was seen.
+
+**The reading** (step 2), with the charger's schedule switched off (`Timer` = 0) and neither
+timer set:
+
+- **The key**: one made on v2c.cloud as [above](#the-key-from-the-panel) was accepted by
+  `GET /device/reported`.
+- **#4**: the cloud answered for the ID the charger reports on the home network. For this
+  charger the cloud's `deviceId` is its local `ID`; one charger does not show it is always so.
+- **#5, the answer's shape**: one plain JSON object, not wrapped in a list or a `data` field and
+  not sent as text inside a JSON string. 94 fields, **every value a string** (hours and minutes
+  too). All ten timer fields the driver reads were there (`hourstart`, `minutestart`, `hourend`,
+  `minuteend`, `daysofweek`, with `_00` and `_01`). The shape (names and types, no values) is
+  kept as a fixture with made-up values, `fixtures/cloud-reported.json`, and the driver reads the
+  hours from an answer of exactly that shape
+  (`tests::reads_the_hours_from_an_answer_shaped_like_the_real_clouds`).
+- **#5, a timer not set**: hours and minutes `"0"`, days `"8"`, for both timers; the driver read
+  both as not set. V2C's website showed the same two timers with no day selected and 00:00 to
+  00:00, so the website and the cloud's copy agreed.
+- **The daily limit**: the cloud's answer gave it as 1000 calls a day, as documented.
+
+**V2C's app** (the watch, step 4, and a second reading):
+
+- The household's V2C app keeps **presets** of its own, and at most one is active. With none
+  active, the schedule was off and both timers were not set: the presets are not in the charger.
+- **Activating a preset** switched the charger's schedule on (`Timer` = 1) and put the preset's
+  hours into the **first timer** (`_00`). The second stayed not set. For a window every day the
+  cloud sent days `"1234567"` and the hours as strings without leading zeros (e.g. `"10"`); the
+  driver read it as that window.
+- **#3, in part**: the watch saw the change in the copy at its first read, 0.1 s after the person
+  pressed Enter, so it may have arrived even earlier.
+
+**The write experiment** (step 3, case *b*), with that preset active (first timer set, second
+not set). One write, then the hours put back, with the schedule switch not touched:
+
+- **#1: the cloud numbers its timers 0/1.** `timerId` 0 moved the end of the **first** timer
+  (`_00`) by one minute; the second was untouched. This is what the driver assumes.
+- **#2: the copy lags.** The cloud accepted the write (HTTP 200). Its copy showed it only at the
+  second read, 2.1 s later (not at 0.2 s). The put-back showed only at the third read, 4.1 s after
+  it was accepted (not at 0.1 s or at 2.1 s). So one write took between 0.2 s and 2.1 s to show,
+  and the next between 2.1 s and 4.1 s. A single read right after saving would have reported both
+  saves as failed, although they worked: the read-back has to wait for the copy
+  ([The design](#the-design)).
+- Everything was as before afterwards.
+
+**Still not known:**
+
+- **#3**: how quickly hours set over Bluetooth alone reach the copy, if at all.
+- **#4**: whether it holds for other chargers.
+- **#6**: which days a window past midnight belongs to.
+- **The second timer and V2C's app**:
+  - whether activating a preset clears or overwrites the second timer, or leaves it alone;
+  - whether deactivating one clears the first timer or only switches the schedule off;
+  - whether the app shows hours written into its timer from elsewhere;
+  - whether a timer can be cleared through the cloud at all (the website does it by deselecting
+    its days).
+
+  These decide whether VESTA may write the second timer at all.
+- **Save from the panel**: it has not been used on a real charger.
 
 ## How it behaves
 

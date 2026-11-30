@@ -1609,6 +1609,98 @@ async fn reads_the_hours_set_on_the_charger_when_asked() {
     assert_eq!(none.origin.unwrap().source, ScheduleSource::Charger);
 }
 
+/// `/device/reported` exactly as the real cloud shaped it (2026-11-30, a
+/// Trydan on firmware 2.5.2): one plain JSON object, 94 fields, every
+/// value a string. The names as the live check saved them; the values
+/// made up, the timers as the cloud sent them when neither was set.
+const REPORTED_AS_SEEN: &str = include_str!("../fixtures/cloud-reported.json");
+
+/// The next charger state whose hours were read from the charger.
+async fn read_schedule_of(running: &mut Running) -> ChargingSchedule {
+    loop {
+        let schedule = schedule_of(running).await;
+        if schedule
+            .origin
+            .is_some_and(|origin| origin.source == ScheduleSource::Charger)
+        {
+            return schedule;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reads_the_hours_from_an_answer_shaped_like_the_real_clouds() {
+    use Weekday::*;
+    let seen: Value = serde_json::from_str(REPORTED_AS_SEEN).unwrap();
+    let fields = seen.as_object().unwrap();
+    assert_eq!(fields.len(), 94);
+    assert!(
+        fields.values().all(Value::is_string),
+        "every value a string"
+    );
+    for slot in 0..TIMER_IDS.len() {
+        for name in crate::cloud::TIMER_FIELDS {
+            let field = crate::cloud::timer_field(name, slot);
+            assert!(fields.contains_key(&field), "{field}");
+        }
+    }
+    let (how, _) = crate::cloud::reported_object(REPORTED_AS_SEEN.as_bytes()).unwrap();
+    assert_eq!(
+        how,
+        crate::cloud::Wrapping {
+            as_text: false,
+            outer: crate::cloud::Outer::Object
+        }
+    );
+
+    let (_mock, cloud, charger, mut running) = with_cloud(json!({})).await;
+    // Neither timer set, as the real cloud sent it: hours and minutes
+    // "0", days "8".
+    *cloud.state.reported.lock().unwrap() = seen.clone();
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let schedule = read_schedule_of(&mut running).await;
+    assert!(schedule.windows.is_empty(), "{:?}", schedule.windows);
+
+    // The same answer with the first timer set: still 94 fields, all
+    // strings.
+    tokio::time::sleep(fast_timing().read_every).await;
+    let mut set = seen;
+    for (name, value) in [
+        ("hourstart_00", "22"),
+        ("minutestart_00", "0"),
+        ("hourend_00", "6"),
+        ("minuteend_00", "30"),
+        ("daysofweek_00", "12345"),
+    ] {
+        set[name] = json!(value);
+    }
+    assert_eq!(set.as_object().unwrap().len(), 94);
+    *cloud.state.reported.lock().unwrap() = set;
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let schedule = loop {
+        let schedule = read_schedule_of(&mut running).await;
+        if !schedule.windows.is_empty() {
+            break schedule;
+        }
+    };
+    assert_eq!(
+        schedule.windows,
+        [window(
+            "22:00",
+            "06:30",
+            &[Monday, Tuesday, Wednesday, Thursday, Friday]
+        )]
+    );
+    // One read each time, and nothing else.
+    let calls = cloud.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| (call.method.as_str(), call.path.as_str()) == ("GET", "/device/reported"))
+    );
+}
+
 #[tokio::test]
 async fn reads_the_cloud_at_most_once_per_interval() {
     let (_mock, cloud, charger, _running) = with_cloud(json!({})).await;
