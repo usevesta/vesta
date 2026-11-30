@@ -601,8 +601,6 @@ impl Seen {
 /// What the run learned before doing what was asked.
 #[derive(Debug, Clone)]
 pub(crate) struct Start {
-    /// The charger's schedule switch (`Timer`), when it said.
-    pub schedule_on: Option<bool>,
     pub seen: Seen,
 }
 
@@ -711,14 +709,12 @@ impl Session<'_> {
         self.out.say(
             "On the home network (GET /RealTimeData, a read; nothing is written to the charger):",
         );
-        let mut schedule_on = None;
         match self.read_local().await {
             Ok(reading) => {
                 self.out.say(format!(
                     "  The charger answers (firmware {}).",
                     reading.firmware.as_deref().unwrap_or("not reported")
                 ));
-                schedule_on = reading.timer;
                 self.out.say(match reading.timer {
                     Some(true) => {
                         "  Its schedule is switched ON (Timer = 1): it charges only within the \
@@ -802,7 +798,7 @@ impl Session<'_> {
         if let Some(path) = &options.save_shape {
             self.save_shape(path, &seen);
         }
-        Ok(Start { schedule_on, seen })
+        Ok(Start { seen })
     }
 
     /// Says how the answer was shaped, which of the fields the driver

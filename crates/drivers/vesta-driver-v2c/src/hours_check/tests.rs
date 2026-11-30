@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::experiment::{Plan, nudged, plan, widest};
+use super::experiment::{Plan, nudged, plan};
 use super::*;
 use crate::tests::{
     CLOUD_KEY, CloudMock, CloudState, Mock, Wrap, assert_only_the_closed_list, dead_host, sample,
@@ -744,13 +744,12 @@ fn a_nudge_moves_the_end_by_one_minute_and_keeps_the_window_whole() {
         "never empty"
     );
     assert_eq!(nudged(&w("23:00", "00:00")), Some(w("23:00", "00:01")));
-    assert_eq!(widest(), window("00:00", "23:59", &Weekday::ALL));
 }
 
 /// AGENTS.md rule 7 for the experiment: whatever the timers and whichever
-/// way the cloud numbers them, a write either changes nothing, moves the
-/// end of a timer that is set by one minute, or (only when none is set)
-/// stores the widest timer in one that is not.
+/// way the cloud numbers them, a write either changes nothing or moves the
+/// end of a timer that is set by one minute. With none set it writes
+/// nothing.
 #[test]
 fn every_write_is_harmless_whatever_the_numbering() {
     use ReportedTimer::{NotSet, Set};
@@ -765,7 +764,9 @@ fn every_write_is_harmless_whatever_the_numbering() {
         window("13:00", "23:59", &[Saturday, Sunday]),
         window("10:00", "09:59", &[Sunday]),
     ];
-    let mut cases = vec![vec![NotSet, NotSet]];
+    // No timer set: nothing to move, no plan (the experiment does not run).
+    assert_eq!(plan(&[NotSet, NotSet]), None);
+    let mut cases = Vec::new();
     for a in &windows {
         cases.push(vec![Set(a.clone()), NotSet]);
         cases.push(vec![NotSet, Set(a.clone())]);
@@ -775,10 +776,7 @@ fn every_write_is_harmless_whatever_the_numbering() {
     }
     for before in cases {
         let plan = plan(&before).unwrap();
-        let probes = match &plan {
-            Plan::Nudge(probes) => probes.clone(),
-            Plan::Store(probe) => vec![probe.clone()],
-        };
+        let Plan::Nudge(probes) = plan.clone();
         for probe in probes {
             let mut lands = 0;
             for numbering in [Numbering::FromZero, Numbering::FromOne] {
@@ -787,15 +785,14 @@ fn every_write_is_harmless_whatever_the_numbering() {
                 lands += changed.len();
                 assert!(changed.len() <= 1, "{before:?} {probe:?}");
                 for slot in changed {
-                    match (&before[slot], &after[slot], &plan) {
-                        (Set(was), Set(now), Plan::Nudge(_)) => {
+                    match (&before[slot], &after[slot]) {
+                        (Set(was), Set(now)) => {
                             assert_eq!((was.start, &was.days), (now.start, &now.days));
                             let moved = (i32::from(now.end.minutes())
                                 - i32::from(was.end.minutes()))
                             .rem_euclid(1440);
                             assert!(moved == 1 || moved == 1439, "{was:?} → {now:?}");
                         }
-                        (NotSet, Set(now), Plan::Store(_)) => assert_eq!(*now, widest()),
                         other => panic!("{other:?}"),
                     }
                 }
@@ -1151,10 +1148,7 @@ async fn a_put_back_that_does_not_show_is_said_and_can_be_checked_after_fixing_i
 
 #[tokio::test]
 async fn hours_changed_in_the_app_while_the_plan_is_read_are_never_overwritten() {
-    for (first, second, word) in [
-        (night(0), night(1), "change"),
-        (unset(0), unset(1), "store"),
-    ] {
+    for (first, second, word) in [(night(0), night(1), "change")] {
         let setup = setup(timers(first, second)).await;
         schedule(&setup, false);
         let state = Arc::clone(&setup.cloud.state);
@@ -1209,7 +1203,7 @@ async fn read_only_chargers_are_never_written() {
 }
 
 // ---------------------------------------------------------------------------
-// The experiment with no timer set (this household's charger)
+// The experiment with no timer set
 // ---------------------------------------------------------------------------
 
 /// The charger's schedule switch, as the charger reports it.
@@ -1218,138 +1212,31 @@ fn schedule(setup: &Setup, on: bool) {
 }
 
 #[tokio::test]
-async fn no_timer_set_and_the_schedule_on_nothing_is_written() {
-    let setup = setup(timers(unset(0), unset(1))).await;
-    schedule(&setup, true);
-    let ran = experiment_with(&setup, 10, Person::answering(&["store"])).await;
-    assert_eq!(ran.report.outcome, Outcome::Stopped);
-    assert_eq!(ran.report.cloud_writes, 0);
-    ran.assert_says("No timer is set on the charger, and its schedule is switched ON.");
-    ran.assert_says("this tool never switches it");
-    assert!(ran.asked.is_empty(), "not even asked");
-    // Nothing on the charger was written either (checked for every run).
-}
-
-#[tokio::test]
-async fn no_timer_set_stores_the_widest_one_says_where_and_sees_it_cleared() {
-    for first_timer_id in [0, 1] {
+async fn no_timer_set_the_experiment_does_not_run_and_says_how_to_set_one() {
+    // Storing a timer only ever answered the numbering, which is known:
+    // with nothing to move and put back, nothing is written, whether the
+    // schedule is on or off.
+    for on in [true, false] {
         let setup = setup(timers(unset(0), unset(1))).await;
-        schedule(&setup, false);
-        setup
-            .cloud
-            .state
-            .first_timer_id
-            .store(first_timer_id, Ordering::SeqCst);
-        let landed = if first_timer_id == 0 { 1 } else { 0 };
-        let state = Arc::clone(&setup.cloud.state);
-        // The person clears it on V2C's website, then presses Enter.
-        let person = Person::answering(&["store"]).then(
-            Some(""),
-            Some(Box::new(move || {
-                let mut reported = state.reported.lock().unwrap();
-                for (key, value) in unset(landed).as_object().unwrap() {
-                    reported[key] = value.clone();
-                }
-            })),
-        );
-        let ran = experiment_with(&setup, 20, person).await;
-        assert_eq!(ran.report.outcome, Outcome::Done, "{}", ran.said.join("\n"));
-        assert_eq!(timer_ids(&setup), ["1"], "one write");
-        let body = setup
-            .cloud
-            .calls()
-            .into_iter()
-            .find(|call| call.path == "/device/timer")
-            .and_then(|call| call.body)
-            .unwrap();
+        schedule(&setup, on);
+        let ran = experiment_with(&setup, 10, Person::answering(&["store", "change"])).await;
         assert_eq!(
-            body,
-            json!({ "timeStart": "00:00", "timeEnd": "23:59", "daysOfWeek": "1234567" })
-        );
-        ran.assert_asks("Type \"store\"");
-        ran.assert_says("STORES ONE TIMER, AND CANNOT REMOVE IT");
-        ran.assert_says("A timer from 00:00 to 00:00 might mean all day or never");
-        ran.assert_says("Open \"Programar carga\"");
-        let which = if landed == 1 { "second" } else { "first" };
-        ran.assert_says(&format!("timerId 1 changed the {which} timer"));
-        ran.assert_says("What is left: a timer that only you can clear.");
-        assert_eq!(
-            ran.report.numbering,
-            Some(if first_timer_id == 0 {
-                Numbering::FromZero
-            } else {
-                Numbering::FromOne
-            })
-        );
-        assert!(
-            ran.last().ends_with("Everything is as it was."),
+            ran.report.outcome,
+            Outcome::Stopped,
             "{}",
-            ran.last()
+            ran.said.join("\n")
+        );
+        assert_eq!(ran.report.cloud_writes, 0);
+        assert!(ran.asked.is_empty(), "not even asked");
+        ran.assert_says("No timer is set on the charger, so there is nothing to move");
+        ran.assert_says("that is known (0/1)");
+        ran.assert_says("activate a preset in V2C's app, or set a timer on V2C's website");
+        assert_eq!(timer_ids(&setup), Vec::<String>::new());
+        assert_eq!(
+            timers_now(&setup.cloud).unwrap(),
+            [ReportedTimer::NotSet, ReportedTimer::NotSet]
         );
     }
-}
-
-#[tokio::test]
-async fn a_stored_timer_not_cleared_is_the_last_thing_said() {
-    let setup = setup(timers(unset(0), unset(1))).await;
-    schedule(&setup, false);
-    let ran = experiment_with(&setup, 10, and_then_no(Person::answering(&["store"]))).await;
-    assert_eq!(
-        ran.report.outcome,
-        Outcome::PutRightByHand,
-        "{}",
-        ran.said.join("\n")
-    );
-    assert_eq!(
-        ran.last(),
-        "A timer is stored on the charger that was not there before: 00:00 to 23:59, every day, \
-         in the second timer (fields `_01`)."
-    );
-    // The person cleared nothing: it is still there.
-    assert_eq!(
-        timers_now(&setup.cloud).unwrap()[1],
-        ReportedTimer::Set(widest())
-    );
-}
-
-#[tokio::test]
-async fn the_schedule_switched_on_before_storing_stops_without_writing() {
-    let setup = setup(timers(unset(0), unset(1))).await;
-    schedule(&setup, false);
-    let charger = setup.charger.shared();
-    // Someone switches the schedule on while the person reads the plan.
-    let person = Person::default().then(
-        Some("store"),
-        Some(Box::new(move || charger.set("Timer", json!(1)))),
-    );
-    let ran = experiment_with(&setup, 10, person).await;
-    assert_eq!(
-        ran.report.outcome,
-        Outcome::Stopped,
-        "{}",
-        ran.said.join("\n")
-    );
-    assert_eq!(ran.report.cloud_writes, 0);
-    ran.assert_says("The charger's schedule has just been switched on: nothing was written.");
-}
-
-#[tokio::test]
-async fn no_timer_set_and_a_write_that_never_shows() {
-    let setup = setup(timers(unset(0), unset(1))).await;
-    schedule(&setup, false);
-    setup.cloud.state.applies.store(false, Ordering::SeqCst);
-    let ran = experiment_with(&setup, 10, and_then_no(Person::answering(&["store"]))).await;
-    assert_eq!(ran.report.outcome, Outcome::PutRightByHand);
-    assert_eq!(
-        ran.report.cloud_writes, 1,
-        "never the other numbering's write"
-    );
-    assert_eq!(
-        ran.last(),
-        "A timer may be stored on the charger that was not there before: 00:00 to 23:59, every \
-         day, in the second timer (fields `_01`) if the cloud numbers its timers 0/1, or in the \
-         first timer (fields `_00`) if the cloud numbers its timers 1/2."
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1378,14 +1265,21 @@ async fn the_tool_only_ever_sends_the_closed_list() {
     for (options, answers) in options.into_iter().zip(answers) {
         check(&setup, options, and_then_no(Person::answering(answers))).await;
     }
+    // With no timer set it writes nothing at all.
     schedule(&setup, false);
     set_reported(&setup.cloud.state, timers(unset(0), unset(1)));
+    let writes = setup.cloud.calls().len();
     check(
         &setup,
         experiment(10),
-        and_then_no(Person::answering(&["store"])),
+        and_then_no(Person::answering(&["store", "change"])),
     )
     .await;
+    assert!(
+        setup.cloud.calls()[writes..]
+            .iter()
+            .all(|call| call.path == "/device/reported")
+    );
 
     let calls = setup.cloud.calls();
     assert_only_the_closed_list(&calls, &["0", "1", "2"], CLOUD_KEY);
