@@ -15,7 +15,13 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 - Safe degradation from day one (see `AGENTS.md`, rule 7).
 
 ### v1.1 — Away from home
-- Remote access over iroh (NAT traversal, relay fallback).
+- Remote access over iroh (NAT traversal, relay fallback). Status: designed, not built (`docs/architecture/away-from-home.md`). In short:
+  - nothing is published, and phones learn the home's relay at home;
+  - an admin switches it on ("Use it away from home");
+  - strangers are ignored before the handshake;
+  - pairing stays home-only.
+
+  Waiting on the owner's decisions listed there. The first pull request (the gate before the handshake) needs none.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
 
@@ -41,7 +47,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 | Pairing & secure tunnel | Must be right without inventing crypto; local proxy on every platform | iroh (QUIC/TLS 1.3), design review before implementation |
 | Device APIs without a password (e.g. EV chargers on the home Wi-Fi) | Anyone on the network can already control them; their safety settings must never be touched by mistake | VESTA adds no exposure; drivers write only a closed list of everyday settings, tested (AGENTS.md rule 7) |
 | Tuya onboarding | `local_key` requires a one-time Tuya cloud account; several protocol versions (3.3/3.4/3.5); data points need per-category mapping | Acceptable for v1; not the showcase driver for new users |
-| Remote access behind CGNAT | Direct connection may fail; free relays are best-effort | Relay as plan B; WebRTC peer-to-peer for media |
+| Remote access behind CGNAT | Direct connection may fail; free relays are best-effort (n0 calls its public relays "suitable for development and testing") | Relay as plan B; WebRTC peer-to-peer for media. Which connections stay on plan B behind carrier-grade NAT is for the first real test to measure (`docs/architecture/away-from-home.md`, section 7) |
 | Doorbell hardware | Few models offer two-way audio that `go2rtc` supports natively | Pick a model only after a spike |
 | iPad as a wall panel | Apps can't turn the screen off; kiosk relies on Guided Access | Dim + black overlay; wake on device events |
 | iOS push | APNs keys can't be distributed in an open-source repo | ntfy first; relay later |
