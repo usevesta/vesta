@@ -71,9 +71,15 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
 
     private val context = activity.applicationContext
 
-    /** The network in use, told to Rust as it changes. */
+    /**
+     * The network in use, told to Rust as it changes. On the wall tablet
+     * the home's service tells the home itself while it keeps it running
+     * (with or without the panel); this tells it otherwise.
+     */
     private val network = NetworkWatch(context) { kind ->
-        trigger(PANEL_EVENT, JSObject().put("kind", "network").put("network", kind))
+        if (!HomeService.hubRunning) {
+            trigger(PANEL_EVENT, JSObject().put("kind", "network").put("network", kind))
+        }
     }.also { it.start() }
 
     /** `{"network": "local" | "mobile" | "unknown"}`: the network in use now. */
@@ -231,24 +237,20 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** The hub has started: the foreground service keeps it running. */
+    /**
+     * The panel's home has started (or the panel found it running): the
+     * foreground service keeps it running, and stops when it stops.
+     */
     @Command
     fun startHome(invoke: Invoke) {
         try {
-            HomeService.start(context)
+            HomeService.start(context, fromPanel = true)
             invoke.resolve()
         } catch (error: Exception) {
             // ForegroundServiceStartNotAllowedException: not in the foreground.
             Log.e(TAG, "could not start the home's service", error)
             invoke.reject(error.message)
         }
-    }
-
-    /** The hub has stopped. */
-    @Command
-    fun stopHome(invoke: Invoke) {
-        HomeService.stop(context)
-        invoke.resolve()
     }
 
     @Command

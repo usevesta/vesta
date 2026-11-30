@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- HomeService: keeps the home running while the screen is off. A smart
-         home hub watches and controls devices over the home's network, which
-         is what Android's `connectedDevice` type is for; it has no time limit
-         and may start again after the tablet starts. Its runtime condition is
-         one of the network permissions below (CHANGE_WIFI_MULTICAST_STATE). -->
+    <!-- HomeService: runs the home and keeps it running while the screen is
+         off, with or without the panel. A smart home hub watches and controls
+         devices over the home's network, which is what Android's
+         `connectedDevice` type is for; it has no time limit and may start
+         when the tablet has started. Its runtime condition is one of the
+         network permissions below (CHANGE_WIFI_MULTICAST_STATE). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Its quiet notice; asked at runtime on Android 13+. -->
@@ -18,6 +19,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Android's own "let it always run in the background?" dialog. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- HomeStarter: the home starts when the tablet has started. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!--
       Merged into the app's manifest. With a network security config present,
@@ -29,6 +32,19 @@
             android:name="com.usevesta.panel.HomeService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- Starts the home's service when the tablet has started
+             (HomeStarter.kt). Off until the home has run on this tablet: the
+             phone's build shares this file and has no home to start.
+             Android's own broadcast reaches it unexported. -->
+        <receiver
+            android:name="com.usevesta.panel.HomeStarter"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <!-- "Open VESTA when this tablet starts" (HomeScreen.kt): the panel's
              activity as the tablet's Home screen. Disabled until the person
