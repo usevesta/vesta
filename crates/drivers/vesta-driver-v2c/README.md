@@ -220,7 +220,10 @@ Only these, and nothing else in the answer:
 | `POST /device/timer?deviceId=<ID>&timerId=<N>` | any `2xx` | the write was accepted (then checked by the read above) |
 
 `programed` and every other field are ignored: whether the hours are on comes from the local
-`Timer`. If the timer fields are missing, the read fails and nothing changes.
+`Timer`. If the timer fields are missing, the read fails and nothing changes. On a real charger
+the answer was a plain object with every value a string
+([the first reading](#what-the-first-reading-settled-2026-11-30)); the other forms stay
+accepted.
 
 ### The design
 
@@ -273,12 +276,13 @@ That breaks rule 7, so it is not implemented.
 
 ### The key from the panel
 
-**Before the live check has been run, read this.** The key is put in from the panel, and a
-household that does gets the hours editor. Its **Save** has never met V2C's real cloud. The
-timers' numbering (`0/1` or `1/2`) and how soon the cloud's copy shows a write are what
-[the live check](#the-live-check) answers, and the driver may need correcting after it. Nothing
-here hides the editor until then: that is the owner's decision. Reading the hours (opening the
-editor) and the key's check use only `GET /device/reported`.
+**Until the live check's write experiment has been run, read this.** The key is put in from the
+panel, and a household that does gets the hours editor. Its **Save** has never met V2C's real
+cloud. The timers' numbering (`0/1` or `1/2`) and how soon the cloud's copy shows a write are
+what [the live check](#the-live-check) answers, and the driver may need correcting after it.
+Nothing here hides the editor until then: that is the owner's decision. Reading the hours
+(opening the editor) and the key's check use only `GET /device/reported`, which
+[the first reading](#what-the-first-reading-settled-2026-11-30) has met on a real charger.
 
 The key is made on the **v2c.cloud** website, not in the phone app: sign in with the charger's
 V2C account, open **User** (top left) → **API** → **Get token** (V2C support page "Get token ID
@@ -338,8 +342,9 @@ Hub.
 
 ### The live check
 
-The cloud part has only ever run against mocks. These are not known yet, and the live check
-answers them:
+Until 2026-11-30 the cloud part had only run against mocks. These were not known, and the live
+check answers them. [The first reading](#what-the-first-reading-settled-2026-11-30) answered #4
+for one charger and #5; #1, #2, #3 and #6 are still open:
 
 | # | Not known | Answered by |
 |---|---|---|
@@ -473,6 +478,30 @@ is #2: write it down. To go back to no timer, clear both on the website.
 **7. What to send back**: the tool's output from steps 2 to 4 (plain sentences; read it before
 sending: it holds no key, ID, address or network name) and `reported-shape.json`; your notes from
 steps 5 and 6. Nothing else: not the config file, not screenshots of the website or the app.
+
+#### What the first reading settled (2026-11-30)
+
+Step 2 on one real Trydan (firmware 2.5.2) and V2C's real cloud, on 2026-11-30, with the
+charger's schedule switched off (`Timer` = 0) and neither timer set. Only what it showed:
+
+- **The key**: one made on v2c.cloud as [above](#the-key-from-the-panel) was accepted by
+  `GET /device/reported`.
+- **#4**: the cloud answered for the ID the charger reports on the home network. For this
+  charger the cloud's `deviceId` is its local `ID`; one charger does not show it is always so.
+- **#5, the answer's shape**: one plain JSON object, not wrapped in a list or a `data` field and
+  not sent as text inside a JSON string. 94 fields, **every value a string** (hours and minutes
+  too). All ten timer fields the driver reads were there (`hourstart`, `minutestart`, `hourend`,
+  `minuteend`, `daysofweek`, with `_00` and `_01`). The shape (names and types, no values) is
+  kept as a fixture with made-up values, `fixtures/cloud-reported.json`, and the driver reads the
+  hours from an answer of exactly that shape
+  (`tests::reads_the_hours_from_an_answer_shaped_like_the_real_clouds`).
+- **#5, a timer not set**: hours and minutes `"0"`, days `"8"`, for both timers; the driver read
+  both as not set. V2C's website showed the same two timers with no day selected and 00:00 to
+  00:00, so the website and the cloud's copy agreed.
+- **The daily limit**: the cloud's answer gave it as 1000 calls a day, as documented.
+
+It did not show a timer that is set, nor anything about writes (#1, #2), how fast changes reach
+the copy (#3), or days past midnight (#6). The write experiment (step 3, case *a*) is next.
 
 ## How it behaves
 
