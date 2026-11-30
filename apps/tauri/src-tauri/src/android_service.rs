@@ -25,9 +25,16 @@ use crate::hub::{self, StartedBy};
 /// Starts the home kept in `data_dir` (the app's data folder, the same one
 /// the panel uses), or finds it running. `false` if it cannot run: the
 /// service then says the home stopped (AGENTS.md rule 7) and the log says
-/// why.
-pub fn start(data_dir: PathBuf) -> bool {
+/// why. `context_handed_over`: Android's context reached `ndk-context`
+/// (`crate::entry`).
+pub fn start(data_dir: PathBuf, context_handed_over: bool) -> bool {
     crate::init_logging();
+    if !context_handed_over {
+        tracing::warn!(
+            "Android's context was not handed over: until a panel opens, use away from home may \
+             find no DNS server"
+        );
+    }
     caught("start the home", false, || {
         match hub::home(&data_dir, StartedBy::Service) {
             Ok(_) => true,

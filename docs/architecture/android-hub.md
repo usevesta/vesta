@@ -217,9 +217,10 @@ and declares four native methods; `apps/tauri/src-tauri/src/entry.rs` exports th
   Java can call must be exported under its exact JNI name, `#[unsafe(no_mangle)]`, which Rust
   counts as unsafe code (two such names could clash), and there is no safe way to give Java a
   native method. So `entry.rs` is allowed `unsafe` code, the only module in the workspace that
-  is, and it holds nothing but argument conversion: four functions of two to four lines, each
-  reading its arguments with the `jni` crate's safe API (one Java string, the data folder) and
-  calling safe code. Tauri's own entry point (`#[tauri::mobile_entry_point]`, which generates
+  is, and it holds nothing but argument conversion and one hand-over: four functions of two to
+  six lines, each reading its arguments with the `jni` crate's safe API (a Java string, the data
+  folder; the application context) and calling safe code, and one `unsafe` call giving Android's
+  context to `ndk-context` ([below](#androids-context-for-a-home-the-service-started)). Tauri's own entry point (`#[tauri::mobile_entry_point]`, which generates
   the symbols Tauri's activity and iOS's launcher look up) moved into the same module: before,
   `lib.rs` allowed `unsafe` code in the whole crate on Android and iOS for it.
 - **`jni`** (0.21, no default features) is a direct dependency of the app with `hub` on Android
@@ -247,22 +248,40 @@ and declares four native methods; `apps/tauri/src-tauri/src/entry.rs` exports th
   redirects it later, its pipe replaces this one, which ends. `adb logcat -s RustStdoutStderr:V`
   shows the home whoever started it.
 
-### Not yet: Android's context for a home the service started
+### Android's context for a home the service started
 
 Some native libraries the link uses read Android through JNI with the process's "Android context"
 (`ndk-context`): iroh's DNS reader (the system's DNS servers, from `LinkProperties`) and `netdev`
 (extras about network interfaces). Tauri's Android glue (tao) sets that context when the panel's
-first activity is created, and asserts that nobody set it before; nothing sets it when the service
-starts the home first. Then, seen on the emulator (a debug build given a placeholder relay,
-`VESTA_RELAYS=https://relay.example.invalid`, so the away endpoint runs without contacting any
-real relay): after a restart, "android context was not initialized" (caught by iroh) and "failed
-to read system DNS configuration": the away endpoint, which uses the system's DNS only
-(`FallbackMode::Never`), has no DNS server, so it cannot resolve its relays until the network
-changes after a panel opened. Started by the panel, the same build reads the system's DNS
-without a warning. The home, the panel and phones at home are not affected (no DNS); use away
-from home (relays, on by default in release builds) is. Fixing it means setting the context
-before tao does without breaking tao's assertion: a decision for the owner (the pull request
-lists the options).
+first activity is created; nothing did when the service started the home first. Then, seen on the
+emulator with a debug build given a placeholder relay (`VESTA_RELAYS=https://relay.example.invalid`,
+so the away endpoint runs without contacting any real relay): "android context was not
+initialized" and "failed to read system DNS configuration". The away endpoint uses the system's
+DNS only (`FallbackMode::Never`), so it had no DNS server and could not resolve its relays: use
+away from home did not work after a restart or a crash until a panel had opened and the network
+changed.
+
+Now `NativeHome.start` also takes the **application** context (never the service itself), and
+`entry.rs` hands it, with the process's Java VM, to `ndk-context` before the home starts, as
+tao does (it too gives the application context). Both libraries that read it only ask it for
+system services (`CONNECTIVITY_SERVICE`, `WIFI_SERVICE`) and network details; nothing in the
+build needs an Activity from it (tao's and Tauri's own activity handling go through their own
+records, not `ndk-context`; wry, the barcode scanner and VESTA's plugins do not read it).
+
+tao sets the context once per process, but `ndk-context` itself asserts that nobody set it
+before, so the service setting it first would end the app as the panel opens. The workspace
+therefore builds a **patched copy of `ndk-context` 0.1.1** (`vendor/ndk-context`,
+`[patch.crates-io]`, pinned to that exact version): the first context set stays (behind a
+`OnceLock`, no data race) and setting it again does nothing, where the original panics. Its code
+differs from upstream only in `src/lib.rs`, in lines marked `VESTA:`; the published crate ships
+no licence files, so both come from the upstream repository at the same commit, and its README
+says where the copy comes from and when it can be deleted.
+Cargo only warns when a patch stops applying (say, once Tauri moves to another `ndk-context`),
+and the original crate would then end the app as the panel opens after the service: a test
+fails then instead (`apps/tauri/src-tauri/tests/patched_ndk_context.rs`: one `ndk-context` in
+the lock file, the copy's version, no registry source, no unused patch; and the copy's source
+still keeps the first context and asserts nothing, should it ever be refreshed from upstream).
+A test calling the copy would need `unsafe` code in a test, so it reads the source instead.
 
 ## What only Device Owner can do
 

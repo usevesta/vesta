@@ -10,6 +10,8 @@
 
 package com.usevesta.panel
 
+import android.content.Context
+
 internal object NativeHome {
     init {
         // The app's library, the one Tauri loads for the panel (its crate's
@@ -20,9 +22,12 @@ internal object NativeHome {
     /**
      * Starts the home kept in [dataDir] (the app's data folder: the one
      * Tauri gives the panel), or finds it running. Blocks while it starts;
-     * false if it cannot run (the log says why).
+     * false if it cannot run (the log says why). [context] must be the
+     * application context: the library keeps it for the process's life and
+     * gives it to the native libraries that read Android through it (DNS
+     * servers, network interfaces), as Tauri does with the first activity.
      */
-    @JvmStatic external fun start(dataDir: String): Boolean
+    @JvmStatic external fun start(dataDir: String, context: Context): Boolean
 
     /** Blocks until the home running now has stopped (at once if none runs). */
     @JvmStatic external fun waitUntilStopped()

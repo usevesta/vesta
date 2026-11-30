@@ -227,9 +227,10 @@ class HomeService : Service() {
         starting = true
         NativeLog.follow()
         val dataDir = dataDir.absolutePath
+        val context = applicationContext
         Thread({
             val started = try {
-                NativeHome.start(dataDir)
+                NativeHome.start(dataDir, context)
             } catch (error: LinkageError) {
                 // Not the wall tablet's build: there is no home in it.
                 Log.e(TAG, "this app has no home to run", error)

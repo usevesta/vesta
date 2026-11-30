@@ -21,7 +21,7 @@ path = "src/main.rs"
 default = []
 # Run the Hub in-process (wall tablet, desktop panel), with the home's link
 # to its phones, announced on the home network. Never on iOS.
-hub = ["dep:jni", "dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c", "vesta-link/hub", "vesta-link/mdns"]
+hub = ["dep:jni", "dep:ndk-context", "dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c", "vesta-link/hub", "vesta-link/mdns"]
 
 [build-dependencies]
 tauri-build.workspace = true
@@ -76,6 +76,11 @@ base64.workspace = true
 # crate's safe API. Already in the build (Tauri's Android glue uses this
 # version).
 jni = { workspace = true, optional = true }
+# And hands Android's context to the native libraries that read it (iroh's
+# DNS reader, `netdev`) when it starts the home before the panel; Tauri's
+# glue does with the panel's first activity. The workspace's patched copy
+# (vendor/ndk-context), already in the build.
+ndk-context = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 # Tauri's own scanner for the code on the wall panel (registered only

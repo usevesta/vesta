@@ -23,8 +23,10 @@ mod android_home;
 #[cfg(all(feature = "hub", target_os = "android"))]
 mod android_service;
 // Where Android and iOS enter this library: the symbols their launchers look
-// up are `#[unsafe(no_mangle)]`, so this one module is allowed `unsafe` code
-// (the only one in the workspace), and nothing in it but argument conversion.
+// up are `#[unsafe(no_mangle)]`, and the home's service hands Android's
+// context to `ndk-context` there, so this one module is allowed `unsafe` code
+// (the only one in the workspace), and nothing in it but argument conversion
+// and that hand-over.
 #[cfg(mobile)]
 #[allow(unsafe_code)]
 mod entry;
