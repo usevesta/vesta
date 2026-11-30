@@ -1,6 +1,13 @@
 # Reaching the home away from home
 
-Status: **design, revised after an adversarial review; for the owner's decisions. Only the plan's first pull request is built: the gate and the separate pools, which need no decision (`pairing.md`, "Implementation status"); a real home still has no relay.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
+Status: **design, revised after an adversarial review; the owner's decisions taken on 2026-11-30 ([Decisions](#decisions-taken-by-the-owner-2026-11-30)), three of them against the recommendation. Built so far:**
+- **The gate and the separate pools** (the plan's first pull request, `pairing.md`, "Implementation status").
+- **The rest is being built in the order of section 9:**
+  - the home reachable away;
+  - the phone's side;
+  - the switch and the words.
+
+Reaching the home away from home is the roadmap's v1.1, first line. This document says what to build and why, what it changes for an attacker, how it is tested, and the order of the pull requests. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
 
 ## Why now
 The phone's app has joined and used a home on a real iPhone. Taken off the home's Wi-Fi, that iPhone could not find the home. That is v1 working as designed: both endpoints use `RelayMode::Disabled` with no address lookup, the phone only dials home-network addresses (`client.rs`, `connect_within`), and the home refuses anything that does not arrive over IP before the handshake (`host.rs`, `accept_loop`). It is also the first thing a household tries.
@@ -16,7 +23,7 @@ Not reopened here; the design is built on it.
   - a client endpoint per home, so a relay cannot link homes that share a phone.
 
 ## The design in one paragraph
-Nothing is published. The home holds one connection to a relay, and only once an admin has switched on "Use it away from home". Each phone learns that relay from the home over the link while it is at home, and keeps it next to the addresses it already caches. Away, a phone dials the home's key through that relay. iroh then tries to punch a direct path, and the relay carries the traffic only when that fails. Before any handshake, the home drops whatever comes through a relay from a key that is not one of its current phones. Strangers never reach a handshake, and can never take the room the home network's own connections need. What iroh's QUIC layer still answers by itself, before VESTA sees anything, is stated plainly: someone with the home's key can tell whether it is online ([section 3](#3-what-changes-for-an-attacker)). Pairing stays impossible from outside on every path. At home nothing changes: the phone tries the home network first and contacts no relay while the home answers there.
+Nothing is published. From its first start, the home holds one connection to a relay, unless an admin has switched "Use it away from home" off. That connection belongs to a second endpoint used only from away; the endpoint phones use at home stays exactly as it is today. Each phone learns the home's relays from the home over the link while it is at home, and keeps them next to the addresses it already caches. The list is a value a payload can carry too, so an invitation can hand it over later (designed separately). Away, a phone dials the home's key through that relay. iroh then tries to punch a direct path, and the relay carries the traffic only when that fails. Before any handshake, the home drops whatever comes through a relay from a key that is not one of its current phones. Strangers never reach a handshake, and can never take the room the home network's own connections need. What iroh's QUIC layer still answers by itself, before VESTA sees anything, is stated plainly: someone with the home's key can tell whether it is online ([section 3](#3-what-changes-for-an-attacker)). Pairing stays impossible from outside on every path. At home nothing changes: the phone tries the home network first and contacts no relay while the home answers there.
 
 ## 1. How a phone that is away finds its home
 
@@ -65,7 +72,7 @@ A phone already has the home's key (its `EndpointId`). To dial it from elsewhere
 - **Publishing IP addresses** (`AddrFilter::unfiltered`): puts the home's public address in a public record, and is useless behind carrier-grade NAT. No.
 - **The Mainline DHT** (`iroh-mainline-address-lookup`, a separate crate not in `Cargo.lock`): no single operator, but the record is public to anyone, and DHT nodes see the home's address when it publishes. Worse than (a).
 - **A record only phones can find**: published under a key derived from the lookup secret, as the home's multicast DNS name is. iroh does not offer this: its publisher signs with the endpoint's own key, and the record's name is that key. It would mean signing pkarr packets ourselves (`iroh-dns`). Every phone that knows the secret could then sign too, removed ones included, and point the others at nothing. Not now.
-- **n0's authenticated relays (Iroh Services):** access by token. A token shipped in an open-source app is not a secret. That is for a project-run relay to weigh ([decision 5](#decisions-for-the-owner)), not a way to find the home.
+- **n0's authenticated relays (Iroh Services):** access by token. A token shipped in an open-source app is not a secret. That is for a project-run relay to weigh ([decision 5](#decisions-taken-by-the-owner-2026-11-30)), not a way to find the home.
 
 **What hiding buys, honestly.** n0 runs four public relays, so someone who has the home's key can try all four whether or not anything is published. Publishing nothing does not hide a home from someone who already has its key. What it removes is:
 - a second service;
@@ -75,44 +82,58 @@ A phone already has the home's key (its `EndpointId`). To dial it from elsewhere
 
 With a self-hosted relay, it hides the home as well.
 
-**Recommendation: (b).** It costs one message on the link and a few bytes in `homes.json`. Every phone added after the change learns the relay when it joins (pairing is always at home). Phones added before the change learn it the next time they connect at home.
+**Decided: (b)** (the owner, 2026-11-30, as recommended). It costs one message on the link and a few bytes in `homes.json`. Every phone added after the change learns the relays when it joins (pairing is always at home). Phones added before the change learn them the next time they connect at home.
 
-### Common to both: the home's endpoint once it is switched on
-- **The relays:** `RelayMode::Custom` with the configured list: n0's four by default, or the household's own relay, which replaces them rather than adding to them. With the switch off it stays `RelayMode::Disabled`, as today.
+**The relay list also travels in a payload.** The owner asked about inviting someone who is not at home. That collides with "pairing stays home-only" and is designed separately. What it asks of this design: whatever a phone needs to reach the home from away must be something a payload can carry, not only something learned over the link. So the list has a compact binary form next to its JSON one:
+- `count (1 byte) ‖ for each relay: length (1 byte) ‖ host[:port]`, `https://` implied;
+- strict decoding: at most 6 relays, no empty or unknown entries, nothing left over.
+
+An invitation's payload can embed it unchanged. Nothing here loosens pairing: the QR code still carries home-network addresses only, and the pull requests of this plan keep pairing home-only.
+
+### The home's second endpoint, for away
+The home keeps the endpoint it has today, unchanged: `RelayMode::Disabled`, the port it remembers (`link.json`), and the address in the QR code and in the home's multicast DNS name. For use from away it runs **a second endpoint** with the same key:
+- **The relays:** `RelayMode::Custom` with the configured list. The default list lives in one place (`away::default_relays`): n0's four production relays today, with room for the project's own relay in front of them, if one is chosen for a release (decision 5). A household's own relay replaces the list rather than adding to it.
+- **Its own port:** any free one, on every interface. QUIC address discovery with the relays maps *this* port on the router or the carrier's NAT, never the home endpoint's.
+- **Use only, never pairing:** it accepts `vesta/api/1` alone. `vesta/pair/1` is not one of its protocols, so the TLS handshake refuses a pairing there before the hook is even asked: pairing stays home-only by construction, on top of the hook's address check.
+- **The same gate and pools:** both endpoints share one gate, one copy of the phones' keys and one set of pools.
+- **Switching it off and on** starts or stops this endpoint alone. Connections at home are not touched, and nothing about the home network changes.
+- **A relay only finds one endpoint per key:** the home's key is connected to a relay from this endpoint only, so a phone dialling through the relay always reaches it.
 - **Nothing is published or resolved:** no address lookup service (`clear_address_lookup`), so the home publishes nothing and resolves nothing.
 - **DNS:**
   - The relays' host names are resolved by the system's resolver only.
   - iroh's DNS resolver falls back by default to Cloudflare, Google and Quad9 when every system resolver fails (`FallbackMode::Deferred`). The link sets `FallbackMode::Never`.
 - **Probes:** iroh's network report sends HTTPS latency probes and a captive-portal check (`/generate_204`) to the relays in the list, and learns its public address from them (QUIC address discovery, UDP port 7842). It talks to the relays in its list and to no one else, so the defaults stay.
 - **No port mapping:** iroh's port mapper (UPnP, NAT-PMP, PCP) is not compiled in (`default-features = false`) and stays out. It would open a port on the household's router by itself. Behind carrier-grade NAT it would only map the router's own outer address, which is itself behind the carrier's NAT, unless the carrier offers PCP. That is listed as a later option, not part of this design.
-- **No waiting for the relay:** the home never waits for the relay to start. `bind` returns before a relay is chosen, and the link never calls `Endpoint::online`. A home with no internet starts and serves its phones at home as it does now.
+- **No waiting for the relay:** the home never waits for the relay to start. `bind` returns before a relay is chosen, and the link never calls `Endpoint::online`. A home with no internet starts and serves its phones at home as it does now: the home endpoint has no relay at all, and the second endpoint retries in the background (checked: [section 4](#4-the-homes-side)).
 - **Pairing stays relay-free:** the phone's pairing endpoint keeps `RelayMode::Disabled`, and the QR code keeps home-network addresses only, never a relay.
+- **DNS on Android:** with no public fallback, iroh's resolver must be able to read the system's DNS settings. On some Android versions it can do so only after the app has handed it the JNI context (`install_android_jni_context`). The tablet's app does that before starting the hub; without it the relays' names would not resolve there.
 
-## 2. On by default, or switched on by an admin
+## 2. On by default, switched off by an admin
 
-| | On by default | An admin switches it on ("Use it away from home") |
-|---|---|---|
-| The household | Phones work away from home from the first day, with nothing to choose | One question, asked once at the end of the first run ("Use your home away from home?", two equal buttons) and kept in Settings. Until someone says yes, a phone away says the home can only be used at home, and on an admin's phone how to turn it on |
-| What leaves the home | From the first start: a connection to a relay held 24 hours a day (the operator sees the home's public address, and when its power or internet goes), the relays' host names in DNS, and the network report's probes | Nothing, until an admin decides. Off again: the connection is dropped at once |
-| Who can reach it | Anyone with the home's key can send to it through a relay. No stranger reaches a handshake, but they can tell whether the home is online, from the first day | Nobody from outside until it is on |
-| The dependency | Every home runs on a service n0 describes as "suitable for development and testing" ([decision 5](#decisions-for-the-owner)) | The same, but chosen |
-| `AGENTS.md` | Meets the appliance promise; bends "secure by default" | Meets "secure by default"; costs one tap of the appliance promise |
+**Decided: on by default** (the owner, 2026-11-30, against the recommendation): "It must be on out of the box, and an admin switches it off from the panel." A new home, and a home that updates to this version, can be used from away from its first start. There is no question at the end of the first run.
 
-**Recommendation: an admin switches it on, offered once at the end of the first run.** The installer, or whoever finishes setting up, gets the question at the moment the home is ready to use, with one sentence saying what it means. "Not now" leaves the home exactly as it is today. The cost: a home whose setter-up says "Not now" stays home-only until an admin finds the switch, and the phone says how to find it. A guest's phone is a separate question ([decision 3](#decisions-for-the-owner)).
+**What a household now gets, from the first start, without choosing it** (the costs listed before the decision, now true of every home):
+- **A connection to a relay held 24 hours a day.** The relay's operator (n0 by default) sees the home's key and public address all the time, and so when its power or internet goes.
+- **What leaves the home:** the relays' host names in DNS, and iroh's network report probing the relays every 20 to 26 seconds.
+- **Who can reach it:** anyone who knows the home's key can send to it through a relay. The gate lets no stranger reach a handshake ([section 3](#3-what-changes-for-an-attacker)), but they can tell whether the home is online. The key is in every code the panel has shown.
+- **What it depends on:** every home runs on a service n0 describes as "suitable for development and testing" ([decision 5](#decisions-taken-by-the-owner-2026-11-30)). At home nothing depends on it.
+- **`AGENTS.md`:** it meets the appliance promise. Rule 8, "secure by default", now means the gate, the pools and pairing at home only, no longer that nothing leaves the home network until someone decides.
 
-**What the household sees either way** is in [section 5](#what-the-person-sees). On the panel the switch reads:
+**The household is told, once and plainly.** At the end of the first run, a sentence and where to change it, not a question:
+- **en:** "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, a service on the internet passes its messages along. It can't read them, but it can see when your home and your phones are online. To turn this off: Settings, Phones, Use it away from home."
+- **es:** "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, un servicio en internet le hace llegar los mensajes. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles. Para desactivarlo: Ajustes, Móviles, Usar fuera de casa."
+
+**The switch stays in Settings.** On the panel it takes the settings PIN, and from a phone it is for admins, like the other settings. It reads:
 - **en:** "Use it away from home". "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, a service on the internet passes its messages along. It can't read them, but it can see when your home and your phones are online."
 - **es:** "Usar fuera de casa". "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, un servicio en internet le hace llegar los mensajes. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles."
 
-**Changing it** is a setting: on the panel it takes the settings PIN, and from a phone it is for admins, like the other settings.
-- **Only the endpoint is rebuilt.** The list of phones, the in-memory removals not yet saved, and everything else the link holds stay as they are. Phones connected at that moment reconnect within seconds.
-- **Switching it off:**
-  - The home first tells its connected phones that it has no relay any more.
-  - Phones that were not connected keep trying the relay where the home no longer is, until they next connect at home, so that relay keeps seeing their key and address. Their attempts through a relay that has not answered for an hour back off to once every 10 minutes.
+**Switching it:**
+- **Off:** the home first tells its connected phones that it has no relay any more, then stops the second endpoint. Connections at home are untouched. Phones that were not connected keep trying the relay where the home no longer is, until they next connect at home, so that relay keeps seeing their key and address. Their attempts through a relay that has not answered for an hour back off to once every 10 minutes.
+- **On again:** the second endpoint starts, and connected phones are told the relays at once.
 
 ## 3. What changes for an attacker
 
-Today the home is reachable only from the home network: the router stands between it and the internet, and anything that does not arrive over IP is refused before the handshake. Once it is switched on, anyone who knows the home's key can put packets in front of it through any relay it may be on. The threat model's rows are extended in [`pairing.md`](pairing.md) ("Threat model"); this section is the reasoning behind them.
+Before this change the home was reachable only from the home network: the router stood between it and the internet, and anything that did not arrive over IP was refused before the handshake. Now that it is on by default, anyone who knows the home's key can put packets in front of it through any relay it may be on, from the home's first start. The threat model's rows are extended in [`pairing.md`](pairing.md) ("Threat model"); this section is the reasoning behind them.
 
 ### The gate before the handshake (new, and required)
 A packet that arrives through a relay carries the sender's key: the relay stamps every packet it forwards with the key that client proved it holds when it connected to the relay. iroh hands that key to the home **before** any handshake (`Incoming::remote_addr()` is `IncomingAddr::Relay { url, endpoint_id }`). The gate runs first on every `Incoming`, **before** the QUIC Retry that `accept_loop` sends today (otherwise every stranger would get a Retry back):
@@ -126,14 +147,14 @@ A packet that arrives through a relay carries the sender's key: the relay stamps
 4. **Over IP, two pools instead of one:**
    - Senders at home-network addresses get a pool that senders elsewhere can never use. Strictly, senders whose address *looks* like the home network's: neighbours behind a carrier that numbers its customers in `10.0.0.0/8` would land in it too, once something maps the home's port (relays on; iroh's port mapper stays out).
    - Everyone else gets their own pool, with Retry and 8 per source as today.
-   - This is needed because turning relays on also opens the home's port toward the internet. iroh learns its public address through the link's own socket (QUIC address discovery with the relays), which makes the router, or the carrier's NAT, map that port. Behind a NAT that filters by endpoint only (which RFC 6888 recommends for carrier NAT), or on IPv6 without a firewall, anyone who learns that address can send to the port.
+   - This is needed because turning relays on also opens a port toward the internet. iroh learns its public address through its own socket (QUIC address discovery with the relays), which makes the router, or the carrier's NAT, map that port. With the second endpoint, that is the away endpoint's port, never the home endpoint's. Behind a NAT that filters by endpoint only (which RFC 6888 recommends for carrier NAT), or on IPv6 without a firewall, anyone who learns that address can send to the port. Both endpoints share the pools.
    - With one shared pool, eight IPv6 /64 networks could hold all 64 handshakes, stalling each for 5 s, and keep phones out at home.
 5. **Anything else** (iroh's custom transports, or an address that maps to nothing, which iroh reports as an IP in its own `fd15:70a:510b::/48` range): ignored. That range must never count as the home network, although it is unique-local.
 6. **The gate reads a copy of the phones' keys** kept for it, not the home's lock, so a flood does not slow the hook or the panel.
 
 Two smaller changes to the hook, also in the first pull request:
 - **Address before window state.** For `vesta/pair/1` the hook checks the address before it checks whether a window is open. Today it checks the window first, so someone reaching the port from the internet could tell when "Add a phone" is open.
-- **Guests' paths** (if guests are for use at home only, [decision 3](#decisions-for-the-owner)): a guest's connection must be on the home network too, and the home closes it once none of its paths is on the home network any more. iroh adds and drops paths after the hook, and a guest at home receives the home's public address among the candidates. A path elsewhere next to one at home is no reason to cut: iroh tries every address it knows, and cutting then would throw guests at home off and back on in a loop (the code review found that; see below). **Not seen:** QUIC lets a client move a path to a new address (migration), iroh keeps the path's old address in view, and iroh 1.5 cannot turn migration off on the home's side. A modified phone could keep a guest's connection made at home going from away, until it ends. The same limit applies to telling a request "from away" for sensitive commands. To be raised upstream.
+- **Guests' paths.** Decided: guests may use the home from away too ([decision 3](#decisions-taken-by-the-owner-2026-11-30)), so `GuestReach::Anywhere` is the default: a guest gets in through a relay like a member, and its end time holds everywhere (the gate checks it against the clock for every relayed sender). The other answer, `GuestReach::AtHome`, costs nothing to keep and stays as an option of the link that nothing surfaces. With it, a guest's connection must be on the home network too, and the home closes it once none of its paths is on the home network any more. iroh adds and drops paths after the hook, and a guest at home receives the home's public address among the candidates. A path elsewhere next to one at home is no reason to cut: iroh tries every address it knows, and cutting then would throw guests at home off and back on in a loop (the code review found that; see below). **Not seen:** QUIC lets a client move a path to a new address (migration), iroh keeps the path's old address in view, and iroh 1.5 cannot turn migration off on the home's side. A modified phone could keep a guest's connection made at home going from away, until it ends. The same limit applies to telling a request "from away" for sensitive commands. To be raised upstream.
 
 **What it costs the home to refuse:**
 - A stranger's packet through a relay costs one set lookup and a small entry that iroh keeps for each (relay, key) pair it ever heard from and never frees. Made-up keys over weeks grow the home's memory slowly.
@@ -162,16 +183,39 @@ The home's key is in every code the panel shows. So anyone who once photographed
 | Directly from the internet | The hook requires a home-network address. `100.64.0.0/10` (carrier-grade NAT, also used by some VPNs) does not count as one: Rust's `Ipv4Addr::is_private` covers only `10/8`, `172.16/12` and `192.168/16`, and it should stay that way |
 | The code's addresses | The QR code carries home-network addresses only, never a relay or a public address |
 | 0-RTT | Unchanged: the home obtains a connection only after the complete handshake, and never calls `into_0rtt`. The phone keeps no TLS tickets ([section 5](#5-the-phones-side)) |
+| The away endpoint | It does not accept `vesta/pair/1` at all: the TLS handshake fails on the protocol, before the hook |
 | A relayed path that later becomes direct | A pairing connection can never start relayed (first row). The hook checks the paths at the end of the handshake, and a path iroh adds later is not checked again. Only a phone that was on the home network at the handshake gets that far, and its pairing endpoint has no relay to add |
 | A sender that looks like the home network | Some mobile carriers number phones in `10.0.0.0/8`. A phone on the same carrier as the home could arrive with a private address, if that carrier routes its private addresses between customers and the home's router has a port mapped toward the home (address discovery maps one). It would still need the code on the panel's screen (128 bits, rotating every 30 s, the window open). Possible in v1 only with a port forwarded by hand; recorded, not fixed |
 
 ### What else changes
 - **A removed phone** keeps the home's key, the lookup secret, the relay list and the home's public address from its last direct path. Through a relay it is ignored; it can still tell whether the home is online ([above](#what-the-gate-cannot-stop-yet)). Directly, it is where anyone who knows the home's public address is: the internet pool, and a handshake the hook refuses, after iroh has sent it the home's address candidates.
-- **A copied phone key** (the phone stolen unlocked, or malware with root, which is out of scope) works from anywhere until the phone is removed, no longer only on the home network. This is the largest change. Removal works at once, wherever the phone is. To keep the damage within reach:
-  - **Admins are told** the first time each phone uses the home from away. This is part of the fourth pull request, not a later hardening.
-  - **Sensitive commands** (unlock; open a door, gate or garage) are for the owner to rule on away from home ([decision 4](#decisions-for-the-owner)). Until the hardware-bound confirmation of `pairing.md`'s Planned hardening exists, the biometric check is the app's word, and a copied key does without it. The home can tell a request that came from away: the connection's path in use is not a home-network address. So it can refuse those commands from away, per request, with the same check it uses for the role.
+- **A copied phone key** (the phone stolen unlocked, or malware with root, which is out of scope) works from anywhere until the phone is removed, no longer only on the home network. This is the largest change. Removal works at once, wherever the phone is. **Admins are told** the first time each phone uses the home from away (the fourth pull request).
+- **Sensitive commands from away** (unlock; open a door, gate or garage). Decided: they work from away ([decision 4](#decisions-taken-by-the-owner-2026-11-30)), with what `AGENTS.md` demands for them anywhere: an authorized role (members and admins, never guests) and the biometric confirmation on the phone.
+
+  **Found while building on the decision:** the phone's app has no biometric check at all today. The door button asks for confirmation in a plain dialog, its comment says the biometric check happens "upstream", and nothing implements it on Android or iOS. The fourth pull request adds it (the system's biometric prompt before a sensitive command is sent). It is still the app's word: the home sees `confirmed: true` and cannot tell whether a face or a finger was checked.
+
+  **What a stolen unlocked phone can do from away, until it is removed:**
+  - everything its role allows (see every device, switch everything, run scenes; an admin's phone also the settings);
+  - a member's or admin's phone: open the doors, if the thief passes the phone's biometric prompt. The prompt asks for the phone's owner's face or finger and does not fall back to the passcode, so a thief who only knows the passcode cannot.
+
+  **What a copied key can do from away:** the same without any prompt, since a modified app simply sends `confirmed: true`. Keys sit in the Keychain and the Android Keystore, which do not give them up. On Windows and Linux they are `0600` files that same-user malware can read (`pairing.md`, "Keys, platform by platform").
+
+  **What limits it today:**
+  - the role (guests have no sensitive commands);
+  - removal, which takes effect at once wherever the phone is (the gate ignores it, the hook refuses it);
+  - the admins' notice of a phone's first use from away;
+  - an admin's switch to keep these commands for use at home ("Open doors only at home", off by default: the home tells a request from away by the path in use and refuses the command; see the limit on QUIC migration above).
+
+  **What the hardware-bound confirmation would take** (a plan, not built; `pairing.md`, Planned hardening):
+  1. At pairing, at home, the phone makes a second key: P-256, in the Secure Enclave on iOS (`kSecAttrTokenIDSecureEnclave`, access control `.biometryCurrentSet`), or in StrongBox or the TEE on Android (`setUserAuthenticationRequired`, a strong biometric for every use). It registers the public half with the home.
+  2. For a sensitive command, the home sends a fresh challenge (random, valid for 30 s, single use) over the link.
+  3. The phone signs `challenge ‖ home id ‖ endpoint ‖ command` with that key, which the system releases only after the biometric check.
+  4. The home verifies the signature (RustCrypto `p256`) before running the command.
+  5. A phone without such a key (no biometrics enrolled, an older phone) gets no sensitive commands, or only at home, as the admin chooses.
+
+  It needs: native code on both platforms (iOS has no plugin of the phone's own yet), a new step on the wire, existing phones registering a key the next time they are at home, and the system's key attestation to be trusted (to know the key really is in hardware). Several days, and an owner's decision on attestation.
 - **A stolen wall tablet** (the home's secret key) can pass for the home from anywhere, not only on the home network. A relay keeps one connection per key and the newest wins (`SameEndpointIdConnected`), so the thief also pushes the real home off its relay while connected. Phones still get only data from a home, never HTML or JavaScript. The answer is the one `pairing.md` gives: the home set up again, and "Replace <home>" (v1.1).
-- **A fake home** (a malicious QR sticker) can give the phone a relay of its own. That relay then sees the phone's public address whenever the fake home is the one on screen and the phone is away. The phone accepts only `https` relay URLs with a plain host name, at most 4 of them, and dials them only for the home on screen.
+- **A fake home** (a malicious QR sticker) can give the phone a relay of its own. That relay then sees the phone's public address whenever the fake home is the one on screen and the phone is away. The phone accepts only `https` relay URLs with a plain host name or address and no path, at most 6 of them, and dials them only for the home on screen.
 - **What the home's relay connection reveals while it is held:**
   - **To the relay operator:** the home's key and public address, all the time, and so when its power or internet goes. Each phone's key for this home and its public address (a rough location). How long each of its connections lasts: iroh keeps the relay path open beside a direct one (a relay path is dropped after 30 s of silence, and iroh keeps it alive). Its traffic's timing and size while it is relayed.
   - **To the home's internet provider:** a long-lived TLS connection to a relay host name, and on direct paths the phones' public addresses.
@@ -182,6 +226,13 @@ The home's key is in every code the panel shows. So anyone who once photographed
 - **A relay can link homes that share a phone** only by address and time: each home has its own key on the phone, and one home is active at a time. A phone that switches homes within a minute shows two keys from one address.
 
 ## 4. The home's side
+
+**A home with no internet at all starts and works at home exactly as before.** This is checked, because the default changed:
+- **`vesta-hubd` and the wall tablet's app start the link the same way** (`LinkHost::start`). The home endpoint has no relay, so it binds and serves as before.
+- **The second endpoint binds without waiting for anything.** iroh's `bind` returns before a relay is chosen, and the link never waits for the relays.
+- **Relays unreachable, or their names not resolving:** iroh retries in the background and logs at debug and warning level. Nothing reaches the panel's screen: `GET /api/v1/pairing` stays available, and no error is shown.
+- **Tests:** a home whose relay cannot be reached (nobody listening on its port) and one whose relay's name cannot be resolved (a DNS server that never answers) both start within the time a home without relays takes. Phones pair, connect and use them at home, and their codes carry the same home-network addresses.
+
 
 | Kind of home | What holds the relay connection | What is not covered |
 |---|---|---|
@@ -224,7 +275,7 @@ Data and battery are not a concern on a wall. Reachability is: the real tablet m
 - **Alongside plan B, not after it.** On Wi-Fi, when the cached addresses fail, the lookup runs at the same time as the plan-B attempt. A home whose internet is down and whose address has changed must be found by name at once, not after a relay attempt times out (`AGENTS.md`, rule 7).
   - The cost: someone on a café's Wi-Fi sees the phone ask for the name once when it joins that Wi-Fi.
   - After that, while plan B reaches the home, there are no more lookups. While it does not, at most once a minute, as today.
-- **With the switch off, as today but never on mobile data.** Holding lookups back on Wi-Fi networks where the home was never reached needs a network's identity: its name needs location permission on both systems, so this is not proposed.
+- **With the switch off (an admin turned it off), as before this change but never on mobile data.** Holding lookups back on Wi-Fi networks where the home was never reached needs a network's identity: its name needs location permission on both systems, so this is not proposed.
 
 **iOS:**
 - Plan B goes to a relay on the internet, so on mobile data there is no Local Network question.
@@ -246,8 +297,9 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 |---|---|---|
 | Connected through plan B for more than 10 s (a quiet line under the home's name, gone when a direct path takes over) | "Reaching {{name}} the long way. It may be a little slower." | "Llegando a {{name}} por el camino largo. Puede ir algo más lento." |
 | Cannot reach the home, and the home can be used away from home | "Can't reach {{name}} right now" (as now). "This phone keeps trying. Check that it has internet. If it does, the wall panel may be off, or there may be no internet at home." | "Ahora mismo no se puede conectar con {{name}}" (as now). "Este móvil lo sigue intentando. Comprueba que tiene internet. Si lo tiene, puede que la pantalla de casa esté apagada o que en casa no haya internet." |
-| Cannot reach the home, and the home is for use at home only (the switch is off; the phone knows because the home gave it no relay) | "Can't reach {{name}} right now". "This phone keeps trying. {{name}} can only be used at home, on its Wi-Fi." On an admin's phone, also: "To use it from anywhere, turn on Use it away from home in the wall panel's Settings." | "Ahora mismo no se puede conectar con {{name}}". "Este móvil lo sigue intentando. {{name}} solo se puede usar en casa, con su wifi." En el móvil de un administrador, también: "Para usar {{name}} desde cualquier sitio, activa Usar fuera de casa en los ajustes de la pantalla." |
-| A guest's phone away, if guests are for use at home only ([decision 3](#decisions-for-the-owner)) | "As a guest, you can use {{name}} only when you're there, on its Wi-Fi." | "Como invitado, solo puedes usar {{name}} cuando estás allí, con su wifi." |
+| Cannot reach the home, and an admin has switched "Use it away from home" off (the phone knows because the home told it it has no relay) | "Can't reach {{name}} right now". "This phone keeps trying. For now, {{name}} can only be used at home, on its Wi-Fi." On an admin's phone, also: "To use it from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones." | "Ahora mismo no se puede conectar con {{name}}". "Este móvil lo sigue intentando. Por ahora, {{name}} solo se puede usar en casa, con su wifi." En el móvil de un administrador, también: "Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles." |
+| A door, gate or garage pressed from away while an admin keeps them for use at home ("Open doors only at home", off by default) | "{{door}} can only be opened at home." | "{{door}} solo se puede abrir en casa." |
+| The phone's biometric prompt before a sensitive command | "Confirm it's you to open {{door}}" | "Confirma que eres tú para abrir {{door}}" |
 | An iPhone taking the long way at home (Local Network off, as above) | Under the line above: "If you're at home, VESTA may not be allowed on your local network: Settings, VESTA, Local Network." | "Si estás en casa, puede que VESTA no tenga permiso para la red local: Ajustes, VESTA, Red local." |
 | A code scanned away from home | Unchanged: "You need to be at home, on the same Wi-Fi" | Unchanged: "Tienes que estar en casa, en la misma wifi" |
 
@@ -261,7 +313,7 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 - **Phones that have not connected at home since the change** have no relay to dial until they do once. Phones added after it learn it when they join.
 - **A self-hosted relay changed while phones are away** strands them until they next connect at home (section 1, (b)).
 - **"Removed" while away:** a removed phone away hears nothing, since answering it would hand it the home's addresses ([section 3](#the-gate-before-the-handshake-new-and-required)). It says it cannot reach the home, and hears "removed" once it is back on the home network. The same goes for a guest whose time is over: its own clock tells it so first.
-- **Sensitive commands from away**, if the owner rules them out ([decision 4](#decisions-for-the-owner)): the door stays shut from the street. The phone says so on the button, and the person uses their key.
+- **Sensitive commands from away, when an admin keeps them for use at home** ("Open doors only at home", off by default): the door stays shut from the street, the phone says so on the button, and the person uses their key.
 - **Heavy things over plan B** (a large picture on a screen, many tiles at once) are slowed by the relay's limits. Commands and states are small.
 
 ## 7. Homes behind carrier-grade NAT
@@ -318,14 +370,20 @@ Every endpoint gets an explicit `RelayMode::Custom` with that relay, so no test 
 14. **Lookups:** none while the platform says mobile data (the network kind injected), and none while a plan-B connection lasts. On mobile data, no packet goes to a cached home-network address.
 15. **0-RTT:** the phone's plan-B endpoint keeps no TLS tickets, and a second connection sends no early data.
 
-**By the owner, for real.** A real iPhone on mobile data, against `vesta-hubd --home` on a Mac at home:
+**No test, example or development run contacts a real relay by default.**
+- **The link's library default is no relay** (`LinkOptions::away` is `None`). Every test and example that does not ask for one runs without, and the tests that do ask for one use the relay for tests on loopback.
+- **`vesta-hubd` and the app turn "Use it away from home" on by default in release builds only.** In a debug build, which is what `cargo test`, the end-to-end tests, `vesta-hubd --dev` and `pnpm tauri dev` run, the default list is empty unless a developer asks for it.
+- **A developer turns it on deliberately** with `VESTA_RELAYS=default` (n0's list) or `VESTA_RELAYS=https://relay.example` (their own). For `vesta-hubd` that is the environment of the run. For an Android or iOS debug build it is the environment of the build, since an app on a device has none of its own.
+- **Tests check this:** a debug build's default is empty, and a release build's is the default list (the decision is one function, `away::default_for_build`).
+
+**By the owner, for real.** A real iPhone on mobile data, against `vesta-hubd --home` on a Mac at home (a debug build, run with `VESTA_RELAYS=default`):
 - the hub on a spare port (not 18450, 18620 or 8080);
 - the Mac kept awake (`caffeinate`), in a home behind carrier-grade NAT (the case to measure);
 - n0's public relays (or the relay chosen in decision 5).
 
 The run must show, and write down:
-1. **The switch off:** the Mac's hub holds no connection outside the home network (`lsof -i -n -P` on the process: the link's UDP sockets and multicast DNS only). On mobile data the iPhone says the home can only be used at home, and on the admin's phone how to turn it on.
-2. **The switch on:**
+1. **The switch off** (an admin switched it off): the Mac's hub holds no connection outside the home network (`lsof -i -n -P` on the process: the link's UDP sockets and multicast DNS only). On mobile data the iPhone says that for now the home can only be used at home, and on the admin's phone how to turn it on again.
+2. **The switch on** (the default):
    - the hub holds one TLS connection, to one relay of the list;
    - its DNS questions are for the relays' names only;
    - nothing goes to `dns.iroh.link`.
@@ -338,12 +396,14 @@ The run must show, and write down:
 7. **The hub restarted while the iPhone is away:** the seconds until the iPhone is back.
 8. **Removed from the panel while away:** the iPhone is cut off at once and says it cannot reach the home. Back on the home's Wi-Fi, it says it was removed.
 9. **A code read from the panel by a phone on mobile data:** "You need to be at home, on the same Wi-Fi", and the panel lists no new phone.
-10. **The switch turned off while the iPhone is away:** within seconds the iPhone says the home is for use at home, and the Mac's relay connection is gone.
-11. **The relays made unreachable from the Mac** (its firewall): at home the iPhone keeps working; away it says it cannot reach the home, in the words above.
-12. **iOS on mobile data:**
+10. **The switch turned off while the iPhone is away:** within seconds the iPhone says that for now the home is for use at home, and the Mac's relay connection is gone. Turned on again: the iPhone is back without being at home.
+11. **A door opened from mobile data**, with the iPhone's biometric prompt, and with "Open doors only at home" on: the button says the door can only be opened at home.
+12. **The relays made unreachable from the Mac** (its firewall): at home the iPhone keeps working; away it says it cannot reach the home, in the words above.
+13. **iOS on mobile data:**
     - whether iOS asks its Local Network question or blocks anything;
     - after a minute in the background, the seconds until the panel is live again.
-13. **The Android tablet, when there is one:** a night in Doze with the screen off, counting relay reconnections in the log, and a phone on mobile data reaching it in the morning.
+14. **A guest's iPhone on mobile data** (a guest until tomorrow): it reaches the home, cannot open a door, and is cut off at its end time.
+15. **The Android tablet, when there is one:** a night in Doze with the screen off, counting relay reconnections in the log, and a phone on mobile data reaching it in the morning.
 
 ## 9. The implementation plan
 Each is one pull request with its tests, in this order.
@@ -358,15 +418,17 @@ Each is one pull request with its tests, in this order.
    - **Needs the owner:** no.
    - **Built**, with the guests' rule both ways (`GuestReach`, default at home only) so that decision 3 is a configuration. The forging relay (CI test 7) is covered by the hook and a unit test of the pools, not by a relay double. Early data through the relay is refused by the hook before anything is read. A replayed flight could not be tested on one machine (`pairing.md`, "Differences", 0-RTT).
 
-2. **A home that can be reached away (library, off by default).**
-   - `LinkOptions::away` (relays, or none).
-   - The endpoint as in [section 1](#common-to-both-the-homes-endpoint-once-it-is-switched-on).
-   - The home tells its phones its relays: in `PairResponse` (optional, so older phones ignore it), and after every connection and on change, on a one-way stream the home opens.
-   - An optional field in `homes.json` version 2.
-   - Switching rebuilds the endpoint only.
-   - **For a household:** nothing uses it yet.
-   - **Tests:** CI tests 9 to 11.
-   - **Needs the owner:** decision 1.
+2. **The home reachable away (library; the apps keep it off until 4).**
+   - The design updated with the owner's decisions (first commit).
+   - `away::RelayList`: the list, its JSON form and its payload form (for invitations, later), with strict checks; `away::default_relays`, the one place the default list lives.
+   - The second endpoint (`LinkOptions::away`, `LinkHost::set_away`), sharing the gate and the pools, use only.
+   - The home tells its phones its relays: in `PairResponse` (optional, so older phones ignore it), and after every connection and on every change, on a one-way stream the home opens.
+   - The phone keeps them: an optional field in `homes.json` version 2.
+   - `GuestReach::Anywhere` as the default (decision 3).
+   - **For a household:** nothing yet: the apps do not pass `away`.
+   - **Tests:** CI tests 9 to 11, and a home with no internet (relay unreachable, its name not resolving).
+   - **Needs the owner:** decision 1 (taken).
+   - **Built** (`pairing.md`, "Implementation status"). The test relay's own access control counts who the relay hears from, so "switched off, the relay never hears from the home" is checked at the relay. With the second endpoint, a connection at home can no longer gain a relayed path, so the guests' path rule of the first pull request only matters for `GuestReach::AtHome`.
 
 3. **The phone: home network first, plan B after.**
    - The head start, and the home network tried on Wi-Fi or Ethernet only.
@@ -377,26 +439,23 @@ Each is one pull request with its tests, in this order.
    - Attempts through a relay that has not answered for an hour backed off to once every 10 minutes.
    - "The long way" in `LinkState`.
    - **Tests:** CI tests 1, 12 to 15.
-   - **Needs the owner:** decision 1.
+   - **Needs the owner:** decision 1 (taken).
 
-4. **The switch and the words.**
-   - The home's setting (admin-only, PIN on the panel) and the first run's question.
-   - Guests' and sensitive commands' rules from away, as decided.
+4. **The switch, the doors and the words.**
+   - The home's setting, on by default (a file in the home's folder; admin-only, PIN on the panel), and the notice at the end of the first run.
+   - `vesta-hubd` and the app with the hub pass it to the link: the default list in release builds, none in debug builds unless `VESTA_RELAYS` asks; the household's own relay as an option for now.
+   - Sensitive commands from away: the biometric prompt on Android and iOS phones (it does not exist yet), and "Open doors only at home" for admins, off by default.
    - Admins told of each phone's first use from away.
    - The phone's sentences in English and Spanish.
-   - `vesta-hubd`: a setting in the home's folder, and the self-hosted relay as a command-line option for now.
-   - The app with the hub.
-   - `network_change` from Android's callbacks (tablet and phone), and `NWPathMonitor` on iOS.
+   - `network_change` and the kind of network from Android's callbacks (tablet and phone); the JNI context for iroh's DNS on Android.
    - **Tests:** CI test 5, web unit tests, end-to-end against `vesta-hubd`, `apps/tauri` unit tests.
-   - **Needs the owner:** decisions 2, 3, 4 and 6.
+   - **Needs the owner:** decisions 2, 3, 4 and 6 (taken).
 
 5. **The real test** above, with its numbers written into this document, and the fixes it calls for.
    - **Tests:** by hand.
    - **Needs the owner:** decision 5, before a release.
 
-**Merging without the owner:**
-- Pull request 1 can be merged without any decision. It only tightens what the home accepts, and it is needed whatever is decided.
-- Pull requests 2 and 3 need only decision 1, and change nothing for a household until 4 switches them on.
+**Merging:** each can be merged on its own, in order. Pull requests 2 and 3 change nothing for a household until 4 passes the setting to the link.
 
 **Upstream, at iroh:** four requests, none blocking:
 - a filter before QUIC for relayed packets from senders the application does not list;
@@ -404,42 +463,34 @@ Each is one pull request with its tests, in this order.
 - the per-key entries freed;
 - turning migration off on the home's side, or an event when a path migrates.
 
-## Decisions for the owner
-In the order they block the work.
+## Decisions (taken by the owner, 2026-11-30)
+The owner read the six decisions and answered them. Three go against the recommendation; they are his to take, and he took them knowing the costs listed here before.
 
-1. **How a phone that is away finds its home** (blocks pull requests 2 and 3).
-   - **Recommendation:** (b), publish nothing; phones learn the home's relay at home.
-   - **Cost:** a phone that has not connected at home since the change cannot reach the home away until it does once. A self-hosted relay moved while phones are away strands them until they are home.
-   - **The alternative, (a):** relay changes are handled for free, but n0's DNS service then holds a public, timestamped record of the home and a log of its phones' lookups. It needs a second service to self-host, and (b)'s cache anyway.
-2. **On by default, or switched on by an admin** (blocks pull request 4).
-   - **Recommendation:** an admin switches it on, offered once at the end of the first run.
-   - **Cost:** one question for the setter-up. A home where nobody says yes stays home-only, and its phones say how to change that.
-   - **On by default costs:** every home holds a connection to n0 from its first start, and can be sent to by anyone with its key, before anyone chose it.
-3. **Guests away from home** (blocks pull request 4, and the gate's rule for guests).
-   - **Recommendation:** guests at home only, members and admins anywhere.
-   - **Cost:** a guest who stays for a week cannot check the home from the street. Guests have no sensitive commands anyway.
-   - **The alternative:** every phone anywhere, which widens what a guest's lost phone can do, until its end time.
-   - **How it is enforced:** not only by the relay gate. A guest's connection must be on the home network, and is closed once no path at home is left ([section 3](#the-gate-before-the-handshake-new-and-required)). Built both ways (`GuestReach`), default at home only. A modified phone can get around it by QUIC migration until iroh lets the home turn that off.
-4. **Sensitive commands away from home: unlock, and open a door, gate or garage** (blocks pull request 4).
-   - **Recommendation:** at home only, until the hardware-bound confirmation in `pairing.md`'s Planned hardening exists. An admin can allow them from away for the home, from Settings with the PIN.
-   - **Cost:** opening the gate for a delivery from the office does not work out of the box. The phone says so on the button.
-   - **Allowing them from away:** a stolen unlocked phone, or a copied key, opens the door from anywhere until it is removed. The biometric check is the app's word, not the home's.
-5. **Who runs the relay a household uses by default** (blocks a release, not the code).
-   - `AGENTS.md` names n0's public relays as the default. n0's own documentation says they are "suitable for development and testing" and recommends against "production workloads". They are rate-limited by amounts it does not publish, with "no uptime or performance guarantees", and n0 says it runs them "for the latest major version" of iroh.
-   - **Recommendation:** n0's public relays for development and the owner's test, and a decision before the first release, with the real test's numbers. The options:
-     - stay on them;
-     - a relay run by the project (a host, a domain, a monthly bill for the maintainers, and the project then sees what n0 would);
-     - n0's paid relays (an account for the project; its token in the app would not be secret);
-     - only a household's own relay.
-   - The self-hosted relay setting is built either way.
-6. **The words** (blocks pull request 4).
-   - **Recommendation:** the sentences in [section 2](#2-on-by-default-or-switched-on-by-an-admin) and [section 5](#what-the-person-sees).
-   - **Cost:** the setting's sentence says plainly that a service on the internet sees when the home and its phones are online, which some households will find off-putting. Saying less would not be honest.
+1. **How a phone that is away finds its home: (b), publish nothing.** As recommended.
+   - **Cost:** a phone that has not connected at home since the change cannot reach the home away until it does once. A household's own relay moved while phones are away strands them until they are home.
+   - **The owner's question:** what about inviting someone who is not at home? That is a new requirement (adding a phone from away, by invitation). It collides with "pairing stays home-only" and is being designed separately. Asked of this design: the relay list is a value a payload can carry ([section 1](#b-publish-nothing-the-phone-learns-the-homes-relay-at-home)). Pairing stays home-only here.
+2. **On by default.** Against the recommendation: "It must be on out of the box, and an admin switches it off from the panel."
+   - **Cost:**
+     - every home holds a connection to n0's relays from its first start, and n0 sees its public address and when it is on;
+     - anyone with the home's key (in every code the panel has shown) can tell whether it is online;
+     - every home depends on a service its operator calls "suitable for development and testing" to be used away.
+   - **What the household sees:** a sentence at the end of the first run and the switch in Settings ([section 2](#2-on-by-default-switched-off-by-an-admin)).
+3. **Guests from away too.** Against the recommendation: "A temporary guest must have access from outside."
+   - **Cost:** a guest's lost or copied phone can use the home from anywhere until its end time or its removal, not only from the home's Wi-Fi.
+   - **What holds:** the end time, everywhere (the gate checks it against the clock), and no sensitive commands for guests. `GuestReach::Anywhere` is the default; `AtHome` stays an option of the link that nothing surfaces.
+4. **Sensitive commands from away.** Against the recommendation: "You must be able to open from outside the home."
+   - **Cost:** a stolen unlocked phone that gets past its biometric prompt, or a copied key that needs none, opens the doors from anywhere until it is removed. The biometric check is the app's word until the hardware-bound confirmation exists ([section 3](#what-else-changes)).
+   - **What is built:** the role check as before, the biometric prompt on the phone (missing until now), and an admin's "Open doors only at home", off by default.
+5. **The relay: n0's public relays** for development and the owner's test; the choice for a release is open.
+   - **What n0 says:** the public relays are "suitable for development and testing", "we recommend that you do not use the public relays for production workloads", rate-limited by amounts n0 does not publish ("variable"), with "no uptime or performance guarantees", and run "for the latest major version" of iroh. That is what n0's documentation says (docs.iroh.computer, "Relays", "Add a relay", "Release policy"; iroh.computer, pricing), not a reading of it.
+   - **Built:** the default list lives in one place (`away::default_relays`), so it can become "the project's relay first, n0's after it" without touching anything else. A household's own relay stays a setting.
+6. **The words:** the drafted sentences, adapted to decisions 2, 3 and 4. They are listed in [section 2](#2-on-by-default-switched-off-by-an-admin) and [section 5](#what-the-person-sees), and again, every sentence in English and Spanish, in each pull request that adds them, so that the owner can change them there.
 
-Not asked, decided here (say if not):
+Decided here (say if not):
 - iroh's port mapper stays out;
 - a household's own relay replaces n0's rather than adding to them;
-- a home's relay list is at most 4;
+- a home's relay list holds at most 6 (n0's four, and room for the project's own);
+- the second endpoint for away, use only;
 - admins are told the first time each phone uses the home from away (pull request 4).
 
 ## Adversarial review
@@ -462,7 +513,7 @@ Each finding was checked against the sources before it was answered.
 | 4 | **Each made-up key costs memory iroh never frees** (`relay_addrs` in `iroh-1.5.0/src/socket.rs`), and the relay's single queue toward the home (512 packets, `iroh-relay-1.5.0/src/protos/relay.rs`) can be filled, blocking plan B, not only slowing it | **Confirmed and stated** in "What it costs the home to refuse". Eviction is the third upstream item. The home network is unaffected |
 | 5 | **"Guests at home only" cannot rest on the relay gate:** a guest at home receives the home's public address, and paths can be added after the hook | **Confirmed; the design changed.** A guest's connection must be on the home network, and is closed when a path off it appears (decision 3, CI test 5) |
 | 6 | **Privacy understated:** the relay path stays open beside a direct one (relay paths idle out after 30 s, `RELAY_PATH_MAX_IDLE_TIMEOUT`, and are kept); the plan-B endpoint holds its relay connection and runs network reports every 20 to 26 s while it lives; direct paths show each end's public address; QUIC's first packets carry `vesta/api/1`; phones away send to cached private addresses on every network | **Confirmed; stated, and the design changed.** The relay operator's and networks' rows now say so. The plan-B endpoint is closed, not only its connection, when the phone is home. The home-network attempt runs on Wi-Fi or Ethernet only. A neutral protocol name is noted as a later hardening |
-| 7 | **Rule 8:** sensitive commands from anywhere with a copied key are not discussed, and telling admins of a first use from away should not be deferred | **Agreed.** New [decision 4](#decisions-for-the-owner) (recommended: at home only until hardware-bound confirmation exists). The notice to admins moved into pull request 4 |
+| 7 | **Rule 8:** sensitive commands from anywhere with a copied key are not discussed, and telling admins of a first use from away should not be deferred | **Agreed.** New [decision 4](#decisions-taken-by-the-owner-2026-11-30) (recommended: at home only until hardware-bound confirmation exists). The notice to admins moved into pull request 4 |
 | 8 | **Lifecycle:** phones away when the switch goes off keep dialing the relay; rebuilding the endpoint must keep the in-memory removals; `homes.json` version 3 would make an older app refuse every home | **Agreed.** Switching off tells connected phones, and others back off to once every 10 minutes. Only the endpoint is rebuilt (CI test 9). The relays are an optional field of version 2, which an older app ignores and writes back without (they are relearned) |
 | 9 | **Rule 7 and the at-home rule:** a lookup only after plan B fails delays a home with no internet and a new address; addresses are saved only at connect, so a relayed start caches nothing; an iPhone without Local Network goes through n0 at home | **Agreed.** The lookup now runs alongside plan B on Wi-Fi (cost: one lookup seen per Wi-Fi joined). Paths are saved as they come into use. The iPhone case is stated as a deviation from "no cloud round-trip at home", with a hint to the person |
 | 10 | **Hardening:** iroh reports an unmapped address as an IP in `fd15:70a:510b::/48`, which `is_home_network` accepts as unique-local; custom transports should be ignored; the phone's plan-B endpoint needs `FallbackMode::Never`; the pairing hook says "window closed" before "not direct", telling an internet peer when "Add a phone" is open; Tailscale's IPv6 range counts as home network | **Adopted** in the first pull request: the range, custom transports, the hook's order. `FallbackMode::Never` on the phone is in the third. Tailscale's `fd7a:115c:a1e0::/48` is a v1 matter (the hub would have to be on the tailnet) and is recorded here rather than changed: a home that runs Tailscale on the hub lets its tailnet pair |
@@ -479,6 +530,21 @@ The gate was attacked the same way once built: a reviewer with only the diff, th
 | 3 | A guest whose time ended could get a relayed handshake for up to half a second (the gate's copy is refreshed on the tick), which would hand it the home's address candidates | **Fixed.** The copy holds each guest's end time and the gate compares it with the clock |
 | 4 | Section 3 said too much: noq also answers an Initial with a stale or foreign Retry token (`INVALID_TOKEN`); "no crypto" ignores the Initial keys QUIC derives; carrier neighbours in `10/8` look like the home network | **Corrected** in section 3. The token case needs a token given out over IP in the last 15 s, so it tells nothing new and is not pinned by a test |
 | 5 | Nits: an untyped refusal from `may_pair`; a clippy allowance in the builder | **Typed** (`PairRefusal`). The allowance stays: it keeps the tests' relay out of production code |
+
+### Review of the second pull request's code
+The home reachable away (the second endpoint, the relay list) was attacked the same way: a reviewer with only the diff, this design and iroh's sources. It found no way to pair from outside and no stranger past the gate.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | Phones connected through the relay were never told the switch went off: the news was sent, then the endpoint closed at once, and noq may drop data it has not delivered | **Fixed.** Phones connected through the endpoint that is going are told first and waited for (their acknowledgement, up to 2 s), then their connections close with a code of their own (`AWAY_OFF`) that the phone keeps as "no relay any more" even if the news was lost. Tested with a phone connected through the relay |
+| 2 | The new list was told before the new endpoint existed, nothing undid it if binding failed, a caller giving up halfway left it half done, and the old relay follower could publish after the switch | **Fixed.** Bind first; only a list somebody listens on is told. The follower is stopped before anyone is told. Each change runs in a task of its own under one lock |
+| 3 | One relay entry this version cannot use made the whole `homes.json` unreadable, or failed a pairing the home had already accepted | **Fixed.** Lists a phone receives are kept as text and read leniently (`RelayList::received`): what it cannot use is dropped, never an error. The strict check stays for a list an admin sets and for the payload form |
+| 4 | A list could point inside a network (private or loopback addresses, `localhost`, single-label names), and iroh would send fixed requests there, one of them in plain HTTP (the captive-portal check) | **Fixed.** A received list keeps only relays on the internet (a global address, or a name with a dot that is not a local one); loopback only from a home that is itself on loopback. The captive-portal check is off on the away endpoint. A name that *resolves* to a private address is for the phone's plan-B endpoint to refuse (its DNS answers filtered): the third pull request |
+| 5 | Nothing recorded that the link was shut down, so a later switch could start a second endpoint with the home's key | **Fixed:** a shut-down state that refuses to start |
+| 6 | Two lists sent close together could arrive out of order | **Fixed:** each carries a number; the phone keeps the later one |
+| 7 | A home could keep the phone rewriting `homes.json`, a slow stream could stall the learner, and the learner kept the connection open after the proxy stopped | **Fixed:** at most one write every 5 s (the latest kept), 5 s to read each message, and the learner ends with the home's activation |
+| 8 | "Nothing changes for a household" was not quite true: guests now default to "from away", so the watcher that kept them at home is off today | **As decided** (decision 3). Also fixed: the same list twice no longer restarts the endpoint |
+| — | Nits: a misleading error, a dropped endpoint not closed, a name with and without its final dot counted twice | **Fixed** (`LinkHostError::Away`, a close spawned on drop, one relay) |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.

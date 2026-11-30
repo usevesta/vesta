@@ -41,6 +41,7 @@
 //! beyond the home network. Multicast DNS stays on it (link-local multicast,
 //! never forwarded by a router).
 
+pub mod away;
 pub mod lookup;
 pub mod payload;
 mod wire;

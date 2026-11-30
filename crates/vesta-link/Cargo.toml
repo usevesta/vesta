@@ -103,5 +103,9 @@ required-features = ["hub", "client"]
 name = "mdns"
 required-features = ["hub", "client", "mdns"]
 
+[[test]]
+name = "away"
+required-features = ["hub", "client"]
+
 [lints]
 workspace = true

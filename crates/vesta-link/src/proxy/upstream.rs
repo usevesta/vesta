@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use vesta_core::pairing::PhoneRole;
 
 use crate::SecretKey;
+use crate::away::RelayList;
 use crate::client::{self, ClientOptions, ConnectError, Home, HomeConnection};
 use crate::homes::Homes;
 use crate::lookup::{self, Finder, LookupSecret};
@@ -125,6 +126,22 @@ pub(crate) struct Upstream {
     status: Arc<watch::Sender<LinkStatus>>,
     conn: Mutex<Option<Arc<HomeConnection>>>,
     nudge: Notify,
+    /// What learns from the home for as long as a connection lasts; ended
+    /// with this home's activation, so no connection outlives it.
+    learners: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        for task in self
+            .learners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
 }
 
 pub(crate) struct Settings {
@@ -189,6 +206,7 @@ impl Upstream {
             status,
             conn: Mutex::new(None),
             nudge: Notify::new(),
+            learners: Mutex::new(Vec::new()),
         });
         let task = tokio::spawn(upstream.clone().run(home, key, homes, settings));
         (upstream, task)
@@ -275,8 +293,27 @@ impl Upstream {
                         homes.clone(),
                         home.hub,
                     ));
-                    let why = conn.closed().await;
+                    // Where it can be reached away from home, for as long
+                    // as the connection lasts.
+                    let learner = tokio::spawn(super::relays::learn(
+                        conn.clone(),
+                        homes.clone(),
+                        home.hub,
+                        client::on_loopback(&home.addrs),
+                    ));
+                    {
+                        let mut learners =
+                            self.learners.lock().unwrap_or_else(PoisonError::into_inner);
+                        learners.retain(|task| !task.is_finished());
+                        learners.push(learner);
+                    }
+                    let (why, away_off) = conn.ended().await;
                     self.conn().take();
+                    if away_off {
+                        // Switched off: kept even if what the home said
+                        // before closing did not arrive.
+                        super::relays::keep(&homes, home.hub, RelayList::default()).await;
+                    }
                     if why == ConnectError::NotPaired {
                         self.set(refused(&home, &now));
                         return;

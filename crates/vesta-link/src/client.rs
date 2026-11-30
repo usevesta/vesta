@@ -17,15 +17,21 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt, presets};
+use iroh::endpoint::{
+    Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
 use jiff::Timestamp;
 use vesta_core::pairing::PhoneRole;
 
 use crate::RandomError;
+use crate::away::RelayList;
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingPayload, PayloadError, is_home_network};
-use crate::wire::{ALPN_API, ALPN_PAIR, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close};
+use crate::wire::{
+    ALPN_API, ALPN_PAIR, LinkInfo, MAX_INFO_BYTES, MAX_RESPONSE_BYTES, PairRequest, PairResponse,
+    close,
+};
 
 /// Longest home name this phone shows; a longer one from the home is cut.
 /// The home's own limit.
@@ -59,6 +65,11 @@ pub struct Home {
     /// before homes carried one (`homes.json` version 1): those are never
     /// looked up.
     pub lookup: Option<LookupSecret>,
+    /// The home's relays, the one it was on first, to reach it away from
+    /// home (`away-from-home.md`). `None`: the home never said (an older
+    /// home, or an entry from before); empty: it cannot be reached away
+    /// from home now (an admin switched it off).
+    pub relays: Option<RelayList>,
 }
 
 /// The result of [`pair`]: the home, and this phone's key for it.
@@ -185,7 +196,10 @@ pub async fn pair_prepared(
         .map_err(|_| PairError::Unreachable)?;
     let result = pair_on(&endpoint, &payload, suggested_name, STEP_TIMEOUT).await;
     endpoint.close().await;
-    let (home_id, home_name, role, expires_at, lookup) = result?;
+    let (home_id, home_name, role, expires_at, lookup, relays) = result?;
+    // Read leniently: what this phone cannot use is dropped, never a
+    // reason to fail the pairing the home has already accepted.
+    let relays = relays.map(|relays| RelayList::received(&relays, on_loopback(&payload.addrs)));
     Ok(Joined {
         home: Home {
             hub: payload.hub,
@@ -198,13 +212,21 @@ pub async fn pair_prepared(
             expires_at,
             addrs: payload.addrs,
             lookup: Some(lookup),
+            relays,
         },
         key,
     })
 }
 
 /// What a home says when this phone joins it.
-type Paired = (String, String, PhoneRole, Option<Timestamp>, LookupSecret);
+type Paired = (
+    String,
+    String,
+    PhoneRole,
+    Option<Timestamp>,
+    LookupSecret,
+    Option<Vec<String>>,
+);
 
 async fn pair_on(
     endpoint: &Endpoint,
@@ -251,7 +273,8 @@ async fn pair_on(
             role,
             expires_at,
             lookup,
-        } => Ok((home_id, home_name, role, expires_at, lookup)),
+            relays,
+        } => Ok((home_id, home_name, role, expires_at, lookup, relays)),
         PairResponse::AlreadyUsed => Err(PairError::AlreadyUsed),
         PairResponse::Refused => Err(PairError::Refused),
     }
@@ -286,9 +309,36 @@ impl HomeConnection {
         }
     }
 
+    /// The next thing the home says about itself on this connection
+    /// ([`LinkInfo`]: where it can be reached away from home). `None` once
+    /// the connection is gone. Anything unreadable, or slower than a few
+    /// seconds to arrive, is skipped.
+    pub(crate) async fn next_info(&self) -> Option<LinkInfo> {
+        loop {
+            let mut stream = self.conn.accept_uni().await.ok()?;
+            let read =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(MAX_INFO_BYTES))
+                    .await;
+            let Ok(Ok(bytes)) = read else {
+                continue;
+            };
+            if let Ok(info) = serde_json::from_slice(&bytes) {
+                return Some(info);
+            }
+        }
+    }
+
     /// Resolves when the connection ends, with why.
     pub async fn closed(&self) -> ConnectError {
         connect_error(&self.conn.closed().await)
+    }
+
+    /// [`HomeConnection::closed`], and whether the home said it can no
+    /// longer be reached away from home (an admin switched it off).
+    pub(crate) async fn ended(&self) -> (ConnectError, bool) {
+        let reason = self.conn.closed().await;
+        let away_off = close_code(&reason) == Some(close::AWAY_OFF);
+        (connect_error(&reason), away_off)
     }
 
     /// Where the home answers on this connection: worth remembering for
@@ -385,6 +435,12 @@ fn close_code(reason: &ConnectionError) -> Option<u32> {
     }
 }
 
+/// Whether a home answers on this device only (development and tests): a
+/// relay on loopback is accepted only from such a home.
+pub(crate) fn on_loopback(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback())
+}
+
 fn hub_addr(hub: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
     EndpointAddr::from_parts(hub, addrs.iter().copied().map(TransportAddr::Ip))
 }
@@ -394,7 +450,14 @@ async fn endpoint(key: SecretKey, options: &ClientOptions) -> Result<Endpoint, S
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(RelayMode::Disabled)
-        .clear_address_lookup();
+        .clear_address_lookup()
+        // The home opens one-way streams only to say where it can be
+        // reached (`LinkInfo`), one at a time.
+        .transport_config(
+            QuicTransportConfig::builder()
+                .max_concurrent_uni_streams(VarInt::from_u32(2))
+                .build(),
+        );
     if let Some(addr) = options.bind {
         builder = builder
             .clear_ip_transports()
@@ -728,6 +791,7 @@ mod tests {
                 expires_at: None,
                 addrs: Vec::new(),
                 lookup: Some(LookupSecret::from_bytes([7; 32])),
+                relays: None,
             },
             key,
         };

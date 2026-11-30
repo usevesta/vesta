@@ -290,6 +290,7 @@ mod tests {
                 expires_at: None,
                 addrs: Vec::new(),
                 lookup: None,
+                relays: None,
             },
             name: None,
             added_at: "2026-01-01T00:00:00Z".parse().unwrap(),
