@@ -50,12 +50,16 @@ use crate::payload::{
     is_home_network, is_iroh_mapped,
 };
 use crate::store::{
-    LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port, load_or_create_identity,
-    load_or_create_lookup_secret, save_link_port,
+    AddInvitedError, Inviter, LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port,
+    load_or_create_identity, load_or_create_lookup_secret, save_link_port,
 };
 use crate::window::{Moment, OpenError, OsSecrets, Pairing, Presented, WindowView};
 use crate::wire::{
     ALPN_API, ALPN_PAIR, LinkInfo, MAX_REQUEST_BYTES, PairRequest, PairResponse, close,
+};
+pub use invites::{
+    CancelReason, Invitation, InvitationEvent, InvitationState, Invite, InviteError, LetInOutcome,
+    MadeInvitation,
 };
 
 /// A whole "Add a phone" exchange must finish within this time.
@@ -92,6 +96,8 @@ const STREAM_BACKLOG: usize = 64;
 /// How often the window and guests' end times are checked without anyone
 /// asking.
 const TICK: Duration = Duration::from_millis(500);
+/// Invitation events kept while nobody listens.
+const MAX_WAITING_EVENTS: usize = 32;
 
 /// Time. Injected so tests can move it.
 pub trait Clock: Send + Sync + 'static {
@@ -261,6 +267,8 @@ struct State {
     denied: HashSet<EndpointId>,
     /// The last periodic save failed (logged once, not twice a second).
     flush_failed: bool,
+    /// The open invitations (`invitations.json`).
+    invites: invites::Book,
 }
 
 /// Everything the accept loop, the hook and the API share. Holds no
@@ -289,6 +297,16 @@ struct Shared {
     /// while the home cannot be reached away from home), numbered so a
     /// phone keeps the latest.
     relays: RwLock<Told>,
+    /// The home's public key: never a key that may answer an invitation.
+    home_key: EndpointId,
+    /// What happened to invitations, for the Hub.
+    invite_events: broadcast::Sender<InvitationEvent>,
+    /// Events raised while nobody listened (at start, before the Hub
+    /// subscribed), given to the first who does.
+    invite_waiting: Mutex<Vec<InvitationEvent>>,
+    /// Counts up whenever an invitation changes: doors and held status
+    /// requests look again.
+    invite_changes: watch::Sender<u64>,
 }
 
 /// What phones are told about where the home can be reached, numbered.
@@ -319,6 +337,34 @@ impl Shared {
     fn emit(&self, event: LinkEvent) {
         // Nobody listening is fine.
         let _ = self.events.send(event);
+    }
+
+    /// Tells the Hub what happened to invitations (kept for it while
+    /// nobody listens yet), and every door and held request to look again.
+    fn tell(&self, events: impl IntoIterator<Item = InvitationEvent>) {
+        for event in events {
+            if self.invite_events.receiver_count() == 0 {
+                let mut waiting = self
+                    .invite_waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if waiting.len() < MAX_WAITING_EVENTS {
+                    waiting.push(event);
+                }
+            } else {
+                let _ = self.invite_events.send(event);
+            }
+        }
+        self.invite_changes
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// What the home is called now.
+    fn home_name(&self) -> String {
+        self.home_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether a sender through a relay may get as far as a handshake.
@@ -680,6 +726,8 @@ pub struct LinkHost {
     endpoint: Endpoint,
     /// The second endpoint, for use away from home.
     away: Arc<AwayCtl>,
+    /// The invitations' doors.
+    invites: Arc<door::InviteCtl>,
     pairing_domain: String,
     /// Listens on every interface (the default), not on one address given
     /// in [`LinkOptions::bind`].
@@ -1101,6 +1149,7 @@ impl Drop for LinkHost {
         {
             away.abandon();
         }
+        self.invites.abandon();
     }
 }
 
@@ -1124,21 +1173,28 @@ impl LinkHost {
             dns,
         } = options;
         let dir = data_dir.clone();
-        let (secret_key, store, last_port, lookup) = tokio::task::spawn_blocking(move || {
-            let key = load_or_create_identity(&dir)?;
-            let store = PhoneStore::open(&dir)?;
-            let lookup = load_or_create_lookup_secret(&dir)?;
-            // Only needed when the caller leaves the address to us.
-            let last_port = match bind {
-                Some(_) => Ok(None),
-                None => load_link_port(&dir),
-            };
-            Ok::<_, StoreError>((key, store, last_port, lookup))
-        })
-        .await
-        .map_err(|err| LinkHostError::Bind(err.to_string()))??;
+        let wall = clock.now();
+        let mono = clock.monotonic();
+        let (secret_key, store, last_port, lookup, (book, lost)) =
+            tokio::task::spawn_blocking(move || {
+                let key = load_or_create_identity(&dir)?;
+                let store = PhoneStore::open(&dir)?;
+                let lookup = load_or_create_lookup_secret(&dir)?;
+                // Only needed when the caller leaves the address to us.
+                let last_port = match bind {
+                    Some(_) => Ok(None),
+                    None => load_link_port(&dir),
+                };
+                // After the list of phones: its lock keeps a second hub off
+                // this folder.
+                let book = invites::Book::open(&dir, wall, mono);
+                Ok::<_, StoreError>((key, store, last_port, lookup, book))
+            })
+            .await
+            .map_err(|err| LinkHostError::Bind(err.to_string()))??;
 
         let (events, _) = broadcast::channel(64);
+        let (invite_events, _) = broadcast::channel(64);
         let (streams_tx, streams_rx) = mpsc::channel(STREAM_BACKLOG);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -1148,6 +1204,7 @@ impl LinkHost {
                 ended: HashSet::new(),
                 denied: HashSet::new(),
                 flush_failed: false,
+                invites: book,
             }),
             events,
             clock,
@@ -1159,7 +1216,14 @@ impl LinkHost {
             relayed: RwLock::new(HashMap::new()),
             own: Arc::new(RwLock::new(Vec::new())),
             relays: RwLock::new(Told::default()),
+            home_key: secret_key.public(),
+            invite_events,
+            invite_waiting: Mutex::new(Vec::new()),
+            invite_changes: watch::channel(0).0,
         });
+        if lost {
+            shared.tell([InvitationEvent::Lost]);
+        }
         {
             let now = shared.clock.now();
             let mut state = shared.lock();
@@ -1217,8 +1281,12 @@ impl LinkHost {
         });
         #[allow(unused_mut)]
         let mut away_ctl = AwayCtl::new(shared.clone(), pools, secret_key, bind);
+        #[allow(unused_mut)]
+        let mut invite_ctl = door::InviteCtl::new(shared.clone(), pairing_domain.clone());
         #[cfg(test)]
         {
+            invite_ctl.test_relays.clone_from(&relays);
+            invite_ctl.test_dns.clone_from(&dns);
             away_ctl.test_relays = relays;
             away_ctl.test_dns = dns;
         }
@@ -1226,6 +1294,7 @@ impl LinkHost {
             shared,
             endpoint,
             away: Arc::new(away_ctl),
+            invites: Arc::new(invite_ctl),
             pairing_domain,
             everywhere,
             streams: Mutex::new(Some(streams_rx)),
@@ -1239,6 +1308,10 @@ impl LinkHost {
                 "phones cannot reach this home away from home: {err}; at home nothing changes"
             );
         }
+        // The invitations made before the restart: their doors open again
+        // while the home can be reached away from home (`set_away` above
+        // cancelled them otherwise).
+        host.invites.reopen().await;
         Ok(host)
     }
 
@@ -1250,6 +1323,16 @@ impl LinkHost {
     /// for (briefly) before it stops. Runs to its end even if the caller
     /// gives up.
     pub async fn set_away(&self, relays: Option<RelayList>) -> Result<(), LinkHostError> {
+        let relays = relays.filter(|relays| !relays.is_empty());
+        // Switched off: no invitation can be answered any more, so none
+        // stays open (`invitations.md`, "Cancelling").
+        self.invites.set_relays(relays.clone());
+        if relays.is_none() {
+            let events = self.shared.lock().invites.cancel_all(CancelReason::AwayOff);
+            if !events.is_empty() {
+                self.shared.tell(events);
+            }
+        }
         tokio::spawn(self.away.clone().set(relays))
             .await
             .map_err(|err| LinkHostError::Away(err.to_string()))?
@@ -1259,6 +1342,144 @@ impl LinkHost {
     /// second endpoint runs.
     pub async fn is_away_on(&self) -> bool {
         self.away.is_on().await
+    }
+
+    /// Makes an invitation for someone who isn't here
+    /// (`docs/architecture/invitations.md`), and opens its door. The link
+    /// is in the answer only: send it to the person, never log it. Who may
+    /// ask, and the settings PIN, are the Hub's to check first. A member or
+    /// a guest for at most 31 days, never an admin; at most
+    /// [`MAX_OPEN_INVITATIONS`](invites::MAX_OPEN_INVITATIONS) open; only
+    /// while the home can be reached away from home.
+    pub async fn invite(&self, invite: Invite) -> Result<MadeInvitation, InviteError> {
+        self.invites.make(invite).await
+    }
+
+    /// The open invitations, oldest first.
+    pub fn invitations(&self) -> Vec<Invitation> {
+        let now = self.shared.clock.now();
+        let mono = self.shared.clock.monotonic();
+        self.shared.lock().invites.list(now, mono)
+    }
+
+    /// Cancels an invitation, whatever its state: its door closes at once.
+    /// Needs no PIN (it only takes access away).
+    pub fn cancel_invitation(&self, id: &str) -> Result<(), InviteError> {
+        let event = self
+            .shared
+            .lock()
+            .invites
+            .cancel(id, CancelReason::ByAdmin)
+            .ok_or(InviteError::Unknown)?;
+        self.shared.tell([event]);
+        Ok(())
+    }
+
+    /// Lets in the phone that answered invitation `id`, if `typed` is the
+    /// number shown on it. The settings PIN is the Hub's to check first; a
+    /// wrong PIN never reaches here, so it never counts as a wrong number.
+    /// Three wrong numbers and that phone is not let in. A phone let in is
+    /// one of the home's like any other, and gets through its gate at once;
+    /// it never replaces or changes a phone the home has.
+    pub fn let_in(&self, id: &str, typed: &str) -> Result<LetInOutcome, InviteError> {
+        let number = crate::invite::Number::parse(typed).ok_or(InviteError::NotANumber)?;
+        let now = self.shared.clock.now();
+        let mono = self.shared.clock.monotonic();
+        let mut guard = self.shared.lock();
+        let state = &mut *guard;
+        let (key, name, grant, by) = match state.invites.typed(id, &number, now, mono)? {
+            invites::Typed::Wrong(outcome, event) => {
+                drop(guard);
+                self.shared.tell(event);
+                return Ok(outcome);
+            }
+            invites::Typed::Right {
+                key,
+                name,
+                grant,
+                by,
+            } => (key, name, grant, by),
+        };
+        // Checked when it answered; checked again: an invitation never
+        // touches a phone the home has, nor brings back a removed one.
+        let added = if key == self.shared.home_key || state.denied.contains(&key) {
+            Err(AddInvitedError::Exists)
+        } else {
+            state.store.add_invited(key, &name, grant, by, now)
+        };
+        let phone = match added {
+            Ok(phone) => phone,
+            Err(AddInvitedError::Exists) => {
+                let event = state.invites.refuse(id, now, mono).ok();
+                drop(guard);
+                self.shared.tell(event);
+                return Ok(LetInOutcome::NotLetIn);
+            }
+            Err(AddInvitedError::Store(err)) => {
+                tracing::warn!("could not save the list of phones: {err}");
+                return Err(InviteError::Storage);
+            }
+        };
+        state.invites.let_in(id, &phone.id);
+        state.ended.remove(&key);
+        self.shared.refresh_gate(state, now);
+        drop(guard);
+        self.shared.emit(LinkEvent::PhoneAdded(phone.clone()));
+        self.shared.tell([InvitationEvent::LetIn {
+            id: id.to_owned(),
+            name,
+            phone: phone.clone(),
+        }]);
+        Ok(LetInOutcome::LetIn(phone))
+    }
+
+    /// Does not let in the phone that answered invitation `id`. Needs no
+    /// PIN; the phone is told on its next status request.
+    pub fn refuse_invitation(&self, id: &str) -> Result<(), InviteError> {
+        let now = self.shared.clock.now();
+        let mono = self.shared.clock.monotonic();
+        let event = self.shared.lock().invites.refuse(id, now, mono)?;
+        self.shared.tell([event]);
+        Ok(())
+    }
+
+    /// What happens to invitations, for the admins. Events raised before
+    /// anyone subscribed (an invitations file that could not be read at
+    /// start, invitations cancelled at start) go to the first receiver.
+    pub fn subscribe_invitations(&self) -> broadcast::Receiver<InvitationEvent> {
+        let receiver = self.shared.invite_events.subscribe();
+        let waiting = std::mem::take(
+            &mut *self
+                .shared
+                .invite_waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for event in waiting {
+            let _ = self.shared.invite_events.send(event);
+        }
+        receiver
+    }
+
+    /// Who invited the phone with this id, if it joined by invitation.
+    pub fn invited_by(&self, id: &str) -> Option<Inviter> {
+        self.shared.lock().store.invited_by(id)
+    }
+
+    /// The phones that the phone with this id invited and that are still
+    /// listed: what "Remove them too?" offers when it is removed.
+    pub fn invited(&self, id: &str) -> Vec<String> {
+        let now = self.shared.clock.now();
+        self.shared
+            .lock()
+            .store
+            .invited(&Inviter::Phone { id: id.to_owned() }, now)
+    }
+
+    /// Tests only: the door of invitation `id`, while it is open.
+    #[cfg(test)]
+    pub(crate) async fn door_endpoint(&self, id: &str) -> Option<Endpoint> {
+        self.invites.door_endpoint(id).await
     }
 
     /// Tests only: the second endpoint, while it runs.
@@ -1327,6 +1548,7 @@ impl LinkHost {
         for task in &self.tasks {
             task.abort();
         }
+        self.invites.shut_down().await;
         self.away.shut_down().await;
         let announcement = self
             .announcement
@@ -1449,6 +1671,14 @@ impl PhoneLink for LinkHost {
         let now = self.shared.clock.now();
         self.shared.refresh_gate(&mut state, now);
         let saved = state.store.remove(id);
+        // Its open invitations end with it.
+        let cancelled = state
+            .invites
+            .cancel_by(&Inviter::Phone { id: id.to_owned() });
+        drop(state);
+        if !cancelled.is_empty() {
+            self.shared.tell(cancelled);
+        }
         self.shared.emit(LinkEvent::PhonesChanged);
         match saved {
             Ok(_) => Ok(()),
@@ -1640,6 +1870,10 @@ async fn serve_api(shared: &Shared, conn: Connection) {
         open.push((conn_id, conn.clone()));
         // Memory only: the tick loop saves it, off this path.
         state.store.touch(&remote, now);
+        // A phone let in by invitation is here: its invitation is done.
+        if state.invites.connected(&remote) {
+            shared.tell([]);
+        }
         (phone.id, phone.role == PhoneRole::Guest)
     };
     shared.emit(LinkEvent::PhonesChanged);
@@ -1721,6 +1955,15 @@ async fn tick_loop(shared: Arc<Shared>) {
         }
         // The gate's copy follows the list, whatever changed it.
         shared.refresh_gate(state, now);
+        // Invitations whose time is over, and their doors.
+        let ended = state.invites.sweep(now, shared.clock.monotonic());
+        if let Err(err) = state.invites.flush() {
+            tracing::debug!("could not save the invitations yet: {err}");
+        }
+        drop(guard);
+        if !ended.is_empty() {
+            shared.tell(ended);
+        }
         if changed {
             shared.emit(LinkEvent::PhonesChanged);
         }
@@ -1728,6 +1971,7 @@ async fn tick_loop(shared: Arc<Shared>) {
 }
 
 mod away_endpoint;
+mod door;
 mod invites;
 
 use away_endpoint::AwayCtl;

@@ -601,8 +601,9 @@ pub enum RenameError {
 /// text-reordering characters, cuts to [`MAX_PHONE_NAME_CHARS`].
 pub use vesta_core::clean_phone_name as clean_name;
 
-/// 128 random bits as text: names a phone or a home without being a key.
-fn opaque_id() -> Result<String, RandomError> {
+/// 128 random bits as text: names a phone, a home or an invitation
+/// without being a key.
+pub(crate) fn opaque_id() -> Result<String, RandomError> {
     let mut bytes = [0u8; 16];
     crate::os_random(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
