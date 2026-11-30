@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -103,6 +104,9 @@ pub(crate) struct Runtime {
     bus: EventBus,
     command_timeout: Duration,
     slow_command_timeout: Duration,
+    /// "Open doors only at home" (`away.rs`): sensitive commands from away
+    /// are refused.
+    doors_only_at_home: AtomicBool,
 }
 
 impl Runtime {
@@ -160,6 +164,7 @@ impl Runtime {
             bus: EventBus::new(options.bus_capacity),
             command_timeout: options.command_timeout,
             slow_command_timeout: options.slow_command_timeout,
+            doors_only_at_home: AtomicBool::new(false),
         });
         tasks.spawn(record_updates(Arc::clone(&runtime), rx));
         // The link may have been started with another name (a new home is
@@ -783,18 +788,32 @@ impl Runtime {
         Some(look(device, endpoint))
     }
 
+    /// "Open doors only at home": sensitive commands from away are refused.
+    pub(crate) fn set_doors_only_at_home(&self, on: bool) {
+        self.doors_only_at_home.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn doors_only_at_home(&self) -> bool {
+        self.doors_only_at_home.load(Ordering::SeqCst)
+    }
+
     /// Runs one command for a caller with `rights` (`access.rs`), confirmed
-    /// as `confirmation` says. Checks, in order: the target exists and
-    /// supports the command (`unsupported`), the caller may send it
-    /// (`rejected` / `not_allowed`), a sensitive command was confirmed
-    /// (`rejected` / `confirmation_required`), the device is online
-    /// (`offline`); then the driver gets `command_timeout`
-    /// (`slow_command_timeout` for a slow command) to accept it (`timeout`).
+    /// as `confirmation` says, sent from away or not (`from_away`: a
+    /// phone's connection through the home's endpoint for away). Checks, in
+    /// order: the target exists and supports the command (`unsupported`),
+    /// the caller may send it (`rejected` / `not_allowed`), a sensitive
+    /// command was confirmed (`rejected` / `confirmation_required`); from
+    /// away, that sensitive commands are not kept for use at home
+    /// (`at_home_only`) and were confirmed by the phone's own prompt
+    /// (`phone_prompt_required`); the device is online (`offline`); then the
+    /// driver gets `command_timeout` (`slow_command_timeout` for a slow
+    /// command) to accept it (`timeout`).
     pub(crate) async fn execute(
         &self,
         request: &CommandRequest,
         rights: CommandRights,
         confirmation: Confirmation,
+        from_away: bool,
     ) -> Result<(), CommandError> {
         let target = &request.target;
         let (endpoint_type, online) = {
@@ -822,9 +841,25 @@ impl Runtime {
                     reason: RejectReason::ConfirmationRequired,
                 });
             }
+            if from_away {
+                if self.doors_only_at_home() {
+                    return Err(CommandError::Rejected {
+                        reason: RejectReason::AtHomeOnly,
+                    });
+                }
+                // From away, only the phone's own prompt, with a face or a
+                // finger: the owner's decision 7, biometrics only, so not
+                // the phone's code (still the app's word:
+                // `vesta_core::Confirmation`).
+                if confirmation != Confirmation::PhoneBiometrics {
+                    return Err(CommandError::Rejected {
+                        reason: RejectReason::PhonePromptRequired,
+                    });
+                }
+            }
             // Where the confirmation came from, for whoever reads the log:
             // the phone's own prompt, or a "yes" on a screen.
-            tracing::info!(target = %request.target, ?confirmation, "sensitive command confirmed");
+            tracing::info!(target = %request.target, ?confirmation, from_away, "sensitive command confirmed");
         }
         if !online {
             return Err(CommandError::Offline);
@@ -1855,7 +1890,7 @@ mod tests {
         }))
         .unwrap();
         runtime
-            .execute(&request, CommandRights::All, Confirmation::None)
+            .execute(&request, CommandRights::All, Confirmation::None, false)
             .await
             .unwrap();
 
@@ -2534,7 +2569,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             runtime
-                .execute(&request, CommandRights::All, Confirmation::None)
+                .execute(&request, CommandRights::All, Confirmation::None, false)
                 .await,
             Err(CommandError::Unsupported)
         );

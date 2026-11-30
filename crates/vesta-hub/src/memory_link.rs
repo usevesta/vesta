@@ -20,8 +20,8 @@ use tokio::io::DuplexStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use vesta_core::{
-    LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, PAIRING_SECRET_ROTATION_SECS, PairingGrant,
-    PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream, Timestamp, async_trait,
+    AwayState, LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, PAIRING_SECRET_ROTATION_SECS,
+    PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream, Timestamp, async_trait,
     clean_phone_name, typed_phone_name,
 };
 
@@ -88,6 +88,9 @@ struct State {
     windows_opened: u64,
     /// The last phone that joined through the open window.
     joined: Option<String>,
+    /// Use away from home: `None` when this link offers none (the default),
+    /// otherwise whether it is on.
+    away: Option<bool>,
 }
 
 struct Shared {
@@ -177,6 +180,32 @@ impl MemoryLink {
     /// the home now (not paired, removed, or a guest whose time is up), or
     /// when the Hub has too many streams waiting.
     pub fn open_stream(&self, phone_id: &str) -> Option<DuplexStream> {
+        self.open_stream_from(phone_id, false)
+    }
+
+    /// [`MemoryLink::open_stream`], as a phone connected from away (through
+    /// the home's endpoint for away) opens it; refused while use away from
+    /// home is off, as the real link has no endpoint for away then.
+    pub fn open_stream_from_away(&self, phone_id: &str) -> Option<DuplexStream> {
+        if self.shared.state().away != Some(true) {
+            return None;
+        }
+        self.open_stream_from(phone_id, true)
+    }
+
+    /// Plays the real link telling the Hub that a phone used the home from
+    /// away for the first time.
+    pub fn tell_used_away(&self, phone: Phone) {
+        self.shared.tell(LinkEvent::UsedAway(phone));
+    }
+
+    /// This link offers use away from home, `on` or off, as a real one with
+    /// relays does.
+    pub fn offer_away(&self, on: bool) {
+        self.shared.state().away = Some(on);
+    }
+
+    fn open_stream_from(&self, phone_id: &str, away: bool) -> Option<DuplexStream> {
         let now = Timestamp::now();
         let paired = self
             .shared
@@ -188,10 +217,8 @@ impl MemoryLink {
             return None;
         }
         let (phone_end, home_end) = tokio::io::duplex(STREAM_BUFFER_BYTES);
-        self.shared
-            .streams
-            .try_send(PhoneStream::new(phone_id, home_end))
-            .ok()?;
+        let stream = PhoneStream::new(phone_id, home_end, away);
+        self.shared.streams.try_send(stream).ok()?;
         Some(phone_end)
     }
 
@@ -276,6 +303,24 @@ fn listed(phone: &Phone, now: Timestamp) -> bool {
 
 #[async_trait]
 impl PhoneLink for MemoryLink {
+    async fn away(&self) -> AwayState {
+        match self.shared.state().away {
+            None => AwayState::NotOffered,
+            Some(on) => AwayState::Switched { on },
+        }
+    }
+
+    async fn switch_away(&self, on: bool) -> Result<(), LinkError> {
+        let mut state = self.shared.state();
+        match state.away {
+            None => Err(LinkError::AwayNotOffered),
+            Some(_) => {
+                state.away = Some(on);
+                Ok(())
+            }
+        }
+    }
+
     async fn phones(&self) -> Vec<Phone> {
         let now = Timestamp::now();
         let state = self.shared.state();

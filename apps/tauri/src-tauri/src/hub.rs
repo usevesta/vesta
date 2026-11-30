@@ -55,6 +55,7 @@ use vesta_hub::{
     ApiAuth, HomeFolder, Hub, HubOptions, LOGIN_CODE_TTL, LoginCodes, UiAsset, UiAssets,
     bind_loopback,
 };
+use vesta_link::away::{RELAYS_ENV, RelayList, default_for_build};
 use vesta_link::lookup::{Announcer, Mdns};
 use vesta_link::{LinkHost, LinkOptions};
 
@@ -77,6 +78,8 @@ pub struct InProcessHub {
     running: Mutex<Option<Running>>,
     codes: LoginCodes,
     origin: PanelOrigin,
+    /// The home's link to its phones, while it runs.
+    link: Option<Arc<LinkHost>>,
 }
 
 struct Running {
@@ -163,6 +166,7 @@ pub fn start<R: Runtime>(
     };
 
     let (stop, stopped) = oneshot::channel::<()>();
+    let kept = link.clone();
     let task = async_runtime::spawn(async move {
         let served = hub
             .serve(listener, async move {
@@ -186,6 +190,7 @@ pub fn start<R: Runtime>(
         running: Mutex::new(Some(Running { stop, task })),
         codes,
         origin,
+        link: kept,
     };
     if dev_home().is_some() {
         match hub.panel()? {
@@ -288,6 +293,8 @@ async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<
         HomeFolder::prepare(home.dir())?;
         let mut options = LinkOptions::new(home.dir(), home.name_for_phones());
         options.announcer = Some(announcer);
+        options.away = relays_for_this_build();
+        options.away_switched_off = !vesta_hub::read_away_choice(&home.away_path()).on;
         LinkHost::start(options)
             .await
             .context("could not start the link for phones")
@@ -308,6 +315,35 @@ async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<
     }
 }
 
+/// The relays this build offers for use away from home
+/// (`away-from-home.md`, section 8): what `VESTA_RELAYS` says (when the app
+/// runs; on Android, when it was built too, since a tablet has no
+/// environment of its own), else the default list in a release build and
+/// none in a debug build. A value that is not a relay list offers none:
+/// phones still use the home at home (AGENTS.md, rule 7).
+fn relays_for_this_build() -> Option<RelayList> {
+    let requested = std::env::var(RELAYS_ENV).ok();
+    #[cfg(target_os = "android")]
+    let requested = requested.or_else(|| option_env!("VESTA_RELAYS").map(str::to_owned));
+    match default_for_build(!cfg!(debug_assertions), requested.as_deref()) {
+        Ok(Some(relays)) => {
+            tracing::info!(relays = ?relays.to_strings(), "this home offers use away from home");
+            Some(relays)
+        }
+        Ok(None) => {
+            tracing::info!("this build offers no relay: phones use this home at home only");
+            None
+        }
+        Err(err) => {
+            tracing::error!(
+                "{RELAYS_ENV} must be `default`, `none` or https relay URLs ({err}): this home \
+                 offers no relay, and phones use it at home only"
+            );
+            None
+        }
+    }
+}
+
 /// The folder holds a list of phones (or cannot tell): the home may have
 /// phones of people who live here.
 fn keeps_phones(dir: &Path) -> bool {
@@ -317,6 +353,15 @@ fn keeps_phones(dir: &Path) -> bool {
 }
 
 impl InProcessHub {
+    /// The device's network changed (Android's callback): the home's link
+    /// looks at its paths again at once.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub async fn network_change(&self) {
+        if let Some(link) = &self.link {
+            link.network_change().await;
+        }
+    }
+
     /// The page a panel window opens to sign in, with a fresh single-use
     /// code: for the first window and for any window opened again later.
     pub fn panel(&self) -> anyhow::Result<Panel> {

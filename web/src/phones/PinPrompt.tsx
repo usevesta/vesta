@@ -18,7 +18,9 @@ export function PinPrompt() {
   // around makes TypeScript expand every translation key, too deep once
   // there are many.
   let label: { title: string; body: string } | null = null
-  if (prompt !== null) {
+  if (prompt?.action.kind === 'away') {
+    label = { title: t('phones.away.pinTitle'), body: t('phones.away.pinBody') }
+  } else if (prompt !== null) {
     const { name } = prompt.action.phone
     label =
       prompt.action.kind === 'remove'

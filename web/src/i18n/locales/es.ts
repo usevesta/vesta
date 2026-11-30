@@ -87,6 +87,19 @@ export const es: Translation = {
     display: 'Esta pantalla',
   },
   phones: {
+    away: {
+      title: 'Usar fuera de casa',
+      body: 'Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, sus mensajes pasan por un ordenador en internet. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles.',
+      notOffered: 'Esta casa solo se puede usar en casa, con su wifi.',
+      doorsTitle: 'Abrir puertas solo en casa',
+      doorsBody:
+        'Fuera de casa, las puertas, las cancelas y el garaje no se abren, ni siquiera con un móvil que confirma que eres tú. Todo lo demás sigue funcionando.',
+      pinTitle: 'Cambiar cómo se usa esta casa fuera de casa',
+      pinBody: 'Escribe el PIN de ajustes para cambiarlo.',
+      failed: 'No se ha podido cambiar. Inténtalo de nuevo.',
+      atHomeOnly: 'Esto solo se puede cambiar en casa, en la pantalla o en este móvil con el wifi de casa.',
+    },
+    usedAway: '{{name}} se acaba de usar fuera de casa por primera vez.',
     title: 'Móviles',
     description: 'Móviles y tabletas que pueden usar tu casa.',
     add: 'Añadir un móvil',
@@ -390,6 +403,8 @@ export const es: Translation = {
       '{{name}} no se ha abierto: este móvil no ha podido confirmar que eres tú. Comprueba en los ajustes del móvil que VESTA puede usar el desbloqueo con la cara o la huella. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre.',
     homeTooOld:
       '{{name}} no se ha abierto: tu casa necesita una actualización para poder abrir puertas desde este móvil. Puedes hacerlo desde la pantalla.',
+    atHomeOnly: '{{name}} solo se puede abrir en casa.',
+    phonePromptRequired: 'Para abrir {{name}} desde fuera de casa, usa la app de VESTA en tu móvil: antes comprueba que eres tú.',
   },
   phoneConfirm: {
     open: 'Confirma que eres tú para abrir {{name}}',
@@ -890,8 +905,11 @@ export const es: Translation = {
     },
     unreachable: {
       title: 'Ahora mismo no se puede conectar con {{name}}',
-      body: 'Este móvil lo sigue intentando. Por ahora solo funciona en casa, en la misma wifi.',
+      body: 'Este móvil lo sigue intentando. Comprueba que tiene internet. Si lo tiene, puede que la pantalla de casa esté apagada o que en casa no haya internet.',
+      homeOnly: 'Este móvil lo sigue intentando. Por ahora, {{name}} solo se puede usar en casa, con su wifi.',
+      homeOnlyAdmin: 'Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles.',
     },
+    longWay: 'Llegando a {{name}} por el camino largo. Puede ir algo más lento.',
     settingUp: {
       title: '{{name}} todavía se está preparando',
       body: 'Termina la puesta en marcha en la pantalla y vuelve después.',
@@ -946,6 +964,7 @@ export const es: Translation = {
     },
     done: {
       hint: 'Todo listo. Para cambiar algo más adelante, toca la rueda dentada de arriba.',
+      away: 'Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, sus mensajes pasan por un ordenador en internet. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles. Para desactivarlo: Ajustes, Móviles, Usar fuera de casa.',
       ok: 'Vale',
     },
     problem: {

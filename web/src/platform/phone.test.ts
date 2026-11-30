@@ -6,12 +6,13 @@ import type { Invoke } from '@/platform/platform'
 
 const STATE: PhoneState = {
   version: 3,
-  homes: [{ id: 'h1', name: 'Casa', role: 'admin' }],
+  homes: [{ id: 'h1', name: 'Casa', role: 'admin', reach: 'anywhere' }],
   showing: 'h1',
   link: { state: 'connected' },
   join: { status: 'idle' },
   camera: 'app',
   dev_join: false,
+  long_way: false,
 }
 
 /** Tauri rejects a command with whatever it returned as its error (often a string). */

@@ -15,7 +15,7 @@ import { setLanguage } from '@/i18n'
 import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
 import { useStepFocus } from '@/lib/use-step-focus'
 import type { PinProblem } from '@/phones/phones-store'
-import { chooseFirstPin, loadPinStatus, usePhonesStore } from '@/phones/phones-store'
+import { chooseFirstPin, loadAway, loadPinStatus, usePhonesStore } from '@/phones/phones-store'
 import { PinPad } from '@/phones/PinPad'
 import { MAX_HOME_NAME_CHARS, stepNumber, thingCount, type SetupStep } from '@/setup/logic'
 import {
@@ -535,10 +535,19 @@ export function FirstRun({ dashboard, revision, items, save, onTrySample, banner
   )
 }
 
-/** On the everyday screen, once: where the settings are. */
+/**
+ * On the everyday screen, once: where the settings are, and, when this
+ * home can be used away from home (on by default), a plain sentence saying
+ * so and where to turn it off (away-from-home.md, section 2: told, not
+ * asked).
+ */
 export function FinishedHint() {
   const { t } = useTranslation()
   const justFinished = useSetupStore((state) => state.justFinished)
+  const away = usePhonesStore((state) => state.away)
+  useEffect(() => {
+    if (justFinished) void loadAway()
+  }, [justFinished])
   if (!justFinished) return null
   return (
     <div role="status" className="animate-in px-4 pb-3 duration-300 fade-in slide-in-from-top-2 md:px-6">
@@ -546,7 +555,12 @@ export function FinishedHint() {
         <span className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
           <Icon name="settings" className="size-6" />
         </span>
-        <p className="min-w-48 flex-1 text-lg leading-snug font-medium text-balance">{t('firstRun.done.hint')}</p>
+        <div className="flex min-w-48 flex-1 flex-col gap-2">
+          <p className="text-lg leading-snug font-medium text-balance">{t('firstRun.done.hint')}</p>
+          {away?.offered === true && away.on && (
+            <p className="text-base leading-snug text-pretty text-muted-foreground">{t('firstRun.done.away')}</p>
+          )}
+        </div>
         <Button variant="secondary" className="h-auto min-h-14 px-6 text-lg" onClick={dismissFinishedHint}>
           {t('firstRun.done.ok')}
         </Button>

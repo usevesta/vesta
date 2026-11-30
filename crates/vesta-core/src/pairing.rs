@@ -169,6 +169,43 @@ impl fmt::Debug for OpenPairing {
     }
 }
 
+/// `GET /api/v1/away`: using the home away from home (`away-from-home.md`,
+/// sections 2 and 3). Admins only, like the other settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UseAway {
+    /// This home can be used away from home at all (it has relays to
+    /// offer). `false` in development and tests: nothing to switch.
+    pub offered: bool,
+    /// "Use it away from home": on by default.
+    pub on: bool,
+    /// "Open doors only at home": off by default. Opening or unlocking from
+    /// away is then refused.
+    pub doors_only_at_home: bool,
+}
+
+/// `PUT /api/v1/away`: change either switch. Takes the settings PIN, like
+/// every setting. In the body, so the PIN never travels in a URL.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct UseAwayChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doors_only_at_home: Option<bool>,
+}
+
+impl fmt::Debug for UseAwayChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UseAwayChange")
+            .field("pin", &self.pin.as_ref().map(|_| "<redacted>"))
+            .field("on", &self.on)
+            .field("doors_only_at_home", &self.doors_only_at_home)
+            .finish()
+    }
+}
+
 /// `PUT /api/v1/settings-pin`: choose or change the settings PIN.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
@@ -272,6 +309,9 @@ pub enum PairingAlertKind {
     PinChosen,
     /// The settings PIN was changed.
     PinChanged,
+    /// A phone used the home from away for the first time: "<name> was
+    /// just used away from home for the first time". `phone` says which.
+    UsedAway,
 }
 
 /// WebSocket: something about pairing (or the settings PIN) the people at
@@ -326,6 +366,20 @@ pub enum LinkEvent {
     CodeReused { first: Option<Phone> },
     /// The window closed by itself (time limit).
     WindowClosed,
+    /// A phone reached the home from away for the first time (through the
+    /// home's endpoint for away). Told once per phone.
+    UsedAway(Phone),
+}
+
+/// Whether the home can be used away from home (`away-from-home.md`,
+/// section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwayState {
+    /// This build has no relay to offer (development, tests, an older
+    /// link): there is nothing to switch.
+    NotOffered,
+    /// The household's setting: on or off.
+    Switched { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -342,6 +396,10 @@ pub enum LinkError {
     /// The link is not running.
     #[error("the link is not running")]
     Unavailable,
+    /// This build has no relay to offer: use away from home cannot be
+    /// switched on.
+    #[error("this home cannot be used away from home in this build")]
+    AwayNotOffered,
 }
 
 /// The secure link, as the Hub's API uses it: the list of paired phones
@@ -400,6 +458,21 @@ pub trait PhoneLink: Send + Sync + 'static {
     /// with. Phones that joined before learn the new one from the Hub's
     /// API. The default does nothing.
     fn set_home_name(&self, _name: &str) {}
+
+    /// Whether the home can be used away from home now. The default: this
+    /// link has nothing to offer.
+    async fn away(&self) -> AwayState {
+        AwayState::NotOffered
+    }
+
+    /// Switches use away from home on or off, as the household chose (the
+    /// Hub keeps the choice). Off: phones connected from away are told and
+    /// let go; nothing leaves the home network. `Err` when there is
+    /// nothing to switch or it could not be done. The default: nothing to
+    /// switch.
+    async fn switch_away(&self, _on: bool) -> Result<(), LinkError> {
+        Err(LinkError::AwayNotOffered)
+    }
 }
 
 /// What a [`PhoneStream`] carries: bytes in both directions.
@@ -415,13 +488,19 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> StreamIo for T {}
 pub struct PhoneStream {
     phone_id: String,
     io: Box<dyn StreamIo>,
+    away: bool,
 }
 
 impl PhoneStream {
-    pub fn new(phone_id: impl Into<String>, io: impl StreamIo) -> Self {
+    /// A stream `phone_id` opened; `from_away`: on a connection the phone
+    /// made from away, through the home's endpoint for away (its relays,
+    /// then perhaps a direct path), not on the home network. Said every
+    /// time, never assumed: the rules for sensitive commands depend on it.
+    pub fn new(phone_id: impl Into<String>, io: impl StreamIo, from_away: bool) -> Self {
         Self {
             phone_id: phone_id.into(),
             io: Box::new(io),
+            away: from_away,
         }
     }
 
@@ -429,12 +508,18 @@ impl PhoneStream {
     pub fn phone_id(&self) -> &str {
         &self.phone_id
     }
+
+    /// Whether the phone opened it from away ([`PhoneStream::new`]).
+    pub fn is_from_away(&self) -> bool {
+        self.away
+    }
 }
 
 impl fmt::Debug for PhoneStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PhoneStream")
             .field("phone_id", &self.phone_id)
+            .field("away", &self.away)
             .finish_non_exhaustive()
     }
 }

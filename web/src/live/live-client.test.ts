@@ -104,6 +104,13 @@ describe('live client', () => {
     expect(failures.map(commandErrorKey)).toEqual(['commandError.offline'])
   })
 
+  it('says why a door stayed shut from away', () => {
+    const away = { reason: 'rejected', command: { capability: 'cover', action: 'open' } } as const
+    expect(commandErrorKey({ ...away, rejectReason: 'at_home_only' })).toBe('commandError.atHomeOnly')
+    expect(commandErrorKey({ ...away, rejectReason: 'phone_prompt_required' })).toBe('commandError.phonePromptRequired')
+    expect(commandErrorKey({ ...away, rejectReason: 'not_allowed' })).toBe('commandError.notAllowed')
+  })
+
   it('passes the reason for rejected commands', async () => {
     const { sockets, client } = setup()
     const outcome = client.sendCommand('garage_door/main', { capability: 'cover', action: 'open' })

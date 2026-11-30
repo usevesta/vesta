@@ -23,7 +23,8 @@
 //!     fingerprint check, and the phone must be unlocked with its code on
 //!     its own lock screen first; the code typed there never confirms a
 //!     command.
-//! - **With the code allowed** (the owner's decision; off until then): the
+//! - **With the code allowed** (not built: the owner decided against it,
+//!   2026-11-30, `away-from-home.md`, decision 7): the
 //!   system's prompt also offers the phone's PIN, pattern, password or
 //!   passcode, and a phone with no face or fingerprint set up confirms with
 //!   its code alone.
@@ -57,8 +58,8 @@ use vesta_core::{CommandRequest, CommandResult, Confirmation};
 use vesta_link::proxy::{CommandSendError, HomeOnScreen, PhoneProxy};
 
 /// Whether the phone's screen-lock code (PIN, pattern, password, passcode)
-/// may stand in for its face or fingerprint. The owner's decision; until
-/// he answers, the stricter one: no. Someone who watched the code being
+/// may stand in for its face or fingerprint. No: the owner's decision
+/// (2026-11-30), not a setting anywhere. Someone who watched the code being
 /// typed, then took the phone, could otherwise open the home's doors.
 pub const PHONE_CODE_ALLOWED: bool = false;
 
@@ -309,7 +310,7 @@ mod tests {
         }
     }
 
-    /// The decision the owner has not taken yet stays the stricter one.
+    /// The owner's decision: biometrics only.
     #[test]
     fn biometrics_only_until_the_owner_decides() {
         const { assert!(!PHONE_CODE_ALLOWED) };

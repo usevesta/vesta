@@ -138,6 +138,8 @@ const ERROR_CODES: Readonly<Record<CommandError['code'], true>> = {
 const REJECT_REASONS: Readonly<Record<RejectReason, true>> = {
   not_allowed: true,
   confirmation_required: true,
+  at_home_only: true,
+  phone_prompt_required: true,
 }
 
 const TOUCH_SCALES: Readonly<Record<TouchScale, true>> = {
@@ -302,6 +304,7 @@ const PHONE_ROLES: Readonly<Record<PhoneRole, true>> = {
 const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
   code_reused: true,
   window_closed: true,
+  used_away: true,
   pin_chosen: true,
   pin_changed: true,
 }

@@ -153,6 +153,11 @@ impl Phones {
         }
     }
 
+    /// The link to the home's phones, if there is one.
+    pub(crate) fn link(&self) -> Option<&Arc<dyn PhoneLink>> {
+        self.link.as_ref()
+    }
+
     /// Passes when `pin` is the settings PIN (also for other settings that
     /// take it, such as a device's).
     pub(crate) async fn require_pin(&self, pin: Option<&str>) -> Result<(), PinRefused> {
@@ -193,6 +198,11 @@ pub(crate) fn message_for(event: LinkEvent) -> ServerMessage {
         LinkEvent::WindowClosed => PairingAlert {
             kind: PairingAlertKind::WindowClosed,
             phone: None,
+        }
+        .into(),
+        LinkEvent::UsedAway(phone) => PairingAlert {
+            kind: PairingAlertKind::UsedAway,
+            phone: Some(phone),
         }
         .into(),
     }
@@ -344,6 +354,7 @@ fn link_error(link_error: LinkError) -> Response {
         // The link logged why.
         LinkError::Storage => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", None),
         LinkError::Unavailable => unavailable(),
+        LinkError::AwayNotOffered => error(StatusCode::CONFLICT, "away_not_offered", None),
     }
 }
 

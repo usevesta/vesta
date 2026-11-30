@@ -104,8 +104,9 @@ pub enum IdentityKind {
     /// A paired phone, through the link. `id` is its opaque
     /// [`vesta_core::Phone::id`]; its role can change while it is
     /// connected, so it is looked up again for every request and every
-    /// WebSocket command.
-    Phone { id: String },
+    /// WebSocket command. `away`: its connection came in from away (the
+    /// home's endpoint for away), not on the home network.
+    Phone { id: String, away: bool },
 }
 
 /// Who a request comes from. Inserted as a request extension on every

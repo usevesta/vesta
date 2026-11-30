@@ -5,8 +5,17 @@
  */
 import i18n from 'i18next'
 
-import type { OpenPairing, PairingStatus, PairingWindow, Phone, QrMatrix, SetPin } from '@/api/generated'
-import type { OpenPairingResult, PhonesApi, PhonesEvent, PinRefusal, RemoveResult, RenameResult, SetPinResult } from '@/phones/api'
+import type { OpenPairing, PairingStatus, PairingWindow, Phone, QrMatrix, SetPin, UseAway } from '@/api/generated'
+import type {
+  OpenPairingResult,
+  PhonesApi,
+  PhonesEvent,
+  PinRefusal,
+  RemoveResult,
+  RenameResult,
+  SetPinResult,
+  UseAwayResult,
+} from '@/phones/api'
 import { PIN_MAX_DIGITS, PIN_MIN_DIGITS } from '@/phones/logic'
 import { connectPhones } from '@/phones/phones-store'
 
@@ -145,6 +154,8 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
   } = options
   let phones: Phone[] = options.phones ?? samplePhones(now())
   let pin: string | null = null
+  // As a new home: on, doors from away too.
+  let away: UseAway = { offered: true, on: true, doors_only_at_home: false }
   let wrongPins = 0
   let lockedUntil = 0
   let joined = 0
@@ -300,6 +311,22 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
       // Like the real home: every admin hears about it.
       emit({ type: 'pairing_alert', kind: first ? 'pin_chosen' : 'pin_changed' })
       return Promise.resolve({ ok: true })
+    },
+
+    away: () => Promise.resolve(away),
+
+    changeAway(change): Promise<UseAwayResult> {
+      if (pin === null) return Promise.resolve({ ok: false, problem: 'pin_not_set' })
+      if (change.pin === undefined) return Promise.resolve({ ok: false, problem: 'pin_required' })
+      const problem = checkPin(change.pin)
+      if (problem === 'pin_locked') return Promise.resolve({ ok: false, problem, retryAt: lockedUntilIso() })
+      if (problem !== null) return Promise.resolve({ ok: false, problem })
+      away = {
+        ...away,
+        on: change.on ?? away.on,
+        doors_only_at_home: change.doors_only_at_home ?? away.doors_only_at_home,
+      }
+      return Promise.resolve({ ok: true, away })
     },
 
     subscribe(listener) {

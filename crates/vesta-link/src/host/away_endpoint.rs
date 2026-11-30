@@ -142,10 +142,14 @@ impl AwayCtl {
             State::On { away, .. } => Some(away),
             _ => None,
         };
-        let through_old = old.as_ref().map(Away::live).unwrap_or_default();
+        // Nobody new through the endpoint that is going: a phone accepted
+        // while the others are told would miss the news and go on after
+        // the switch.
         if let Some(old) = &old {
             old.follow.abort();
+            old.accept.abort();
         }
+        let through_old = old.as_ref().map(Away::live).unwrap_or_default();
         // The new list, numbered, to every phone; those connected through
         // the endpoint that is going are waited for.
         if let Some(info) = self.shared.publish(relays.clone().unwrap_or_default()) {
@@ -172,7 +176,9 @@ impl AwayCtl {
                 Some(_) => close::DONE,
                 None => close::AWAY_OFF,
             };
-            for conn in &through_old {
+            // Every connection still on it, with the code, including one
+            // whose handshake was under way when accepting stopped.
+            for conn in old.live() {
                 conn.close(VarInt::from_u32(code), b"");
             }
             old.stop().await;
@@ -252,7 +258,10 @@ impl AwayCtl {
                     .max_concurrent_uni_streams(VarInt::from_u32(0))
                     .build(),
             )
-            .hooks(Gate(self.shared.clone()));
+            .hooks(Gate {
+                shared: self.shared.clone(),
+                home_endpoint: false,
+            });
         #[cfg(test)]
         let builder = if self.test_relays.is_some() {
             builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())

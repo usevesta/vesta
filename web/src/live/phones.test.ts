@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import type { PairingStatus, Phone, ServerMessage } from '@/api/generated'
-import { createLivePhonesApi } from '@/live/phones'
+import { createLivePhonesApi, decodeUseAway } from '@/live/phones'
 import type { PhonesEvent } from '@/phones/api'
 
 interface Call {
@@ -245,4 +245,35 @@ describe('phones of the real home', () => {
     unsubscribe()
     expect(listening()).toBe(false)
   })
+
+  it('reads and changes the switches for away from home, with the PIN in the body', async () => {
+    const away = { offered: true, on: true, doors_only_at_home: false }
+    const off = { ...away, on: false }
+    const { api, calls } = home(
+      json(away),
+      json(off),
+      json({ error: 'pin_required' }, 403),
+      json({ error: 'away_not_offered' }, 409),
+      json({ error: 'at_home_only' }, 409),
+    )
+    expect(await api.away()).toEqual(away)
+    expect(await api.changeAway({ pin: '2468', on: false })).toEqual({ ok: true, away: off })
+    expect(await api.changeAway({ on: true })).toEqual({ ok: false, problem: 'pin_required' })
+    expect(await api.changeAway({ pin: '2468', on: true })).toEqual({ ok: false, problem: 'away_not_offered' })
+    expect(await api.changeAway({ on: false })).toEqual({ ok: false, problem: 'at_home_only' })
+    expect(calls[1]).toEqual({ method: 'PUT', url: '/api/v1/away', body: { pin: '2468', on: false } })
+    for (const call of calls) expect(call.url).not.toContain('2468')
+  })
+
+  it('reads the switches strictly', () => {
+    expect(decodeUseAway({ offered: true, on: false, doors_only_at_home: true })).toEqual({
+      offered: true,
+      on: false,
+      doors_only_at_home: true,
+    })
+    for (const odd of [null, {}, { offered: 'yes', on: true, doors_only_at_home: false }, { offered: true, on: true }]) {
+      expect(decodeUseAway(odd)).toBeNull()
+    }
+  })
+
 })
