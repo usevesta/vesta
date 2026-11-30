@@ -45,6 +45,11 @@ tower = { workspace = true, features = ["util"] }
 # Captures the whole log in a test, to prove a key is never in it.
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
+# A hub with a pretend V2C charger and cloud, to look at the screens.
+[[example]]
+name = "v2c_panel"
+required-features = ["v2c"]
+
 [[test]]
 name = "shelly_hub"
 required-features = ["shelly"]

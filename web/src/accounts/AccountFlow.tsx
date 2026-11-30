@@ -216,7 +216,7 @@ function AskStep({
           <Button
             type="button"
             variant="secondary"
-            className="h-auto min-h-14 w-full text-lg sm:w-auto sm:self-start"
+            className="h-auto min-h-14 w-full text-lg whitespace-normal"
             disabled={busy}
             onClick={() => {
               void skipAnswer()

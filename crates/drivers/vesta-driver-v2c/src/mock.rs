@@ -231,6 +231,8 @@ struct CloudState {
     calls: Mutex<Vec<String>>,
     /// Answer everything with this status instead (0: normal).
     status: AtomicUsize,
+    /// Answer requests with one of these keys with its status instead.
+    by_key: Mutex<Vec<(String, u16)>>,
 }
 
 impl Drop for MockCloud {
@@ -265,6 +267,16 @@ impl MockCloud {
         self.state.calls.lock().unwrap().clone()
     }
 
+    /// Answers every request with `key` with `status` (a key that stands
+    /// for "no internet", say), whatever else it does.
+    pub fn answer(&self, key: &str, status: u16) {
+        self.state
+            .by_key
+            .lock()
+            .unwrap()
+            .push((key.to_owned(), status));
+    }
+
     /// Answers everything with `status` (0: normal again).
     pub fn set_status(&self, status: u16) {
         self.state
@@ -293,7 +305,20 @@ async fn cloud(
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             .into_response();
     }
-    if headers.get("apikey").and_then(|key| key.to_str().ok()) != Some(state.key.as_str()) {
+    let key = headers.get("apikey").and_then(|key| key.to_str().ok());
+    let by_key = state
+        .by_key
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(known, _)| Some(known.as_str()) == key)
+        .map(|(_, status)| *status);
+    if let Some(status) = by_key {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    if key != Some(state.key.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if method != axum::http::Method::GET || path != "/device/reported" {

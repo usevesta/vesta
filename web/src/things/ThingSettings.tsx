@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
-import { chooseFirstPin, type PinProblem } from '@/phones/phones-store'
+import { chooseFirstPin, loadPinStatus, usePhonesStore, type PinProblem } from '@/phones/phones-store'
 import { PinPad } from '@/phones/PinPad'
 import type { SettingsProblem, Thing } from '@/things/api'
 import { pinStepAfter, type PinStep } from '@/things/settings'
@@ -42,23 +42,33 @@ type Step =
   | { readonly step: 'unknown' }
   | { readonly step: 'problem'; readonly setting: DeviceSetting; readonly problem: SettingsProblem; readonly typed: boolean }
 
-const FRESH_PIN: PinStep = { mode: 'enter', problem: null, retryAt: null }
+/**
+ * The pad a change starts with: choosing the home's first PIN when the
+ * home is known to have none, else asking for it (the home says otherwise
+ * if it must).
+ */
+function freshPin(noPinYet: boolean): PinStep {
+  return { mode: noPinYet ? 'choose' : 'enter', problem: null, retryAt: null }
+}
 
 /** One setting: its words, its value, and what can be done with it. */
 function SettingRow({
   setting,
   say,
+  pin,
   onChange,
 }: {
   setting: DeviceSetting
   say: Say
+  /** The pad a change starts with. */
+  pin: PinStep
   onChange: (step: Step) => void
 }) {
   const { t } = useTranslation()
   const labelId = useId()
   const { value } = setting
   const ask = (changes: SettingChange[]) => {
-    onChange({ step: 'pin', setting, changes, pin: FRESH_PIN, busy: false, typed: false })
+    onChange({ step: 'pin', setting, changes, pin, busy: false, typed: false })
   }
   return (
     <li className="flex flex-col gap-3 rounded-xl border border-border p-3">
@@ -160,10 +170,11 @@ function SecretForm({
   }
 
   return (
-    <form onSubmit={submit} className="flex min-h-0 flex-col gap-5">
+    <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-5">
       <h3 className="text-2xl font-semibold text-balance">{say(setting.label)}</h3>
       {setting.help.length > 0 && (
-        <ol className="flex flex-col gap-4 overflow-y-auto">
+        // On a short screen the steps scroll; what to type stays in sight.
+        <ol className="-mx-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1">
           {setting.help.map((line, index) => (
             <li key={index} className="flex items-start gap-4">
               <span
@@ -177,50 +188,52 @@ function SecretForm({
           ))}
         </ol>
       )}
-      <div className="relative">
-        <Input
-          id={inputId}
-          aria-label={say(setting.label)}
-          // Never kept by the browser: no autofill, no suggestions.
-          type={shown ? 'text' : 'password'}
-          value={value}
-          maxLength={maxChars}
-          autoComplete="off"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          aria-invalid={problem !== null || undefined}
-          aria-describedby={problem === null ? undefined : problemId}
-          className="h-16 pr-18 pl-4 text-xl md:text-xl"
-          onChange={(event) => {
-            setValue(event.target.value)
-          }}
-        />
-        <Button
-          type="button"
-          variant="ghost"
-          className="absolute top-1 right-1 size-14 rounded-lg"
-          aria-label={shown ? t('accounts.hideTyped') : t('accounts.showTyped')}
-          aria-pressed={shown}
-          onClick={() => {
-            setShown(!shown)
-          }}
-        >
-          <Icon name="watch_only" className={cn('size-6', !shown && 'text-muted-foreground')} />
-        </Button>
-      </div>
-      {problem !== null && (
-        <p id={problemId} role="alert" className="text-base text-pretty text-destructive">
-          {t(`things.settings.problem.${problemText(problem)}`)}
-        </p>
-      )}
-      <div className="flex gap-3">
-        <Button type="button" variant="secondary" className="h-auto min-h-14 flex-1 text-lg" onClick={onCancel}>
-          {t('common.cancel')}
-        </Button>
-        <Button type="submit" className="h-auto min-h-14 flex-1 text-lg" disabled={!canSend}>
-          {t('things.settings.continue')}
-        </Button>
+      <div className="flex shrink-0 flex-col gap-4 border-t border-border pt-5">
+        <div className="relative">
+          <Input
+            id={inputId}
+            aria-label={say(setting.label)}
+            // Never kept by the browser: no autofill, no suggestions.
+            type={shown ? 'text' : 'password'}
+            value={value}
+            maxLength={maxChars}
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            aria-invalid={problem !== null || undefined}
+            aria-describedby={problem === null ? undefined : problemId}
+            className="h-16 pr-18 pl-4 text-xl md:text-xl"
+            onChange={(event) => {
+              setValue(event.target.value)
+            }}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            className="absolute top-1 right-1 size-14 rounded-lg"
+            aria-label={shown ? t('accounts.hideTyped') : t('accounts.showTyped')}
+            aria-pressed={shown}
+            onClick={() => {
+              setShown(!shown)
+            }}
+          >
+            <Icon name="watch_only" className={cn('size-6', !shown && 'text-muted-foreground')} />
+          </Button>
+        </div>
+        {problem !== null && (
+          <p id={problemId} role="alert" className="text-base text-pretty text-destructive">
+            {t(`things.settings.problem.${problemText(problem)}`)}
+          </p>
+        )}
+        <div className="flex gap-3">
+          <Button type="button" variant="secondary" className="h-auto min-h-14 flex-1 text-lg" onClick={onCancel}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="submit" className="h-auto min-h-14 flex-1 text-lg" disabled={!canSend}>
+            {t('things.settings.continue')}
+          </Button>
+        </div>
       </div>
     </form>
   )
@@ -258,11 +271,19 @@ export function ThingSettings({ thing }: { thing: Thing }) {
   const [step, setStep] = useState<Step | null>(null)
   /** Bumped when the dialog closes: an answer that arrives later opens nothing. */
   const shown = useRef(0)
+  /** Whether the home has a settings PIN, once it said. */
+  const [pinKnown, setPinKnown] = useState(false)
+  const pinSet = usePhonesStore((state) => state.pinSet)
+  const pinUnknown = usePhonesStore((state) => state.pinUnknown)
+  const noPinYet = pinKnown && !pinSet && !pinUnknown
 
   useEffect(() => {
     let current = true
     void loadSettings(thing.id).then((result) => {
       if (current && result.ok) setSettings(result.settings)
+    })
+    void loadPinStatus().then((known) => {
+      if (current) setPinKnown(known)
     })
     return () => {
       current = false
@@ -336,7 +357,7 @@ export function ThingSettings({ thing }: { thing: Thing }) {
       </div>
       <ul className="flex flex-col gap-3">
         {settings.settings.map((setting) => (
-          <SettingRow key={setting.key} setting={setting} say={say} onChange={setStep} />
+          <SettingRow key={setting.key} setting={setting} say={say} pin={freshPin(noPinYet)} onChange={setStep} />
         ))}
       </ul>
 
@@ -348,7 +369,11 @@ export function ThingSettings({ thing }: { thing: Thing }) {
       >
         <DialogContent
           showCloseButton={false}
-          className="flex max-h-[calc(100dvh-2rem)] flex-col gap-6 overflow-y-auto p-6 sm:max-w-lg short-wide:max-w-3xl"
+          className={cn(
+            'flex max-h-[calc(100dvh-2rem)] flex-col gap-6 p-6 sm:max-w-lg short-wide:max-w-3xl',
+            // The key's form scrolls its own steps; the rest scrolls whole.
+            step?.step !== 'secret' && 'overflow-y-auto',
+          )}
           // The pad takes the focus itself, so typing works at once.
           onOpenAutoFocus={(event) => {
             if (step?.step === 'pin') event.preventDefault()
@@ -367,7 +392,7 @@ export function ThingSettings({ thing }: { thing: Thing }) {
                   step: 'pin',
                   setting: step.setting,
                   changes: [{ key: step.setting.key, to: { kind: 'secret', value } }],
-                  pin: FRESH_PIN,
+                  pin: freshPin(noPinYet),
                   busy: false,
                   typed: true,
                 })

@@ -42,6 +42,17 @@ fn text(en: &str, es: &str) -> LocalizedText {
     LocalizedText::new(en, es)
 }
 
+/// The labels the person has to find on V2C's website on the way to the
+/// key, **exactly as the website shows them**. They are quoted on screen as
+/// they are, even a word the glossary keeps out of VESTA's own sentences
+/// ("token"); the words around them stay plain. Source: V2C's support page
+/// "Get token ID API REST cloud", which is in English. What the website
+/// shows in Spanish is still to be confirmed by someone who can sign in:
+/// until then both languages quote these. The only place they are written.
+const SITE_USER_MENU: &str = "User";
+const SITE_API_MENU: &str = "API";
+const SITE_KEY_BUTTON: &str = "Get token";
+
 /// Where the key comes from and what it does, in the household's words.
 /// Also the instructions of the key's step when a charger is added.
 pub(crate) fn key_help() -> Vec<LocalizedText> {
@@ -54,9 +65,13 @@ pub(crate) fn key_help() -> Vec<LocalizedText> {
             "V2C gives it on its website, not in the app: on a computer or in a phone's browser, open v2c.cloud and sign in with the account your charger is in.",
             "V2C la da en su web, no en la app: en un ordenador o en el navegador del móvil, abre v2c.cloud y entra con la cuenta en la que está tu cargador.",
         ),
-        text(
-            "Open User (top left), then API, and press the button that gives you a key. Copy it.",
-            "Abre Usuario (arriba a la izquierda), luego API, y pulsa el botón que te da una clave. Cópiala.",
+        LocalizedText::new(
+            format!(
+                "Open “{SITE_USER_MENU}” (top left), then “{SITE_API_MENU}”, and press “{SITE_KEY_BUTTON}”. What it shows is the key: copy it."
+            ),
+            format!(
+                "Abre «{SITE_USER_MENU}» (arriba a la izquierda), luego «{SITE_API_MENU}», y pulsa «{SITE_KEY_BUTTON}». Lo que aparece es la clave: cópiala."
+            ),
         ),
         text(
             "Paste or type it here. Keep it to yourself: whoever has it can change your charger's hours.",

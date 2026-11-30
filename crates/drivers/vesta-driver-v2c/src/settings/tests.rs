@@ -82,7 +82,12 @@ fn what_the_household_may_set() {
     for setting in v2c.settings(&plain) {
         for text in std::iter::once(&setting.label).chain(&setting.help) {
             assert!(!text.en.trim().is_empty() && !text.es.trim().is_empty());
-            assert!(!text.en.to_lowercase().contains("token"));
+            // A website's own label is quoted as it is; VESTA's own words
+            // never say "token".
+            for words in [&text.en, &text.es] {
+                let own = words.replace("“Get token”", "").replace("«Get token»", "");
+                assert!(!own.to_lowercase().contains("token"), "{words}");
+            }
         }
     }
 }

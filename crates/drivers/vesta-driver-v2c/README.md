@@ -282,8 +282,12 @@ editor) and the key's check use only `GET /device/reported`.
 
 The key is made on the **v2c.cloud** website, not in the phone app: sign in with the charger's
 V2C account, open **User** (top left) → **API** → **Get token** (V2C support page "Get token ID
-API REST cloud"). The panel's instructions say this without the word "token", which the
-glossary keeps off screens: "press the button that gives you a key".
+API REST cloud"). The panel's instructions quote those labels exactly as the website shows
+them, in quotation marks ("press “Get token”"): a label the person has to find on someone
+else's website is quoted as it is, even a word the glossary keeps out of VESTA's own sentences.
+Everything around the quotes stays plain. The labels are written in one place (`src/settings.rs`,
+`SITE_*`). The support page is in English; what the website shows in Spanish is still to be
+confirmed, and until then the Spanish instructions quote the same labels.
 
 It goes in **two ways**, both brand-free on the Hub's side:
 

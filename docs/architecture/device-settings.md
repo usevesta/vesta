@@ -87,7 +87,8 @@ driver declares any:
   **Remove**). Add and Change show the driver's numbered instructions and a hidden input that
   can be shown while typing.
 - **Every change asks for the settings PIN** on the usual pad. A home without one chooses it there
-  first (as the first run does). A PIN this home cannot check says so and changes nothing.
+  first: the pad starts by choosing, as the first run does. A PIN this home cannot check says so
+  and changes nothing.
 - **Refusals in plain words.** A key that was not accepted goes back to typing it. The panel's
   words are listed in `web/src/i18n/locales/*.ts` (`things.settings`); the driver's words come
   with the settings.
@@ -124,6 +125,10 @@ Guessing the PIN through this route counts against the same limit as anywhere el
 | The secret and the PIN in no answer, WebSocket message, log line or device state | the three above (`check_nothing_leaked`), and `crates/vesta-drivers/tests/v2c_key.rs` for V2C |
 | The panel keeps nothing in browser storage | `web/src/things/secrets-never-kept.test.ts` |
 | The panel, end to end, against `vesta-hubd --dev` (the simulated charger's solar panels) | `web/e2e/thing-settings.e2e.ts` |
+
+To look at the screens with a secret, run `crates/vesta-drivers/examples/v2c_panel.rs`. It is a hub
+with a pretend V2C charger and cloud on loopback, and it takes `demo-key-1234`, refuses other keys
+and acts as "no internet" for `no-internet`.
 
 ## Limits
 
