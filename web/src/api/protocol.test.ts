@@ -248,12 +248,22 @@ describe('phones', () => {
     }
     expect(decodeServerMessage({ type: 'pairing_alert', kind: 'something_new' })).toBeNull()
     expect(decodeServerMessage({ type: 'pairing_alert' })).toBeNull()
-    // Invitations' alerts wait for their screens (step 3): dropped, never
-    // shown as something else.
-    const invitation = { id: 'inv-1', name: 'Sam' }
-    for (const kind of ['invitation_made', 'invitation_answered', 'invitation_let_in', 'invitations_lost'] as const) {
-      expect(decodeServerMessage({ type: 'pairing_alert', kind, invitation })).toBeNull()
-    }
+    // Invitations' alerts say which invitation; one that does not is dropped.
+    const invitation = { id: 'inv-1', name: 'Sam', reason: 'wrong_numbers' }
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_not_let_in', invitation })).toEqual({
+      type: 'pairing_alert',
+      kind: 'invitation_not_let_in',
+      invitation,
+    })
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_answered' })).toBeNull()
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitations_lost' })).toEqual({
+      type: 'pairing_alert',
+      kind: 'invitations_lost',
+    })
+    // A reason this version does not know is left out, not a reason to drop the alert.
+    expect(
+      decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_ended', invitation: { id: 'i', name: 'Sam', reason: 'new' } }),
+    ).toEqual({ type: 'pairing_alert', kind: 'invitation_ended', invitation: { id: 'i', name: 'Sam' } })
   })
 
   it('accepts only codes that can be drawn', () => {

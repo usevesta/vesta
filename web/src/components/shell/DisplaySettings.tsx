@@ -20,6 +20,8 @@ import { isLanguage, SUPPORTED_LANGUAGES } from '@/i18n/language'
 import { KeepRunningSettings } from '@/live/kiosk/KeepRunningSettings'
 import type { IconName } from '@/lib/icons'
 import { AddPhoneFlow } from '@/phones/AddPhoneFlow'
+import { InviteFlow } from '@/phones/InviteFlow'
+import { LetInDialog } from '@/phones/LetInDialog'
 import { PhonesSection } from '@/phones/PhonesSection'
 import { ThingsSection } from '@/things/ThingsSection'
 import { COLOR_SCHEME_PREFERENCES, presetSupportsSchemeChoice, THEME_PRESETS } from '@/theme/theme'
@@ -201,7 +203,13 @@ export function DisplaySettings() {
           </div>
         </DialogContent>
       </Dialog>
-      {canChange && <AddPhoneFlow />}
+      {canChange && (
+        <>
+          <AddPhoneFlow />
+          <InviteFlow />
+          <LetInDialog />
+        </>
+      )}
     </>
   )
 }

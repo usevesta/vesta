@@ -202,3 +202,11 @@ export function qrDrawing(matrix: QrMatrix, quietZone: number = QR_QUIET_ZONE): 
   }
   return { side: size + 2 * quietZone, path: parts.join('') }
 }
+
+// --- Invitations ------------------------------------------------------------
+
+/** The phones `phone` invited or let in: "Remove them too?" covers both. */
+export function invitedThrough(phone: Phone, phones: readonly Phone[]): Phone[] {
+  const through = (by: Phone['invited_by']) => by?.by === 'phone' && by.id === phone.id
+  return phones.filter((other) => other.id !== phone.id && (through(other.invited_by) || through(other.let_in_by)))
+}

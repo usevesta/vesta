@@ -20,8 +20,16 @@ import type {
   EventKind,
   EventRef,
   HomeInfo,
+  Invitation,
+  InvitationAlert,
+  InvitationMade,
+  InvitationReason,
+  InvitationState,
+  Inviter,
   JsonValue,
   Kiosk,
+  LetInResult,
+  Notice,
   Page,
   PairingAlertKind,
   PairingStatus,
@@ -286,9 +294,17 @@ export function decodeServerMessage(value: unknown): ServerMessage | null {
       return { type: 'phones_changed', ...(added === null ? {} : { added }) }
     }
     case 'pairing_alert': {
-      if (!isOneOf(PAIRING_ALERT_KINDS, value.kind) || !PAIRING_ALERT_KINDS[value.kind]) return null
+      if (!isOneOf(PAIRING_ALERT_KINDS, value.kind)) return null
       const phone = value.phone === undefined ? null : decodePhone(value.phone)
-      return { type: 'pairing_alert', kind: value.kind, ...(phone === null ? {} : { phone }) }
+      const invitation = value.invitation === undefined ? null : decodeInvitationAlert(value.invitation)
+      // An invitation's alert that does not say which invitation tells nothing.
+      if (invitation === null && value.kind.startsWith('invitation_')) return null
+      return {
+        type: 'pairing_alert',
+        kind: value.kind,
+        ...(phone === null ? {} : { phone }),
+        ...(invitation === null ? {} : { invitation }),
+      }
     }
     default:
       return null
@@ -301,12 +317,8 @@ const PHONE_ROLES: Readonly<Record<PhoneRole, true>> = {
   guest: true,
 }
 
-/**
- * Every alert kind, and whether this panel shows it yet. Invitations'
- * alerts come with their screens (`docs/architecture/invitations.md`, step
- * 3); until then they are dropped here, and kept by the Hub as notices.
- */
-const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, boolean>> = {
+/** Every alert kind (also a notice's kind). */
+const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
   code_reused: true,
   window_closed: true,
   used_away: true,
@@ -314,15 +326,148 @@ const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, boolean>> = {
   phone_check_wrong_pin: true,
   pin_chosen: true,
   pin_changed: true,
-  invitation_made: false,
-  invitation_answered: false,
-  invitation_tried_again: false,
-  invitation_let_in: false,
-  invitation_not_let_in: false,
-  invitation_ended: false,
-  invitation_cancelled: false,
-  invitations_lost: false,
-  notices_missed: false,
+  invitation_made: true,
+  invitation_answered: true,
+  invitation_tried_again: true,
+  invitation_let_in: true,
+  invitation_not_let_in: true,
+  invitation_ended: true,
+  invitation_cancelled: true,
+  invitations_lost: true,
+  notices_missed: true,
+}
+
+const INVITATION_REASONS: Readonly<Record<InvitationReason, true>> = {
+  refused: true,
+  wrong_numbers: true,
+  unanswered: true,
+  not_let_in_in_time: true,
+  by_admin: true,
+  inviter_removed: true,
+  away_off: true,
+}
+
+/** Who made an invitation, or let a phone in: the panel or an admin's phone. */
+export function decodeInviter(value: unknown): Inviter | null {
+  if (!isRecord(value)) return null
+  if (value.by === 'panel') return { by: 'panel' }
+  if (value.by === 'phone' && isString(value.id) && value.id !== '') return { by: 'phone', id: value.id }
+  return null
+}
+
+/** Which invitation an alert or a notice is about. */
+export function decodeInvitationAlert(value: unknown): InvitationAlert | null {
+  if (!isRecord(value)) return null
+  const { id, name, reason } = value
+  if (!isString(id) || id === '' || !isString(name)) return null
+  return { id, name, ...(isOneOf(INVITATION_REASONS, reason) ? { reason } : {}) }
+}
+
+function decodeInvitationState(value: unknown): InvitationState | null {
+  if (!isRecord(value)) return null
+  switch (value.state) {
+    case 'open':
+      return { state: 'open' }
+    case 'answered':
+      return isString(value.at) ? { state: 'answered', at: value.at } : null
+    case 'let_in':
+      return isString(value.phone_id) ? { state: 'let_in', phone_id: value.phone_id } : null
+    case 'not_let_in':
+      return { state: 'not_let_in' }
+    default:
+      return null
+  }
+}
+
+/** One invitation of `GET /api/v1/invitations` (never its link). */
+export function decodeInvitation(value: unknown): Invitation | null {
+  if (!isRecord(value)) return null
+  const { id, name, role, guest_until: guestUntil, made_at: madeAt, ends_at: endsAt } = value
+  const by = decodeInviter(value.by)
+  const state = decodeInvitationState(value.state)
+  if (
+    !isString(id) ||
+    id === '' ||
+    !isString(name) ||
+    !isOneOf(PHONE_ROLES, role) ||
+    !optionalString(guestUntil) ||
+    !isString(madeAt) ||
+    !isString(endsAt) ||
+    by === null ||
+    state === null
+  ) {
+    return null
+  }
+  return {
+    id,
+    name,
+    role,
+    by,
+    made_at: madeAt,
+    ends_at: endsAt,
+    state,
+    ...(guestUntil === undefined ? {} : { guest_until: guestUntil }),
+  }
+}
+
+/** The body of `GET /api/v1/invitations`; invitations this version cannot read are skipped. */
+export function decodeInvitations(value: unknown): Invitation[] | null {
+  if (!isRecord(value) || !Array.isArray(value.invitations)) return null
+  return value.invitations.map(decodeInvitation).filter((invitation) => invitation !== null)
+}
+
+/** The answer to whoever made an invitation: the invitation and its link. */
+export function decodeInvitationMade(value: unknown): InvitationMade | null {
+  if (!isRecord(value) || !isString(value.link) || !value.link.startsWith('https://')) return null
+  const invitation = decodeInvitation(value.invitation)
+  return invitation === null ? null : { invitation, link: value.link }
+}
+
+/** What typing the number did. */
+export function decodeLetInResult(value: unknown): LetInResult | null {
+  if (!isRecord(value)) return null
+  switch (value.result) {
+    case 'let_in': {
+      const phone = decodePhone(value.phone)
+      return phone === null ? null : { result: 'let_in', phone }
+    }
+    case 'wrong_number':
+      return isCount(value.tries_left) ? { result: 'wrong_number', tries_left: value.tries_left } : null
+    case 'not_let_in':
+      return { result: 'not_let_in' }
+    default:
+      return null
+  }
+}
+
+/** One notice of `GET /api/v1/notices`. */
+export function decodeNotice(value: unknown): Notice | null {
+  if (!isRecord(value)) return null
+  const { id, kind, at, seen } = value
+  if (!isString(id) || id === '' || !isOneOf(PAIRING_ALERT_KINDS, kind) || !isString(at) || typeof seen !== 'boolean') {
+    return null
+  }
+  const invitation = value.invitation === undefined ? null : decodeInvitationAlert(value.invitation)
+  const by = value.by === undefined ? null : decodeInviter(value.by)
+  let phone: Notice['phone'] | null = null
+  if (isRecord(value.phone) && isString(value.phone.id) && isString(value.phone.name)) {
+    phone = { id: value.phone.id, name: value.phone.name }
+  }
+  return {
+    id,
+    kind,
+    at,
+    seen,
+    ...(invitation === null ? {} : { invitation }),
+    ...(phone === null ? {} : { phone }),
+    ...(by === null ? {} : { by }),
+  }
+}
+
+/** The body of `GET /api/v1/notices`; notices this version cannot read are skipped. */
+export function decodeNotices(value: unknown): Notice[] | null {
+  if (!isRecord(value) || !Array.isArray(value.notices)) return null
+  return value.notices.map(decodeNotice).filter((notice) => notice !== null)
 }
 
 /** One phone of `GET /api/v1/phones` (also inside the two WebSocket messages). */
@@ -341,6 +486,9 @@ export function decodePhone(value: unknown): Phone | null {
   ) {
     return null
   }
+  // Who invited it, and who let it in: read leniently, never a reason to drop the phone.
+  const invitedBy = value.invited_by === undefined ? null : decodeInviter(value.invited_by)
+  const letInBy = value.let_in_by === undefined ? null : decodeInviter(value.let_in_by)
   return {
     id,
     name,
@@ -349,6 +497,8 @@ export function decodePhone(value: unknown): Phone | null {
     connected,
     ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
     ...(lastSeenAt === undefined ? {} : { last_seen_at: lastSeenAt }),
+    ...(invitedBy === null ? {} : { invited_by: invitedBy }),
+    ...(letInBy === null ? {} : { let_in_by: letInBy }),
   }
 }
 
