@@ -491,6 +491,17 @@ async fn start_link(
     }
     options.away = away.relays;
     options.away_switched_off = !away.choice.on;
+    // The owner's real test: a line every 10 s about each phone's path and
+    // the home's network, only in a debug build run with VESTA_MEASURE=1.
+    options.measure = vesta_link::measure::wanted(
+        cfg!(debug_assertions),
+        std::env::var(vesta_link::measure::MEASURE_ENV)
+            .ok()
+            .as_deref(),
+    );
+    if options.measure {
+        tracing::info!("the measurement log is on (VESTA_MEASURE): a line every 10 s");
+    }
     let host = LinkHost::start(options)
         .await
         .context("could not start the link for phones")?;
@@ -581,6 +592,9 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // Colours only on a terminal: a log kept in a file (`| tee`) is
+        // read and searched as plain text.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
     match &args.tool {
         Some(Tool::TuyaImport(import)) => return tuya_import::run(import).await,

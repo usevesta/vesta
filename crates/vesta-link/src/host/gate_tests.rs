@@ -284,6 +284,39 @@ async fn a_phone_reaches_its_home_through_the_relay_alone() {
     home.stop().await;
 }
 
+/// The measurement log of the owner's real test reads a real connection
+/// through the relay (the path in use is the relay, with a round trip), and
+/// its follower ends with the connection.
+#[tokio::test]
+async fn the_measurement_log_reads_a_connection_and_ends_with_it() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    let key = home.add(PhoneRole::Member).await;
+
+    let phone = relay_only(key, &relays).await;
+    let conn = dial(&phone, home.through(&relay), ALPN_API).await.open();
+    let (path, rtt, paths) = crate::measure::selected(&conn, &[]);
+    assert_eq!(path, Some(crate::measure::PathKind::Relay));
+    assert!(rtt.is_some());
+    assert!(paths >= 1);
+    crate::measure::log_report("phone", "plan-b", &phone);
+    let follow = tokio::spawn(crate::measure::follow(
+        "phone",
+        "plan-b",
+        Some(phone.clone()),
+        std::sync::Arc::new(Vec::new),
+        conn.clone(),
+    ));
+    conn.close(0u32.into(), b"");
+    tokio::time::timeout(Duration::from_secs(5), follow)
+        .await
+        .expect("the log ends with the connection")
+        .unwrap();
+
+    phone.close().await;
+    home.stop().await;
+}
+
 /// A phone through the home's endpoint for away opens streams marked as
 /// from away, and its admins hear of its first use from away once, not on
 /// its next connection; at home its streams are not marked.

@@ -450,15 +450,15 @@ Every endpoint gets an explicit `RelayMode::Custom` with that relay, so no test 
 - **A developer turns it on deliberately** with `VESTA_RELAYS=default` (n0's list) or `VESTA_RELAYS=https://relay.example` (their own). For `vesta-hubd` that is the environment of the run. For an Android or iOS debug build it is the environment of the build, since an app on a device has none of its own.
 - **Tests check this:** a debug build's default is empty, and a release build's is the default list (the decision is one function, `away::default_for_build`).
 
-**By the owner, for real.** A real iPhone on mobile data, against `vesta-hubd --home` on a Mac at home (a debug build, run with `VESTA_RELAYS=default`):
+**By the owner, for real.** Step by step, with what each step settles, the time it takes and a results sheet: [`away-from-home-real-test.md`](away-from-home-real-test.md). A real iPhone on mobile data, against `vesta-hubd --dev --data-dir` on a Mac at home: the development home, with a door to open and real pairing, a debug build run with `VESTA_RELAYS=default` and `VESTA_MEASURE=1`. The measurement log (`vesta-link`'s `measure.rs`, debug builds only and off unless asked) writes every 10 s the path in use, its round trip and the network report's facts, kinds only, never an address:
 - the hub on a spare port (not 18450, 18620 or 8080);
 - the Mac kept awake (`caffeinate`), in a home behind carrier-grade NAT (the case to measure);
 - n0's public relays (or the relay chosen in decision 5).
 
 The run must show, and write down:
-1. **The switch off** (an admin switched it off): the Mac's hub holds no connection outside the home network (`lsof -i -n -P` on the process: the link's UDP sockets and multicast DNS only). On mobile data the iPhone says that for now the home can only be used at home, and on the admin's phone how to turn it on again.
+1. **The switch off** (an admin switched it off): the Mac's hub holds no connection to a relay (`lsof -nP -a -p <the hub> -iTCP:443` shows nothing; its own listener and the browser's connections to it stay, on the Mac). On mobile data the iPhone says that for now the home can only be used at home, and on the admin's phone how to turn it on again.
 2. **The switch on** (the default):
-   - the hub holds one TLS connection, to one relay of the list;
+   - the hub holds one TLS connection, to one relay of the list (one line for port 443);
    - its DNS questions are for the relays' names only;
    - nothing goes to `dns.iroh.link`.
 3. **At home:** the iPhone connects over the home network and contacts no relay (its log).
@@ -470,9 +470,9 @@ The run must show, and write down:
 7. **The hub restarted while the iPhone is away:** the seconds until the iPhone is back.
 8. **Removed from the panel while away:** the iPhone is cut off at once and says it cannot reach the home. Back on the home's Wi-Fi, it says it was removed.
 9. **A code read from the panel by a phone on mobile data:** "You need to be at home, on the same Wi-Fi", and the panel lists no new phone.
-10. **The switch turned off while the iPhone is away:** within seconds the iPhone says that for now the home is for use at home, and the Mac's relay connection is gone. Turned on again: the iPhone is back without being at home.
+10. **The switch turned off while the iPhone is away:** within seconds the iPhone says that for now the home is for use at home, and the Mac's relay connection is gone. Turned on again: the iPhone stays "only at home" while it is away, since it was told the home had no relay and learns the relays again at home (section 2); once on the home's Wi-Fi and off again, it is back from away.
 11. **A door opened from mobile data**, with the iPhone's biometric prompt, and with "Open doors only at home" on: the button says the door can only be opened at home.
-12. **The relays made unreachable from the Mac** (its firewall): at home the iPhone keeps working; away it says it cannot reach the home, in the words above.
+12. **The relays made unreachable from the Mac** (its firewall, or simply a relay that cannot be reached, `VESTA_RELAYS=https://relay.invalid`): at home the iPhone keeps working; away it says it cannot reach the home, in the words above.
 13. **iOS on mobile data:**
     - whether iOS asks its Local Network question or blocks anything;
     - after a minute in the background, the seconds until the panel is live again.
@@ -599,6 +599,8 @@ Each is one pull request with its tests, in this order.
    - **Needs the owner:** item 17 of the real test.
 
 5. **The real test** above, with its numbers written into this document, and the fixes it calls for.
+   - **Prepared:** the steps in order for the owner alone, at home ([`away-from-home-real-test.md`](away-from-home-real-test.md)), and the measurement log they read (`measure.rs`: `VESTA_MEASURE=1`, debug builds only; on a phone, set when it is built; kinds of address only, and a relay's name only when it is n0's). It reads iroh's network report, which iroh 1.5 offers only behind its `unstable-net-report` feature (no dependency of its own; its shape may change in a minor version, which would then fail to compile in `measure.rs` alone).
+   - **Not in that run:** the head start (iOS does not tell the app about the network yet, so it cannot be told apart from the time to notice the Wi-Fi went), a guest's second iPhone, and the Android devices.
    - **Tests:** by hand.
    - **Needs the owner:** decision 5, before a release.
 

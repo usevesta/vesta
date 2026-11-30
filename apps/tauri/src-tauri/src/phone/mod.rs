@@ -529,6 +529,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
     }
 
     let mut options = ProxyOptions::new(Arc::new(ui::EmbeddedUi::new(app.asset_resolver())));
+    options.measure = crate::measure_for_this_build();
     // Finding the home again on the Wi-Fi when its address changed. Not on
     // iOS: Bonjour goes through the system there (`pairing.md`).
     #[cfg(not(target_os = "ios"))]

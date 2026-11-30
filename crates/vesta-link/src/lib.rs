@@ -44,6 +44,8 @@
 pub mod away;
 pub mod invite;
 pub mod lookup;
+#[cfg(any(feature = "hub", feature = "client"))]
+pub mod measure;
 pub mod payload;
 mod wire;
 
