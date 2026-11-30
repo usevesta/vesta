@@ -31,6 +31,7 @@ mod api;
 mod cloud;
 mod config;
 mod discovery;
+pub mod hours_check;
 mod http;
 #[cfg(test)]
 mod tests;
@@ -59,6 +60,9 @@ pub use crate::config::{
     MAX_REQUEST_TIMEOUT_MS, MIN_POLL_INTERVAL_MS, MIN_REQUEST_TIMEOUT_MS, Meters, V2cConfig,
 };
 use crate::http::Http;
+
+/// The `driver` key of a V2C charger in the hub's config.
+pub const DRIVER: &str = "v2c";
 
 const CHARGER: &str = "charger";
 const GRID: &str = "grid";

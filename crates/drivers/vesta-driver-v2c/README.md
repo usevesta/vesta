@@ -155,7 +155,8 @@ Only these, and nothing else in the answer:
   `/device/reported`, for the read-back and the read on request). There is no way to reach the
   cloud's endpoints for the contracted power, dynamic power control, current limits or anything
   else; a test sends every command (and a read after each) and checks methods, paths, query
-  keys and bodies.
+  keys and bodies. The live check's tool (`vesta-hubd v2c-hours`, [below](#the-live-check)) sends
+  from the same list, and another test runs every mode of it against the same check.
 - **Errors**: no internet, a wrong key (`401`/`403`), the daily limit (`429`) or a charger that did
   not take the hours: the save fails, the panel says so in plain words, and nothing is switched on
   the charger. Each cloud request has 5 s and the cloud part 13.5 s; the whole save, local write
@@ -189,18 +190,142 @@ it, never shows it on a screen or in the API, never keeps it in the device's sta
 and cloud errors never quote it. If it leaks, make
 a new one on v2c.cloud (the old one stops working).
 
-### Not known yet (checked in the supervised live test)
+### The live check
 
-- How quickly `/device/reported` (the cloud's "shadow" of the charger) reflects hours changed in
-  V2C's app, and whether hours set over Bluetooth alone reach it at all.
+The cloud part has only ever run against mocks. These are not known yet, and the live check
+answers them:
 
-- Whether the cloud numbers the timers 0/1 or 1/2 (`timerId`). V2C's only example is `1`; the
-  read-back fields end in `_00`/`_01`; a community client says "0 or 1". VESTA uses 0 and 1: if
-  that is wrong, the first write fails and nothing changes, or the read-back catches it.
-- Whether the cloud's `deviceId` is always the charger's local `ID` (every client seen treats them
-  as the same).
-- How the charger reads the days of a window past midnight (VESTA's model: the days it starts
-  on).
+| # | Not known | Answered by |
+|---|---|---|
+| 1 | Whether the cloud numbers the timers 0/1 or 1/2 (`timerId`). VESTA uses 0 and 1 (V2C's only example uses `1`; the fields end in `_00`/`_01`; a community client says "0 or 1"). | step 3 |
+| 2 | How long after an accepted write `/device/reported` (the cloud's copy, its "shadow") shows it. The driver reads back once, right after saving: if the copy lags, a save that worked is reported as failed. | step 3 |
+| 3 | How quickly hours changed in V2C's app or website reach the copy, and whether hours set over Bluetooth alone reach it at all. | steps 3 and 4 |
+| 4 | Whether the cloud's `deviceId` is always the charger's local `ID`. | step 2 |
+| 5 | How the cloud's answer is shaped, and how it shows a timer that is not set (the driver expects `daysofweek` `"8"`). | step 2 |
+| 6 | Which days a window past midnight belongs to (VESTA's model: the days it starts on). No API says. | step 5 |
+
+The tool is `vesta-hubd v2c-hours` (`src/hours_check/`; with cargo: `cargo run -p vesta-hubd --
+v2c-hours …`). It sends exactly what the driver may send: `GET /device/reported`, `POST
+/device/timer` (also with `timerId` 2, to test the 1/2 numbering) and the local `GET
+/RealTimeData`. Never a local write: it never touches the charger's schedule switch. It reads the
+key from the hub's config file only (never from the command line), and nothing it prints or saves
+holds the key, the charger's ID, its address, the network's name, or any value of the cloud's
+answer but the timers' hours and days. Ctrl-C stops it at the next step (a request already sent is
+finished first) and it says what, if anything, is left to set right. Exit status: 0 done, 1
+stopped with nothing left changed, 2 something is or may be left changed on the charger (the last
+lines say what and how to set it right).
+
+**1. Before you start.**
+
+- Make the key on the v2c.cloud website ([Enabling it](#enabling-it-the-households-installer),
+  step 1) and put it in the hub's own `config.json` (a home kept with `--home DIR`:
+  `DIR/config.json`), in the charger's `config`, as `"cloud_api_key"`. Never on the command
+  line, never in a chat or a screenshot.
+- Run the tool on a computer on the home network (it reads the charger locally) with internet.
+- Have V2C's website (v2c.cloud, "Programar carga") or V2C's app open next to it.
+- Nobody saves charging hours from the panel while the tool runs (step 6 comes last).
+
+**2. The reading** (changes nothing; one cloud call):
+
+```sh
+vesta-hubd v2c-hours --config <config.json> --save-shape reported-shape.json
+```
+
+It says, in plain sentences: whether the charger answers and whether its schedule is switched on
+(the local `Timer`); whether the cloud accepted the key; whether it knows the charger by the ID
+the charger reports locally (#4); how its answer is shaped and which of the fields the driver
+relies on are there (#5); each timer as the driver understands it, and its fields exactly as the
+cloud sent them; how many calls are left today. `reported-shape.json` is the answer with every
+value replaced by its type (#5). Compare the timers with V2C's website: same hours, same days?
+Which of the website's timers is the one the tool calls the first (`_00`)? A timer the website
+shows with no day selected and 00:00 to 00:00 should read "not set".
+
+| It says | Meaning, what to do |
+|---|---|
+| "did not accept the key (HTTP 401)" | Make a new key on v2c.cloud (the old one stops working) and put it in the config. |
+| "daily limit is reached (HTTP 429)" | 1000 calls a day per account: try tomorrow. |
+| "could not be reached (no internet?)" | This computer has no internet, or the cloud is down. |
+| "answered HTTP 400 for the ID the charger reports" | #4 is "no" (or something else is wrong): send the output back. |
+| "none of the 10 timer fields" | The answer is not what the driver expects: send the output and the shape. |
+| "did not answer on the home network" | Same network as the charger? It drops now and then: try again. |
+
+**3. The write experiment** (writes, only after you type a word; at most a few dozen calls):
+
+```sh
+vesta-hubd v2c-hours --config <config.json> --write-experiment
+```
+
+It reads first (as in step 2), shows exactly what it will write and what happens next, and asks
+you to type a word. Anything else, or Ctrl-C, stops with nothing written. Right after you type it,
+it reads the timers once more: if they changed meanwhile (in V2C's app), nothing is written. After
+each write it
+reads the copy again and again (for up to 2 min, `--wait`). If the copy shows exactly what one
+numbering predicts, that is #1, and how long it took is #2. If it shows anything else (nothing,
+both timers, other hours or days), it stops, writes nothing more, and says what may be left and
+how to set it right; the last line says what is left.
+
+*a) No timer is set* (this household's charger today: the website shows both timers with no day
+selected, 00:00 to 00:00). There is nothing to move and put back, so the experiment stores one
+timer, **which only you can clear afterwards** (the cloud has no way to clear a timer; the website
+does, by deselecting its days).
+
+- It runs only while the charger's schedule is **off** ("Charging hours" off on the panel, or in
+  V2C's app). With the schedule on and no timer, the charger presumably charges whenever a car is
+  plugged in; a stored timer would limit it to its hours. The tool never switches it; whether to
+  switch it off is the household's decision. It reads the switch again right before writing.
+- You type `store`. It writes `timerId` 1, 00:00 to 23:59, every day: the timer that limits
+  charging least if someone switches the schedule on before it is cleared (all but the last minute
+  of each day). 00:00 to 00:00 is not used: nobody knows whether it means all day or never.
+  `timerId` 1 lands in a timer under either numbering (0/1: the second, 1/2: the first), so one
+  write answers #1.
+- It says where the timer landed and how long the copy took. Then clear it on the website: open
+  "Programar carga", find the timer showing 00:00 to 23:59 with every day selected, deselect all
+  its days (like the other: no day selected, 00:00 to 00:00), Save. Press Enter in the tool: it
+  reads (for up to 5 min) until the copy shows no timer set, which is also #3 for the website.
+- If it does not see it gone, its last line says a timer is stored that was not there before.
+  While the schedule is off it does nothing; clear it on the website and check later with the
+  reading (step 2).
+
+*b) Timers are set.* You type `change`. It moves the end of one timer by one minute and puts it
+back with the same `timerId`. Two timers with the same hours: `timerId` 1 (lands in one of them
+either way). Otherwise `timerId` 0 (the first timer under 0/1; no such timer under 1/2, which the
+cloud should refuse), and only if the cloud refuses that outright, `timerId` 2 for the second.
+A minute more or less is harmless, so this runs with the schedule on too. If it stops early, its
+last lines say which timer may end a minute off and the hours before: set them back in V2C's app,
+then press Enter and it reads until the copy shows them. If the write never showed at all, it
+says so and asks you to run the reading again in a few minutes instead (the copy shows the hours
+as before, so reading until it does would prove nothing).
+
+**4. The watch** (optional, for #3; writes nothing):
+
+```sh
+vesta-hubd v2c-hours --config <config.json> --watch [--every 30] [--times 20]
+```
+
+It says how many of the day's calls it will spend (`--times`, at most 120, never more often than
+every 10 s), then asks you to press Enter the moment you save new hours in V2C's app, and says
+when the copy showed them and after how long. To check Bluetooth alone, change the hours with the
+phone's internet off. Afterwards set the hours back in the app (with no timer set before: clear
+the timer on the website, with the schedule off).
+
+**5. Days past midnight** (#6, in V2C's app or website, no tool): start making a timer from 22:00
+to 06:00 with only Monday selected. Does the app say or draw whether it runs Monday night into
+Tuesday morning, or Sunday night into Monday? Write down what it shows, and do not save it (or
+clear it afterwards).
+
+**6. Through the panel**, only once #1 is 0/1 and #2 says the driver's read-back sees a write;
+otherwise the driver is corrected first. Restart the hub (it reads the key at start). On the
+charger, open "Change hours": the editor reads the hours from the charger (one cloud call);
+compare with the website. Saving writes the window into **both** timers (one window into both,
+since a timer cannot be cleared) and sets the charger's schedule as "Charge only during these
+hours" says: with it on, the charger charges only within those hours from then on. So save hours
+the household wants, or save with that switch off. Then look at the website: both timers should
+show the saved hours. If the panel says it could not save but the website shows the hours, that
+is #2: write it down. To go back to no timer, clear both on the website.
+
+**7. What to send back**: the tool's output from steps 2 to 4 (plain sentences; read it before
+sending: it holds no key, ID, address or network name) and `reported-shape.json`; your notes from
+steps 5 and 6. Nothing else: not the config file, not screenshots of the website or the app.
 
 ## How it behaves
 

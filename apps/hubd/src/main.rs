@@ -24,6 +24,7 @@
 //! vesta-hubd --config config.json --dashboard dashboard.json --ui web/dist
 //! vesta-hubd --config c.json --dashboard d.json --state-dir /var/lib/vesta/state
 //! vesta-hubd tuya-import devices.json --out config.json # add Tuya devices (writes their keys!)
+//! vesta-hubd v2c-hours --config config.json             # a V2C charger's hours in V2C's cloud (reads)
 //! vesta-hubd clear-settings-pin --data-dir /var/lib/vesta  # a forgotten settings PIN
 //! ```
 //!
@@ -78,6 +79,7 @@
 //! here and no PIN file keeps the PIN locked (`docs/architecture/pairing.md`).
 
 mod tuya_import;
+mod v2c_hours;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -212,6 +214,12 @@ enum Tool {
     /// hub config. The config then holds each device's local key, which
     /// controls the device: keep it out of git, chats and screenshots.
     TuyaImport(tuya_import::TuyaImport),
+    /// Check a V2C charger's charging hours against V2C's cloud, for the
+    /// supervised live test (the driver's README, "The live check"). Reads
+    /// by default and changes nothing; `--watch` reads again and again;
+    /// `--write-experiment` writes only after you type a word. The key is
+    /// read from the hub's config file, never from the command line.
+    V2cHours(v2c_hours::V2cHours),
     /// Forget the settings PIN of the home kept in DIR (a forgotten PIN),
     /// so the next one can be chosen on the wall panel. Stop the hub
     /// first. Every admin is told when the new one is chosen.
@@ -485,6 +493,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match &args.tool {
         Some(Tool::TuyaImport(import)) => return tuya_import::run(import).await,
+        Some(Tool::V2cHours(check)) => return v2c_hours::run(check).await,
         Some(Tool::ClearSettingsPin { data_dir }) => return clear_settings_pin(data_dir),
         None => {}
     }
@@ -710,6 +719,65 @@ mod tests {
         assert!(import.read_only && import.check);
         assert_eq!(import.listen, 0);
         assert!(Args::try_parse_from(["vesta-hubd", "tuya-import", "devices.json"]).is_err());
+
+        // The V2C hours check: the reading by default, the key never on
+        // the command line.
+        let parse = |rest: &[&str]| {
+            let mut argv = vec!["vesta-hubd", "v2c-hours"];
+            argv.extend_from_slice(rest);
+            Args::try_parse_from(argv)
+        };
+        let Some(Tool::V2cHours(reading)) = parse(&["--config", "c.json"]).unwrap().tool else {
+            panic!("expected v2c-hours");
+        };
+        assert!(!reading.watch && !reading.write_experiment);
+        assert!(parse(&[]).is_err(), "the config is required");
+        assert!(parse(&["--config", "c.json", "--cloud-api-key", "k"]).is_err());
+        assert!(parse(&["--config", "c.json", "--key", "k"]).is_err());
+        let Some(Tool::V2cHours(watch)) = parse(&[
+            "--config", "c.json", "--device", "car", "--watch", "--every", "10", "--times", "3",
+        ])
+        .unwrap()
+        .tool
+        else {
+            panic!("expected v2c-hours");
+        };
+        assert_eq!((watch.every, watch.times), (10, 3));
+        assert_eq!(watch.device.as_deref(), Some("car"));
+        assert!(parse(&["--config", "c.json", "--watch", "--write-experiment"]).is_err());
+        assert!(
+            parse(&["--config", "c.json", "--every", "10"]).is_err(),
+            "only with --watch"
+        );
+        assert!(parse(&["--config", "c.json", "--wait", "60"]).is_err());
+        let Some(Tool::V2cHours(experiment)) = parse(&[
+            "--config",
+            "c.json",
+            "--write-experiment",
+            "--save-shape",
+            "s.json",
+        ])
+        .unwrap()
+        .tool
+        else {
+            panic!("expected v2c-hours");
+        };
+        assert!(experiment.write_experiment);
+        assert_eq!(experiment.wait, 120);
+        // Out of bounds: refused before anything is read.
+        for bad in [
+            &["--watch", "--every", "9"][..],
+            &["--watch", "--times", "0"],
+            &["--watch", "--times", "121"],
+            &["--write-experiment", "--wait", "601"],
+        ] {
+            let mut rest = vec!["--config", "c.json"];
+            rest.extend_from_slice(bad);
+            let Some(Tool::V2cHours(check)) = parse(&rest).unwrap().tool else {
+                panic!("expected v2c-hours");
+            };
+            assert!(check.options().is_err(), "{bad:?}");
+        }
         assert!(
             Args::try_parse_from([
                 "vesta-hubd",

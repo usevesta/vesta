@@ -37,6 +37,14 @@ pub mod tuya {
     pub use vesta_driver_tuya::{Discovery, Status, TuyaConfig, Version, read_status};
 }
 
+/// Checking a V2C charger's charging hours against V2C's cloud, for the
+/// supervised live test (`vesta-hubd v2c-hours`; the driver's README, "The
+/// live check").
+#[cfg(feature = "v2c")]
+pub mod v2c {
+    pub use vesta_driver_v2c::hours_check;
+}
+
 /// The apps a household can bring things in from in this build ("connect an
 /// app"), one per driver feature that has one. The Hub only ever sees them
 /// as `Arc<dyn AccountProvider>`; an empty list means there is nothing to
@@ -236,7 +244,7 @@ impl Registry {
             )
         });
         #[cfg(feature = "v2c")]
-        registry.register("v2c", |config, context| {
+        registry.register(vesta_driver_v2c::DRIVER, |config, context| {
             Ok(
                 Arc::new(vesta_driver_v2c::V2cDriver::from_config(config, context)?)
                     as Arc<dyn DeviceDriver>,

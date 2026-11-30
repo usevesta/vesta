@@ -91,6 +91,7 @@ Open-source (Apache-2.0), local-first smart home wall panel built with **Tauri v
 - **Dev loop (the app, hot reload):** `cd apps/tauri && pnpm tauri dev --features hub` (in-process hub on `127.0.0.1:8181`, Vite on `localhost:1420`).
 - **Build the desktop app (macOS):** `cd apps/tauri && pnpm tauri build --features hub --debug --bundles app`
 - **Add Tuya devices to a hub config:** `cargo run -p vesta-hubd -- tuya-import <devices.json> --out <config.json> [--read-only] [--only NAME] [--snapshot snapshot.json]` (tinytuya's lists; listens for device broadcasts, never sends to devices). The output holds local keys: keep it out of git.
+- **Check a V2C charger's charging hours against V2C's cloud (the supervised live test):** `cargo run -p vesta-hubd -- v2c-hours --config <config.json> [--device ID] [--save-shape FILE] [--watch | --write-experiment]` (reads by default and changes nothing; the key only from the config; the experiment writes only after a typed word). Procedure: `crates/drivers/vesta-driver-v2c/README.md`, "The live check".
 - **Check Rust workspace:** `cargo check --workspace --all-features`
 - **Lint & Format Rust:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - **Run Rust tests:** `cargo test --workspace --all-features`
