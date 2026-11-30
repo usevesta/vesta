@@ -119,16 +119,9 @@ struct StoredPhone {
     invited_by: Option<Inviter>,
 }
 
-/// Who made an invitation, and so who invited a phone that joined by it:
-/// the panel, or one of the home's phones by its opaque id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "snake_case")]
-pub enum Inviter {
-    /// Someone at the wall panel.
-    Panel,
-    /// An admin's phone.
-    Phone { id: String },
-}
+/// Who made an invitation, and so who invited a phone that joined by it
+/// (the Hub's API type, stored as it travels).
+pub use vesta_core::Inviter;
 
 impl StoredPhone {
     /// Its time is over for good: it can be deleted.
@@ -151,6 +144,7 @@ impl StoredPhone {
             expires_at: self.expires_at,
             last_seen_at: self.last_seen_at,
             connected,
+            invited_by: self.invited_by.clone(),
         }
     }
 }

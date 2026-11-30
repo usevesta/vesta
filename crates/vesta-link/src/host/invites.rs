@@ -209,6 +209,144 @@ pub enum LetInOutcome {
     NotLetIn,
 }
 
+// The Hub's view (`vesta_core::PhoneLink`): the same things in its API
+// types.
+
+impl Invitation {
+    /// As the Hub's API shows it.
+    pub(super) fn api(&self) -> vesta_core::Invitation {
+        vesta_core::Invitation {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            role: self.role,
+            guest_until: self.guest_until,
+            by: self.by.clone(),
+            made_at: self.made_at,
+            ends_at: self.ends_at,
+            state: match &self.state {
+                InvitationState::Open => vesta_core::InvitationState::Open,
+                InvitationState::Answered { at } => {
+                    vesta_core::InvitationState::Answered { at: *at }
+                }
+                InvitationState::LetIn { phone_id } => vesta_core::InvitationState::LetIn {
+                    phone_id: phone_id.clone(),
+                },
+                InvitationState::NotLetIn => vesta_core::InvitationState::NotLetIn,
+            },
+        }
+    }
+}
+
+impl InvitationEvent {
+    /// What the Hub is told (`LinkEvent::Invitation`).
+    pub(super) fn notice(&self) -> vesta_core::InvitationNotice {
+        use vesta_core::{InvitationAlert, InvitationReason, PairingAlertKind};
+        let alert = |id: &str, name: &str, reason| {
+            Some(InvitationAlert {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                reason,
+            })
+        };
+        let (kind, invitation, phone) = match self {
+            Self::Answered { id, name } => (
+                PairingAlertKind::InvitationAnswered,
+                alert(id, name, None),
+                None,
+            ),
+            Self::TriedAgain { id, name } => (
+                PairingAlertKind::InvitationTriedAgain,
+                alert(id, name, None),
+                None,
+            ),
+            Self::LetIn { id, name, phone } => (
+                PairingAlertKind::InvitationLetIn,
+                alert(id, name, None),
+                Some(phone.clone()),
+            ),
+            Self::NotLetIn {
+                id,
+                name,
+                wrong_numbers,
+            } => (
+                PairingAlertKind::InvitationNotLetIn,
+                alert(
+                    id,
+                    name,
+                    Some(if *wrong_numbers {
+                        InvitationReason::WrongNumbers
+                    } else {
+                        InvitationReason::Refused
+                    }),
+                ),
+                None,
+            ),
+            Self::Ended { id, name, answered } => (
+                PairingAlertKind::InvitationEnded,
+                alert(
+                    id,
+                    name,
+                    Some(if *answered {
+                        InvitationReason::NotLetInInTime
+                    } else {
+                        InvitationReason::Unanswered
+                    }),
+                ),
+                None,
+            ),
+            Self::Cancelled { id, name, why } => (
+                PairingAlertKind::InvitationCancelled,
+                alert(
+                    id,
+                    name,
+                    Some(match why {
+                        CancelReason::ByAdmin => InvitationReason::ByAdmin,
+                        CancelReason::InviterRemoved => InvitationReason::InviterRemoved,
+                        CancelReason::AwayOff => InvitationReason::AwayOff,
+                    }),
+                ),
+                None,
+            ),
+            Self::Lost => (PairingAlertKind::InvitationsLost, None, None),
+        };
+        vesta_core::InvitationNotice {
+            kind,
+            invitation,
+            phone,
+            by: None,
+        }
+    }
+}
+
+impl From<InviteError> for vesta_core::LinkError {
+    fn from(err: InviteError) -> Self {
+        use vesta_core::LinkError;
+        match err {
+            InviteError::Unavailable => LinkError::InvitationsUnavailable,
+            InviteError::TooMany => LinkError::TooManyInvitations,
+            InviteError::InvalidGrant => LinkError::InvalidGrant,
+            InviteError::GuestsAtHomeOnly => LinkError::GuestsAtHomeOnly,
+            InviteError::InvalidName => LinkError::InvalidName,
+            InviteError::Storage => LinkError::Storage,
+            InviteError::Unknown => LinkError::UnknownInvitation,
+            InviteError::NotAnswered => LinkError::NotAnswered,
+            InviteError::Ended => LinkError::InvitationEnded,
+            InviteError::Decided => LinkError::InvitationDecided,
+            InviteError::NotANumber => LinkError::NotANumber,
+        }
+    }
+}
+
+impl From<LetInOutcome> for vesta_core::LetInResult {
+    fn from(outcome: LetInOutcome) -> Self {
+        match outcome {
+            LetInOutcome::LetIn(phone) => Self::LetIn { phone },
+            LetInOutcome::WrongNumber { tries_left } => Self::WrongNumber { tries_left },
+            LetInOutcome::NotLetIn => Self::NotLetIn,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct InvitationsFile {
     schema_version: u32,
@@ -397,6 +535,8 @@ pub(super) enum StatusNow {
 
 /// What a number typed for an invitation decided, before the phone is
 /// added.
+// Made once per number typed and taken apart at once: never stored.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Typed {
     /// The right number: add this key with this grant.
     Right {

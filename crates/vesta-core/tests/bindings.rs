@@ -27,8 +27,9 @@ use ts_rs::{Config, TS};
 use vesta_core::{
     AccountAnswer, AccountChoice, AccountProviders, AccountSession, CapabilityKind,
     CapabilityState, CaptureScene, CapturedScene, ClientMessage, Dashboard, Device, DeviceSettings,
-    DeviceUpdate, HomeInfo, HomeUpdate, OpenPairing, PairingStatus, PhoneList, PhoneUpdate,
-    RemovePhone, SceneResult, SceneUpdate, Scenes, ServerMessage, SetPin, SettingsChange, UseAway,
+    DeviceUpdate, HomeInfo, HomeUpdate, InvitationList, InvitationMade, LetInRequest, LetInResult,
+    MakeInvitation, NoticeList, OpenPairing, PairingStatus, PhoneList, PhoneUpdate, RemovePhone,
+    SceneResult, SceneUpdate, Scenes, SeenNotices, ServerMessage, SetPin, SettingsChange, UseAway,
     UseAwayChange,
 };
 
@@ -93,6 +94,13 @@ fn export_into(into: &Path) -> Result<Generated, Box<dyn Error>> {
     HomeUpdate::export_all(&cfg)?;
     DeviceSettings::export_all(&cfg)?;
     SettingsChange::export_all(&cfg)?;
+    MakeInvitation::export_all(&cfg)?;
+    InvitationMade::export_all(&cfg)?;
+    InvitationList::export_all(&cfg)?;
+    LetInRequest::export_all(&cfg)?;
+    LetInResult::export_all(&cfg)?;
+    NoticeList::export_all(&cfg)?;
+    SeenNotices::export_all(&cfg)?;
 
     let mut files = Vec::new();
     files_under(into, &mut files)?;

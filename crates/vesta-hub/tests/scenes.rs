@@ -811,6 +811,7 @@ fn phone(id: &str, role: PhoneRole) -> Phone {
         expires_at,
         last_seen_at: None,
         connected: false,
+        invited_by: None,
     }
 }
 

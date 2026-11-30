@@ -302,6 +302,19 @@ impl InviteCtl {
         };
         self.start(stored.id.clone(), endpoint, door).await;
         self.shared.tell(Vec::new());
+        // Every invitation is announced, with who made it.
+        self.shared.tell_hub(vesta_core::LinkEvent::Invitation(
+            vesta_core::InvitationNotice {
+                kind: vesta_core::PairingAlertKind::InvitationMade,
+                invitation: Some(vesta_core::InvitationAlert {
+                    id: stored.id.clone(),
+                    name: stored.name.clone(),
+                    reason: None,
+                }),
+                phone: None,
+                by: Some(stored.by.clone()),
+            },
+        ));
         let payload = InvitationPayload {
             door: door_key.public(),
             secret,

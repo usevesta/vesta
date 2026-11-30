@@ -310,6 +310,8 @@ struct Shared {
     /// Events raised while nobody listened (at start, before the Hub
     /// subscribed), given to the first who does.
     invite_waiting: Mutex<Vec<InvitationEvent>>,
+    /// The same for the Hub's channel (`LinkEvent::Invitation`).
+    link_waiting: Mutex<Vec<LinkEvent>>,
     /// Counts up whenever an invitation changes: doors and held status
     /// requests look again.
     invite_changes: watch::Sender<u64>,
@@ -349,6 +351,7 @@ impl Shared {
     /// nobody listens yet), and every door and held request to look again.
     fn tell(&self, events: impl IntoIterator<Item = InvitationEvent>) {
         for event in events {
+            self.tell_hub(LinkEvent::Invitation(event.notice()));
             if self.invite_events.receiver_count() == 0 {
                 let mut waiting = self
                     .invite_waiting
@@ -363,6 +366,22 @@ impl Shared {
         }
         self.invite_changes
             .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// Tells the Hub `event` (kept for its first receiver while nobody
+    /// listens yet).
+    fn tell_hub(&self, event: LinkEvent) {
+        if self.events.receiver_count() == 0 {
+            let mut waiting = self
+                .link_waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if waiting.len() < MAX_WAITING_EVENTS {
+                waiting.push(event);
+            }
+        } else {
+            let _ = self.events.send(event);
+        }
     }
 
     /// What the home is called now.
@@ -1256,6 +1275,7 @@ impl LinkHost {
             home_key: secret_key.public(),
             invite_events,
             invite_waiting: Mutex::new(Vec::new()),
+            link_waiting: Mutex::new(Vec::new()),
             invite_changes: watch::channel(0).0,
         });
         if lost {
@@ -1786,8 +1806,72 @@ impl PhoneLink for LinkHost {
         }
     }
 
+    /// Invitation events raised while nobody listened (at start, before
+    /// the Hub subscribed) go to the first receiver.
     fn subscribe(&self) -> broadcast::Receiver<LinkEvent> {
-        self.shared.events.subscribe()
+        let receiver = self.shared.events.subscribe();
+        let waiting = std::mem::take(
+            &mut *self
+                .shared
+                .link_waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for event in waiting {
+            let _ = self.shared.events.send(event);
+        }
+        receiver
+    }
+
+    async fn invite(
+        &self,
+        request: vesta_core::InviteRequest,
+    ) -> Result<vesta_core::InvitationMade, LinkError> {
+        let made = LinkHost::invite(
+            self,
+            Invite {
+                name: request.name,
+                role: request.role,
+                guest_until: request.guest_until,
+                by: request.by,
+            },
+        )
+        .await?;
+        let invitation = LinkHost::invitations(self)
+            .into_iter()
+            .find(|invitation| invitation.id == made.id)
+            .ok_or(LinkError::InvitationsUnavailable)?;
+        Ok(vesta_core::InvitationMade {
+            invitation: invitation.api(),
+            link: made.link,
+        })
+    }
+
+    async fn invitations(&self) -> vesta_core::InvitationList {
+        vesta_core::InvitationList {
+            invitations: LinkHost::invitations(self)
+                .iter()
+                .map(Invitation::api)
+                .collect(),
+        }
+    }
+
+    async fn cancel_invitation(&self, id: &str) -> Result<(), LinkError> {
+        LinkHost::cancel_invitation(self, id).map_err(LinkError::from)
+    }
+
+    async fn let_in(&self, id: &str, number: &str) -> Result<vesta_core::LetInResult, LinkError> {
+        LinkHost::let_in(self, id, number)
+            .map(vesta_core::LetInResult::from)
+            .map_err(LinkError::from)
+    }
+
+    async fn refuse_invitation(&self, id: &str) -> Result<(), LinkError> {
+        LinkHost::refuse_invitation(self, id).map_err(LinkError::from)
+    }
+
+    async fn invited(&self, id: &str) -> Vec<String> {
+        LinkHost::invited(self, id)
     }
 
     async fn phone(&self, id: &str) -> Option<Phone> {

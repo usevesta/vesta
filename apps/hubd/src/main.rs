@@ -92,7 +92,7 @@ use tracing_subscriber::EnvFilter;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
-use vesta_hub::{AWAY_FILE, AwayChoice, read_away_choice};
+use vesta_hub::{AWAY_FILE, AwayChoice, NOTICES_FILE, read_away_choice};
 use vesta_hub::{
     ApiAuth, HomeFolder, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage,
     UiFiles, bind_loopback,
@@ -305,6 +305,7 @@ fn dev_phones() -> MemoryLink {
             expires_at: None,
             last_seen_at: Some(now),
             connected: true,
+            invited_by: None,
         },
         Phone {
             id: "tablet-kitchen".to_owned(),
@@ -314,6 +315,7 @@ fn dev_phones() -> MemoryLink {
             expires_at: None,
             last_seen_at: Some(days_ago(2)),
             connected: false,
+            invited_by: None,
         },
     ])
 }
@@ -656,6 +658,7 @@ async fn start_from_files(
             }
             options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
             options.away_file = Some(dir.join(AWAY_FILE));
+            options.notices_file = Some(dir.join(NOTICES_FILE));
             Some(link)
         }
         None => None,

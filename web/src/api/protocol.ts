@@ -286,7 +286,7 @@ export function decodeServerMessage(value: unknown): ServerMessage | null {
       return { type: 'phones_changed', ...(added === null ? {} : { added }) }
     }
     case 'pairing_alert': {
-      if (!isOneOf(PAIRING_ALERT_KINDS, value.kind)) return null
+      if (!isOneOf(PAIRING_ALERT_KINDS, value.kind) || !PAIRING_ALERT_KINDS[value.kind]) return null
       const phone = value.phone === undefined ? null : decodePhone(value.phone)
       return { type: 'pairing_alert', kind: value.kind, ...(phone === null ? {} : { phone }) }
     }
@@ -301,12 +301,25 @@ const PHONE_ROLES: Readonly<Record<PhoneRole, true>> = {
   guest: true,
 }
 
-const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, true>> = {
+/**
+ * Every alert kind, and whether this panel shows it yet. Invitations'
+ * alerts come with their screens (`docs/architecture/invitations.md`, step
+ * 3); until then they are dropped here, and kept by the Hub as notices.
+ */
+const PAIRING_ALERT_KINDS: Readonly<Record<PairingAlertKind, boolean>> = {
   code_reused: true,
   window_closed: true,
   used_away: true,
   pin_chosen: true,
   pin_changed: true,
+  invitation_made: false,
+  invitation_answered: false,
+  invitation_tried_again: false,
+  invitation_let_in: false,
+  invitation_not_let_in: false,
+  invitation_ended: false,
+  invitation_cancelled: false,
+  invitations_lost: false,
 }
 
 /** One phone of `GET /api/v1/phones` (also inside the two WebSocket messages). */

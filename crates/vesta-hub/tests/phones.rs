@@ -167,6 +167,7 @@ fn phone(id: &str, role: PhoneRole) -> Phone {
         expires_at: (role == PhoneRole::Guest).then(in_an_hour),
         last_seen_at: None,
         connected: false,
+        invited_by: None,
     }
 }
 
