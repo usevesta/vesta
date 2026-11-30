@@ -271,6 +271,11 @@ evcc does). It needs no cloud, but if VESTA is off the charger would just follow
 settings: with its timers off it charges whenever a car is plugged in, possibly at peak hours.
 That breaks rule 7, so it is not implemented.
 
+**The second timer** (a proposal, not built): V2C's app writes its active preset into the first
+timer only, so a save that also writes the second may leave hours the app never shows.
+[`second-timer.md`](second-timer.md) proposes what a save should do and the steps that would
+settle the rest.
+
 ### The key from the panel
 
 **Before the live check has been run, read this.** The key is put in from the panel, and a
