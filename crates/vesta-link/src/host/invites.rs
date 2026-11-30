@@ -663,6 +663,19 @@ impl Book {
         self.entries.len()
     }
 
+    /// Invitations still waiting for their person or for an admin: nothing
+    /// decided and their time not over. The home keeps at most
+    /// [`MAX_OPEN_INVITATIONS`] of these. One already decided is spent,
+    /// whatever its door still has to tell its phone, so it never stands
+    /// in the way of a new one (the household could not cancel it).
+    pub fn waiting(&self, clock: Timestamp, mono: Duration) -> usize {
+        let now = self.floor.map_or(clock, |floor| floor.max(clock));
+        self.entries
+            .iter()
+            .filter(|e| e.stored.outcome.is_none() && !self.over(e, now, mono))
+            .count()
+    }
+
     fn over(&self, entry: &Entry, now: Timestamp, mono: Duration) -> bool {
         now >= entry.stored.end() || mono >= entry.mono_end
     }

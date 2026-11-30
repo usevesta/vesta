@@ -248,7 +248,8 @@ impl InviteCtl {
         if !inviter_current(&mut self.shared.lock(), &invite.by, now) {
             return Err(InviteError::Unavailable);
         }
-        if self.shared.lock().invites.len() >= MAX_OPEN_INVITATIONS {
+        let mono = self.shared.clock.monotonic();
+        if self.shared.lock().invites.waiting(now, mono) >= MAX_OPEN_INVITATIONS {
             return Err(InviteError::TooMany);
         }
         let door_key = crate::new_secret_key().map_err(|_| InviteError::Unavailable)?;
@@ -519,7 +520,7 @@ fn keep_new(
     now: jiff::Timestamp,
     mono: Duration,
 ) -> Result<(Stored, jiff::Timestamp), InviteError> {
-    if state.invites.len() >= MAX_OPEN_INVITATIONS {
+    if state.invites.waiting(now, mono) >= MAX_OPEN_INVITATIONS {
         return Err(InviteError::TooMany);
     }
     let made_at = state.invites.observe(now);

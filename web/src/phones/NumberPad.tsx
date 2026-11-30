@@ -35,7 +35,14 @@ export function NumberPad({
   const pad = useRef<HTMLDivElement>(null)
   const [digits, setDigits] = useState('')
   useEffect(() => {
-    pad.current?.focus({ preventScroll: true })
+    // A frame later, once the dialog around the pad holds the focus: opened
+    // over settings, the settings' own trap would otherwise pull it back.
+    const frame = requestAnimationFrame(() => {
+      pad.current?.focus({ preventScroll: true })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+    }
   }, [])
 
   const add = (digit: string) => {

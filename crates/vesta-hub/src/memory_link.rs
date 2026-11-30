@@ -481,7 +481,18 @@ impl PhoneLink for MemoryLink {
                 return Err(LinkError::InvitationsUnavailable);
             }
             state.invitations.retain(|simulated| !simulated.over(now));
-            if state.invitations.len() >= MAX_INVITATIONS {
+            // As the real link: only those still waiting count.
+            let waiting = state
+                .invitations
+                .iter()
+                .filter(|simulated| {
+                    matches!(
+                        simulated.invitation.state,
+                        InvitationState::Open | InvitationState::Answered { .. }
+                    )
+                })
+                .count();
+            if waiting >= MAX_INVITATIONS {
                 return Err(LinkError::TooManyInvitations);
             }
             state.next_invitation += 1;

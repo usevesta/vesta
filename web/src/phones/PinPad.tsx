@@ -59,7 +59,14 @@ export function PinPad({
   const [entry, setEntry] = useState(() => newPinEntry(mode))
 
   useEffect(() => {
-    pad.current?.focus({ preventScroll: true })
+    // A frame later, once the dialog around the pad holds the focus: opened
+    // over settings, the settings' own trap would otherwise pull it back.
+    const frame = requestAnimationFrame(() => {
+      pad.current?.focus({ preventScroll: true })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+    }
   }, [])
   const wait = useWait(problem === 'locked' ? retryAt : null)
   // Locked with no time given: let them try; the home says no if it is too soon.

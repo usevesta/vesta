@@ -65,6 +65,8 @@ export function BigChoice({
 }) {
   return (
     <Button
+      // Never sends the form it sits in ("Who is it for?" with a name).
+      type="button"
       variant={selected ? 'default' : 'secondary'}
       aria-pressed={selected}
       className="h-auto min-h-24 flex-1 justify-start gap-4 p-5 text-left whitespace-normal short-wide:min-h-20 short-wide:py-3"
@@ -131,7 +133,8 @@ export function FullScreenFlow({
               </Button>
             )}
           </div>
-          <DialogTitle className="truncate text-center text-2xl">{title}</DialogTitle>
+          {/* Two lines on a phone rather than cut short ("Invite someone who isn't here"). */}
+          <DialogTitle className="line-clamp-2 text-center text-xl leading-tight text-balance sm:text-2xl">{title}</DialogTitle>
           <DialogDescription className="sr-only">{t('phones.description')}</DialogDescription>
           <div className="flex justify-end">
             <Button variant="ghost" className="size-14 rounded-xl" aria-label={t('common.close')} onClick={onClose}>
