@@ -87,6 +87,8 @@ fn on_event<R: Runtime>(app: &AppHandle<R>, event: PanelEvent) {
             let app = app.clone();
             Box::new(move || home_stopped(&app))
         }
+        // iOS's only: never sent on Android.
+        PanelEvent::NetworkPath { .. } => return,
         // Another network, while no service keeps the home running (it
         // tells the hub itself then: `NativeHome.networkChanged`): the
         // home's link looks at its paths again.
