@@ -239,15 +239,16 @@ impl PhoneStore {
         phones.iter().map(|p| p.phone(connected(&p.key))).collect()
     }
 
-    /// Key and role of every phone that may use the home now: for the
-    /// gate in front of the handshake, which keeps a copy.
-    pub fn current(&mut self, clock: Timestamp) -> Vec<(EndpointId, PhoneRole)> {
+    /// Key, role and end time (guests) of every phone that may use the
+    /// home now: for the gate in front of the handshake, which keeps a
+    /// copy.
+    pub fn current(&mut self, clock: Timestamp) -> Vec<(EndpointId, PhoneRole, Option<Timestamp>)> {
         let now = self.observe(clock);
         self.file
             .phones
             .iter()
             .filter(|p| !p.expired(now))
-            .map(|p| (p.key, p.role))
+            .map(|p| (p.key, p.role, p.expires_at))
             .collect()
     }
 

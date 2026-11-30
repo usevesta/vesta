@@ -252,11 +252,15 @@ struct Shared {
     lookup: LookupSecret,
     guests: GuestReach,
     /// The gate's copy of the keys that may come through a relay as far as
-    /// a handshake: the home's current phones, not removed, not ended, and
-    /// no guests while they are for use at home only. Read for every
-    /// relayed sender without taking the home's lock; written by
-    /// [`Shared::refresh_gate`].
-    relayed: RwLock<HashSet<EndpointId>>,
+    /// a handshake, with a guest's end time: the home's current phones, not
+    /// removed, not ended, and no guests while they are for use at home
+    /// only. Read for every relayed sender without taking the home's lock;
+    /// written by [`Shared::refresh_gate`].
+    relayed: RwLock<HashMap<EndpointId, Option<Timestamp>>>,
+    /// The home's own IP addresses, kept up to date while the link runs
+    /// (`follow_own_addrs`): what tells a guest's path at home from one
+    /// elsewhere.
+    own: Arc<RwLock<Vec<IpAddr>>>,
 }
 
 impl Shared {
@@ -271,10 +275,21 @@ impl Shared {
 
     /// Whether a sender through a relay may get as far as a handshake.
     fn may_come_through_relay(&self, key: &EndpointId) -> bool {
-        self.relayed
+        let until = self
+            .relayed
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(key)
+            .get(key)
+            .copied();
+        relayable(until, self.clock.now())
+    }
+
+    /// The home's own IP addresses right now.
+    fn own_ips(&self) -> Vec<IpAddr> {
+        self.own
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Brings the gate's copy up to date with the list of phones. Called
@@ -282,16 +297,16 @@ impl Shared {
     /// change to the list leaves it stale for long. A stale entry never
     /// lets anyone in: it only buys a handshake the hook then refuses.
     fn refresh_gate(&self, state: &mut State, now: Timestamp) {
-        let keys: HashSet<EndpointId> = state
+        let keys: HashMap<EndpointId, Option<Timestamp>> = state
             .store
             .current(now)
             .into_iter()
-            .filter(|(key, role)| {
+            .filter(|(key, role, _)| {
                 !state.denied.contains(key)
                     && !state.ended.contains(key)
                     && (self.guests == GuestReach::Anywhere || *role != PhoneRole::Guest)
             })
-            .map(|(key, _)| key)
+            .map(|(key, _, until)| (key, until))
             .collect();
         *self.relayed.write().unwrap_or_else(PoisonError::into_inner) = keys;
     }
@@ -426,14 +441,17 @@ impl EndpointHooks for Gate {
             shared.advance(&mut state, now);
             match may_pair(from_home_network(conn), state.pairing.is_open()) {
                 Ok(()) => AfterHandshakeOutcome::Accept,
-                Err(code) => reject(code),
+                Err(refusal) => reject(refusal.code()),
             }
         } else if conn.alpn() == ALPN_API
             && let Some(phone) = Shared::admitted(&mut state, &remote, now)
         {
             if phone.role == PhoneRole::Guest
                 && shared.guests == GuestReach::AtHome
-                && !from_home_network(conn)
+                && !at_home(
+                    conn.paths().iter().map(|path| path.remote_addr().clone()),
+                    &shared.own_ips(),
+                )
             {
                 return reject(close::HOME_ONLY);
             }
@@ -482,15 +500,41 @@ fn all_on_home_network(addrs: impl IntoIterator<Item = TransportAddr>) -> bool {
     any
 }
 
+/// Why a pairing connection is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairRefusal {
+    /// Not (only) on the home network.
+    NotDirect,
+    /// No window open.
+    WindowClosed,
+}
+
+impl PairRefusal {
+    /// The close code the phone turns into a sentence.
+    fn code(self) -> u32 {
+        match self {
+            Self::NotDirect => close::NOT_DIRECT,
+            Self::WindowClosed => close::WINDOW_CLOSED,
+        }
+    }
+}
+
+/// Whether a key found in the gate's copy (`entry`: its end time, if a
+/// guest) may come through a relay at `now`. A guest whose end time has
+/// passed is out at once, not at the next refresh of the copy.
+fn relayable(entry: Option<Option<Timestamp>>, now: Timestamp) -> bool {
+    entry.is_some_and(|until| until.is_none_or(|until| now < until))
+}
+
 /// Whether a pairing connection may go on. Where it comes from is checked
 /// first: someone off the home network must not learn from the answer
 /// whether "Add a phone" is open on the panel.
-fn may_pair(from_home_network: bool, window_open: bool) -> Result<(), u32> {
+fn may_pair(from_home_network: bool, window_open: bool) -> Result<(), PairRefusal> {
     if !from_home_network {
-        return Err(close::NOT_DIRECT);
+        return Err(PairRefusal::NotDirect);
     }
     if !window_open {
-        return Err(close::WINDOW_CLOSED);
+        return Err(PairRefusal::WindowClosed);
     }
     Ok(())
 }
@@ -526,15 +570,31 @@ fn in_own_prefix(ip: IpAddr, own: &[IpAddr]) -> bool {
     })
 }
 
-/// Cuts a guest's connection off as soon as one of its paths leaves the
-/// home network, while guests are for use at home only. The hook only sees
-/// the path of the handshake; iroh adds others afterwards (hole punching,
-/// a relay), so a guest connected at home could otherwise go on from away.
-/// `own` gives the home's current addresses.
-async fn keep_guest_at_home(conn: Connection, mut own: impl FnMut() -> Vec<IpAddr>) {
+/// A guest's connection is at home while at least one of its paths is on
+/// this home network ([`on_this_home_network`]). The same rule for the
+/// hook and for [`keep_guest_at_home`].
+fn at_home(addrs: impl IntoIterator<Item = TransportAddr>, own: &[IpAddr]) -> bool {
+    addrs
+        .into_iter()
+        .any(|addr| on_this_home_network(&addr, own))
+}
+
+/// Cuts a guest's connection off once none of its paths is on the home
+/// network any more, while guests are for use at home only. The hook only
+/// sees the path of the handshake, and iroh adds and drops paths
+/// afterwards (hole punching, a relay, a network that goes): a guest who
+/// connected at home and left would otherwise go on from away. A path
+/// elsewhere next to one at home (iroh trying every address it knows) is
+/// not a reason to cut: the guest is still at home.
+///
+/// Not seen: a path that QUIC migrates to a new address keeps its old one
+/// in iroh's view, and iroh 1.5 cannot turn migration off on the home's
+/// side (`away-from-home.md`, "What else changes").
+async fn keep_guest_at_home(conn: Connection, own: Arc<RwLock<Vec<IpAddr>>>) {
+    let own = || own.read().unwrap_or_else(PoisonError::into_inner).clone();
     let mut paths = conn.paths_stream();
     let away = paths
-        .wait_any(|path| !on_this_home_network(path.remote_addr(), &own()))
+        .wait_none(|path| on_this_home_network(path.remote_addr(), &own()))
         .await
         .is_some();
     if away {
@@ -1012,7 +1072,8 @@ impl LinkHost {
             streams: streams_tx,
             lookup,
             guests,
-            relayed: RwLock::new(HashSet::new()),
+            relayed: RwLock::new(HashMap::new()),
+            own: Arc::new(RwLock::new(Vec::new())),
         });
         {
             let now = shared.clock.now();
@@ -1058,6 +1119,7 @@ impl LinkHost {
         let mut tasks = vec![
             tokio::spawn(accept_loop(endpoint.clone(), shared.clone())),
             tokio::spawn(tick_loop(shared.clone())),
+            tokio::spawn(follow_own_addrs(endpoint.watch_addr(), shared.own.clone())),
         ];
         let announcement = announcer.and_then(|announcer| {
             let (announcement, follow) = announce(&endpoint, &shared.lookup, announcer.as_ref())?;
@@ -1331,7 +1393,6 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
             }
         };
         let shared = shared.clone();
-        let mut addrs = endpoint.watch_addr();
         tokio::spawn(async move {
             let Some(conn) = handshake(incoming).await else {
                 return;
@@ -1343,16 +1404,25 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                 // A paired phone's connection is long-lived: it does not
                 // count as pending.
                 drop(slot);
-                let own = move || own_ips(&addrs.get());
-                serve_api(&shared, conn, own).await;
+                serve_api(&shared, conn).await;
             }
         });
     }
 }
 
-/// The IP addresses of the home's own endpoint.
-fn own_ips(addr: &EndpointAddr) -> Vec<IpAddr> {
-    addr.ip_addrs().map(|addr| addr.ip()).collect()
+/// Keeps `own` at the endpoint's current IP addresses for as long as the
+/// link runs.
+async fn follow_own_addrs(
+    mut addrs: impl Watcher<Value = EndpointAddr>,
+    own: Arc<RwLock<Vec<IpAddr>>>,
+) {
+    loop {
+        let now: Vec<IpAddr> = addrs.get().ip_addrs().map(|addr| addr.ip()).collect();
+        *own.write().unwrap_or_else(PoisonError::into_inner) = now;
+        if addrs.updated().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Completes the TLS handshake (and the [`Gate`]) before handing the
@@ -1393,11 +1463,7 @@ async fn serve_pair(shared: &Shared, conn: &Connection) {
     }
 }
 
-async fn serve_api(
-    shared: &Shared,
-    conn: Connection,
-    own: impl FnMut() -> Vec<IpAddr> + Send + 'static,
-) {
+async fn serve_api(shared: &Shared, conn: Connection) {
     let remote = conn.remote_id();
     let conn_id = conn.stable_id();
     let (phone_id, guest) = {
@@ -1421,7 +1487,7 @@ async fn serve_api(
     };
     shared.emit(LinkEvent::PhonesChanged);
     let at_home = (guest && shared.guests == GuestReach::AtHome)
-        .then(|| tokio::spawn(keep_guest_at_home(conn.clone(), own)));
+        .then(|| tokio::spawn(keep_guest_at_home(conn.clone(), shared.own.clone())));
 
     while let Ok((send, recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
@@ -1723,14 +1789,29 @@ mod tests {
         assert!(pools.relayed(phone).is_some());
     }
 
+    /// The gate's copy lets a key through only while it is listed, and a
+    /// guest only until its end time, whatever the copy's age.
+    #[test]
+    fn a_guests_end_time_counts_at_once() {
+        let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
+        let later: Timestamp = "2026-01-01T12:00:01Z".parse().unwrap();
+        assert!(!relayable(None, now), "not listed");
+        assert!(relayable(Some(None), now), "a member");
+        assert!(relayable(Some(Some(later)), now), "a guest before its end");
+        assert!(!relayable(Some(Some(now)), now), "a guest at its end");
+        assert!(!relayable(Some(Some(now)), later), "a guest after its end");
+    }
+
     /// Off the home network, pairing is refused the same way whether a
     /// window is open or not: the answer tells nothing about the panel.
     #[test]
     fn pairing_says_where_before_whether() {
-        assert_eq!(may_pair(false, false), Err(close::NOT_DIRECT));
-        assert_eq!(may_pair(false, true), Err(close::NOT_DIRECT));
-        assert_eq!(may_pair(true, false), Err(close::WINDOW_CLOSED));
+        assert_eq!(may_pair(false, false), Err(PairRefusal::NotDirect));
+        assert_eq!(may_pair(false, true), Err(PairRefusal::NotDirect));
+        assert_eq!(may_pair(true, false), Err(PairRefusal::WindowClosed));
         assert_eq!(may_pair(true, true), Ok(()));
+        assert_eq!(PairRefusal::NotDirect.code(), close::NOT_DIRECT);
+        assert_eq!(PairRefusal::WindowClosed.code(), close::WINDOW_CLOSED);
     }
 
     /// The hook's address rule: at least one path, every one an IP address
@@ -1777,6 +1858,27 @@ mod tests {
         assert!(!on_this_home_network(&ip("[::2]:4000"), &own));
         let relay = TransportAddr::Relay("https://relay.example.".parse().unwrap());
         assert!(!on_this_home_network(&relay, &own));
+    }
+
+    /// A guest is at home while one path is: paths elsewhere next to it do
+    /// not cut it off (iroh tries every address it knows, a relay too);
+    /// once none is left at home, it is away.
+    #[test]
+    fn a_guest_is_at_home_while_one_path_is() {
+        let own: Vec<IpAddr> = vec!["192.168.1.10".parse().unwrap()];
+        let ip = |addr: &str| TransportAddr::Ip(addr.parse().unwrap());
+        let relay = TransportAddr::Relay("https://relay.example.".parse().unwrap());
+        assert!(at_home([ip("192.168.1.30:4000")], &own));
+        assert!(at_home(
+            [
+                ip("192.168.1.30:4000"),
+                relay.clone(),
+                ip("[2001:db8:cc::30]:4000")
+            ],
+            &own
+        ));
+        assert!(!at_home([relay, ip("203.0.113.5:4000")], &own));
+        assert!(!at_home([], &own));
     }
 
     #[test]

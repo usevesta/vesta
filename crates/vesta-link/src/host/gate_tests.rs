@@ -15,7 +15,7 @@ use iroh::endpoint::{Connection, ConnectionError, ZeroRttStatus, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use jiff::{SignedDuration, Timestamp};
-use vesta_core::pairing::{LinkEvent, PairingGrant, PhoneLink, PhoneRole};
+use vesta_core::pairing::{PairingGrant, PhoneLink, PhoneRole};
 
 use super::{GuestReach, LinkHost, LinkOptions};
 use crate::payload::{PairingPayload, PairingSecret};
@@ -425,12 +425,13 @@ async fn guests_follow_the_homes_rule_through_the_relay() {
     open.stop().await;
 }
 
-/// A guest connected at home whose connection gains a path off the home
-/// network (here a relayed one, which iroh adds next to the direct path
-/// when the phone knows the relay) is cut off while guests are for use at
-/// home only; a member in the same position is not.
+/// A guest connected at home keeps its connection when iroh opens a path
+/// elsewhere next to the one at home (here a relayed one, since the phone
+/// knows the relay), as a member does: the guest is still at home. The cut
+/// comes only once no path at home is left (`keep_guest_at_home`; the rule
+/// is unit-tested in `host.rs`, `a_guest_is_at_home_while_one_path_is`).
 #[tokio::test]
-async fn a_guests_connection_that_leaves_the_home_network_is_cut_off() {
+async fn a_guest_at_home_keeps_its_connection_beside_a_path_elsewhere() {
     let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
     let home = Home::start(&relays, GuestReach::AtHome).await;
     let guest = home.add(PhoneRole::Guest).await;
@@ -442,48 +443,21 @@ async fn a_guests_connection_that_leaves_the_home_network_is_cut_off() {
         addr.addrs.insert(TransportAddr::Relay(relay.clone()));
         addr
     };
-
-    // The hook sees only the path of the handshake, on the home network,
-    // and lets the guest in: the home says so (`PhonesChanged`, sent once a
-    // connection is admitted, never for one the hook refuses). Then the
-    // relayed path opens and the guest is cut off.
-    let mut events = PhoneLink::subscribe(&home.host);
-    let guest_phone = relay_and_ip(guest, &relays).await;
-    let conn = tokio::time::timeout(NO_ANSWER, guest_phone.connect(both(&home), ALPN_API))
+    for key in [guest, member] {
+        let phone = relay_and_ip(key, &relays).await;
+        let conn = dial(&phone, both(&home), ALPN_API).await.open();
+        let relayed = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut paths = conn.paths_stream();
+            paths.wait_any(|path| path.is_relay()).await.is_some()
+        })
         .await
-        .expect("the guest's handshake completes at home")
-        .unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(10), conn.closed())
-        .await
-        .expect("the guest is cut off once a relayed path opens");
-    assert_eq!(close_code(&reason), Some(u64::from(close::HOME_ONLY)));
-    let admitted = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(LinkEvent::PhonesChanged) = events.recv().await {
-                return true;
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(
-        admitted,
-        "the hook let the guest in: the cut came afterwards"
-    );
-
-    let member_phone = relay_and_ip(member, &relays).await;
-    let conn = dial(&member_phone, both(&home), ALPN_API).await.open();
-    let relayed = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut paths = conn.paths_stream();
-        paths.wait_any(|path| path.is_relay()).await.is_some()
-    })
-    .await
-    .unwrap_or(false);
-    assert!(relayed, "the member's connection gained a relayed path too");
-    assert!(conn.close_reason().is_none(), "and stays connected");
-
-    guest_phone.close().await;
-    member_phone.close().await;
+        .unwrap_or(false);
+        assert!(relayed, "the connection gained a relayed path");
+        // Longer than the home takes to cut a connection it means to cut.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(conn.close_reason().is_none(), "and stays connected");
+        phone.close().await;
+    }
     home.stop().await;
 }
 
