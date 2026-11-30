@@ -175,7 +175,10 @@ down.
   `pytrydan` (MIT) and Home Assistant's `v2c` integration only switch `Timer` ("set on the
   mobile application"); evcc reads `Timer` and runs its own scheduling.
   A real Trydan on firmware 2.5.2 (read-only check of `RealTimeData`, 2026-11) reports `Timer`
-  and no field with hours or days.
+  and no field with hours or days. **The hours cannot be set over the charger's local API**: V2C's
+  own app sets them over Bluetooth, or through the cloud when away; on the home network it only
+  does what the documented local API does. A hub on the network has no Bluetooth to the charger,
+  so VESTA sets the hours through V2C's cloud (the owner's decision, 2026-11-30).
 - **Cloud API** (`api.v2charge.com`, source `github.com/V2Charge/API-doc-v2c`, `openapi.yaml`):
   base `https://v2c.cloud/kong/v2c_service`, header `apikey: <key>` (missing or wrong: `401`),
   **1000 calls per day** per user (`RateLimit-Limit` / `RateLimit-Remaining` headers).
@@ -217,7 +220,7 @@ Only these, and nothing else in the answer:
 | `GET /device/reported?deviceId=<ID>` | `hourstart_0N`, `minutestart_0N`, `hourend_0N`, `minuteend_0N` (N = 0, 1; numbers or numeric strings) | start and end of timer N |
 | | `daysofweek_0N` (string or number of digits `1`–`7`, Monday = 1) | its days; `"8"`: timer N is not set |
 | | the object as JSON, or wrapped in a list or a `data` field, or as text inside a JSON string | (all accepted) |
-| `POST /device/timer?deviceId=<ID>&timerId=<N>` | any `2xx` | the write was accepted (then checked by the read above) |
+| `POST /device/timer?deviceId=<ID>&timerId=0` | any `2xx` | the write to the first timer was accepted (then checked by the read above); VESTA never sends another `timerId` |
 
 `programed` and every other field are ignored: whether the hours are on comes from the local
 `Timer`. If the timer fields are missing, the read fails and nothing changes. On a real charger
@@ -227,19 +230,27 @@ accepted.
 
 ### The design
 
-- **Saving** (`set_charging_schedule`): VESTA writes both timers (`POST /device/timer`,
-  `timerId` 0 and 1; one window goes into both, since a timer cannot be cleared), reads them back
-  (`GET /device/reported`) because a `200` does not prove the charger took them, then switches the
-  schedule on or off **locally** (`/write/Timer`).
+- **Saving** (`set_charging_schedule`): **one window, into the first timer only** (`POST
+  /device/timer`, `timerId` 0; `max_windows: 1`). That is the timer V2C's own app writes its
+  active preset into, so the app's next change replaces VESTA's hours instead of adding to them,
+  and VESTA never leaves hours in the charger that the app does not show. Then VESTA reads the
+  copy back (`GET /device/reported`), because a `200` does not prove the charger took them, and
+  switches the schedule on or off **locally** (`/write/Timer`).
+- **The second timer is never written.** When it holds other hours (set on V2C's website, over
+  Bluetooth, or by an older VESTA), they are read and shown under the first timer's
+  (`state.charging_schedule.set_elsewhere`), with "The charger also follows these hours. They were
+  set outside this screen and can only be changed there." The same hours in both timers show once.
+  Why only one timer, and what would let VESTA write the second again: [`second-timer.md`](second-timer.md).
 - **The read-back waits for the cloud's copy**, which lags: on a real charger (2026-11-30) a write
   showed between 0.2 s and 2.1 s after it was accepted, and the next between 2.1 s and 4.1 s. So
-  the copy is read 1.5 s after the last write and every 1.5 s after that, until it shows the new
-  hours; the last read starts 9 s after the last write (the slowest seen shows by the third read,
-  and reads go on to more than twice it), and never past the cloud's share of the command's time
-  (13.5 s of 18 s; the Hub gives a slow command 20 s). At most **eight cloud calls per save** (two
-  writes, six reads); usually four or five. Well within the daily limit.
+  the copy is read 1.5 s after the write and every 1.5 s after that, until the first timer shows
+  the new hours (the second may hold anything); the last read starts 9 s after the write (the
+  slowest seen shows by the third read, and reads go on to more than twice it), and never past the
+  cloud's share of the command's time (13.5 s of 18 s; the Hub gives a slow command 20 s). At most
+  **seven cloud calls per save** (one write, six reads); usually three or four. Well within the
+  daily limit.
 - **When the copy has not shown them by then** (or cannot be read: no answer, the daily limit, an
-  answer without the timer fields), the save is **not** reported as failed: the writes were
+  answer without the timer fields), the save is **not** reported as failed: the write was
   accepted and the hours may still arrive. The schedule is switched on or off as asked, the hours
   are kept as **sent** (`origin.source: sent`), and the panel says so: "Hours sent from this screen
   just now. The charger hasn't confirmed them yet: open them again in a minute to check." Opening
@@ -256,11 +267,12 @@ accepted.
 - **Where the hours came from**: the panel shows the hours with their source and time ("Hours
   read from the charger just now", "saved from this screen", "sent from this screen" and not
   confirmed yet), from `state.charging_schedule.origin`.
-- **Kept across restarts**: the last known hours (windows, source, time) are kept in the
-  device's state (one JSON file per device in the Hub's state folder; see `vesta-hubd
+- **Kept across restarts**: the last known hours (windows, those set elsewhere, source, time) are
+  kept in the device's state (one JSON file per device in the Hub's state folder; see `vesta-hubd
   --state-dir`) and restored at start, marked as the last known ones (`origin.restored`), with no
   cloud call. Only with a `cloud_api_key` and not `read_only`. The state never holds the key, the
-  charger's ID or its address (a test checks); unreadable state is ignored.
+  charger's ID or its address (a test checks); unreadable state is ignored, and so is state kept by
+  an older VESTA that wrote both timers (which was which is not known).
 - **Daily operation stays local**: reading the charger, pause/resume, current, lock, and switching
   the hours on and off never touch the cloud.
 - **The cloud requests are a closed list** (`cloud::CloudRequest`: the timer write and
@@ -289,24 +301,22 @@ evcc does). It needs no cloud, but if VESTA is off the charger would just follow
 settings: with its timers off it charges whenever a car is plugged in, possibly at peak hours.
 That breaks rule 7, so it is not implemented.
 
-**The second timer** (a proposal, not built): V2C's app writes its active preset into the first
-timer only, so a save that also writes the second may leave hours the app never shows.
-[`second-timer.md`](second-timer.md) proposes what a save should do and the steps that would
-settle the rest.
+**The second timer**: V2C's app writes its active preset into the first timer only, so VESTA
+writes only that one too (above). [`second-timer.md`](second-timer.md) says why, and lists the
+steps that would show whether the second could ever be written safely.
 
 ### The key from the panel
 
-**Read this before saving hours from the panel.** The key is put in from the panel, and a
-household that does gets the hours editor. Its **Save** has not been used on a real charger yet.
+**Saving hours from the panel has not been used on a real charger yet.** The key is put in from
+the panel, and a household that does gets the hours editor.
 [The live check](#what-the-live-check-settled-2026-11-30) (2026-11-30) confirmed the numbering
-Save relies on (`timerId` 0 is the first timer). It also found two things Save must allow for:
-- the cloud's copy shows a write only after 2 to 4 s, so the read-back has to wait for it;
-- V2C's app keeps its own presets and writes the active one into the first timer only, so hours
-  VESTA writes into the second timer may stay in the charger without the app showing them.
+Save relies on (`timerId` 0 is the first timer) and found two things Save now allows for:
+- the cloud's copy shows a write only after 2 to 4 s, so the read-back waits for it;
+- V2C's app keeps its own presets and writes the active one into the first timer only, so Save
+  writes only the first timer, and shows a second set elsewhere without touching it.
 
-The owner does not save hours from the panel until both are settled. Nothing hides the editor:
-that is the owner's decision. Reading the hours (opening the editor) and the key's check use only
-`GET /device/reported`, which the live check has met on a real charger.
+Reading the hours (opening the editor) and the key's check use only `GET /device/reported`, which
+the live check has met on a real charger.
 
 The key is made on the **v2c.cloud** website, not in the phone app. Sign in with the charger's
 V2C account, then, as the website reads in each language:
@@ -448,27 +458,13 @@ numbering predicts, that is #1, and how long it took is #2. If it shows anything
 both timers, other hours or days), it stops, writes nothing more, and says what may be left and
 how to set it right; the last line says what is left.
 
-*a) No timer is set* (this household's charger today: the website shows both timers with no day
-selected, 00:00 to 00:00). There is nothing to move and put back, so the experiment stores one
-timer, **which only you can clear afterwards** (the cloud has no way to clear a timer; the website
-does, by deselecting its days).
-
-- It runs only while the charger's schedule is **off** ("Charging hours" off on the panel, or in
-  V2C's app). With the schedule on and no timer, the charger presumably charges whenever a car is
-  plugged in; a stored timer would limit it to its hours. The tool never switches it; whether to
-  switch it off is the household's decision. It reads the switch again right before writing.
-- You type `store`. It writes `timerId` 1, 00:00 to 23:59, every day: the timer that limits
-  charging least if someone switches the schedule on before it is cleared (all but the last minute
-  of each day). 00:00 to 00:00 is not used: nobody knows whether it means all day or never.
-  `timerId` 1 lands in a timer under either numbering (0/1: the second, 1/2: the first), so one
-  write answers #1.
-- It says where the timer landed and how long the copy took. Then clear it on the website: open
-  "Programar carga", find the timer showing 00:00 to 23:59 with every day selected, deselect all
-  its days (like the other: no day selected, 00:00 to 00:00), Save. Press Enter in the tool: it
-  reads (for up to 5 min) until the copy shows no timer set, which is also #3 for the website.
-- If it does not see it gone, its last line says a timer is stored that was not there before.
-  While the schedule is off it does nothing; clear it on the website and check later with the
-  reading (step 2).
+*a) No timer is set.* The experiment **does not run**, and writes nothing. It used to store one
+timer (`timerId` 1, 00:00 to 23:59, every day, only with the schedule off) so that one write would
+answer #1 under either numbering, and the person then cleared it on the website. #1 is answered
+(0/1, 2026-11-30): that write would now land in the **second** timer, which VESTA never writes
+and V2C's app never shows. It says so, and how to get a timer set: activate a preset in V2C's app
+(one tap), or set one on the website, then run it again as case *b*, which moves that timer by a
+minute and puts it back itself.
 
 *b) Timers are set.* You type `change`. It moves the end of one timer by one minute and puts it
 back with the same `timerId`. Two timers with the same hours: `timerId` 1 (lands in one of them
@@ -497,16 +493,17 @@ to 06:00 with only Monday selected. Does the app say or draw whether it runs Mon
 Tuesday morning, or Sunday night into Monday? Write down what it shows, and do not save it (or
 clear it afterwards).
 
-**6. Through the panel**, only once #1 is 0/1 and #2 says the driver's read-back sees a write;
-otherwise the driver is corrected first. With the key put in from the panel the charger has
+**6. Through the panel** (#1 is 0/1 and the read-back waits for the copy, as #2 showed it
+must). With the key put in from the panel the charger has
 started again with it; put in by hand, restart the hub (it reads the key at start). On the
 charger, open "Change hours": the editor reads the hours from the charger (one cloud call);
-compare with the website. Saving writes the window into **both** timers (one window into both,
-since a timer cannot be cleared) and sets the charger's schedule as "Charge only during these
-hours" says: with it on, the charger charges only within those hours from then on. So save hours
-the household wants, or save with that switch off. Then look at the website: both timers should
-show the saved hours. If the panel says it could not save but the website shows the hours, that
-is #2: write it down. To go back to no timer, clear both on the website.
+compare with the website. Saving writes the window into the **first** timer only (the one
+V2C's app writes its active preset into) and sets the charger's schedule as "Charge only during
+these hours" says: with it on, the charger charges only within those hours (and any the second
+timer holds) from then on. So save hours the household wants, or save with that switch off. Then
+look at the website: the first timer should show the saved hours, the second as before. If the
+panel says the hours were sent and not confirmed yet, open them again a minute later. To go back
+to the hours the app had, activate its preset again.
 
 **7. What to send back**: the tool's output from steps 2 to 4 (plain sentences; read it before
 sending: it holds no key, ID, address or network name) and `reported-shape.json`; your notes from
@@ -571,7 +568,8 @@ not set). One write, then the hours put back, with the schedule switch not touch
   - whether a timer can be cleared through the cloud at all (the website does it by deselecting
     its days).
 
-  These decide whether VESTA may write the second timer at all.
+  These decide whether VESTA may ever write the second timer. Until then it writes only the
+  first ([`second-timer.md`](second-timer.md)); the owner runs its steps at home when he can.
 - **Save from the panel**: it has not been used on a real charger.
 
 ## How it behaves
