@@ -327,8 +327,9 @@ Notes:
   { "type": "command", "request_id": "c-43", "target": "car_charger/charger",
     "command": { "capability": "ev_charger", "action": "unlock" }, "confirmed": true }
   ```
-- On mobile they require biometric confirmation (Face ID / fingerprint) before sending, and the request carries `"confirmed": true`.
-- The Hub enforces this (role check, and `rejected` / `confirmation_required` without `confirmed`); the frontend only provides the confirmation UX.
+- On mobile they require biometric confirmation (Face ID / fingerprint) before sending. The phone app shows the system's prompt and, only on success, sends the command itself as `POST /api/v1/commands` (the same request, answered with its `command_result`) with the header `vesta-confirmed-by: biometrics` (`biometrics-or-code` if the phone's screen-lock code is ever allowed). Only the app's own code can send that header: the phone's proxy removes every `vesta-` header the page sends, and the Hub reads it only on a phone's link (`vesta_core::Confirmation`; [`away-from-home.md`](away-from-home.md), "Sensitive commands from away").
+- Elsewhere (the wall panel, a computer, a browser) the request carries `"confirmed": true` after a "yes" on screen.
+- The Hub enforces this (role check, and `rejected` / `confirmation_required` without a confirmation); the frontend only provides the confirmation UX. The phone's prompt is the app's word: the Hub cannot verify it until a hardware-bound confirmation exists.
 
 ### Scenes
 A scene is a saved list of commands with a name ("Good night"). Activating it sends each command **once**, through the same path as any other command (with the caller's role) and never confirmed, so nothing sensitive can be part of one; the Hub keeps no "expected state" and never re-sends anything. Scenes are built by the Hub from the endpoints' current state (`Capabilities::restore_commands`), never written by hand. Rules, routes and storage: [`scenes.md`](scenes.md).

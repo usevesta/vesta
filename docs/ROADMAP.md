@@ -22,7 +22,7 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
   - strangers are ignored before the handshake;
   - pairing with the code on the panel stays home-only.
 
-  Built in the link library: the gate before the handshake, the home reachable away, and the phone's side (home network first, the relay as plan B). The apps do not use it yet. Next: the phone's biometric prompt, then the switch and the words.
+  Built in the link library: the gate before the handshake, the home reachable away, and the phone's side (home network first, the relay as plan B). The apps do not use it yet. Also built: the phone's biometric prompt before a sensitive command (biometrics only until the owner decides on the phone's code). Next: the switch and the words.
 - Inviting someone who isn't here: an admin sends an invitation through any messenger, and the person's phone is let in once an admin types the number shown on it, without ever coming to the panel. It also covers devices without a camera. Status: designed, not built (`docs/architecture/invitations.md`); it proposes a change to `AGENTS.md` rule 8 and waits on the owner's decisions listed there, then on the first steps of reaching the home away from home.
 - Multiple homes per client app (the switch and "Remove this home" are in the v1 phone app; reaching a home away from home is what is left).
 - Push notifications via ntfy.
