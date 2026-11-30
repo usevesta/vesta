@@ -11,6 +11,7 @@ import {
   openFlow,
   retryFlow,
   setFlowVisible,
+  skipAnswer,
   submitAnswer,
   useAccountsStore,
 } from '@/accounts/accounts-store'
@@ -43,6 +44,7 @@ function fakeApi() {
     read: vi.fn<AccountsApi['read']>(() => Promise.resolve(ok(SCAN))),
     answer: vi.fn<AccountsApi['answer']>(() => Promise.resolve(ok(SCAN))),
     add: vi.fn<AccountsApi['add']>(() => Promise.resolve(ok({ step: 'done', added: 1 }))),
+    skip: vi.fn<AccountsApi['skip']>(() => Promise.resolve(ok({ step: 'done', added: 1 }))),
     cancel: vi.fn<AccountsApi['cancel']>(() => Promise.resolve()),
   }
 }
@@ -169,6 +171,30 @@ describe('a sign-in', () => {
     await addThings(['a'])
     expect(api.add).toHaveBeenCalledWith('s1', { things: ['a'] })
     expect(useAccountsStore.getState().flow?.step).toEqual({ step: 'done', added: 1 })
+  })
+
+  it('asks about what was chosen, and can go on without an answer', async () => {
+    const optional: AccountStep = {
+      step: 'ask',
+      title: TEXT,
+      help: [TEXT],
+      input: { kind: 'secret', label: TEXT, max_chars: 512, skip: { en: 'Go on without it', es: 'Seguir sin ella' } },
+    }
+    api.start.mockResolvedValueOnce(ok(REVIEW))
+    api.add.mockResolvedValueOnce(ok(optional))
+    await openFlow(PROVIDER)
+    await addThings(['a'])
+    expect(useAccountsStore.getState().flow?.step).toEqual(optional)
+    await skipAnswer()
+    expect(api.skip).toHaveBeenCalledWith('s1')
+    expect(useAccountsStore.getState().flow?.step).toEqual({ step: 'done', added: 1 })
+  })
+
+  it('does not skip a question that must be answered', async () => {
+    await openFlow(PROVIDER)
+    expect(useAccountsStore.getState().flow?.step).toEqual(ASK)
+    await skipAnswer()
+    expect(api.skip).not.toHaveBeenCalled()
   })
 
   it('says when the sign-in is gone', async () => {

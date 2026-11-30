@@ -52,6 +52,8 @@ export interface AccountsApi {
   read: (sessionId: string) => Promise<SessionResult>
   /** What the person typed. A refused answer comes back as the same question with an `error`. */
   answer: (sessionId: string, answer: AccountAnswer) => Promise<SessionResult>
+  /** Go on without answering a question that offers it (`input.skip`). */
+  skip: (sessionId: string) => Promise<SessionResult>
   /** The things the person chose to add. */
   add: (sessionId: string, choice: AccountChoice) => Promise<SessionResult>
   /** Leave: the sign-in and everything it learned are dropped. */

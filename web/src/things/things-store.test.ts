@@ -37,6 +37,8 @@ function fakeHome() {
       return answer()
     },
     remove: () => answer(),
+    settings: () => Promise.resolve({ ok: true, settings: { settings: [] } }),
+    changeSettings: () => Promise.resolve({ ok: false, problem: 'unknown_setting' }),
   }
   return {
     api,

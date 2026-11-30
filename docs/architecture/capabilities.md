@@ -471,6 +471,12 @@ kept as typed (trimmed), or refused when they are empty, too long (64 characters
 for a room) or hold a control character or one nobody can see (zero-width, text-reordering
 marks), so one thing cannot be made to look like another in a list.
 
+**A thing's settings.** Besides its presentation, a driver may let the household set a few
+settings only the household can know: whether the home has solar panels, a key from a vendor's
+website. These are switches and secrets, behind the settings PIN, saved in the device's
+`config` and applied by starting the device again
+([`device-settings.md`](device-settings.md)).
+
 Only a driver reports, and nothing in the panel changes: which endpoints a device has, their
 capabilities and features, their state, and every endpoint type outside that on/off trio. A
 door, gate or lock (sensitive opening) is set by the installer in `config.json`, never from the

@@ -4,4 +4,4 @@
  * Why a sign-in stopped, in terms a person can act on. Details stay in
  * the Hub's log.
  */
-export type AccountFailure = "expired" | "wrong_answer" | "declined" | "offline" | "nothing_found" | "gone" | "save_failed" | "other";
+export type AccountFailure = "expired" | "wrong_answer" | "declined" | "offline" | "try_later" | "nothing_found" | "gone" | "save_failed" | "other";

@@ -29,6 +29,7 @@ pub mod pairing;
 pub mod presentation;
 pub mod room;
 pub mod scene;
+pub mod settings;
 pub mod text;
 pub mod units;
 
@@ -94,6 +95,10 @@ pub use scene::{
     CaptureScene, CapturedScene, MAX_SCENE_NAME_CHARS, MAX_SCENE_STEPS, MAX_SCENES,
     SCENES_SCHEMA_VERSION, Scene, SceneError, SceneFailure, SceneFileError, SceneResult, SceneStep,
     SceneUpdate, Scenes, typed_scene_name, valid_scene_icon, valid_scene_name,
+};
+pub use settings::{
+    DeviceSetting, DeviceSettings, HouseholdSettings, MAX_SETTING_SECRET_CHARS, NewSetting,
+    SettingChange, SettingRefusal, SettingValue, SettingsChange,
 };
 pub use text::{clean_name, typed_name};
 pub use units::{Hue, InvalidTimeOfDay, OutOfRange, Percent, TimeOfDay};

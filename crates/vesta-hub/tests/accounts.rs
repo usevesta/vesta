@@ -931,3 +931,212 @@ async fn only_one_request_waits_for_a_busy_sign_in() {
     // Afterwards requests are served again, one waiting at most as before.
     assert_eq!(panel.show(&id).await.session().step, done);
 }
+
+/// An app that, once a lamp is chosen, asks for something optional about
+/// it (as a key would be): typed, it goes into the lamp's entry; skipped,
+/// the lamp is added without it.
+struct AskingApp;
+
+struct AskingFlow {
+    asking: bool,
+    asked: bool,
+    answer: Option<String>,
+}
+
+#[async_trait]
+impl AccountProvider for AskingApp {
+    fn info(&self) -> AccountProviderInfo {
+        AccountProviderInfo {
+            id: "asking_app".to_owned(),
+            name: "Asking app".to_owned(),
+            summary: LocalizedText::new("Test", "Prueba"),
+        }
+    }
+
+    async fn begin(&self, _: Vec<DeviceConfig>) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+        Ok(Box::new(AskingFlow {
+            asking: false,
+            asked: false,
+            answer: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl AccountFlow for AskingFlow {
+    async fn step(&mut self) -> FlowStep {
+        if self.asking {
+            return FlowStep::Ask {
+                title: LocalizedText::new("Something more", "Algo más"),
+                help: Vec::new(),
+                input: vesta_core::AccountInput {
+                    kind: vesta_core::AccountInputKind::Secret,
+                    label: LocalizedText::new("Key", "Clave"),
+                    max_chars: 512,
+                    skip: Some(LocalizedText::new("Go on without it", "Seguir sin ella")),
+                },
+                error: None,
+            };
+        }
+        FlowStep::Review {
+            found: vec![FoundThing {
+                id: "lamp".to_owned(),
+                name: "Asked lamp".to_owned(),
+                kind: EndpointType::Light,
+                status: FoundStatus::Ready,
+            }],
+        }
+    }
+
+    async fn answer(&mut self, value: &str) -> Result<(), AccountFailure> {
+        if !self.asking || value != "right" {
+            return Err(AccountFailure::WrongAnswer);
+        }
+        self.answer = Some(value.to_owned());
+        self.asking = false;
+        Ok(())
+    }
+
+    async fn skip(&mut self) -> Result<(), AccountFailure> {
+        if !self.asking {
+            return Err(AccountFailure::Other);
+        }
+        self.asking = false;
+        Ok(())
+    }
+
+    async fn more_to_ask(&mut self, chosen: &[String]) -> Result<bool, AccountFailure> {
+        assert_eq!(chosen, ["lamp"]);
+        if self.asked {
+            return Ok(false);
+        }
+        self.asked = true;
+        self.asking = true;
+        Ok(true)
+    }
+
+    async fn finish(&mut self, _: &[String]) -> Result<Vec<DeviceConfig>, AccountFailure> {
+        assert!(!self.asking, "handed over while still asking");
+        // The answer changes the lamp, so both ends can be told apart.
+        let seed = if self.answer.is_some() { 7 } else { 8 };
+        let lamp = json!({
+            "id": "asked_lamp", "name": "Asked lamp", "driver": "sim",
+            "config": { "model": "light", "seed": seed }
+        });
+        Ok(vec![serde_json::from_value(lamp).unwrap()])
+    }
+}
+
+/// A Hub offering the asking app, and a sign-in at its list.
+async fn asking() -> (Hub, Panel, String) {
+    let hub = hub_with(vec![Arc::new(AskingApp)]).await;
+    let panel = Panel::new(&hub);
+    let id = panel
+        .call(Method::POST, "/api/v1/accounts/asking_app/sessions", None)
+        .await
+        .session()
+        .id;
+    (hub, panel, id)
+}
+
+async fn skip(panel: &Panel, id: &str) -> Answer {
+    panel
+        .call(
+            Method::POST,
+            &format!("/api/v1/account-sessions/{id}/skip"),
+            None,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_choice_can_wait_for_an_optional_answer() {
+    // Answered: wrong first (said, nothing added), then right.
+    let (_hub, panel, id) = asking().await;
+    let step = panel.add(&id, &["lamp"]).await.session().step;
+    let AccountStep::Ask { input, error, .. } = &step else {
+        panic!("expected a question about the choice, got {step:?}");
+    };
+    assert!(error.is_none());
+    assert_eq!(
+        input.skip,
+        Some(LocalizedText::new("Go on without it", "Seguir sin ella"))
+    );
+    assert!(!panel.device_ids().await.contains(&"asked_lamp".to_owned()));
+    let step = panel.answer(&id, "wrong").await.session().step;
+    assert!(
+        matches!(
+            step,
+            AccountStep::Ask {
+                error: Some(AccountFailure::WrongAnswer),
+                ..
+            }
+        ),
+        "{step:?}"
+    );
+    assert!(!panel.device_ids().await.contains(&"asked_lamp".to_owned()));
+    assert_eq!(
+        panel.answer(&id, "right").await.session().step,
+        AccountStep::Done { added: 1 }
+    );
+    assert!(panel.device_ids().await.contains(&"asked_lamp".to_owned()));
+
+    // Skipped: added all the same.
+    let (_hub, panel, id) = asking().await;
+    assert!(matches!(
+        panel.add(&id, &["lamp"]).await.session().step,
+        AccountStep::Ask { .. }
+    ));
+    assert_eq!(
+        skip(&panel, &id).await.session().step,
+        AccountStep::Done { added: 1 }
+    );
+    assert!(panel.device_ids().await.contains(&"asked_lamp".to_owned()));
+    // Over: nothing more to skip.
+    assert!(matches!(
+        skip(&panel, &id).await.session().step,
+        AccountStep::Done { .. }
+    ));
+}
+
+#[tokio::test]
+async fn skipping_needs_a_question_that_offers_it() {
+    let (_hub, panel, id) = asking().await;
+    // At the list there is nothing to skip: refused, and nothing changes.
+    let refused = skip(&panel, &id).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.error(), "nothing_to_skip");
+    assert!(matches!(
+        panel.show(&id).await.session().step,
+        AccountStep::Review { .. }
+    ));
+    // The made-up app's code cannot be skipped either.
+    let hub = hub().await;
+    let demo = Panel::new(&hub);
+    let id = demo.begin().await.id;
+    assert_eq!(skip(&demo, &id).await.error(), "nothing_to_skip");
+    assert!(matches!(
+        demo.show(&id).await.session().step,
+        AccountStep::Ask { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_sign_in_dropped_while_asking_about_the_choice_adds_nothing() {
+    let (_hub, panel, id) = asking().await;
+    assert!(matches!(
+        panel.add(&id, &["lamp"]).await.session().step,
+        AccountStep::Ask { .. }
+    ));
+    let cancelled = panel
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/account-sessions/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+    assert_eq!(panel.answer(&id, "right").await.error(), "gone");
+    assert_eq!(skip(&panel, &id).await.error(), "gone");
+    assert!(!panel.device_ids().await.contains(&"asked_lamp".to_owned()));
+}

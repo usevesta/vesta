@@ -40,8 +40,9 @@ use vesta_core::{
     AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, DeviceConfig,
     DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
     EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig, MAX_DEVICE_NAME_CHARS,
-    MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice, RoomConfig, RoomId, SetupState,
-    Snapshot, Subscription, Target, Timestamp, typed_home_name, typed_name,
+    MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice, RoomConfig, RoomId,
+    SettingChange, SettingRefusal, SetupState, Snapshot, Subscription, Target, Timestamp,
+    typed_home_name, typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -57,6 +58,8 @@ const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 /// A device loop that ran at least this long resets the restart backoff.
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
+/// Checking a device's new settings (a key, with the vendor's service).
+const SETTINGS_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Runtime {
     /// In config order; devices added later come last. Never held across an
@@ -509,6 +512,151 @@ impl Runtime {
         Ok(())
     }
 
+    /// A device's entry, when its driver runs (a device whose driver could
+    /// not be built is not in the home the screens see).
+    fn running_config(&self, id: &DeviceId) -> Option<DeviceConfig> {
+        let running = self
+            .drivers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id);
+        if !running {
+            return None;
+        }
+        self.configs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|config| &config.id == id)
+            .cloned()
+    }
+
+    /// What the household may change on a device from the screen, as its
+    /// driver declares it (`vesta_core::settings`). Empty when the driver
+    /// declares nothing. Never a secret: only whether it is set.
+    pub(crate) fn device_settings(
+        &self,
+        id: &DeviceId,
+    ) -> Result<vesta_core::DeviceSettings, SettingsError> {
+        let config = self
+            .running_config(id)
+            .ok_or(SettingsError::UnknownDevice)?;
+        Ok(vesta_core::DeviceSettings {
+            settings: self
+                .registry
+                .settings(&config.driver)
+                .map(|household| household.settings(&config.config))
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Changes some of a device's settings, as its driver allows. Applied
+    /// and checked by the driver's own rules (a new key with the vendor's
+    /// service), the driver is built with them, saved, and only then does
+    /// the device start again with its new settings: its loop stops, the
+    /// new driver takes its place, and every session resyncs (the device's
+    /// new description, such as a meter more or less, reaches every
+    /// screen). Its name, room and parts' names stay. A request that
+    /// changes nothing saves nothing. Returns the settings as they are now.
+    ///
+    /// Not cancel safe between saving and going live: callers run it in a
+    /// task of its own.
+    pub(crate) async fn change_settings(
+        &self,
+        id: &DeviceId,
+        changes: &[SettingChange],
+    ) -> Result<vesta_core::DeviceSettings, SettingsError> {
+        let _changing = self.changing.lock().await;
+        let config = self
+            .running_config(id)
+            .ok_or(SettingsError::UnknownDevice)?;
+        let household = self
+            .registry
+            .settings(&config.driver)
+            .ok_or(SettingsError::Refused(SettingRefusal::UnknownSetting))?;
+        let wanted = household
+            .apply(&config.config, changes)
+            .map_err(SettingsError::Refused)?;
+        if wanted == config.config {
+            return Ok(vesta_core::DeviceSettings {
+                settings: household.settings(&config.config),
+            });
+        }
+        let checked = timeout(
+            SETTINGS_CHECK_TIMEOUT,
+            household.check(&config.config, wanted),
+        )
+        .await
+        .map_err(|_| SettingsError::Refused(SettingRefusal::Offline))?
+        .map_err(SettingsError::Refused)?;
+        let mut next = config;
+        next.config = checked;
+        // Built before it is saved: settings the driver cannot run with are
+        // never saved. Its own durable state, as before.
+        let context = DriverContext::new(self.driver_state.open(id));
+        let driver = self.registry.build(&next, &context).map_err(|_| {
+            // The message may name a field; the value is never in it.
+            tracing::warn!(device = %id, "new settings the driver cannot run with: not saved");
+            SettingsError::Refused(SettingRefusal::Invalid)
+        })?;
+
+        let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
+        let to_store = next.clone();
+        tokio::task::spawn_blocking(move || store.set_device_config(&to_store))
+            .await
+            .context("config store task failed")
+            .and_then(|stored| stored)
+            .map_err(SettingsError::Store)?;
+
+        // Saved: from here on nothing can fail and nothing awaits.
+        if let Some(handle) = self
+            .loops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+        {
+            handle.abort();
+        }
+        self.drivers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), Arc::clone(&driver));
+        {
+            let mut devices = self.write();
+            if let Some(device) = devices.iter_mut().find(|device| &device.id == id) {
+                let mut fresh = assemble(&next, driver.describe());
+                // It answered a moment ago; its readings come with the
+                // first one of the new loop.
+                fresh.online = device.online;
+                fresh.last_seen = device.last_seen;
+                *device = fresh;
+            }
+        }
+        let settings = household.settings(&next.config);
+        if let Some(config) = self
+            .configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .find(|config| &config.id == id)
+        {
+            *config = next;
+        }
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        let handle = self
+            .added
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn(supervise(id.clone(), driver, self.updates.clone()));
+        self.loops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), handle);
+        tracing::info!(device = %id, "device settings changed; the device started again with them");
+        Ok(vesta_core::DeviceSettings { settings })
+    }
+
     /// The home's name and whether it is set up, as anyone of it may see
     /// them.
     pub(crate) fn home(&self) -> HomeInfo {
@@ -856,6 +1004,17 @@ pub(crate) enum ChangeError {
     Store(anyhow::Error),
 }
 
+/// Why a device's settings were not changed. Nothing changed.
+#[derive(Debug)]
+pub(crate) enum SettingsError {
+    /// No such device in the home (or its driver does not run).
+    UnknownDevice,
+    /// The driver, or the vendor's service it asked, did not take them.
+    Refused(SettingRefusal),
+    /// The store failed. Hub-side only: the message may name paths.
+    Store(anyhow::Error),
+}
+
 /// Why devices were not added. Hub-side only: the messages may name driver
 /// keys and must never reach a client.
 #[derive(Debug)]
@@ -918,6 +1077,14 @@ pub trait ConfigStore: Send + Sync + 'static {
         bail!("this config store cannot change the home")
     }
 
+    /// Saves a device's driver settings (its `config`) after the household
+    /// changed some of them from the screen. Everything else in its entry,
+    /// and in the file, stays as it is. A store that only adds devices
+    /// refuses, so nothing changes.
+    fn set_device_config(&self, _device: &DeviceConfig) -> anyhow::Result<()> {
+        bail!("this config store cannot change a device's settings")
+    }
+
     /// Whether what is added survives a restart. Apps that bring in real
     /// devices are only offered when it does: otherwise the household would
     /// be told "done" and find the devices gone the next day.
@@ -949,6 +1116,10 @@ impl ConfigStore for MemoryConfigStore {
     }
 
     fn set_home(&self, _name: &str, _setup: SetupState) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn set_device_config(&self, _device: &DeviceConfig) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -1158,6 +1329,29 @@ impl ConfigStore for JsonConfigStore {
             None => Some(text),
         });
         self.save(spliced, &document)
+    }
+
+    /// Replaces the device's `config` in its entry. Every other byte of the
+    /// file stays as it is when the file is laid out the usual way. The
+    /// file stays `0600`: the settings may hold a key.
+    fn set_device_config(&self, device: &DeviceConfig) -> anyhow::Result<()> {
+        let shown = self.path.display();
+        let (text, mut document) = self.load()?;
+        let index = self
+            .position(&document, &device.id)?
+            .with_context(|| format!("device `{}` is not in {shown}", device.id))?;
+        let entry = document
+            .get_mut("devices")
+            .and_then(|list| list.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut)
+            .with_context(|| format!("device `{}` in {shown} is not an object", device.id))?;
+        entry.insert("config".to_owned(), device.config.clone());
+        let edits: Vec<Edit> = vec![(
+            "config",
+            Some(device.config.clone()),
+            Place::After("driver"),
+        )];
+        self.save(splice_entry(&text, index, &edits), &document)
     }
 
     fn remove_device(&self, id: &DeviceId) -> anyhow::Result<()> {

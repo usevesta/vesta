@@ -47,8 +47,10 @@
 mod account;
 mod appliance;
 mod ev;
+mod settings;
 
 pub use account::DemoApp;
+pub use settings::SimSettings;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

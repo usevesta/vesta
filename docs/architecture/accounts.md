@@ -42,14 +42,20 @@ The panel renders five kinds of step and has no screen written for any one app:
 
 | `step` | The panel shows | Then |
 |---|---|---|
-| `ask` | A title, numbered instructions and one input (`code`, `text` or `secret`, with a label and a length limit); `error` if the last answer was refused | The person types, the panel posts the answer |
+| `ask` | A title, numbered instructions and one input (`code`, `text` or `secret`, with a label and a length limit); `error` if the last answer was refused; when the answer is optional, a second button with the provider's label (`input.skip`, "Go on without it") | The person types, the panel posts the answer; or goes on without it (`skip`) |
 | `scan` | A code to scan with the app (drawn by the Hub as a QR matrix), instructions, optionally when it expires | The panel keeps asking for the session (about every 1.5 s) until the step changes |
 | `working` | A title ("Looking for your things") | The panel keeps asking |
 | `review` | What the app knows, each with a name, a kind (for the icon) and a status: `ready`, `already_added`, `unsupported`, `not_found` | The person chooses among the `ready` ones |
-| `done { added }` / `failed { reason }` | How it ended. `reason` is a closed list (`expired`, `wrong_answer`, `declined`, `offline`, `nothing_found`, `gone`, `save_failed`, `other`); details stay in the Hub's log | — |
+| `done { added }` / `failed { reason }` | How it ended. `reason` is a closed list (`expired`, `wrong_answer`, `declined`, `offline`, `try_later`, `nothing_found`, `gone`, `save_failed`, `other`); details stay in the Hub's log | — |
 
 Which steps come, and in which order, is up to the provider. A flow has no `done`: only the Hub
 says that, once the devices are in the home.
+
+**Asking about what was chosen.** A provider may need something more once the person has chosen,
+such as an optional key for the chosen charger (`AccountFlow::more_to_ask`; the default asks
+nothing). `add` then answers with that `ask` instead of `done`. Once it is answered, or skipped
+when it offers that, the Hub asks the flow again and hands the choice over. Nothing is added
+before that; cancelling or leaving it idle adds nothing.
 
 ## The flow
 
@@ -79,7 +85,8 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `POST /api/v1/accounts/{provider}/sessions` | — | `AccountSession` with the first step · `404 unknown_provider` |
 | `GET /api/v1/account-sessions/{id}` | — | `AccountSession`: asks the sign-in what to show now · `404 gone` |
 | `POST /api/v1/account-sessions/{id}/answer` | `{ "value": "…" }` | `AccountSession`: the next step, or the same `ask` with `error` if refused · `404 gone` |
-| `POST /api/v1/account-sessions/{id}/add` | `{ "things": ["…"] }` | `AccountSession`: `done { added }` or `failed { reason }` · `404 gone` |
+| `POST /api/v1/account-sessions/{id}/skip` | — | `AccountSession`: the next step, without an answer to an `ask` that offers it (`input.skip`; `AccountFlow::skip`) · `422 nothing_to_skip` · `404 gone` |
+| `POST /api/v1/account-sessions/{id}/add` | `{ "things": ["…"] }` | `AccountSession`: `done { added }` or `failed { reason }`, or an `ask` about what was chosen · `404 gone` |
 | `DELETE /api/v1/account-sessions/{id}` | — | `204`, also for an id that names nothing |
 
 | Refusal | When |
@@ -91,6 +98,7 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `422 invalid_request` | The body is not the expected JSON. |
 | `422 nothing_chosen` | `add` with an empty list. |
 | `422 unknown_thing` | `add` with an id the last `review` did not offer as `ready`. |
+| `422 nothing_to_skip` | `skip` while the step offers no way to go on without an answer. |
 | `503 unavailable` | The Hub could not make a session id or run the request. |
 
 After any refusal the sign-in is as it was. A refused *answer* is not a refusal of the request:
@@ -100,6 +108,8 @@ it comes back as `200` with the `ask` step and its `error`.
 `POST …/add`, in this order:
 
 1. **Check the choice.** Every id must be one the last `review` offered as `ready`.
+   If the sign-in asks something about it first (an optional key), the steps below wait until
+   that is answered or skipped.
 2. **One sign-in at a time.** A Hub-wide lock is held from here to the end, so the second of two
    sign-ins that found the same lamp finds it in the home already.
 3. **Ask the flow for the entries** (`finish`, 90 s at most). If the sign-in was dropped before or
@@ -147,8 +157,9 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
 - **Idle for 15 minutes** (no request) and it is dropped, by a timer, not only when someone next
   uses the API.
 - **One request at a time** per sign-in, and one more may wait; further ones get `409 busy`.
-- **5 refused answers** end it (`failed`). An answer longer than 128 characters is refused
-  without asking the provider.
+- **5 refused answers** end it (`failed`), also those to a question about the choice (nothing
+  is added then). An answer longer than 512 characters is refused without asking the provider
+  (a key made on a vendor's website can be long).
 - **A provider that does not answer** counts as "the app's service could not be reached"
   (`offline`): 20 s for a step, 30 s for an answer, 90 s for the hand-over.
 - A sign-in that failed or finished keeps no flow. Dropping a sign-in (cancel, idle, pushed out)
@@ -189,6 +200,10 @@ the household to the editor ("Put them on a screen": **Edit**, then **Add**).
   - what: `GET /RealTimeData` once each, 16 at a time, within 45 s;
   - result: what it found, as new entries with the charger's address and ID.
 
+  Once chargers are chosen it asks, optionally, for the key from V2C's website (so the charging
+  hours can be changed from the panel). The key is checked with V2C's cloud before anything is
+  added, and the person can go on without it.
+
   Something on the home network that answers like a charger is listed like one, under the
   provider's own name ("Car charger"), never one it chooses. Details in
   [`crates/drivers/vesta-driver-v2c/README.md`](../../crates/drivers/vesta-driver-v2c/README.md),
@@ -224,6 +239,7 @@ Tests are in `crates/vesta-hub/tests/accounts.rs` unless marked *unit* (the test
 | A whole sign-in ends with the new devices in the home | `a_sign_in_ends_with_new_devices_in_the_home` |
 | Admins only, on every route | `only_admins_get_in` (*unit*) |
 | A refused answer can be corrected; too many end the sign-in | `a_wrong_answer_can_be_corrected`, `too_many_refused_answers_end_the_sign_in` |
+| A choice can wait for an optional answer: answered, skipped, refused, or cancelled (nothing added) | `a_choice_can_wait_for_an_optional_answer`, `skipping_needs_a_question_that_offers_it`, `a_sign_in_dropped_while_asking_about_the_choice_adds_nothing` |
 | The cap on sign-ins, idle expiry by timer, cancel | `keeps_few_sessions_and_drops_idle_ones` (*unit*), `an_idle_sign_in_is_gone`, `cancelling_drops_the_sign_in` |
 | Ids that were not offered change nothing | `unknown_ids_change_nothing` |
 | A failed save or an unwritable file adds nothing | `a_failed_save_adds_nothing`, `a_config_file_that_cannot_be_written_adds_nothing` |

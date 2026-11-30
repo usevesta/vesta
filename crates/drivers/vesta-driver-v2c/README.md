@@ -77,16 +77,19 @@ addresses is listed once.
 
 The default readings (the grid and the house; see `meters` below) and the default behaviour:
 not monitoring-only, and it follows the charger to a new address. With its ID saved, it finds
-the charger again even when its address changed while VESTA was off. There is no key, so the
-charging hours are switched on and off from the panel and set in V2C's app.
+the charger again even when its address changed while VESTA was off. With the key (asked for
+right after the charger is chosen, optional, see [The key from the panel](#the-key-from-the-panel)),
+the entry also has `cloud_api_key` and the charging hours can be changed from the panel; without
+it they are switched on and off from the panel and set in V2C's app.
 
 **Solar panels and a home battery.** The charger cannot say whether the home has them. Its
 readings for both are just 0 without them, and also at night or with the battery idle. So the
-search does not guess, and does not ask during the search either. The household is to say so
-later, in the charger's settings on the panel, in plain words ("Solar panels at home", "A home
-battery"). That is the next piece of work: the settings a driver lets the household change from
-the screen, the cloud key among them. Until then a home with solar panels gets the grid and the
-house only.
+search does not guess, and does not ask during the search either. The household says so in the
+charger's settings on the panel (Settings → Things in your home → the charger → **Settings**):
+"Solar panels at home" and "A battery at home", **Yes / No**, behind the settings PIN
+(`src/settings.rs`, [`docs/architecture/device-settings.md`](../../../docs/architecture/device-settings.md)).
+Solar panels add the solar meter and the solar charging modes; a battery adds its meter. Until
+someone says so, the charger shows the grid and the house only.
 
 **Words.** The brand's name, the one-line summary and the "looking" title are the provider's,
 in English and Spanish. Nothing on screen names an address, a network or an ID; the panel's
@@ -145,7 +148,7 @@ developed on, so:
 | `meters` | grid + house | Which readings to show. The charger cannot tell whether its clamp, solar panels or a battery exist. `solar` also enables the solar charging modes. |
 | `rediscover` | `true` | Follow the charger to a new address (see below). |
 | `charger_id` | — | The charger's ID (shown in its app). Optional: learned from the first reading. |
-| `cloud_api_key` | — | Optional. A key for V2C's cloud API, **only** to read and save charging hours from the panel. A secret: see below. |
+| `cloud_api_key` | — | Optional. A key for V2C's cloud API, **only** to read and save charging hours from the panel. Put in, replaced and taken out from the panel ([The key from the panel](#the-key-from-the-panel)). A secret: see there. |
 
 ## Charging hours
 
@@ -268,19 +271,66 @@ evcc does). It needs no cloud, but if VESTA is off the charger would just follow
 settings: with its timers off it charges whenever a car is plugged in, possibly at peak hours.
 That breaks rule 7, so it is not implemented.
 
-### Enabling it (the household's installer)
+### The key from the panel
 
-1. On the **v2c.cloud** website (not the phone app), sign in with the charger's V2C account, open
-   **User** (top left) → **API** → **Get token** (V2C support page "Get token ID API REST
-   cloud").
-2. Put it in the Hub's own `config.json`, in the charger's `config`, as `"cloud_api_key"`. That
-   file never goes into the repository; `vesta-hubd` reads it at start.
-3. Restart the Hub. The charger's "everything" dialog now has **Change hours**.
+**Before the live check has been run, read this.** The key is put in from the panel, and a
+household that does gets the hours editor. Its **Save** has never met V2C's real cloud. The
+timers' numbering (`0/1` or `1/2`) and how soon the cloud's copy shows a write are what
+[the live check](#the-live-check) answers, and the driver may need correcting after it. Nothing
+here hides the editor until then: that is the owner's decision. Reading the hours (opening the
+editor) and the key's check use only `GET /device/reported`.
 
-The key is a secret: whoever has it controls the charger through V2C's cloud. VESTA never logs
-it, never shows it on a screen or in the API, never keeps it in the device's state, and config
-and cloud errors never quote it. If it leaks, make
-a new one on v2c.cloud (the old one stops working).
+The key is made on the **v2c.cloud** website, not in the phone app: sign in with the charger's
+V2C account, open **User** (top left) → **API** → **Get token** (V2C support page "Get token ID
+API REST cloud"). The panel's instructions say this without the word "token", which the
+glossary keeps off screens: "press the button that gives you a key".
+
+It goes in **two ways**, both brand-free on the Hub's side:
+
+1. **While the charger is added** ("Connect an app" → V2C). After the charger is chosen, an
+   optional step asks for it ("Change the charging hours from here too?"), with the website's
+   steps and **Go on without it**. The step is the seam's `ask` with a new `skip` label, and the
+   flow asks it through the new `more_to_ask`
+   ([`accounts.md`](../../../docs/architecture/accounts.md)). Like the rest of "Connect an app", it
+   takes no settings PIN: it only adds a charger the home does not have yet, and the key must be
+   one the cloud takes for that charger.
+2. **For a charger already in the home** (Settings → Things in your home → the charger →
+   **Settings** → "Key to change the charging hours": **Add**, **Change**, **Remove**), for
+   admins, behind the settings PIN. This is the driver's household settings
+   ([`device-settings.md`](../../../docs/architecture/device-settings.md)). The Hub saves the
+   charger's `config` and starts it again with the key: the driver reads the key only when it is
+   built. A monitoring-only charger (`read_only`) has no key setting.
+
+**Checked before it is saved**, both ways: one `GET /device/reported?deviceId=<ID>` with the key
+(the closed list stays as it was). For an entry written by hand without its `charger_id`, the
+charger is read once (`GET /RealTimeData`) to learn it, and the ID is saved with the key.
+
+| The cloud | The panel says (flow · settings) | Saved |
+|---|---|---|
+| `2xx` | — | yes |
+| `400`, `401`, `403`, `404` (a wrong key, or not this charger's account) | "That is not right. Check it and type it again." · "It was not accepted. Check that you copied all of it, and try again." | no |
+| `429` (the daily limit) | "The app is taking no more requests from this home for now. Try again tomorrow." · "It cannot be checked again for now. Try again tomorrow. Nothing was changed." | no |
+| no answer, `5xx`, the charger does not answer | "The app could not be reached. Check that your home has internet and try again." · "It could not be checked. Check that your home has internet, and try again. Nothing was changed." | no |
+
+An unchecked key is never saved: with no internet, the household tries again later or goes on
+without it.
+
+**Taking it out** saves the entry without `cloud_api_key` and starts the charger again: the panel
+goes back to switching the hours on and off, and the hours are set in V2C's app.
+
+The key is a secret: whoever has it controls the charger through V2C's cloud. VESTA writes it in
+one place only, the charger's entry in the Hub's own `config.json` (`0600`). Tests check it
+appears in none of these:
+- an answer or a WebSocket message (the panel only ever sees whether one is set);
+- a log line or an error;
+- the device's kept state;
+- the browser's storage.
+
+If it leaks, make a new one on v2c.cloud (the old one stops working) and put the new one in from
+the panel.
+
+**By hand** still works: the key in the charger's `config` as `"cloud_api_key"`, then restart the
+Hub.
 
 ### The live check
 
@@ -309,10 +359,10 @@ lines say what and how to set it right).
 
 **1. Before you start.**
 
-- Make the key on the v2c.cloud website ([Enabling it](#enabling-it-the-households-installer),
-  step 1) and put it in the hub's own `config.json` (a home kept with `--home DIR`:
-  `DIR/config.json`), in the charger's `config`, as `"cloud_api_key"`. Never on the command
-  line, never in a chat or a screenshot.
+- Make the key on the v2c.cloud website ([The key from the panel](#the-key-from-the-panel)) and
+  put it in from the panel, or by hand in the hub's own `config.json` (a home kept with
+  `--home DIR`: `DIR/config.json`), in the charger's `config`, as `"cloud_api_key"`. Never on the
+  command line, never in a chat or a screenshot.
 - Run the tool on a computer on the home network (it reads the charger locally) with internet.
 - Have V2C's website (v2c.cloud, "Programar carga") or V2C's app open next to it.
 - Nobody saves charging hours from the panel while the tool runs (step 6 comes last).
@@ -406,7 +456,8 @@ Tuesday morning, or Sunday night into Monday? Write down what it shows, and do n
 clear it afterwards).
 
 **6. Through the panel**, only once #1 is 0/1 and #2 says the driver's read-back sees a write;
-otherwise the driver is corrected first. Restart the hub (it reads the key at start). On the
+otherwise the driver is corrected first. With the key put in from the panel the charger has
+started again with it; put in by hand, restart the hub (it reads the key at start). On the
 charger, open "Change hours": the editor reads the hours from the charger (one cloud call);
 compare with the website. Saving writes the window into **both** timers (one window into both,
 since a timer cannot be cleared) and sets the charger's schedule as "Charge only during these

@@ -225,6 +225,21 @@ export async function submitAnswer(value: string): Promise<void> {
   settle(flow, result)
 }
 
+/** "Go on without it": the question is left unanswered, as it offers. */
+export async function skipAnswer(): Promise<void> {
+  const { flow } = useAccountsStore.getState()
+  const current = api
+  const id = sessionId
+  if (current === null || id === null || flow?.step.step !== 'ask' || flow.step.input.skip === undefined || flow.busy) {
+    return
+  }
+  const mine = generation
+  setFlow({ ...flow, busy: true, unsent: null })
+  const result = await current.skip(id)
+  if (generation !== mine) return
+  settle(flow, result)
+}
+
 /** "Add N things": the chosen ones become part of the home. */
 export async function addThings(things: readonly string[]): Promise<void> {
   const { flow } = useAccountsStore.getState()

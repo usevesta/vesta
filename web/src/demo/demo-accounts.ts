@@ -233,6 +233,11 @@ export function createDemoAccountsApi(options: DemoAccountsOptions = {}): Accoun
       })
     },
 
+    // The made-up app asks nothing that can be left out.
+    skip() {
+      return Promise.resolve({ ok: false, problem: 'refused' })
+    },
+
     add(sessionId, choice) {
       return answerFor(sessionId, (session) => {
         if (session.phase.at !== 'review') return

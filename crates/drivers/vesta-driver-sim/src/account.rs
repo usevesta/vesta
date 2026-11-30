@@ -218,6 +218,7 @@ impl AccountFlow for DemoFlow {
                     kind: AccountInputKind::Code,
                     label: LocalizedText::new("Code", "Código"),
                     max_chars: 8,
+                    skip: None,
                 },
                 error: refused.then_some(AccountFailure::WrongAnswer),
             },

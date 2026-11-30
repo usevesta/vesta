@@ -6,6 +6,8 @@
 //! |---|---|---|
 //! | `PATCH /api/v1/devices/{id}` | `DeviceUpdate` | `Device`, as every screen now sees it · `404 unknown_device` · `422 invalid_update`, `invalid_name`, `invalid_room`, `unknown_room`, `unknown_endpoint`, `kind_not_allowed` |
 //! | `DELETE /api/v1/devices/{id}` | — | `204` · `404 unknown_device` |
+//! | `GET /api/v1/devices/{id}/settings` | — | `DeviceSettings` · `404 unknown_device` |
+//! | `PUT /api/v1/devices/{id}/settings` | `SettingsChange` | `DeviceSettings`, as they are now · `404 unknown_device` · `422 invalid_request`, `unknown_setting`, `invalid_setting`, `not_accepted` · `503 not_checked` · `429 try_later` · the settings PIN's refusals (`403 pin_not_set`, `pin_required`, `pin_wrong`, `pin_unknown`, `422 pin_invalid`, `429 pin_locked`) |
 //!
 //! Every route: `403 not_allowed` (not an admin), `415 json_required`,
 //! `400 invalid_json`, `413` (bodies are a few names: 16 KiB at most),
@@ -28,35 +30,63 @@
 //!   shows it as no longer in the home.
 //! - Answers carry a device as `GET /api/v1/devices` does: never its
 //!   driver or its settings.
+//! - **A device's settings** (`docs/architecture/device-settings.md`) are
+//!   the few its driver lets the household change (`HouseholdSettings`,
+//!   registered in `vesta-drivers`): switches, and secrets such as a key,
+//!   shown only as whether they are set. Changing one takes the settings
+//!   PIN, like adding someone who lives here. The driver applies and
+//!   checks the change (a key, with the vendor's service); the Hub builds
+//!   the driver with it, saves it, and starts the device again with it
+//!   (`Runtime::change_settings`): every screen gets its new description.
+//!   The body may hold a secret and the PIN: parse errors never quote it,
+//!   and refusals are codes only.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::patch;
+use axum::routing::{get, patch};
 use axum::{Json, Router};
-use vesta_core::{DeviceId, DeviceUpdate};
+use vesta_core::{DeviceId, DeviceUpdate, SettingRefusal, SettingsChange};
 
 use crate::auth::{Identity, Role};
 use crate::dashboard::{error, is_json};
-use crate::runtime::{ChangeError, Runtime};
+use crate::phones::Phones;
+use crate::runtime::{ChangeError, Runtime, SettingsError};
 
 /// Bodies are a few names.
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
-pub(crate) fn routes<S>(runtime: Arc<Runtime>) -> Router<S>
+/// What these routes need: the home, and the settings PIN.
+#[derive(Clone)]
+struct Things {
+    runtime: Arc<Runtime>,
+    phones: Arc<Phones>,
+}
+
+impl FromRef<Things> for Arc<Runtime> {
+    fn from_ref(things: &Things) -> Self {
+        Arc::clone(&things.runtime)
+    }
+}
+
+pub(crate) fn routes<S>(runtime: Arc<Runtime>, phones: Arc<Phones>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
         .route("/api/v1/devices/{id}", patch(update).delete(remove))
+        .route(
+            "/api/v1/devices/{id}/settings",
+            get(settings).put(change_settings),
+        )
         .route_layer(middleware::from_fn(admins_only))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(runtime)
+        .with_state(Things { runtime, phones })
 }
 
 /// Changing what is in the home is for admins, like the other settings.
@@ -99,6 +129,27 @@ fn refused(change: ChangeError) -> Response {
     }
 }
 
+fn settings_refused(refused: SettingsError) -> Response {
+    let unprocessable = |code| error(StatusCode::UNPROCESSABLE_ENTITY, code, None);
+    match refused {
+        SettingsError::UnknownDevice => unknown_device(),
+        SettingsError::Refused(SettingRefusal::UnknownSetting) => unprocessable("unknown_setting"),
+        SettingsError::Refused(SettingRefusal::Invalid) => unprocessable("invalid_setting"),
+        SettingsError::Refused(SettingRefusal::NotAccepted) => unprocessable("not_accepted"),
+        SettingsError::Refused(SettingRefusal::Offline) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "not_checked", None)
+        }
+        SettingsError::Refused(SettingRefusal::TryLater) => {
+            error(StatusCode::TOO_MANY_REQUESTS, "try_later", None)
+        }
+        SettingsError::Store(failure) => {
+            // Details (paths, OS errors) stay in the Hub's log.
+            tracing::error!(error = %format!("{failure:#}"), "could not save a device's settings");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", None)
+        }
+    }
+}
+
 /// A task of its own failed: nothing is known to have changed.
 fn task_failed(failure: &tokio::task::JoinError) -> Response {
     tracing::error!(error = %failure, "a change to the home's things failed");
@@ -129,6 +180,65 @@ async fn update(
     match tokio::spawn(async move { runtime.update_device(&id, update).await }).await {
         Ok(Ok(device)) => Json(device).into_response(),
         Ok(Err(change)) => refused(change),
+        Err(failure) => task_failed(&failure),
+    }
+}
+
+/// `GET /api/v1/devices/{id}/settings`.
+async fn settings(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> Response {
+    let Ok(id) = DeviceId::new(id) else {
+        return unknown_device();
+    };
+    match runtime.device_settings(&id) {
+        Ok(settings) => Json(settings).into_response(),
+        Err(refused) => settings_refused(refused),
+    }
+}
+
+/// `PUT /api/v1/devices/{id}/settings`.
+async fn change_settings(
+    State(things): State<Things>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !is_json(&headers) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required", None);
+    }
+    // Serde's message may quote the body (a key, the PIN): it never
+    // reaches the answer or the log.
+    let change: SettingsChange = match serde_json::from_slice(&bytes) {
+        Ok(change) => change,
+        Err(parse) if parse.is_data() => {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request", None);
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_json", None),
+    };
+    let Ok(id) = DeviceId::new(id) else {
+        return unknown_device();
+    };
+    // A device that is not here is said before the PIN is asked for.
+    if let Err(refused) = things.runtime.device_settings(&id) {
+        return settings_refused(refused);
+    }
+    let SettingsChange { pin, changes } = change;
+    let Things { runtime, phones } = things;
+    // In a task of its own: the PIN's count and the change both run to
+    // their end even if the panel goes away.
+    let done = tokio::spawn(async move {
+        phones
+            .require_pin(pin.as_deref())
+            .await
+            .map_err(IntoResponse::into_response)?;
+        runtime
+            .change_settings(&id, &changes)
+            .await
+            .map_err(settings_refused)
+    })
+    .await;
+    match done {
+        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Err(refused)) => refused,
         Err(failure) => task_failed(&failure),
     }
 }
@@ -196,7 +306,7 @@ mod tests {
         content_type: Option<&str>,
         body: &str,
     ) -> Answer {
-        let mut router: Router = routes(Arc::clone(runtime));
+        let mut router: Router = routes(Arc::clone(runtime), Arc::new(Phones::new(None, None)));
         if let Some(role) = role {
             router = router.layer(Extension(Identity {
                 kind: IdentityKind::LocalPanel,

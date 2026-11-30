@@ -47,6 +47,15 @@ describe('decodeSession', () => {
     expect(decoded).toEqual(session({ step: 'done', added: 1 }))
   })
 
+  it('reads a question that can be left unanswered, and a refusal to try later', () => {
+    const skip = { en: 'Go on without it', es: 'Seguir sin ella' }
+    const ask = { step: 'ask', title: TEXT, help: [], input: { kind: 'secret', label: TEXT, max_chars: 512, skip }, error: 'try_later' }
+    expect(decodeSession(session(ask))?.step).toEqual(ask)
+    // A way on that cannot be shown is not offered; the question stays.
+    const broken = { ...ask, input: { ...ask.input, skip: 'Go on' } }
+    expect(decodeSession(session(broken))?.step).toEqual({ ...ask, input: { kind: 'secret', label: TEXT, max_chars: 512 } })
+  })
+
   it('still shows a failure it has no words for', () => {
     expect(decodeSession(session({ step: 'failed', reason: 'moon_phase' }))?.step).toEqual({ step: 'failed', reason: 'other' })
     const ask = { step: 'ask', title: TEXT, help: [], input: { kind: 'code', label: TEXT, max_chars: 6 }, error: 'moon_phase' }

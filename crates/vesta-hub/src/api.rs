@@ -59,7 +59,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/ws", get(ws::upgrade))
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
-        .merge(devices::routes(Arc::clone(&state.runtime)))
+        .merge(devices::routes(
+            Arc::clone(&state.runtime),
+            Arc::clone(&state.phones),
+        ))
         .merge(scenes::routes(
             Arc::clone(&state.scenes),
             Arc::clone(&state.runtime),

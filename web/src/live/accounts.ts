@@ -25,7 +25,7 @@ const REQUEST_TIMEOUT_MS = 15_000
 /**
  * What a refusal of the home means for the screen (`src/accounts/api.ts`):
  * `409 busy` and `503` may pass, a `422` (`invalid_request`,
- * `nothing_chosen`, `unknown_thing`) never will, whatever is sent again.
+ * `nothing_chosen`, `unknown_thing`, `nothing_to_skip`) never will, whatever is sent again.
  */
 export function problemOf(status: number, notFound: SessionProblem = 'gone'): SessionProblem {
   switch (status) {
@@ -103,6 +103,10 @@ export function createLiveAccountsApi(options: Options = {}): AccountsApi {
 
     answer(sessionId, answer: AccountAnswer) {
       return session('POST', sessionPath(sessionId, '/answer'), answer)
+    },
+
+    skip(sessionId) {
+      return session('POST', sessionPath(sessionId, '/skip'))
     },
 
     add(sessionId, choice: AccountChoice) {

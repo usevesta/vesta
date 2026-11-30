@@ -19,14 +19,23 @@
 //! 2. **Review**: each charger that answered, `ready` or `already_added`
 //!    (its ID is the one of a charger in the home), and each charger of the
 //!    home that did not answer, `not_found`.
-//! 3. The chosen ones become ordinary entries for the `v2c` driver: the
+//! 3. **The key, optional** (`ask` with a way to go on without it), once
+//!    chargers are chosen: the key V2C's website gives, so the household
+//!    can change the charging hours from the panel. It is checked before
+//!    anything is added: one `GET /device/reported` per chosen charger
+//!    (from the closed list in `cloud.rs`). Refused, no internet, or the
+//!    daily limit: said in plain words, and the household can try again
+//!    or go on without it.
+//! 4. The chosen ones become ordinary entries for the `v2c` driver: the
 //!    address it answered at, its ID from the reading, the default readings
-//!    (the grid and the house). Whether the home has solar panels or a
-//!    battery the charger cannot say; the household says it later, in the
-//!    charger's settings.
+//!    (the grid and the house), and the key if one was given. Whether the
+//!    home has solar panels or a battery the charger cannot say; the
+//!    household says it later, in the charger's settings.
 //!
-//! Nothing here uses the internet, nothing is written to any charger, and
-//! nothing a person types is asked for.
+//! Only the key's check uses the internet, nothing is written to any
+//! charger, and the key goes nowhere but into the chosen chargers' entries
+//! and that one check: never into a step, a log or an error. The flow
+//! forgets it when it ends.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -37,14 +46,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use vesta_core::account::FlowStep;
 use vesta_core::{
-    AccountFailure, AccountFlow, AccountProvider, AccountProviderInfo, DeviceConfig, EndpointType,
-    FoundStatus, FoundThing, LocalizedText, async_trait,
+    AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
+    AccountProviderInfo, DeviceConfig, EndpointType, FoundStatus, FoundThing, LocalizedText,
+    async_trait,
 };
 
 use crate::api::Reading;
+use crate::cloud::CLOUD_BASE;
 use crate::config::{Address, V2cConfig};
 use crate::discovery;
 use crate::http::Http;
+use crate::settings::{KeyRefused, MAX_KEY_CHARS, check_key, key_help, typed_key};
 
 /// Opaque to the frontend; not the driver key.
 pub const PROVIDER_ID: &str = "v2c_chargers";
@@ -134,6 +146,8 @@ impl Place {
 pub struct V2cChargers {
     place: Place,
     waits: Waits,
+    /// Where a key is checked: V2C's cloud.
+    cloud_base: String,
 }
 
 impl std::fmt::Debug for V2cChargers {
@@ -148,6 +162,7 @@ impl V2cChargers {
         Self {
             place: Place::HomeNetwork,
             waits: Waits::DEFAULT,
+            cloud_base: CLOUD_BASE.to_owned(),
         }
     }
 
@@ -167,6 +182,7 @@ impl V2cChargers {
         Self {
             place: Place::Only(addresses),
             waits: Waits::DEFAULT,
+            cloud_base: CLOUD_BASE.to_owned(),
         }
     }
 
@@ -175,6 +191,15 @@ impl V2cChargers {
     #[must_use]
     pub fn with_waits(mut self, connect: Duration, answer: Duration) -> Self {
         self.waits = Waits { connect, answer };
+        self
+    }
+
+    /// Checks keys with a pretend cloud at `base` (tests outside this
+    /// crate, with `mock`). Never part of a hub.
+    #[cfg(any(test, feature = "mock"))]
+    #[must_use]
+    pub fn with_cloud(mut self, base: &str) -> Self {
+        self.cloud_base = base.to_owned();
         self
     }
 }
@@ -208,6 +233,7 @@ impl AccountProvider for V2cChargers {
         let search = Search(tokio::spawn(search(addresses, self.waits)));
         Ok(Box::new(Flow {
             home,
+            cloud_base: self.cloud_base.clone(),
             stage: Stage::Looking(search),
         }))
     }
@@ -339,13 +365,55 @@ struct Found {
 enum Stage {
     Looking(Search),
     Review(Vec<Found>),
+    /// Asking for the key, for the chargers chosen.
+    Key {
+        found: Vec<Found>,
+        chosen: Vec<String>,
+        error: Option<AccountFailure>,
+    },
+    /// Ready to hand over, with the key if one was given (and taken).
+    Chosen {
+        found: Vec<Found>,
+        key: Option<String>,
+    },
     Failed(AccountFailure),
 }
 
 struct Flow {
     home: Home,
+    cloud_base: String,
     stage: Stage,
 }
+
+/// The key's step.
+fn key_step(error: Option<AccountFailure>) -> FlowStep {
+    FlowStep::Ask {
+        title: text(
+            "Change the charging hours from here too?",
+            "¿Cambiar también las horas de carga desde aquí?",
+        ),
+        help: key_help(),
+        input: AccountInput {
+            kind: AccountInputKind::Secret,
+            label: text("Key from V2C's website", "Clave de la web de V2C"),
+            max_chars: u16::try_from(MAX_KEY_CHARS).unwrap_or(u16::MAX),
+            skip: Some(text("Go on without it", "Seguir sin ella")),
+        },
+        error,
+    }
+}
+
+/// What the person is told when a key was not taken.
+fn failure_of(refused: KeyRefused) -> AccountFailure {
+    match refused {
+        KeyRefused::NotAccepted => AccountFailure::WrongAnswer,
+        KeyRefused::Offline => AccountFailure::Offline,
+        KeyRefused::TryLater => AccountFailure::TryLater,
+    }
+}
+
+/// How long the cloud has to answer one check.
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// While the search runs.
 fn looking() -> LocalizedText {
@@ -478,29 +546,109 @@ impl AccountFlow for Flow {
         self.advance().await;
         match &self.stage {
             Stage::Looking(_) => FlowStep::Working { title: looking() },
-            Stage::Review(found) => FlowStep::Review {
+            Stage::Review(found) | Stage::Chosen { found, .. } => FlowStep::Review {
                 found: found.iter().map(|found| found.thing.clone()).collect(),
             },
+            Stage::Key { error, .. } => key_step(*error),
             Stage::Failed(reason) => FlowStep::Failed { reason: *reason },
         }
     }
 
-    /// Nothing is ever asked.
-    async fn answer(&mut self, _value: &str) -> Result<(), AccountFailure> {
-        Err(AccountFailure::Other)
+    /// Asks for the key once chargers that can be added are chosen.
+    async fn more_to_ask(&mut self, chosen: &[String]) -> Result<bool, AccountFailure> {
+        match std::mem::replace(&mut self.stage, Stage::Failed(AccountFailure::Gone)) {
+            Stage::Review(found) => {
+                let any = found
+                    .iter()
+                    .any(|found| found.config.is_some() && chosen.contains(&found.thing.id));
+                self.stage = if any {
+                    Stage::Key {
+                        found,
+                        chosen: chosen.to_vec(),
+                        error: None,
+                    }
+                } else {
+                    Stage::Chosen { found, key: None }
+                };
+                Ok(any)
+            }
+            stage @ Stage::Key { .. } => {
+                self.stage = stage;
+                Ok(true)
+            }
+            stage => {
+                self.stage = stage;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The key: checked with the cloud for every chosen charger before it
+    /// is taken.
+    async fn answer(&mut self, value: &str) -> Result<(), AccountFailure> {
+        let Stage::Key {
+            found,
+            chosen,
+            error,
+        } = &mut self.stage
+        else {
+            return Err(AccountFailure::Other);
+        };
+        let Some(key) = typed_key(value) else {
+            *error = Some(AccountFailure::WrongAnswer);
+            return Err(AccountFailure::WrongAnswer);
+        };
+        let ids: Vec<String> = found
+            .iter()
+            .filter(|found| chosen.contains(&found.thing.id))
+            .filter_map(|found| found.config.as_ref())
+            .filter_map(|config| config.config["charger_id"].as_str().map(str::to_owned))
+            .collect();
+        for id in &ids {
+            if let Err(refused) = check_key(&self.cloud_base, key, id, KEY_CHECK_TIMEOUT).await {
+                let failure = failure_of(refused);
+                *error = Some(failure);
+                return Err(failure);
+            }
+        }
+        let key = key.to_owned();
+        let found = std::mem::take(found);
+        self.stage = Stage::Chosen {
+            found,
+            key: Some(key),
+        };
+        Ok(())
+    }
+
+    /// Going on without the key: the hours are then set in V2C's app.
+    async fn skip(&mut self) -> Result<(), AccountFailure> {
+        let Stage::Key { found, .. } = &mut self.stage else {
+            return Err(AccountFailure::Other);
+        };
+        let found = std::mem::take(found);
+        self.stage = Stage::Chosen { found, key: None };
+        Ok(())
     }
 
     async fn finish(&mut self, chosen: &[String]) -> Result<Vec<DeviceConfig>, AccountFailure> {
-        let Stage::Review(found) = &mut self.stage else {
-            return Err(AccountFailure::Gone);
-        };
+        let (found, key) =
+            match std::mem::replace(&mut self.stage, Stage::Failed(AccountFailure::Gone)) {
+                Stage::Review(found) => (found, None),
+                Stage::Chosen { found, key } => (found, key),
+                // Handed over once.
+                _ => return Err(AccountFailure::Gone),
+            };
         let configs = found
-            .iter_mut()
+            .into_iter()
             .filter(|found| chosen.contains(&found.thing.id))
-            .filter_map(|found| found.config.take())
+            .filter_map(|found| found.config)
+            .map(|mut config| {
+                if let (Some(key), Some(object)) = (&key, config.config.as_object_mut()) {
+                    object.insert("cloud_api_key".to_owned(), key.clone().into());
+                }
+                config
+            })
             .collect();
-        // Handed over once.
-        self.stage = Stage::Failed(AccountFailure::Gone);
         Ok(configs)
     }
 }

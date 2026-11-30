@@ -53,7 +53,7 @@ async function json(response: Response): Promise<unknown> {
  * (seconds), on this screen's own clock: the two clocks never have to
  * agree. Undefined when the home did not say.
  */
-function retryAt(response: Response, now: () => number): string | undefined {
+export function retryAt(response: Response, now: () => number): string | undefined {
   const header = response.headers.get('Retry-After')
   if (header === null || !/^\d{1,6}$/.test(header.trim())) return undefined
   return new Date(now() + Number(header.trim()) * 1_000).toISOString()

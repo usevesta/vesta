@@ -7,7 +7,8 @@
 //! | `POST /api/v1/accounts/{provider}/sessions` | `AccountSession`, or `404 unknown_provider` |
 //! | `GET /api/v1/account-sessions/{id}` | `AccountSession` (asks the sign-in what to show now), or `404 gone` |
 //! | `POST /api/v1/account-sessions/{id}/answer` | `AccountSession`: an `ask` step with `error` if refused |
-//! | `POST /api/v1/account-sessions/{id}/add` | `AccountSession`: `done { added }` or `failed` |
+//! | `POST /api/v1/account-sessions/{id}/skip` | `AccountSession`: the next step, going on without an answer the `ask` marked optional · `422 nothing_to_skip` |
+//! | `POST /api/v1/account-sessions/{id}/add` | `AccountSession`: `done { added }` or `failed`, or an `ask` about what was chosen |
 //! | `DELETE /api/v1/account-sessions/{id}` | `204` |
 //!
 //! Admin-only (`403 not_allowed`). Other refusals: `422 invalid_request` (a
@@ -27,7 +28,10 @@
 //!   dropped. Whatever a sign-in learned from the app's service dies with
 //!   it: when it finishes, fails, is cancelled or expires.
 //! - `add` adds every chosen device and saves it, or adds nothing
-//!   (`Runtime::add_devices`). What a sign-in hands over holds device
+//!   (`Runtime::add_devices`). A sign-in may first ask something about
+//!   what was chosen (`AccountFlow::more_to_ask`, an optional key say):
+//!   `add` then answers with that `ask`, and the devices are added once it
+//!   is answered or skipped. What a sign-in hands over holds device
 //!   secrets: it goes to the runtime and the store, never into a response
 //!   or a log.
 //! - One sign-in hands over its devices at a time, and a device that is
@@ -128,6 +132,9 @@ enum SignIn {
         flow: Box<dyn AccountFlow>,
         /// The things the last list offered as ready.
         offered: Vec<String>,
+        /// What the person chose, while the sign-in asks something about
+        /// it before handing it over.
+        chosen: Option<Vec<String>>,
         /// Answers refused so far.
         refused: u8,
     },
@@ -140,6 +147,7 @@ enum SignIn {
 enum Ask {
     Show,
     Answer(String),
+    Skip,
     Add(Vec<String>),
 }
 
@@ -150,6 +158,7 @@ enum Refused {
     Gone,
     NothingChosen,
     UnknownThing,
+    NothingToSkip,
     Busy,
     Unavailable,
 }
@@ -242,6 +251,7 @@ impl Accounts {
             Ok(flow) => SignIn::Open {
                 flow,
                 offered: Vec::new(),
+                chosen: None,
                 refused: 0,
             },
             Err(reason) => SignIn::Ended(AccountStep::Failed { reason }),
@@ -400,14 +410,55 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
                     return Ok(step);
                 }
             }
+            if refused.is_none()
+                && matches!(
+                    state,
+                    SignIn::Open {
+                        chosen: Some(_),
+                        ..
+                    }
+                )
+            {
+                // The answer a choice was waiting for: go on with it.
+                return proceed(work, state).await;
+            }
             let mut step = show(state).await;
             if let (Some(reason), AccountStep::Ask { error, .. }) = (refused, &mut step) {
                 error.get_or_insert(reason);
             }
             Ok(step)
         }
+        Ask::Skip => {
+            let SignIn::Open { flow, .. } = state else {
+                return Ok(show(state).await);
+            };
+            match timeout(ANSWER_TIMEOUT, flow.skip()).await {
+                Ok(Ok(())) => {}
+                // The step offers no way to go on without an answer: the
+                // sign-in stays as it was.
+                Ok(Err(_)) => return Err(Refused::NothingToSkip),
+                Err(_) => {
+                    let step = failed(AccountFailure::Offline);
+                    *state = SignIn::Ended(step.clone());
+                    return Ok(step);
+                }
+            }
+            if matches!(
+                state,
+                SignIn::Open {
+                    chosen: Some(_),
+                    ..
+                }
+            ) {
+                return proceed(work, state).await;
+            }
+            Ok(show(state).await)
+        }
         Ask::Add(things) => {
-            let SignIn::Open { flow, offered, .. } = state else {
+            let SignIn::Open {
+                offered, chosen, ..
+            } = state
+            else {
                 return Ok(show(state).await);
             };
             if things.is_empty() {
@@ -416,45 +467,88 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
             if things.iter().any(|thing| !offered.contains(thing)) {
                 return Err(Refused::UnknownThing);
             }
-            // One sign-in at a time from here to the end.
-            let _adding = work.adding.lock().await;
-            if work.dropped() {
-                *state = SignIn::Ended(failed(AccountFailure::Gone));
-                return Err(Refused::Gone);
-            }
-            let finished = timeout(FINISH_TIMEOUT, flow.finish(&things)).await;
-            // Dropped while the app's service was answering: add nothing.
-            if work.dropped() {
-                *state = SignIn::Ended(failed(AccountFailure::Gone));
-                return Err(Refused::Gone);
-            }
-            let step = match finished {
-                Err(_) => failed(AccountFailure::Offline),
-                Ok(Err(reason)) => failed(reason),
-                Ok(Ok(devices)) if devices.is_empty() => failed(AccountFailure::NothingFound),
-                Ok(Ok(devices)) => match work.runtime.add_devices(devices).await {
-                    Ok(added) => AccountStep::Done {
-                        added: u32::try_from(added).unwrap_or(u32::MAX),
-                    },
-                    Err(AddError::Store(error)) => {
-                        tracing::error!("could not save the new devices: {error:#}");
-                        failed(AccountFailure::SaveFailed)
-                    }
-                    Err(AddError::Build(error)) => {
-                        tracing::error!(%error, "a sign-in handed over a device that cannot be built");
-                        failed(AccountFailure::Other)
-                    }
-                    Err(AddError::NoFreeId) => {
-                        tracing::error!("no free id for a new device");
-                        failed(AccountFailure::Other)
-                    }
-                },
-            };
-            // Either way the sign-in is over: drop it and what it learned.
-            *state = SignIn::Ended(step.clone());
-            Ok(step)
+            *chosen = Some(things);
+            proceed(work, state).await
         }
     }
+}
+
+/// Goes on with what the person chose: asks what the sign-in still wants to
+/// know about it, else hands it over.
+async fn proceed(work: &Work, state: &mut SignIn) -> Result<AccountStep, Refused> {
+    let SignIn::Open {
+        flow,
+        chosen: Some(things),
+        ..
+    } = state
+    else {
+        return Ok(show(state).await);
+    };
+    let things = things.clone();
+    match timeout(ANSWER_TIMEOUT, flow.more_to_ask(&things)).await {
+        Ok(Ok(true)) => return Ok(show(state).await),
+        Ok(Ok(false)) => {}
+        Ok(Err(reason)) => {
+            let step = failed(reason);
+            *state = SignIn::Ended(step.clone());
+            return Ok(step);
+        }
+        Err(_) => {
+            let step = failed(AccountFailure::Offline);
+            *state = SignIn::Ended(step.clone());
+            return Ok(step);
+        }
+    }
+    hand_over(work, state, &things).await
+}
+
+/// Asks the sign-in for the chosen devices' entries and adds them. The
+/// sign-in is over afterwards, however it went.
+async fn hand_over(
+    work: &Work,
+    state: &mut SignIn,
+    things: &[String],
+) -> Result<AccountStep, Refused> {
+    let SignIn::Open { flow, .. } = state else {
+        return Ok(show(state).await);
+    };
+    // One sign-in at a time from here to the end.
+    let _adding = work.adding.lock().await;
+    if work.dropped() {
+        *state = SignIn::Ended(failed(AccountFailure::Gone));
+        return Err(Refused::Gone);
+    }
+    let finished = timeout(FINISH_TIMEOUT, flow.finish(things)).await;
+    // Dropped while the app's service was answering: add nothing.
+    if work.dropped() {
+        *state = SignIn::Ended(failed(AccountFailure::Gone));
+        return Err(Refused::Gone);
+    }
+    let step = match finished {
+        Err(_) => failed(AccountFailure::Offline),
+        Ok(Err(reason)) => failed(reason),
+        Ok(Ok(devices)) if devices.is_empty() => failed(AccountFailure::NothingFound),
+        Ok(Ok(devices)) => match work.runtime.add_devices(devices).await {
+            Ok(added) => AccountStep::Done {
+                added: u32::try_from(added).unwrap_or(u32::MAX),
+            },
+            Err(AddError::Store(error)) => {
+                tracing::error!("could not save the new devices: {error:#}");
+                failed(AccountFailure::SaveFailed)
+            }
+            Err(AddError::Build(error)) => {
+                tracing::error!(%error, "a sign-in handed over a device that cannot be built");
+                failed(AccountFailure::Other)
+            }
+            Err(AddError::NoFreeId) => {
+                tracing::error!("no free id for a new device");
+                failed(AccountFailure::Other)
+            }
+        },
+    };
+    // Either way the sign-in is over: drop it and what it learned.
+    *state = SignIn::Ended(step.clone());
+    Ok(step)
 }
 
 const fn failed(reason: AccountFailure) -> AccountStep {
@@ -528,6 +622,7 @@ where
         .route("/api/v1/accounts/{provider}/sessions", post(begin))
         .route("/api/v1/account-sessions/{id}", get(session).delete(cancel))
         .route("/api/v1/account-sessions/{id}/answer", post(give_answer))
+        .route("/api/v1/account-sessions/{id}/skip", post(skip))
         .route("/api/v1/account-sessions/{id}/add", post(add))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn(admin_only))
@@ -556,6 +651,7 @@ impl IntoResponse for Refused {
             Self::Gone => refuse(StatusCode::NOT_FOUND, "gone"),
             Self::NothingChosen => refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing_chosen"),
             Self::UnknownThing => refuse(StatusCode::UNPROCESSABLE_ENTITY, "unknown_thing"),
+            Self::NothingToSkip => refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing_to_skip"),
             Self::Busy => refuse(StatusCode::CONFLICT, "busy"),
             Self::Unavailable => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
@@ -604,6 +700,10 @@ async fn give_answer(
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
     };
     respond(accounts.ask(&id, Ask::Answer(value)).await)
+}
+
+async fn skip(State(accounts): State<Arc<Accounts>>, Path(id): Path<String>) -> Response {
+    respond(accounts.ask(&id, Ask::Skip).await)
 }
 
 async fn add(

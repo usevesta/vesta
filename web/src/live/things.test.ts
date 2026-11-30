@@ -141,4 +141,57 @@ describe('the live things api', () => {
       expect(store.getState().devices.garage_door).toBeDefined()
     }
   })
+
+  it("reads a thing's settings and changes them with the PIN", async () => {
+    const settings = {
+      settings: [
+        { key: 'cloud_key', label: { en: 'Key', es: 'Clave' }, help: [], value: { kind: 'secret', set: true, max_chars: 512 } },
+      ],
+    }
+    const { api, calls } = home(reply(200, settings))
+    expect(await api.settings('car_charger')).toEqual({ ok: true, settings })
+    expect(calls[0]).toMatchObject({ method: 'GET', url: 'http://home/api/v1/devices/car_charger/settings' })
+
+    const change = { pin: '2468', changes: [{ key: 'cloud_key', to: { kind: 'secret' as const, value: 'SECRET-key' } }] }
+    const sent = home(reply(200, settings))
+    const result = await sent.api.changeSettings('car_charger', change)
+    expect(result).toEqual({ ok: true, settings })
+    expect(sent.calls[0]).toMatchObject({ method: 'PUT', url: 'http://home/api/v1/devices/car_charger/settings', body: change })
+    // What comes back never holds what was sent.
+    expect(JSON.stringify(result)).not.toContain('SECRET')
+  })
+
+  it('says why a setting was not changed, and when to try the PIN again', async () => {
+    const change = { changes: [{ key: 'solar', to: { kind: 'switch' as const, on: true } }] }
+    for (const [answer, problem] of [
+      [reply(404, { error: 'unknown_device' }), 'gone'],
+      [reply(403, { error: 'pin_not_set' }), 'pin_not_set'],
+      [reply(403, { error: 'pin_required' }), 'pin_required'],
+      [reply(403, { error: 'pin_wrong' }), 'pin_wrong'],
+      [reply(403, { error: 'pin_unknown' }), 'pin_unknown'],
+      [reply(422, { error: 'not_accepted' }), 'not_accepted'],
+      [reply(422, { error: 'invalid_setting' }), 'invalid_setting'],
+      [reply(422, { error: 'unknown_setting' }), 'unknown_setting'],
+      [reply(503, { error: 'not_checked' }), 'not_checked'],
+      [reply(429, { error: 'try_later' }), 'try_later'],
+      [reply(500, { error: 'save_failed' }), 'failed'],
+      [reply(200, { nonsense: true }), 'failed'],
+      [new Error('offline'), 'failed'],
+    ] as const) {
+      const { api } = home(answer)
+      expect(await api.changeSettings('car_charger', change), problem).toEqual({ ok: false, problem })
+    }
+    const locked = new Response(JSON.stringify({ error: 'pin_locked' }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json', 'Retry-After': '30' },
+    })
+    const store = createDeviceStore()
+    const fetch: typeof globalThis.fetch = () => Promise.resolve(locked)
+    const api = createLiveThingsApi({ fetch, baseUrl: 'http://home', now: () => Date.parse('2026-11-30T10:00:00Z') }, store)
+    expect(await api.changeSettings('car_charger', change)).toEqual({
+      ok: false,
+      problem: 'pin_locked',
+      retryAt: '2026-11-30T10:00:30.000Z',
+    })
+  })
 })

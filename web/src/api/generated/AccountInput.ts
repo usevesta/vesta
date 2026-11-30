@@ -5,4 +5,10 @@ import type { LocalizedText } from "./LocalizedText";
 /**
  * Something the person types.
  */
-export type AccountInput = { kind: AccountInputKind, label: LocalizedText, max_chars: number, };
+export type AccountInput = { kind: AccountInputKind, label: LocalizedText, max_chars: number, 
+/**
+ * The answer is optional: the panel also offers a way to go on
+ * without it, with this label ("Go on without it"), which sends
+ * `POST …/skip` ([`AccountFlow::skip`]).
+ */
+skip?: LocalizedText, };
