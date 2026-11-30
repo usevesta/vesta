@@ -1485,3 +1485,193 @@ async fn run_fake(
         }
     }
 }
+
+/// A phone that sent its value and lost the door's answer on the way asks
+/// for its status, and gets the same value again: the number it shows is
+/// the one the home expects. The door never draws a second value for it.
+#[tokio::test]
+async fn a_lost_answer_is_given_again() {
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays).await;
+    let made = home.invite(PhoneRole::Member).await;
+    let invitation = Invitation::read(&made.link).unwrap();
+    let key = SecretKey::generate();
+    let offer = invitation::look(&invitation, &key, &phone(&relays))
+        .await
+        .unwrap();
+    let payload = crate::payload::InvitationPayload::from_link(&made.link).unwrap();
+
+    // The claim by hand: the commitment, this phone's value, then gone
+    // before the door's value arrives.
+    let phone_value = [0x5a; 16];
+    let endpoint = relay_only(key.clone(), &relays).await;
+    let addr = EndpointAddr::from_parts(
+        invitation.door(),
+        relays
+            .urls::<Vec<RelayUrl>>()
+            .into_iter()
+            .map(TransportAddr::Relay),
+    );
+    let conn = endpoint.connect(addr, ALPN_INVITE).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Claim(payload.secret.clone()).encode())
+        .await
+        .unwrap();
+    let body = read_frame(&mut recv, frame::MAX_ANSWER).await.unwrap();
+    let DoorAnswer::Committed { commit } = serde_json::from_slice(&body).unwrap() else {
+        panic!("a commitment");
+    };
+    write_frame(&mut send, &Request::Nonce(phone_value).encode())
+        .await
+        .unwrap();
+    // Saved by the door before it reveals: wait for that, then hang up
+    // without reading.
+    eventually("the door saved the claim", async || {
+        matches!(
+            home.host.invitations()[0].state,
+            InvitationState::Answered { .. }
+        )
+    })
+    .await;
+    conn.close(0u32.into(), b"");
+    endpoint.close().await;
+
+    // What the phone kept, as `homes.json` holds it.
+    let claim: Claim = serde_json::from_value(serde_json::json!({
+        "door": invitation.door(),
+        "relays": RelayList::new(relays.urls::<Vec<RelayUrl>>()).unwrap().to_strings(),
+        "home_tag": serde_json::to_value(Bytes(invite::home_tag(&home.home_id(), &invitation.door()))).unwrap(),
+        "home_name": offer.home_name,
+        "role": "member",
+        "commit": serde_json::to_value(commit).unwrap(),
+        "nonce": serde_json::to_value(Bytes(phone_value)).unwrap(),
+        "claimed_at": Timestamp::now(),
+    }))
+    .unwrap();
+    let Ok(Status::Waiting(number)) = invitation::status(&claim, &key, &phone(&relays)).await
+    else {
+        panic!("waiting, with the door's value");
+    };
+    assert!(matches!(
+        home.host.let_in(&made.id, &number.to_string()),
+        Ok(LetInOutcome::LetIn(_))
+    ));
+    home.stop().await;
+}
+
+/// A relay that stamps another key on the packets than the one their
+/// handshake proves: the door gives the stamp at most a place in its gate
+/// (here the pool kept for the phone that answered), and judges the
+/// connection by the key TLS proved, which gets nothing. Built as a relay
+/// double: a client of the relay for tests signed in with the claimant's
+/// key, carrying packets from an endpoint with a key of its own.
+#[tokio::test]
+async fn a_relay_that_stamps_another_key_gets_nothing_for_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use iroh_relay::client::ClientBuilder;
+    use iroh_relay::protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg};
+
+    let (relays, relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays).await;
+    let made = home.invite(PhoneRole::Member).await;
+    let (claimant, claimed) = answer(&made.link, &relays).await;
+    let (claim, _) = claimed.unwrap();
+    let door = Invitation::read(&made.link).unwrap().door();
+
+    // The relay double: on the relay as the claimant, on loopback for the
+    // endpoint whose packets it carries.
+    let tls = iroh_relay::tls::CaTlsConfig::insecure_skip_verify()
+        .client_config(iroh_relay::tls::default_provider())
+        .unwrap();
+    let stamped = ClientBuilder::new(
+        relay.clone(),
+        claimant.clone(),
+        iroh::dns::DnsResolver::new(),
+    )
+    .tls_client_config(tls)
+    .connect()
+    .await
+    .unwrap();
+    let (mut from_relay, mut to_relay) = stamped.split();
+    let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let other = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(RelayMode::Disabled)
+        .clear_address_lookup()
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let other_addr = other.bound_sockets()[0];
+    let up = tokio::spawn({
+        let udp = udp.clone();
+        async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((len, _)) = udp.recv_from(&mut buf).await {
+                let msg = ClientToRelayMsg::Datagrams {
+                    dst_endpoint_id: door,
+                    datagrams: Datagrams::from(&buf[..len]),
+                };
+                if to_relay.send(msg).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let down = tokio::spawn({
+        let udp = udp.clone();
+        async move {
+            while let Some(Ok(msg)) = from_relay.next().await {
+                let RelayToClientMsg::Datagrams {
+                    remote_endpoint_id,
+                    datagrams,
+                } = msg
+                else {
+                    continue;
+                };
+                if remote_endpoint_id != door {
+                    continue;
+                }
+                let size = datagrams
+                    .segment_size
+                    .map_or(datagrams.contents.len(), |size| usize::from(size.get()));
+                for chunk in datagrams.contents.chunks(size.max(1)) {
+                    let _ = udp.send_to(chunk, other_addr).await;
+                }
+            }
+        }
+    });
+    let at_the_double =
+        EndpointAddr::from_parts(door, [TransportAddr::Ip(udp.local_addr().unwrap())]);
+
+    // The handshake completes: the stamp bought it a place.
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        other.connect(at_the_double, ALPN_INVITE),
+    )
+    .await
+    .expect("an answer through the double")
+    .expect("a handshake");
+    // Asking as if it were the phone that answered: closed, no answer.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Status.encode())
+        .await
+        .unwrap();
+    assert!(read_frame(&mut recv, frame::MAX_ANSWER).await.is_none());
+    assert_eq!(
+        close_code(&conn.closed().await),
+        Some(u64::from(close::BAD_REQUEST))
+    );
+    up.abort();
+    down.abort();
+    other.close().await;
+
+    // The phone that answered is still waiting, and still hears its status.
+    assert!(matches!(
+        invitation::status(&claim, &claimant, &phone(&relays)).await,
+        Ok(Status::Waiting(_))
+    ));
+    home.stop().await;
+}
