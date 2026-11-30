@@ -215,9 +215,10 @@ async fn write(
     state.write_reply.lock().unwrap().clone().into_response()
 }
 
-/// A pretend V2C cloud on `127.0.0.1`: `GET /device/reported` answers `200`
-/// (no timer set) for one key and any charger, `401` for any other key.
-/// Records what was asked, never the key. Stopped when dropped.
+/// A pretend V2C cloud on `127.0.0.1`, for one key and any charger (`401`
+/// for any other key): `GET /device/reported` answers its timers (none set
+/// at first), and `POST /device/timer` with `timerId` 0 or 1 sets one at
+/// once. Records what was asked, never the key. Stopped when dropped.
 pub struct MockCloud {
     addr: SocketAddr,
     state: Arc<CloudState>,
@@ -233,6 +234,17 @@ struct CloudState {
     status: AtomicUsize,
     /// Answer requests with one of these keys with its status instead.
     by_key: Mutex<Vec<(String, u16)>>,
+    /// What `/device/reported` answers: the timers' fields.
+    reported: Mutex<Value>,
+}
+
+/// Both timers not set, as V2C's cloud sends them.
+fn no_timers() -> Value {
+    json!({
+        "programed": "0", "daysofweek_00": "8", "daysofweek_01": "8",
+        "hourstart_00": "0", "minutestart_00": "0", "hourend_00": "0", "minuteend_00": "0",
+        "hourstart_01": "0", "minutestart_01": "0", "hourend_01": "0", "minuteend_01": "0"
+    })
 }
 
 impl Drop for MockCloud {
@@ -246,6 +258,7 @@ impl MockCloud {
     pub async fn start(key: &str) -> Self {
         let state = Arc::new(CloudState {
             key: key.to_owned(),
+            reported: Mutex::new(no_timers()),
             ..CloudState::default()
         });
         let app = Router::new().fallback(cloud).with_state(Arc::clone(&state));
@@ -277,6 +290,17 @@ impl MockCloud {
             .push((key.to_owned(), status));
     }
 
+    /// Sets these fields of what `/device/reported` answers (e.g. a timer
+    /// set elsewhere: `hourstart_01`, …, `daysofweek_01`).
+    pub fn set_reported(&self, fields: Value) {
+        let mut reported = self.state.reported.lock().unwrap();
+        if let (Some(reported), Some(fields)) = (reported.as_object_mut(), fields.as_object()) {
+            for (key, value) in fields {
+                reported.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
     /// Answers everything with `status` (0: normal again).
     pub fn set_status(&self, status: u16) {
         self.state
@@ -290,6 +314,7 @@ async fn cloud(
     method: axum::http::Method,
     OriginalUri(uri): OriginalUri,
     headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let path = uri.path().trim_start_matches("/kong/v2c_service");
     let query = uri.query().unwrap_or_default();
@@ -321,13 +346,46 @@ async fn cloud(
     if key != Some(state.key.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if method != axum::http::Method::GET || path != "/device/reported" {
-        return StatusCode::NOT_FOUND.into_response();
+    match (method.as_str(), path) {
+        ("GET", "/device/reported") => {
+            let reported = state.reported.lock().unwrap().clone();
+            ([("content-type", "application/json")], reported.to_string()).into_response()
+        }
+        ("POST", "/device/timer") => {
+            let slot = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("timerId="))
+                .and_then(|id| id.parse::<u8>().ok())
+                .filter(|id| *id <= 1);
+            let body: Option<Value> = serde_json::from_slice(&body).ok();
+            let time = |field: &str| -> Option<(String, String)> {
+                let text = body.as_ref()?.get(field)?.as_str()?;
+                let (hour, minute) = text.split_once(':')?;
+                Some((
+                    hour.parse::<u8>().ok()?.to_string(),
+                    minute.parse::<u8>().ok()?.to_string(),
+                ))
+            };
+            let days = body
+                .as_ref()
+                .and_then(|body| body.get("daysOfWeek")?.as_str().map(str::to_owned));
+            let (Some(slot), Some((hs, ms)), Some((he, me)), Some(days)) =
+                (slot, time("timeStart"), time("timeEnd"), days)
+            else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let mut reported = state.reported.lock().unwrap();
+            for (name, value) in [
+                ("hourstart", hs),
+                ("minutestart", ms),
+                ("hourend", he),
+                ("minuteend", me),
+                ("daysofweek", days),
+            ] {
+                reported[format!("{name}_0{slot}")] = json!(value);
+            }
+            "Command executed successfully".into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
-    let none = json!({
-        "programed": 0, "daysofweek_00": "8", "daysofweek_01": "8",
-        "hourstart_00": 0, "minutestart_00": 0, "hourend_00": 0, "minuteend_00": 0,
-        "hourstart_01": 0, "minutestart_01": 0, "hourend_01": 0, "minuteend_01": 0
-    });
-    ([("content-type", "application/json")], none.to_string()).into_response()
 }

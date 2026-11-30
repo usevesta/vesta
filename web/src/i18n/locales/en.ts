@@ -721,6 +721,7 @@ export const en = {
       unknown: "The charger's hours show here once they are saved from this screen.",
       unknownAsk: 'Open “Change hours” to see the hours set on the charger.',
       noneSet: 'No charging hours are set on the charger.',
+      setElsewhere: 'The charger also follows these hours. They were set outside this screen and can only be changed there.',
       otherAppHint: "Changes made in the charger's own app don't show here.",
       origin: {
         charger: 'Hours read from the charger {{age}}',

@@ -523,12 +523,14 @@ impl EvSim {
                 SimHours::Reported => Some(ChargingSchedule {
                     enabled: self.schedule_enabled,
                     windows: self.windows.clone(),
+                    set_elsewhere: Vec::new(),
                     origin: None,
                 }),
                 // Only what was last read or saved, and since when.
                 SimHours::OnRequest => self.known.as_ref().map(|known| ChargingSchedule {
                     enabled: self.schedule_enabled,
                     windows: known.windows.clone(),
+                    set_elsewhere: Vec::new(),
                     origin: Some(known.origin),
                 }),
             },

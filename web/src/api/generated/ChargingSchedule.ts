@@ -4,13 +4,25 @@ import type { ScheduleOrigin } from "./ScheduleOrigin";
 
 /**
  * A charger's schedule of charging hours: while `enabled`, it charges
- * only within its `windows`. No windows: no hours are set on the charger.
+ * only within its `windows` (and its `set_elsewhere` ones). No windows:
+ * no hours are set on the charger.
  */
 export type ChargingSchedule = { 
 /**
  * Same as `state.schedule_enabled`.
  */
-enabled: boolean, windows: Array<ChargingWindow>, 
+enabled: boolean, 
+/**
+ * The hours VESTA shows and can change (`set_charging_schedule`).
+ */
+windows: Array<ChargingWindow>, 
+/**
+ * Hours the charger also follows that VESTA does not change: set
+ * outside VESTA (e.g. in the charger's own app or website), in a place
+ * VESTA never writes. Shown next to `windows`, never editable. Omitted
+ * when there are none.
+ */
+set_elsewhere?: Array<ChargingWindow>, 
 /**
  * Where `windows` come from and when, for a charger that does not
  * report its hours by itself (`features.charging_schedule.reports_windows`

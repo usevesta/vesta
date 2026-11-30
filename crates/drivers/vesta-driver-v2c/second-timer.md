@@ -1,7 +1,9 @@
-# The second timer: a proposal
+# The second timer
 
-Status: **a proposal, not built.** The save still writes both timers. Until this is settled (and
-the read-back fix is in), the owner does not save hours from the panel.
+Status: **built (2026-11-30): a save writes one window into the first timer only**, and a second
+timer set elsewhere is read and shown, never written. The steps at the end are how to learn
+whether the second could ever be written safely. The owner runs them at home when he can; they do
+not block anything.
 
 The goal: **VESTA never leaves hours in the charger that the household's own app does not show.**
 
@@ -17,11 +19,19 @@ From the live check (README, "What the live check settled"):
 4. The cloud's copy shows a write after 2 to 4 s (the read-back fix waits for it).
 5. A timer can be cleared on V2C's website (deselect its days). No documented cloud request
    clears one.
+6. The hours cannot be set over the charger's local API. V2C's own app sets them over Bluetooth,
+   or through the cloud when away. A hub on the home network has no Bluetooth to the charger, so
+   VESTA uses the cloud (the owner's decision).
 
-## The problem
+**Why the app shows two timers and lets only one be active.** They are presets kept by the app,
+not the charger's two timers: activating one writes it into the charger's first timer and
+switches the schedule on, so only one can be active at a time (points 2 and 3). Not yet seen:
+whether deactivating clears the first timer or only switches the schedule off (step 2 below).
 
-Today a save writes the window into **both** timers, so that a second window saved earlier never
-stays behind (no request is known to clear a timer). Under 0/1 numbering, that fills the second
+## The problem (as the save was before)
+
+A save used to write the window into **both** timers, so that a second window saved earlier never
+stayed behind (no request is known to clear a timer). Under 0/1 numbering, that filled the second
 timer:
 
 - **The app does not show it.** The app shows its presets, and its presets only use the first
@@ -33,17 +43,20 @@ timer:
 The panel would show the leftover, since it reads both timers, but only when someone opens the
 hours there. A household that uses the app would not.
 
-## What a save should do
+## What a save does
 
-**Proposed now, from what is known: one window, into the first timer only.**
+**One window, into the first timer only.** Code: `save_schedule` and `write_first_timer` in
+`src/lib.rs`; tests in `src/tests.rs`
+(`only_the_first_timer_is_written_and_a_second_set_elsewhere_is_shown`, `the_cloud_only_ever_gets_timers`).
 
 - **The capability says `max_windows: 1`.** Writing two windows needs the second timer.
 - **The first timer only.** VESTA writes the same timer the household's app writes, so whatever
   the app does next (activate a preset, deactivate one) acts on VESTA's hours as on its own. VESTA
   never adds a second, unseen window.
-- **A second timer set elsewhere** (on the website, over Bluetooth, by an older app) is read and
-  shown, never written. Next to the hours, the panel says that the charger also follows these,
-  and that they are changed outside this screen.
+- **A second timer set elsewhere** (on the website, over Bluetooth, by an older VESTA) is read
+  and shown, never written (`state.charging_schedule.set_elsewhere`, brand-free). Under the hours,
+  the panel says: "The charger also follows these hours. They were set outside this screen and can
+  only be changed there." The same hours in both timers show once.
 - **The read-back** waits only for the first timer to show the new hours; the second may hold
   anything.
 - **The schedule switch** stays as it is: on or off, locally.
@@ -56,18 +69,18 @@ the saved hours. Both come back only if the steps below show they are safe:
 | the app **clears** the second timer when it activates a preset **and** when it deactivates one | write the second timer too: the app's next action removes anything VESTA put there |
 | a timer **can be cleared** through the cloud (writing days `"8"`, below) | write the first timer and **clear** the second: the charger then follows exactly the saved window, and nothing is left behind |
 | both | offer two windows again |
-| neither | stay with the first timer only (proposed above) |
+| neither | stay with the first timer only (as built) |
 
-None of this is a change to the save yet. Whatever the answers, the first-timer-only save is
-never worse than today's for a household that uses the app. Building it is a small change to
-`save_schedule`, `write_timers` and `SCHEDULE_FEATURES`, with tests, once the owner agrees.
+## What the panel shows
 
-## What the panel should show
+Built: the first timer's hours, editable (one window, on or off), and a second timer's set
+elsewhere, shown with its sentence. The panel models the charger, its timers and its switch, and
+never the app's presets, which VESTA cannot see. With an app household, the charger holds at most
+one timer (the active preset's) and the switch says whether a preset is active, so "one window,
+on or off" fits; two windows do not, since the app never makes them.
 
-- **The panel models the charger**: its timers and its switch. It never models the app's presets,
-  which VESTA cannot see. With an app household, the charger holds at most one timer (the active
-  preset's) and the switch says whether a preset is active. So "one window, on or off" fits,
-  and two windows do not: the app never makes them.
+Proposed, not built yet:
+
 - **Hours changed in the app** show as read from the charger ("Hours read from the charger just
   now"), as today. When they differ from what was last saved from the panel, the panel can say
   they were changed outside this screen. The driver may supply the words "in V2C's app or on its
@@ -121,9 +134,8 @@ one tap in the app puts the hours back.
 Steps 1 to 4 spend about ten of the day's calls. Send back the readings' output and what the app
 showed in step 1.
 
-**Do not run** the experiment's case for "no timer set" (`--write-experiment` with both timers
-not set). It stores a timer with `timerId` 1 so that one write answers the numbering under either
-guess. The numbering is now known to be 0/1, so that write would land in the **second** timer,
-the one the app never shows. It is plainly right to change that case, whatever the steps above
-show: refuse it (the numbering is answered) or use the first timer. That is a few lines in
-`src/hours_check/experiment.rs`, for the owner to say.
+**The experiment's "no timer set" case no longer runs.** It stored a timer with `timerId` 1 so
+that one write would answer the numbering under either guess. The numbering is known (0/1), and
+that write would have landed in the second timer, the one the app never shows. With no timer set,
+the tool now writes nothing and says how to get one set (one tap in V2C's app), so that the
+reversible case can run instead.

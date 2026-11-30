@@ -53,7 +53,10 @@ function coverMotion(command: Extract<Command, { capability: 'cover' }>, state: 
  * What a charger command visibly changes. `resume` predicts nothing: the
  * charger decides whether the car charges, waits or stays connected.
  */
-function evChargerPrediction(command: Extract<Command, { capability: 'ev_charger' }>): Partial<EvChargerState> {
+function evChargerPrediction(
+  command: Extract<Command, { capability: 'ev_charger' }>,
+  current: EvChargerState | undefined,
+): Partial<EvChargerState> {
   switch (command.action) {
     case 'pause':
       return { status: 'paused', power_w: 0 }
@@ -69,11 +72,18 @@ function evChargerPrediction(command: Extract<Command, { capability: 'ev_charger
       return { locked: false }
     case 'set_schedule':
       return { schedule_enabled: command.enabled }
-    case 'set_charging_schedule':
+    case 'set_charging_schedule': {
+      // Hours set elsewhere are not touched by a save: they stay on screen.
+      const elsewhere = current?.charging_schedule?.set_elsewhere
       return {
         schedule_enabled: command.enabled,
-        charging_schedule: { enabled: command.enabled, windows: command.windows },
+        charging_schedule: {
+          enabled: command.enabled,
+          windows: command.windows,
+          ...(elsewhere === undefined ? {} : { set_elsewhere: elsewhere }),
+        },
       }
+    }
     case 'refresh_charging_schedule':
       return {}
   }
@@ -138,7 +148,7 @@ export function predict(command: Command, endpoint: Endpoint | undefined): Predi
       // Reading a charger's hours changes nothing on it: done once the
       // home answers (the hours it read, if new, arrive as state).
       if (command.action === 'refresh_charging_schedule') return { predicted: {}, confirmsWith: null }
-      const partial = evChargerPrediction(command)
+      const partial = evChargerPrediction(command, capabilities?.ev_charger?.state)
       return {
         predicted: Object.keys(partial).length === 0 ? {} : { ev_charger: partial },
         confirmsWith: 'ev_charger',

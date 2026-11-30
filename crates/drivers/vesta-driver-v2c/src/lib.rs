@@ -79,8 +79,11 @@ const BATTERY: &str = "battery";
 /// The charger's charging hours, with a cloud key: two timers (any days,
 /// past midnight too), stored in the charger. It does not report them
 /// locally: saving them and reading them (on request) need the internet.
+/// One window: VESTA writes only the charger's first timer, the one V2C's
+/// own app writes its active preset into. A second timer, set elsewhere,
+/// is read and shown, never written (`second-timer.md`).
 const SCHEDULE_FEATURES: ChargingScheduleFeatures = ChargingScheduleFeatures {
-    max_windows: TIMER_IDS.len() as u8,
+    max_windows: 1,
     weekdays: true,
     overnight: true,
     editable: true,
@@ -97,15 +100,18 @@ const SCHEDULE_KEY: &str = "charging_schedule";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredSchedule {
     windows: Vec<ChargingWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    set_elsewhere: Vec<ChargingWindow>,
     source: ScheduleSource,
     at: Timestamp,
 }
 
-/// What reading the cloud's copy found after a save's writes were accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What reading the cloud's copy found after a save's write was accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadBack {
-    /// The copy showed the new hours: the charger took them.
-    Shown,
+    /// The copy showed the new hours (these are both timers as it showed
+    /// them): the charger took them.
+    Shown(Vec<ReportedTimer>),
     /// It did not show them in time (or could not be read): they may still
     /// arrive, or not. Never said to be a failure.
     NotShownYet,
@@ -115,7 +121,11 @@ enum ReadBack {
 /// charger does not report them locally).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KnownSchedule {
+    /// The first timer's hours: the ones VESTA shows and writes.
     windows: Vec<ChargingWindow>,
+    /// The second timer's, when set to other hours: set elsewhere, shown,
+    /// never written.
+    set_elsewhere: Vec<ChargingWindow>,
     origin: ScheduleOrigin,
 }
 
@@ -123,6 +133,7 @@ impl KnownSchedule {
     fn stored(&self) -> StoredSchedule {
         StoredSchedule {
             windows: self.windows.clone(),
+            set_elsewhere: self.set_elsewhere.clone(),
             source: self.origin.source,
             at: self.origin.at,
         }
@@ -132,6 +143,7 @@ impl KnownSchedule {
     fn restored(stored: StoredSchedule) -> Self {
         Self {
             windows: stored.windows,
+            set_elsewhere: stored.set_elsewhere,
             origin: ScheduleOrigin {
                 source: stored.source,
                 at: stored.at,
@@ -180,10 +192,10 @@ struct Timing {
     /// The hours are read from the cloud at most this often; asking again
     /// sooner answers with the last read (V2C allows 1000 calls a day).
     read_every: Duration,
-    /// After a save's writes, the cloud's copy is read this often until it
+    /// After a save's write, the cloud's copy is read this often until it
     /// shows the new hours...
     read_back_every: Duration,
-    /// ...for at most this long after the last write (a read may start up
+    /// ...for at most this long after the write (a read may start up
     /// to then), and never past the cloud's share of `schedule_budget`.
     read_back_for: Duration,
 }
@@ -209,8 +221,8 @@ impl Timing {
     }
 }
 
-/// After a save's writes, the cloud's copy is read this often until it
-/// shows the new hours, and the last read starts this long after the last
+/// After a save's write, the cloud's copy is read this often until it
+/// shows the new hours, and the last read starts this long after that
 /// write. Measured on a real charger (2026-11-30): the copy showed a write
 /// between 0.2 s and 2.1 s after it was accepted, and the put-back between
 /// 2.1 s and 4.1 s. Reads at 1.5, 3, 4.5 … 9 s: the slowest seen shows by
@@ -280,15 +292,18 @@ fn endpoint_id(raw: &str) -> Result<EndpointId, DriverError> {
     EndpointId::new(raw).map_err(DriverError::other)
 }
 
-/// Windows in their first order, each once.
-fn unique(windows: Vec<ChargingWindow>) -> Vec<ChargingWindow> {
-    let mut unique: Vec<ChargingWindow> = Vec::new();
-    for window in windows {
-        if !unique.contains(&window) {
-            unique.push(window);
-        }
-    }
-    unique
+/// The charger's timers as VESTA shows them: the first timer's hours (the
+/// ones VESTA writes, and V2C's app too), and the second's when it holds
+/// other hours (set elsewhere: shown, never written). The same hours in
+/// both are shown once.
+fn shown_hours(timers: &[ReportedTimer]) -> (Vec<ChargingWindow>, Vec<ChargingWindow>) {
+    let set = |timer: Option<&ReportedTimer>| match timer {
+        Some(ReportedTimer::Set(window)) => Some(window.clone().normalized()),
+        _ => None,
+    };
+    let first = set(timers.first());
+    let second = set(timers.get(1)).filter(|window| Some(window) != first.as_ref());
+    (first.into_iter().collect(), second.into_iter().collect())
 }
 
 /// The last known hours from the device's state. Unreadable ones are
@@ -297,7 +312,7 @@ fn restore_schedule(context: &DriverContext) -> Option<KnownSchedule> {
     let key = StateKey::new(SCHEDULE_KEY).ok()?;
     let value = context.state().get(&key)?;
     match serde_json::from_value::<StoredSchedule>(value) {
-        Ok(stored) if stored.windows.len() <= TIMER_IDS.len() => {
+        Ok(stored) if stored.windows.len() <= 1 && stored.set_elsewhere.len() <= 1 => {
             tracing::info!(
                 windows = stored.windows.len(),
                 "showing the last known charging hours until they are read again"
@@ -305,7 +320,9 @@ fn restore_schedule(context: &DriverContext) -> Option<KnownSchedule> {
             Some(KnownSchedule::restored(stored))
         }
         Ok(_) => {
-            tracing::warn!("ignored the kept charging hours: more windows than the charger holds");
+            // Kept by an older VESTA that wrote both timers: which was
+            // which is not known.
+            tracing::warn!("ignored the kept charging hours: more windows than VESTA writes");
             None
         }
         Err(error) => {
@@ -353,6 +370,21 @@ impl V2cDriver {
         config.validate()?;
         let timing = Timing::new(&config);
         Self::build(config, timing, Scan::Network, CLOUD_BASE, context)
+    }
+
+    /// Like [`Self::from_config`], with a pretend cloud at `cloud_base`
+    /// (e.g. [`mock::MockCloud`] on loopback) instead of V2C's: only in tests
+    /// and with the `mock` feature, never in a real hub.
+    #[cfg(any(test, feature = "mock"))]
+    pub fn with_cloud(
+        value: &serde_json::Value,
+        context: &DriverContext,
+        cloud_base: &str,
+    ) -> Result<Self, DriverError> {
+        let config = V2cConfig::from_value(value)?;
+        config.validate()?;
+        let timing = Timing::new(&config);
+        Self::build(config, timing, Scan::Network, cloud_base, context.clone())
     }
 
     fn build(
@@ -563,18 +595,16 @@ impl V2cDriver {
             .into_iter()
             .map(ChargingWindow::normalized)
             .collect();
-        // Both timers, every time: the cloud cannot clear one, so a single
-        // window goes into both (the same hours twice are the same hours).
-        let timers: Vec<ChargingWindow> = (0..TIMER_IDS.len())
-            .map(|i| windows.get(i).or(windows.first()).cloned())
-            .collect::<Option<_>>()
-            .ok_or(DriverError::Unsupported)?;
+        // One window, into the first timer only: the one V2C's app writes
+        // its active preset into, so the app's next change replaces it
+        // rather than adding to it. The second timer is never written.
+        let window = windows.first().cloned().ok_or(DriverError::Unsupported)?;
         let read_back = {
             // One cloud request at a time: a read never races this save.
             let mut cloud_use = self.cloud_use.lock().await;
             let deadline = Instant::now() + self.cloud_budget(started);
             let read_back = self
-                .write_timers(cloud, &device_id, &timers, deadline)
+                .write_first_timer(cloud, &device_id, &window, deadline)
                 .await?;
             // The read-back counts as a read.
             cloud_use.last_read = Some((Instant::now(), true));
@@ -582,11 +612,17 @@ impl V2cDriver {
         };
         // Accepted but not shown yet is not a failure: the screen says the
         // hours were sent and the charger has not confirmed them yet.
-        let source = match read_back {
-            ReadBack::Shown => ScheduleSource::Saved,
-            ReadBack::NotShownYet => ScheduleSource::Sent,
+        let (source, set_elsewhere) = match read_back {
+            ReadBack::Shown(timers) => (ScheduleSource::Saved, shown_hours(&timers).1),
+            // The second timer as last known: this save did not touch it.
+            ReadBack::NotShownYet => (
+                ScheduleSource::Sent,
+                self.known_schedule()
+                    .map(|known| known.set_elsewhere)
+                    .unwrap_or_default(),
+            ),
         };
-        self.remember(unique(windows), source).await;
+        self.remember(vec![window], set_elsewhere, source).await;
         // On or off, on the charger itself (no internet needed).
         self.send(Write::Timer(enabled)).await?;
         self.refresh(started, self.timing.schedule_budget).await;
@@ -637,24 +673,18 @@ impl V2cDriver {
         let timers = read.inspect_err(|error| {
             tracing::info!(%error, "could not read the charging hours");
         })?;
-        let windows = unique(
-            timers
-                .into_iter()
-                .filter_map(|timer| match timer {
-                    ReportedTimer::Set(window) => Some(window.normalized()),
-                    ReportedTimer::NotSet => None,
-                })
-                .collect(),
-        );
+        let (windows, set_elsewhere) = shown_hours(&timers);
         if !windows.is_empty() && SCHEDULE_FEATURES.check(&windows).is_err() {
             // Shown as they are: they are what the charger holds.
             tracing::info!("the charger holds hours VESTA could not save itself");
         }
         tracing::info!(
             windows = windows.len(),
+            set_elsewhere = set_elsewhere.len(),
             "charging hours read from the charger"
         );
-        self.remember(windows, ScheduleSource::Charger).await;
+        self.remember(windows, set_elsewhere, ScheduleSource::Charger)
+            .await;
         self.refresh(started, self.timing.schedule_budget).await;
         Ok(())
     }
@@ -662,9 +692,15 @@ impl V2cDriver {
     /// Records the hours just read or saved, and keeps them for the next
     /// start. A failure to keep them is logged: they stay on screen, only a
     /// restart would forget them.
-    async fn remember(&self, windows: Vec<ChargingWindow>, source: ScheduleSource) {
+    async fn remember(
+        &self,
+        windows: Vec<ChargingWindow>,
+        set_elsewhere: Vec<ChargingWindow>,
+        source: ScheduleSource,
+    ) {
         let known = KnownSchedule {
             windows,
+            set_elsewhere,
             origin: ScheduleOrigin::now(source),
         };
         let stored = known.stored();
@@ -679,31 +715,30 @@ impl V2cDriver {
         }
     }
 
-    /// Writes both timers, then reads the cloud's copy until it shows them:
-    /// a 200 does not prove the charger took them, and the copy lags (a
+    /// Writes the first timer, then reads the cloud's copy until it shows
+    /// it: a 200 does not prove the charger took it, and the copy lags (a
     /// real one showed a write after 2 to 4 s). Reads start every
-    /// `read_back_every` after the last write, for `read_back_for` at most,
-    /// and never past `deadline` (the cloud's share of the command's time).
-    /// A failed write fails the save; once both were accepted, nothing the
-    /// read-back finds makes it a failure: it is shown or not shown yet.
-    async fn write_timers(
+    /// `read_back_every` after the write, for `read_back_for` at most, and
+    /// never past `deadline` (the cloud's share of the command's time). The
+    /// second timer is never written, and may hold anything. A failed write
+    /// fails the save; once it was accepted, nothing the read-back finds
+    /// makes it a failure: it is shown or not shown yet.
+    async fn write_first_timer(
         &self,
         cloud: &Cloud,
         device_id: &str,
-        timers: &[ChargingWindow],
+        window: &ChargingWindow,
         deadline: Instant,
     ) -> Result<ReadBack, DriverError> {
-        for (slot, window) in TIMER_IDS.iter().zip(timers) {
-            let request = CloudRequest::Timer {
-                slot: *slot,
-                window: window.clone(),
-            };
-            timeout_at(deadline, cloud.send(device_id, &request))
-                .await
-                .map_err(|_| DriverError::Timeout)??;
-        }
+        let request = CloudRequest::Timer {
+            slot: TIMER_IDS[0],
+            window: window.clone(),
+        };
+        timeout_at(deadline, cloud.send(device_id, &request))
+            .await
+            .map_err(|_| DriverError::Timeout)??;
         let written = Instant::now();
-        let wanted: Vec<ReportedTimer> = timers.iter().cloned().map(ReportedTimer::Set).collect();
+        let wanted = ReportedTimer::Set(window.clone());
         let last_start = written + self.timing.read_back_for;
         let mut reads: u32 = 0;
         loop {
@@ -736,13 +771,13 @@ impl V2cDriver {
                 _ => continue,
             }
             match cloud::reported_timers(&reply.body) {
-                Some(reported) if reported == wanted => {
+                Some(reported) if reported.first() == Some(&wanted) => {
                     tracing::info!(
                         reads,
                         after_ms = written.elapsed().as_millis() as u64,
                         "charging hours saved in the charger"
                     );
-                    return Ok(ReadBack::Shown);
+                    return Ok(ReadBack::Shown(reported));
                 }
                 // The hours from before, most likely: the copy lags.
                 Some(_) => {}
@@ -802,6 +837,7 @@ impl V2cDriver {
                 (Some(enabled), Some(known)) => Some(ChargingSchedule {
                     enabled,
                     windows: known.windows,
+                    set_elsewhere: known.set_elsewhere,
                     origin: Some(known.origin),
                 }),
                 _ => None,

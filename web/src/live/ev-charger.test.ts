@@ -125,6 +125,30 @@ describe('the charger tile', () => {
     expect(bindCharger(home([reporting])).props.onRefreshChargingSchedule).toBeUndefined()
   })
 
+  it('keeps hours set elsewhere on screen while a save is on its way', () => {
+    const device = chargerDevice()
+    const state = device.endpoints[0]?.capabilities.ev_charger?.state
+    if (state?.charging_schedule === undefined) throw new Error('fixture changed')
+    const weekend = { start: '10:00', end: '16:30', days: ['saturday', 'sunday'] } as const
+    state.charging_schedule.set_elsewhere = [{ ...weekend, days: [...weekend.days] }]
+    const night = { start: '23:00', end: '07:00', days: ['monday' as const] }
+    const { predicted } = predict(
+      { capability: 'ev_charger', action: 'set_charging_schedule', enabled: true, windows: [night] },
+      device.endpoints[0],
+    )
+    expect(predicted.ev_charger?.charging_schedule).toEqual({
+      enabled: true,
+      windows: [night],
+      set_elsewhere: [{ ...weekend, days: [...weekend.days] }],
+    })
+    // None set elsewhere: none predicted.
+    const plain = predict(
+      { capability: 'ev_charger', action: 'set_charging_schedule', enabled: false, windows: [night] },
+      chargerDevice().endpoints[0],
+    )
+    expect(plain.predicted.ev_charger?.charging_schedule).toEqual({ enabled: false, windows: [night] })
+  })
+
   it('offers no control the charger does not have (monitoring only)', () => {
     const device = chargerDevice()
     const [charger] = device.endpoints
