@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { EndpointEvent } from '@/api/generated'
+import type { CommandRequest, EndpointEvent } from '@/api/generated'
+import type { ConfirmOutcome } from '@/api/generated/phone-shell'
 import { commandErrorKey } from '@/live/command-errors'
 import { createDeviceStore, selectEndpointView } from '@/live/device-store'
 import {
@@ -9,12 +10,13 @@ import {
   requestIdGenerator,
   SLOW_COMMAND_TIMEOUT_MS,
   type CommandFailure,
+  type LiveClientOptions,
 } from '@/live/live-client'
 import { FakeSockets, NO_WAKE_SIGNALS, sampleSnapshot } from '@/live/test-fixtures'
 
 const FAN_LIGHT = 'living_room_fan/light'
 
-function setup() {
+function setup(extra: Pick<LiveClientOptions, 'confirmWithPhone'> = {}) {
   const sockets = new FakeSockets()
   const store = createDeviceStore()
   const failures: CommandFailure[] = []
@@ -25,6 +27,7 @@ function setup() {
     store,
     newRequestId: requestIdGenerator('test'),
     onCommandFailed: (failure) => failures.push(failure),
+    ...extra,
   })
   client.start()
   sockets.open()
@@ -204,5 +207,158 @@ describe('live client', () => {
     expect(events).toEqual([
       { type: 'event', target: 'front_doorbell/main', event: 'doorbell.pressed', at: '2026-01-01T12:00:00Z' },
     ])
+  })
+})
+
+describe('the phone’s own check before a sensitive command', () => {
+  const GARAGE = 'garage_door/main'
+  const OPEN = { capability: 'cover', action: 'open' } as const
+
+  /** A phone whose check answers `answer` (or never, until `answer` is called). */
+  function phoneAnswering(answer?: ConfirmOutcome) {
+    const asked: { request: CommandRequest; label: string | undefined }[] = []
+    let settle: (outcome: ConfirmOutcome) => void = () => undefined
+    const confirmWithPhone = (request: CommandRequest, label: string | undefined) => {
+      asked.push({ request, label })
+      return answer === undefined
+        ? new Promise<ConfirmOutcome>((resolve) => {
+            settle = resolve
+          })
+        : Promise.resolve(answer)
+    }
+    return {
+      asked,
+      confirmWithPhone,
+      answer: (outcome: ConfirmOutcome) => {
+        settle(outcome)
+      },
+    }
+  }
+
+  it('lets the app send it once the phone confirmed: nothing on the WebSocket', async () => {
+    const phone = phoneAnswering({ outcome: 'sent', result: { request_id: 'c-test-1', ok: true } })
+    const { sockets, client, failures } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    const outcome = client.sendCommand(GARAGE, OPEN, { confirmed: true, label: 'Garage' })
+    await expect(outcome).resolves.toEqual({ ok: true })
+    expect(phone.asked).toEqual([
+      {
+        request: { request_id: 'c-test-1', target: GARAGE, command: OPEN, confirmed: true },
+        label: 'Garage',
+      },
+    ])
+    expect(sockets.sent).toEqual([])
+    expect(failures).toEqual([])
+  })
+
+  it('reports what the home answered to the app', async () => {
+    const phone = phoneAnswering({
+      outcome: 'sent',
+      result: { request_id: 'c-test-1', ok: false, error: { code: 'rejected', reason: 'not_allowed' } },
+    })
+    const { client } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    await expect(client.sendCommand(GARAGE, OPEN, { confirmed: true })).resolves.toMatchObject({
+      ok: false,
+      reason: 'rejected',
+      rejectReason: 'not_allowed',
+    })
+  })
+
+  it('sends nothing at all when the phone did not confirm, and says why', async () => {
+    for (const refusal of ['not_set_up', 'no_screen_lock', 'locked_out', 'not_recognised', 'cannot_check'] as const) {
+      const phone = phoneAnswering({ outcome: refusal })
+      const { sockets, client, failures, store } = setup({ confirmWithPhone: phone.confirmWithPhone })
+      const outcome = await client.sendCommand(GARAGE, OPEN, { confirmed: true, label: 'Garage' })
+      expect(outcome).toMatchObject({ ok: false, reason: 'not_confirmed', phoneRefusal: refusal })
+      expect(sockets.sent).toEqual([])
+      expect(selectEndpointView(store.getState(), GARAGE)?.pending).toBe(false)
+      expect(failures).toHaveLength(1)
+    }
+  })
+
+  it('says nothing when the person cancelled', async () => {
+    const phone = phoneAnswering({ outcome: 'cancelled' })
+    const { sockets, client, failures } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    await expect(client.sendCommand(GARAGE, OPEN, { confirmed: true })).resolves.toMatchObject({
+      ok: false,
+      phoneRefusal: 'cancelled',
+    })
+    expect(sockets.sent).toEqual([])
+    expect(failures).toEqual([])
+  })
+
+  it('fails closed when the app does not answer', async () => {
+    const { sockets, client } = setup({ confirmWithPhone: () => Promise.reject(new Error('gone')) })
+    await expect(client.sendCommand(GARAGE, OPEN, { confirmed: true })).resolves.toMatchObject({
+      ok: false,
+      reason: 'not_confirmed',
+      phoneRefusal: 'cannot_check',
+    })
+    expect(sockets.sent).toEqual([])
+  })
+
+  it('says the home could not be reached when the app could not send it', async () => {
+    const phone = phoneAnswering({ outcome: 'not_sent' })
+    const { sockets, client } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    await expect(client.sendCommand(GARAGE, OPEN, { confirmed: true })).resolves.toMatchObject({
+      ok: false,
+      reason: 'not_connected',
+    })
+    expect(sockets.sent).toEqual([])
+  })
+
+  it('waits for the device when the app sent it but its answer was lost', async () => {
+    const shown = phoneAnswering({ outcome: 'unanswered' })
+    const { sockets, client, failures } = setup({ confirmWithPhone: shown.confirmWithPhone })
+    const opened = client.sendCommand(GARAGE, OPEN, { confirmed: true, label: 'Garage' })
+    await vi.waitFor(() => {
+      expect(shown.asked).toHaveLength(1)
+    })
+    // The garage shows it opened: that is good enough.
+    sockets.receive({ type: 'state', target: GARAGE, capability: 'cover', state: { motion: 'opening', open: false } })
+    vi.advanceTimersByTime(COMMAND_TIMEOUT_MS)
+    await expect(opened).resolves.toEqual({ ok: true })
+    expect(sockets.sent).toEqual([])
+    expect(failures).toEqual([])
+
+    const lost = phoneAnswering({ outcome: 'unanswered' })
+    const second = setup({ confirmWithPhone: lost.confirmWithPhone })
+    const outcome = second.client.sendCommand(GARAGE, OPEN, { confirmed: true, label: 'Garage' })
+    await vi.waitFor(() => {
+      expect(lost.asked).toHaveLength(1)
+    })
+    vi.advanceTimersByTime(COMMAND_TIMEOUT_MS)
+    await expect(outcome).resolves.toMatchObject({ ok: false, reason: 'no_response' })
+  })
+
+  it('says the home needs an update when it does not know the phone’s way yet', async () => {
+    const phone = phoneAnswering({ outcome: 'home_too_old' })
+    const { client, failures } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    await client.sendCommand(GARAGE, OPEN, { confirmed: true, label: 'Garage' })
+    expect(failures.map(commandErrorKey)).toEqual(['commandError.homeTooOld'])
+  })
+
+  it('confirms on screen, on the WebSocket, where there is no prompt', async () => {
+    const phone = phoneAnswering({ outcome: 'unavailable' })
+    const { sockets, client } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    const outcome = client.sendCommand(GARAGE, OPEN, { confirmed: true })
+    await vi.waitFor(() => {
+      expect(sockets.sent).toHaveLength(1)
+    })
+    expect(sockets.sent[0]).toMatchObject({ type: 'command', request_id: 'c-test-1', confirmed: true })
+    sockets.receive({ type: 'command_result', request_id: 'c-test-1', ok: true })
+    await expect(outcome).resolves.toEqual({ ok: true })
+  })
+
+  it('asks once while the prompt is up, and never for everyday commands', async () => {
+    const phone = phoneAnswering()
+    const { sockets, client } = setup({ confirmWithPhone: phone.confirmWithPhone })
+    const first = client.sendCommand(GARAGE, OPEN, { confirmed: true })
+    const again = client.sendCommand(GARAGE, OPEN, { confirmed: true })
+    void client.sendCommand(FAN_LIGHT, { capability: 'on_off', action: 'on' })
+    expect(phone.asked).toHaveLength(1)
+    expect(sockets.sent).toEqual([expect.objectContaining({ target: FAN_LIGHT })])
+    phone.answer({ outcome: 'sent', result: { request_id: 'c-test-1', ok: true } })
+    await expect(first).resolves.toEqual({ ok: true })
+    await expect(again).resolves.toEqual({ ok: true })
   })
 })

@@ -3,6 +3,7 @@
 
 export type * from "./Camera";
 export type * from "./CameraAccess";
+export type * from "./ConfirmOutcome";
 export type * from "./HomeLink";
 export type * from "./JoinOutcome";
 export type * from "./JoinStatus";

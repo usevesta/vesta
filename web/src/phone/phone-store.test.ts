@@ -101,6 +101,7 @@ function fakeShell(start: PhoneState = BASE) {
       change({ join: { status: 'idle' } })
       return Promise.resolve()
     },
+    confirmCommand: () => Promise.resolve({ outcome: 'cancelled' }),
     cameras: { system: camera, app: own },
   }
   return {

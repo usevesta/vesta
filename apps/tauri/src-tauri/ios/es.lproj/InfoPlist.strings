@@ -2,3 +2,5 @@
 "NSLocalNetworkUsageDescription" = "VESTA usa la red de tu casa para conectarse con tu casa.";
 /* La pregunta de la cámara, cuando se abre el lector de códigos por primera vez. */
 "NSCameraUsageDescription" = "VESTA usa la cámara para escanear el código que muestra la pantalla.";
+/* La pregunta de Face ID, la primera vez que se abre una puerta desde este móvil. */
+"NSFaceIDUsageDescription" = "VESTA usa Face ID para asegurarse de que eres tú antes de abrir o desbloquear algo.";

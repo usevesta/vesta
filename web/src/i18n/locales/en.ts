@@ -377,6 +377,25 @@ export const en = {
     confirmationRequired: '{{name}} needs you to confirm first. Please try again.',
     device: 'Something went wrong with {{name}}. Please try again.',
     notConnected: "Can't reach your home right now. Please try again in a moment.",
+    // The phone's own check before opening (the app on a phone). Nothing
+    // was sent in any of these.
+    phoneCancelled: "{{name}} wasn't opened.",
+    phoneNotSetUp:
+      "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always.",
+    phoneNoScreenLock:
+      "This phone can't confirm it's you: set a screen lock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always.",
+    phoneLockedOut: 'Too many tries. Unlock this phone with its code, then open VESTA again and retry.',
+    phoneNotRecognised: "{{name}} wasn't opened: this phone didn't recognise you. Please try again.",
+    phoneCannotCheck:
+      "{{name}} wasn't opened: this phone couldn't confirm it's you. Check in the phone's settings that VESTA may use face or fingerprint unlock. You can still do this from the wall panel, or with your key or remote as always.",
+    homeTooOld:
+      "{{name}} wasn't opened: your home needs an update before doors can be opened from this phone. You can still do this from the wall panel.",
+  },
+  // The sentence in the phone's own face or fingerprint prompt.
+  phoneConfirm: {
+    open: "Confirm it's you to open {{name}}",
+    unlock: "Confirm it's you to unlock {{name}}",
+    cancel: 'Cancel',
   },
   dashboard: {
     loadFailedTitle: "Can't show your home yet",

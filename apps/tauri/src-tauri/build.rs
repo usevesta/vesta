@@ -22,6 +22,7 @@ fn main() {
         "phone_show",
         "phone_remove",
         "phone_dismiss",
+        "phone_confirm_command",
         "phone_camera",
         "phone_camera_settings",
         "phone_scan",

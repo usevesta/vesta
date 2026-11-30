@@ -9,6 +9,10 @@
     which is when it adds itself to a home (it dials the code's addresses).
     Without it this phone cannot reach the home at all, not even at home.
   - Camera: asked when the app first opens its code scanner.
+  - Face ID: asked the first time the app checks it is the person, before
+    a sensitive command (opening a door, a gate, the garage). Without it
+    iOS refuses Face ID to the app, and doors cannot be opened from this
+    phone (they still can from the wall panel).
   The app should say why before each question appears, in its own words.
 -->
 <plist version="1.0">
@@ -24,5 +28,7 @@
 	<string>VESTA uses your home network to connect to your home.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>VESTA uses the camera to scan the code shown on the wall panel.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>VESTA uses Face ID to make sure it's you before opening or unlocking anything.</string>
 </dict>
 </plist>

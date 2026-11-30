@@ -10,11 +10,13 @@ import type {
   ClientMessage,
   Command,
   CommandError,
+  CommandRequest,
   EndpointEvent,
   RejectReason,
   ServerMessage,
   Target,
 } from '@/api/generated'
+import type { ConfirmOutcome } from '@/api/generated/phone-shell'
 import { decodeServerMessage } from '@/api/protocol'
 import {
   acceptPending,
@@ -57,7 +59,10 @@ export function isSlowCommand(command: Command): boolean {
  * screen detects itself (`not_connected`: nothing was sent; `no_response`:
  * no answer within the timeout).
  */
-export type CommandFailureReason = CommandError['code'] | 'not_connected' | 'no_response'
+export type CommandFailureReason = CommandError['code'] | 'not_connected' | 'no_response' | 'not_confirmed'
+
+/** Why the phone sent nothing (`not_confirmed`): its prompt's answer. */
+export type PhoneRefusal = Exclude<ConfirmOutcome['outcome'], 'sent' | 'unavailable' | 'not_sent' | 'unanswered'>
 
 export interface CommandFailure {
   readonly target: Target
@@ -65,6 +70,8 @@ export interface CommandFailure {
   readonly reason: CommandFailureReason
   /** Only for `rejected`. */
   readonly rejectReason?: RejectReason
+  /** Only for `not_confirmed`. */
+  readonly phoneRefusal?: PhoneRefusal
   /** Name to show in the message (the widget's label). */
   readonly label?: string
 }
@@ -93,6 +100,15 @@ export interface LiveClientOptions extends Pick<
   /** Show a failure to the person (a translated toast in the app). */
   onCommandFailed?: (failure: CommandFailure) => void
   newRequestId?: () => string
+  /**
+   * The phone's own check of a confirmed (sensitive) command, in the app
+   * on a phone: the app asks the phone whether it is the person and only
+   * then sends the command itself; the home's result comes back here and
+   * the state change on the WebSocket, as for any command. `unavailable`
+   * (a computer, a browser, the wall panel) sends it on the WebSocket, as
+   * before. Anything else sends nothing: it fails closed.
+   */
+  confirmWithPhone?: (request: CommandRequest, label: string | undefined) => Promise<ConfirmOutcome>
 }
 
 export type EventListener = (event: EndpointEvent) => void
@@ -147,6 +163,7 @@ export class LiveClient {
   readonly #slowTimeoutMs: number
   readonly #onCommandFailed: (failure: CommandFailure) => void
   readonly #newRequestId: () => string
+  readonly #confirmWithPhone: LiveClientOptions['confirmWithPhone']
   readonly #inFlight = new Map<string, InFlight>()
   readonly #eventListeners = new Set<EventListener>()
   readonly #messageListeners = new Set<ServerMessageListener>()
@@ -159,6 +176,7 @@ export class LiveClient {
     this.#slowTimeoutMs = options.slowCommandTimeoutMs ?? SLOW_COMMAND_TIMEOUT_MS
     this.#onCommandFailed = options.onCommandFailed ?? (() => undefined)
     this.#newRequestId = options.newRequestId ?? requestIdGenerator()
+    this.#confirmWithPhone = options.confirmWithPhone
   }
 
   get store(): DeviceStore {
@@ -238,25 +256,95 @@ export class LiveClient {
       }),
     )
 
-    const message: ClientMessage = { type: 'command', request_id: requestId, target, command, confirmed }
-    if (!this.socket.send(message)) {
-      this.#update((current) => removePending(current, requestId))
-      return Promise.resolve(this.#fail({ target, command, label, reason: 'not_connected' }, quiet))
-    }
-
     let resolve: (outcome: CommandOutcome) => void = () => undefined
     const outcome = new Promise<CommandOutcome>((settle) => {
       resolve = settle
     })
     const entry: InFlight = { target, command, confirmed, label, quiet, outcome, resolve, timer: null, answered: false }
+    this.#inFlight.set(requestId, entry)
+
+    // A confirmed command on a phone: the phone's own check first.
+    const confirmWithPhone = this.#confirmWithPhone
+    if (confirmed && confirmWithPhone !== undefined) {
+      const request: CommandRequest = { request_id: requestId, target, command, confirmed: true }
+      confirmWithPhone(request, label).then(
+        (answer) => {
+          this.#onPhone(requestId, answer)
+        },
+        () => {
+          // No answer from the app: nothing was confirmed.
+          this.#onPhone(requestId, { outcome: 'cannot_check' })
+        },
+      )
+      return outcome
+    }
+    this.#sendOnSocket(requestId)
+    return outcome
+  }
+
+  /** Sends an in-flight command on the WebSocket and starts its timer. */
+  #sendOnSocket(requestId: string): void {
+    const entry = this.#inFlight.get(requestId)
+    if (entry === undefined) return
+    const { target, command, confirmed } = entry
+    const message: ClientMessage = { type: 'command', request_id: requestId, target, command, confirmed }
+    if (!this.socket.send(message)) {
+      this.#finish(requestId)
+      this.#update((current) => removePending(current, requestId))
+      entry.resolve(this.#fail({ target, command, label: entry.label, reason: 'not_connected' }, entry.quiet))
+      return
+    }
+    this.#startTimer(requestId)
+  }
+
+  #startTimer(requestId: string): void {
+    const entry = this.#inFlight.get(requestId)
+    if (entry === undefined) return
     entry.timer = setTimeout(
       () => {
         this.#onTimeout(requestId)
       },
-      isSlowCommand(command) ? this.#slowTimeoutMs : this.#timeoutMs,
+      isSlowCommand(entry.command) ? this.#slowTimeoutMs : this.#timeoutMs,
     )
-    this.#inFlight.set(requestId, entry)
-    return outcome
+  }
+
+  /** What the phone did with a command it was asked to confirm and send. */
+  #onPhone(requestId: string, answer: ConfirmOutcome): void {
+    const entry = this.#inFlight.get(requestId)
+    if (entry === undefined || entry.answered) return
+    const { target, command, label } = entry
+    switch (answer.outcome) {
+      case 'sent':
+        // As if the home had answered on the WebSocket; the state change
+        // still has its time to arrive.
+        this.#startTimer(requestId)
+        this.#onResult(requestId, answer.result.ok ? null : (answer.result.error ?? { code: 'device' }))
+        return
+      case 'unavailable':
+        // No prompt in this app: the "yes" on screen confirms, as before.
+        this.#sendOnSocket(requestId)
+        return
+      case 'unanswered':
+        // Sent, but its answer was lost: as for a lost answer on the
+        // WebSocket, the device showing the change is good enough.
+        this.#startTimer(requestId)
+        return
+      case 'not_sent':
+        this.#finish(requestId)
+        this.#update((data) => removePending(data, requestId))
+        entry.resolve(this.#fail({ target, command, label, reason: 'not_connected' }, entry.quiet))
+        return
+      default:
+        this.#finish(requestId)
+        this.#update((data) => removePending(data, requestId))
+        entry.resolve(
+          this.#fail(
+            { target, command, label, reason: 'not_confirmed', phoneRefusal: answer.outcome },
+            // The person said no: nothing to tell them.
+            entry.quiet || answer.outcome === 'cancelled',
+          ),
+        )
+    }
   }
 
   /** An identical command still waiting for the home's answer. */

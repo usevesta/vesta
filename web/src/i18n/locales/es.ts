@@ -377,6 +377,22 @@ export const es: Translation = {
     confirmationRequired: '{{name}} necesita que confirmes primero. Inténtalo de nuevo.',
     device: 'Algo ha fallado con {{name}}. Inténtalo de nuevo.',
     notConnected: 'Ahora mismo no se puede conectar con tu casa. Inténtalo en un momento.',
+    phoneCancelled: '{{name}} no se ha abierto.',
+    phoneNotSetUp:
+      'Este móvil no puede confirmar que eres tú: configura el desbloqueo con la cara o la huella en sus ajustes y vuelve a abrir VESTA. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre.',
+    phoneNoScreenLock:
+      'Este móvil no puede confirmar que eres tú: pon un bloqueo de pantalla en sus ajustes y vuelve a abrir VESTA. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre.',
+    phoneLockedOut: 'Demasiados intentos. Desbloquea el móvil con su código, vuelve a abrir VESTA e inténtalo otra vez.',
+    phoneNotRecognised: '{{name}} no se ha abierto: este móvil no te ha reconocido. Inténtalo de nuevo.',
+    phoneCannotCheck:
+      '{{name}} no se ha abierto: este móvil no ha podido confirmar que eres tú. Comprueba en los ajustes del móvil que VESTA puede usar el desbloqueo con la cara o la huella. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre.',
+    homeTooOld:
+      '{{name}} no se ha abierto: tu casa necesita una actualización para poder abrir puertas desde este móvil. Puedes hacerlo desde la pantalla.',
+  },
+  phoneConfirm: {
+    open: 'Confirma que eres tú para abrir {{name}}',
+    unlock: 'Confirma que eres tú para desbloquear {{name}}',
+    cancel: 'Cancelar',
   },
   dashboard: {
     loadFailedTitle: 'Aún no se puede mostrar tu casa',

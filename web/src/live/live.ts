@@ -6,17 +6,38 @@
 import i18n from 'i18next'
 import { toast } from 'sonner'
 
+import type { Command, CommandRequest } from '@/api/generated'
+import type { ConfirmOutcome } from '@/api/generated/phone-shell'
 import { commandErrorKey } from '@/live/command-errors'
 import { startDashboardSync } from '@/live/dashboard-store'
 import { useDeviceStore } from '@/live/device-store'
 import { createLiveClient, type CommandFailure, type LiveClient } from '@/live/live-client'
 import { bindConnectionStore } from '@/lib/ws/connection-store'
 import { sameOriginSocketUrl } from '@/lib/ws/url'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+
+import { confirmOnThisDevice } from '@/platform/phone'
 
 function showCommandFailure(failure: CommandFailure): void {
   const name = failure.label ?? i18n.t('widget.unknownDevice')
   // One message per device: repeated taps replace it instead of stacking.
   toast.error(i18n.t(commandErrorKey(failure), { name }), { id: `command:${failure.target}` })
+}
+
+/** Unlocking (a lock, a charger) or opening (a door, a gate, a garage). */
+function unlocks(command: Command): boolean {
+  return (command.capability === 'lock' && command.action === 'unlock') || command.capability === 'ev_charger'
+}
+
+/**
+ * In the app on a phone, the phone's own face or fingerprint check before a
+ * sensitive command, in the person's language; elsewhere (a browser, the
+ * wall panel, a computer) `unavailable`: the "yes" on screen confirms.
+ */
+function confirmWithPhone(request: CommandRequest, label: string | undefined): Promise<ConfirmOutcome> {
+  const name = label ?? i18n.t('widget.unknownDevice')
+  const prompt = i18n.t(unlocks(request.command) ? 'phoneConfirm.unlock' : 'phoneConfirm.open', { name })
+  return confirmOnThisDevice(invoke, isTauri(), prompt, i18n.t('phoneConfirm.cancel'), request)
 }
 
 let client: LiveClient | null = null
@@ -27,6 +48,7 @@ export function liveClient(): LiveClient {
     url: () => sameOriginSocketUrl(window.location),
     store: useDeviceStore,
     onCommandFailed: showCommandFailure,
+    confirmWithPhone,
   })
   return client
 }
