@@ -83,6 +83,7 @@ mod accounts;
 mod api;
 mod assets;
 mod auth;
+mod away;
 mod commands;
 mod dashboard;
 mod devices;
@@ -105,6 +106,7 @@ pub use auth::{
     ApiAuth, Identity, IdentityKind, LOGIN_CODE_TTL, LOGIN_PATH, LoginCode, LoginCodes, Role,
     SESSION_COOKIE,
 };
+pub use away::{AWAY_FILE, AwayChoice, read_away_choice};
 use dashboard::Dashboards;
 pub use dashboard::{DashboardStore, JsonFileStore, MemoryStore};
 pub use folder::HomeFolder;
@@ -154,6 +156,13 @@ pub struct HubOptions {
     /// link (normally the one in `phone_link`). [`Hub::start`] refuses it
     /// unless `auth` is [`ApiAuth::Disabled`].
     pub simulated_phones: Option<MemoryLink>,
+    /// Where the household's choice about away from home is kept
+    /// (`away.json` in the home's folder), read by [`Hub::start`] before
+    /// the first phone is served ([`read_away_choice`]): "Open doors only at
+    /// home" holds from the first request. Start the link with the same
+    /// choice ([`AwayChoice::on`]). `None`: in memory, on, doors from away
+    /// too.
+    pub away_file: Option<PathBuf>,
 }
 
 impl HubOptions {
@@ -180,6 +189,7 @@ impl fmt::Debug for HubOptions {
             .field("driver_state", &self.driver_state)
             .field("phone_link", &self.phone_link.is_some())
             .field("simulated_phones", &self.simulated_phones.is_some())
+            .field("away_file", &self.away_file)
             .finish_non_exhaustive()
     }
 }
@@ -200,6 +210,7 @@ impl Default for HubOptions {
             driver_state: StateStorage::Memory,
             phone_link: None,
             simulated_phones: None,
+            away_file: None,
         }
     }
 }
@@ -212,6 +223,8 @@ pub struct Hub {
     phones: Arc<Phones>,
     accounts: Arc<accounts::Accounts>,
     scenes: Arc<SceneBook>,
+    /// "Use it away from home" and "Open doors only at home".
+    away: Arc<away::AwaySettings>,
     roles: access::Roles,
     auth: auth::Auth,
     ui: Option<assets::UiService>,
@@ -251,6 +264,13 @@ impl Hub {
         dashboard::warn_unknown_targets(&dashboard, &runtime);
         let dashboards = Arc::new(Dashboards::new(dashboard)?);
         let accounts = Arc::new(accounts::Accounts::new(Arc::clone(&runtime)));
+        // Before any phone is served: no request from away ever sees the
+        // doors rule unset.
+        let away = Arc::new(away::AwaySettings::default());
+        if let Some(path) = options.away_file.clone() {
+            let choice = away.load(path);
+            runtime.set_doors_only_at_home(choice.doors_only_at_home);
+        }
         let (shutdown, _) = watch::channel(false);
         let mut hub = Self {
             runtime,
@@ -258,6 +278,7 @@ impl Hub {
             phones,
             accounts,
             scenes: Arc::new(SceneBook::new()),
+            away,
             roles: access::Roles::new(options.phone_link.clone()),
             auth,
             ui,
@@ -404,6 +425,7 @@ impl Hub {
             phones: Arc::clone(&self.phones),
             accounts: Arc::clone(&self.accounts),
             scenes: Arc::clone(&self.scenes),
+            away: Arc::clone(&self.away),
             roles: self.roles.clone(),
             shutdown: self.shutdown.subscribe(),
         })

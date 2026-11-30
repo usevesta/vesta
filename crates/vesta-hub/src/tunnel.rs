@@ -92,6 +92,8 @@ const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
 #[derive(Debug, Clone)]
 struct Opened {
     phone_id: Arc<str>,
+    /// The phone's connection came in from away.
+    away: bool,
 }
 
 /// The routes for phones: `api` is [`crate::api::router`].
@@ -107,10 +109,9 @@ pub(crate) fn app(api: Router, roles: Roles) -> Router {
 /// The identity layer for phones: the phone that opened the stream, with
 /// its role as it is now.
 async fn identify(State(roles): State<Roles>, mut request: Request, next: Next) -> Response {
-    let phone_id = request
-        .extensions()
-        .get::<Opened>()
-        .map(|opened| Arc::clone(&opened.phone_id));
+    let opened = request.extensions().get::<Opened>().cloned();
+    let away = opened.as_ref().is_some_and(|opened| opened.away);
+    let phone_id = opened.map(|opened| opened.phone_id);
     let role = match &phone_id {
         Some(id) => roles.of_phone(id).await,
         None => None,
@@ -124,7 +125,10 @@ async fn identify(State(roles): State<Roles>, mut request: Request, next: Next) 
         return response;
     };
     request.extensions_mut().insert(Identity {
-        kind: IdentityKind::Phone { id: id.to_string() },
+        kind: IdentityKind::Phone {
+            id: id.to_string(),
+            away,
+        },
         role,
     });
     next.run(request).await
@@ -193,10 +197,11 @@ async fn next_event(events: &mut Option<broadcast::Receiver<vesta_core::LinkEven
 
 fn admit(stream: PhoneStream, open: &Arc<Open>, app: &Router, tasks: &mut JoinSet<()>) {
     let phone_id: Arc<str> = Arc::from(stream.phone_id());
+    let away = stream.is_from_away();
     match open.admit(&phone_id) {
         Some(slot) => {
             let io = Guarded { io: stream, slot };
-            tasks.spawn(serve_stream(io, phone_id, app.clone()));
+            tasks.spawn(serve_stream(io, Opened { phone_id, away }, app.clone()));
         }
         None => {
             tracing::debug!("a phone opened more streams than the Hub serves at once");
@@ -213,8 +218,7 @@ async fn busy(mut stream: PhoneStream) {
     let _ = timeout(BUSY_TIMEOUT, answer).await;
 }
 
-async fn serve_stream(io: Guarded, phone_id: Arc<str>, app: Router) {
-    let opened = Opened { phone_id };
+async fn serve_stream(io: Guarded, opened: Opened, app: Router) {
     let routes = TowerToHyperService::new(app);
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         request.extensions_mut().insert(opened.clone());

@@ -8,10 +8,12 @@
 //! | `scenes.json` | The household's scenes | When the first scene is saved |
 //! | `state/` | What devices remember across restarts (never secrets) | By the devices |
 //! | `settings-pin.json` | The settings PIN, hashed | When one is chosen; owner-only |
+//! | `away.json` | "Use it away from home" and "Open doors only at home" (`away.rs`) | When an admin first changes either; owner-only |
 //!
 //! Those are the **home**: what the household made, [`HomeFolder::HOME_FILES`]
 //! (the settings PIN aside: the household chooses it during the first run,
-//! before the home is set up). The hub keeps **files of its own** in the same
+//! before the home is set up; and `away.json` aside, two settings like the
+//! PIN, which an admin may change before the first run is over). The hub keeps **files of its own** in the same
 //! folder: with `vesta-hubd --home`, the link's key, the list of phones and
 //! their lock file, where the link listens (`link.json`) and how phones look
 //! the home up (`lookup.key`); in the app, the remembered port
@@ -64,6 +66,8 @@ impl HomeFolder {
     pub const SCENES_FILE: &'static str = "scenes.json";
     pub const STATE_DIR: &'static str = "state";
     pub const SETTINGS_PIN_FILE: &'static str = "settings-pin.json";
+    /// "Use it away from home" and "Open doors only at home" (`away.rs`).
+    pub const AWAY_FILE: &'static str = crate::away::AWAY_FILE;
     /// What the household made: the home itself. None of them exists until
     /// something of it is saved. Everything else in the folder is the hub's
     /// own (see the module docs).
@@ -194,6 +198,7 @@ impl HomeFolder {
     pub async fn start(self, registry: &Registry, options: HubOptions) -> anyhow::Result<Hub> {
         let options = HubOptions {
             driver_state: self.driver_state(),
+            away_file: Some(self.away_path()),
             ..options
         };
         // The stores write next to their files: the folder must exist.
@@ -219,6 +224,13 @@ impl HomeFolder {
             .with_scenes_file(scenes)
             .with_config_store(config_store)
             .with_pin_store(pin_store))
+    }
+
+    /// Where the household's choice about away from home is kept: read
+    /// before the link starts ([`crate::read_away_choice`]), so it starts as
+    /// chosen.
+    pub fn away_path(&self) -> PathBuf {
+        self.dir.join(Self::AWAY_FILE)
     }
 }
 

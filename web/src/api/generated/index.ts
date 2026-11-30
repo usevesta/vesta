@@ -147,6 +147,8 @@ export type * from "./TimeOfDay";
 export type * from "./TouchScale";
 export type * from "./TriggerCapability";
 export type * from "./TriggerCommand";
+export type * from "./UseAway";
+export type * from "./UseAwayChange";
 export type * from "./Weekday";
 export type * from "./Widget";
 export type * from "./serde_json/JsonValue";

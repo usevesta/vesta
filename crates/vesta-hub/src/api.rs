@@ -21,6 +21,7 @@ use vesta_core::Snapshot;
 
 use crate::access::Roles;
 use crate::accounts::{self, Accounts};
+use crate::away::{self, AwayRoutes, AwaySettings};
 use crate::commands::{self, CommandsState};
 use crate::dashboard::{self, Dashboards};
 use crate::devices;
@@ -40,6 +41,8 @@ pub(crate) struct AppState {
     pub(crate) phones: Arc<Phones>,
     /// The home's scenes.
     pub(crate) scenes: Arc<SceneBook>,
+    /// The household's switches for away from home.
+    pub(crate) away: Arc<AwaySettings>,
     /// A caller's role now (a phone's can change while it is connected).
     pub(crate) roles: Roles,
     /// Flips to `true` when the Hub shuts down, so WebSocket sessions close
@@ -72,6 +75,11 @@ pub(crate) fn router(state: AppState) -> Router {
             Arc::clone(&state.scenes),
             Arc::clone(&state.runtime),
         ))
+        .merge(away::routes(AwayRoutes {
+            settings: Arc::clone(&state.away),
+            runtime: Arc::clone(&state.runtime),
+            phones: Arc::clone(&state.phones),
+        }))
         .merge(home::routes(HomeState {
             runtime: Arc::clone(&state.runtime),
             phones: Arc::clone(&state.phones),

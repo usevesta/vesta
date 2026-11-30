@@ -17,7 +17,7 @@ use iroh::endpoint::{Connection, ConnectionError, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use jiff::{SignedDuration, Timestamp};
-use vesta_core::pairing::{PairingGrant, PhoneLink, PhoneRole};
+use vesta_core::pairing::{AwayState, LinkError, LinkEvent, PairingGrant, PhoneLink, PhoneRole};
 
 use super::{GuestReach, LinkHost, LinkOptions};
 use crate::away::RelayList;
@@ -282,6 +282,103 @@ async fn a_phone_reaches_its_home_through_the_relay_alone() {
 
     phone.close().await;
     home.stop().await;
+}
+
+/// A phone through the home's endpoint for away opens streams marked as
+/// from away, and its admins hear of its first use from away once, not on
+/// its next connection; at home its streams are not marked.
+#[tokio::test]
+async fn streams_from_away_say_so_and_the_first_use_is_told_once() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    let mut streams = home.host.api_streams().unwrap();
+    let mut events = PhoneLink::subscribe(&home.host);
+    let key = home.add(PhoneRole::Member).await;
+    let id = home.only_phone_id().await;
+
+    let mut used_away = 0;
+    for _ in 0..2 {
+        let phone = relay_only(key.clone(), &relays).await;
+        let conn = dial(&phone, home.through(&relay), ALPN_API).await.open();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"GET /api/v1/health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("the stream reaches the Hub's side")
+            .unwrap();
+        assert!(stream.is_from_away());
+        phone.close().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(event) = events.try_recv() {
+            if let LinkEvent::UsedAway(phone) = event {
+                assert_eq!(phone.id, id);
+                used_away += 1;
+            }
+        }
+    }
+    assert_eq!(used_away, 1, "told once");
+
+    let phone = at_home_endpoint(key).await;
+    let conn = dial(&phone, home.at_home(), ALPN_API).await.open();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"GET /api/v1/health HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let stream = tokio::time::timeout(Duration::from_secs(5), streams.recv())
+        .await
+        .expect("the stream reaches the Hub's side")
+        .unwrap();
+    assert!(!stream.is_from_away());
+    phone.close().await;
+    home.stop().await;
+}
+
+/// A home whose household switched use away from home off starts without
+/// its second endpoint (the relay never hears from it), says so, and comes
+/// on when switched on; a home with no relay has nothing to switch.
+#[tokio::test]
+async fn a_home_switched_off_starts_off_and_switches_on() {
+    let seen = Arc::new(Seen::default());
+    let (relays, _relay, _relay_guard) =
+        iroh::test_utils::run_relay_server_with_access(true, seen.clone())
+            .await
+            .unwrap();
+    let mut options = options(&relays);
+    options.away_switched_off = true;
+    let dir = options.data_dir.clone();
+    let host = LinkHost::start(options).await.unwrap();
+    assert_eq!(
+        PhoneLink::away(&host).await,
+        AwayState::Switched { on: false }
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(seen.admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    PhoneLink::switch_away(&host, true).await.unwrap();
+    assert_eq!(
+        PhoneLink::away(&host).await,
+        AwayState::Switched { on: true }
+    );
+    let away = host.away_endpoint().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), away.online())
+        .await
+        .expect("the home reaches the test relay");
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+
+    let plain = temp_dir();
+    let mut options = LinkOptions::new(&plain, "Test home");
+    options.bind = Some("127.0.0.1:0".parse().unwrap());
+    let host = LinkHost::start(options).await.unwrap();
+    assert_eq!(PhoneLink::away(&host).await, AwayState::NotOffered);
+    assert_eq!(
+        PhoneLink::switch_away(&host, true).await,
+        Err(LinkError::AwayNotOffered)
+    );
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(plain);
 }
 
 /// Senders through a relay that are not the home's phones get nothing

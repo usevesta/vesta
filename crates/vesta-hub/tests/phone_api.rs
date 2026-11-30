@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tower::ServiceExt;
 use vesta_core::{
-    CONFIRMED_BY_HEADER, Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp,
+    AwayState, CONFIRMED_BY_HEADER, Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp,
 };
 use vesta_hub::{Hub, HubOptions, MemoryLink, MemoryPinStore, Registry};
 
@@ -91,9 +91,31 @@ async fn home() -> (Hub, MemoryLink) {
 }
 
 async fn home_with(phones: Vec<Phone>) -> (Hub, MemoryLink) {
+    start_home(phones, None).await
+}
+
+/// [`home`], with the household's choice about away from home kept in
+/// `away_file`.
+async fn home_with_away_file(away_file: std::path::PathBuf) -> (Hub, MemoryLink) {
+    start_home(
+        vec![
+            phone(ADMIN, PhoneRole::Admin, None),
+            phone(MEMBER, PhoneRole::Member, None),
+            phone(GUEST, PhoneRole::Guest, Some(in_secs(3600))),
+        ],
+        Some(away_file),
+    )
+    .await
+}
+
+async fn start_home(
+    phones: Vec<Phone>,
+    away_file: Option<std::path::PathBuf>,
+) -> (Hub, MemoryLink) {
     let link = MemoryLink::with_phones(phones);
     let options = HubOptions {
         phone_link: Some(std::sync::Arc::new(link.clone())),
+        away_file,
         ..HubOptions::default()
     };
     let hub = Hub::start(
@@ -110,6 +132,18 @@ async fn home_with(phones: Vec<Phone>) -> (Hub, MemoryLink) {
 /// One HTTP connection from a phone, through its link.
 async fn http(link: &MemoryLink, id: &str) -> SendRequest<Body> {
     let io = link.open_stream(id).expect("the link refused the stream");
+    http_on(io).await
+}
+
+/// The same from away (the home's endpoint for away).
+async fn http_from_away(link: &MemoryLink, id: &str) -> SendRequest<Body> {
+    let io = link
+        .open_stream_from_away(id)
+        .expect("the link refused the stream from away");
+    http_on(io).await
+}
+
+async fn http_on(io: DuplexStream) -> SendRequest<Body> {
     let (sender, connection) = http1::handshake(TokioIo::new(io)).await.unwrap();
     tokio::spawn(async move {
         let _ = connection.await;
@@ -190,6 +224,18 @@ struct Socket {
 impl Socket {
     async fn open(link: &MemoryLink, id: &str) -> Self {
         let io = link.open_stream(id).expect("the link refused the stream");
+        Self::open_on(io).await
+    }
+
+    /// The same from away (the home's endpoint for away).
+    async fn open_from_away(link: &MemoryLink, id: &str) -> Self {
+        let io = link
+            .open_stream_from_away(id)
+            .expect("the link refused the stream from away");
+        Self::open_on(io).await
+    }
+
+    async fn open_on(io: DuplexStream) -> Self {
         let (ws, response) = tokio_tungstenite::client_async("ws://phone.invalid/api/v1/ws", io)
             .await
             .unwrap();
@@ -703,6 +749,222 @@ async fn the_phones_own_prompt_confirms_a_sensitive_command() {
         .unwrap();
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(rejected(&result, "confirmation_required"), "{result}");
+}
+
+/// Chooses the settings PIN with an admin phone; the home starts without
+/// one in these tests.
+async fn choose_pin(hub: Hub, link: &MemoryLink) -> Hub {
+    let hub = hub.with_pin_store(MemoryPinStore::cleared());
+    let mut admin = http(link, ADMIN).await;
+    let chosen = try_call(
+        &mut admin,
+        &Method::PUT,
+        "/api/v1/settings-pin",
+        Some(&json!({ "new": "73519264" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chosen.status, StatusCode::NO_CONTENT);
+    hub
+}
+
+/// From away, a door, gate or garage opens only with the phone's own
+/// prompt: a "yes" on a screen is not enough there (`phone_prompt_required`),
+/// at home it still is. With "Open doors only at home" on, nothing sensitive
+/// is done from away (`at_home_only`), and at home all is as before.
+#[tokio::test]
+async fn from_away_doors_take_the_phones_own_prompt_or_stay_shut() {
+    let (hub, link) = home().await;
+    link.offer_away(true);
+    let hub = choose_pin(hub, &link).await;
+    let mut away = Socket::open_from_away(&link, MEMBER).await;
+    let mut at_home = Socket::open(&link, MEMBER).await;
+
+    let result = away.command(GARAGE, open_cover(), true).await;
+    assert!(rejected(&result, "phone_prompt_required"), "{result}");
+    let result = away.command(DOOR, fire(), true).await;
+    assert!(rejected(&result, "phone_prompt_required"), "{result}");
+    // Everyday commands from away are as at home.
+    assert!(ok(&away.command(LIGHT, on(), false).await));
+    assert!(ok(&at_home.command(GARAGE, open_cover(), true).await));
+
+    let open = json!({ "request_id": "c-1", "target": GARAGE, "command": open_cover() });
+    let mut phone = http_from_away(&link, MEMBER).await;
+    let reply = post_command(&mut phone, &open, Some("biometrics")).await;
+    assert!(ok(&reply.json), "{}", reply.json);
+    // Biometrics only (the owner's decision 7): the phone's code does not
+    // count from away.
+    let by_code = json!({ "request_id": "c-0", "target": GARAGE, "command": open_cover() });
+    let reply = post_command(&mut phone, &by_code, Some("biometrics-or-code")).await;
+    assert!(
+        rejected(&reply.json, "phone_prompt_required"),
+        "{}",
+        reply.json
+    );
+
+    // An admin keeps doors for use at home.
+    let mut admin = http(&link, ADMIN).await;
+    let set = try_call(
+        &mut admin,
+        &Method::PUT,
+        "/api/v1/away",
+        Some(&json!({ "pin": "73519264", "doors_only_at_home": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set.status, StatusCode::OK);
+    assert_eq!(set.json["doors_only_at_home"], true);
+    let reply = post_command(&mut phone, &open, Some("biometrics")).await;
+    assert!(rejected(&reply.json, "at_home_only"), "{}", reply.json);
+    let result = away.command(GARAGE, open_cover(), true).await;
+    assert!(rejected(&result, "at_home_only"), "{result}");
+    assert!(ok(&at_home.command(GARAGE, open_cover(), true).await));
+    drop(hub);
+}
+
+/// "Use it away from home" and "Open doors only at home": admins read them;
+/// changing either takes the settings PIN; switching off reaches the link;
+/// a home whose build offers no relay has nothing to switch on.
+#[tokio::test]
+async fn the_away_switches_are_admin_settings_with_the_pin() {
+    let (hub, link) = home().await;
+    let hub = choose_pin(hub, &link).await;
+    let mut admin = http(&link, ADMIN).await;
+    let mut member = http(&link, MEMBER).await;
+
+    // No relay in this build: shown as not offered.
+    let read = call(&mut admin, Method::GET, "/api/v1/away").await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(
+        read.json,
+        json!({ "offered": false, "on": true, "doors_only_at_home": false })
+    );
+    let off = json!({ "pin": "73519264", "on": false });
+    let refused = try_call(&mut admin, &Method::PUT, "/api/v1/away", Some(&off))
+        .await
+        .unwrap();
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.error(), Some("away_not_offered"));
+
+    link.offer_away(true);
+    assert!(
+        call(&mut member, Method::GET, "/api/v1/away")
+            .await
+            .refused()
+    );
+    let member_off = try_call(&mut member, &Method::PUT, "/api/v1/away", Some(&off))
+        .await
+        .unwrap();
+    assert!(member_off.refused());
+    let no_pin = json!({ "on": false });
+    let refused = try_call(&mut admin, &Method::PUT, "/api/v1/away", Some(&no_pin))
+        .await
+        .unwrap();
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.error(), Some("pin_required"));
+    assert_eq!(link.away().await, AwayState::Switched { on: true });
+
+    let switched = try_call(&mut admin, &Method::PUT, "/api/v1/away", Some(&off))
+        .await
+        .unwrap();
+    assert_eq!(switched.status, StatusCode::OK);
+    assert_eq!(
+        switched.json,
+        json!({ "offered": true, "on": false, "doors_only_at_home": false })
+    );
+    assert_eq!(link.away().await, AwayState::Switched { on: false });
+    // Switched off, no stream from away is opened at all.
+    assert!(link.open_stream_from_away(MEMBER).is_none());
+    drop(hub);
+}
+
+/// The switches show what the link does, not only what was saved; from
+/// away, an admin's phone can make them stricter, never looser, PIN or not.
+#[tokio::test]
+async fn the_switches_follow_the_link_and_loosen_only_at_home() {
+    let (hub, link) = home().await;
+    let hub = choose_pin(hub, &link).await;
+    // Saved on, but the endpoint for away could not start: shown off, and
+    // "Yes" starts it.
+    link.offer_away(false);
+    let mut admin = http(&link, ADMIN).await;
+    let read = call(&mut admin, Method::GET, "/api/v1/away").await;
+    assert_eq!(
+        read.json,
+        json!({ "offered": true, "on": false, "doors_only_at_home": false })
+    );
+    let on = json!({ "pin": "73519264", "on": true });
+    let switched = try_call(&mut admin, &Method::PUT, "/api/v1/away", Some(&on))
+        .await
+        .unwrap();
+    assert_eq!(switched.status, StatusCode::OK);
+    assert_eq!(switched.json["on"], true);
+    assert_eq!(link.away().await, AwayState::Switched { on: true });
+
+    let mut away = http_from_away(&link, ADMIN).await;
+    for loosen in [
+        json!({ "pin": "73519264", "on": false }),
+        json!({ "doors_only_at_home": false }),
+    ] {
+        let refused = try_call(&mut away, &Method::PUT, "/api/v1/away", Some(&loosen))
+            .await
+            .unwrap();
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{loosen}");
+        assert_eq!(refused.error(), Some("at_home_only"));
+    }
+    assert_eq!(link.away().await, AwayState::Switched { on: true });
+    let tighten = json!({ "pin": "73519264", "doors_only_at_home": true });
+    let done = try_call(&mut away, &Method::PUT, "/api/v1/away", Some(&tighten))
+        .await
+        .unwrap();
+    assert_eq!(done.status, StatusCode::OK);
+    assert_eq!(done.json["doors_only_at_home"], true);
+    // At home, back again.
+    let loosen = json!({ "pin": "73519264", "doors_only_at_home": false });
+    let done = try_call(&mut admin, &Method::PUT, "/api/v1/away", Some(&loosen))
+        .await
+        .unwrap();
+    assert_eq!(done.status, StatusCode::OK);
+    assert_eq!(done.json["doors_only_at_home"], false);
+    drop(hub);
+}
+
+/// A home that keeps doors for use at home does so from its first request:
+/// the choice is read before any phone is served.
+#[tokio::test]
+async fn doors_kept_at_home_hold_from_the_first_request() {
+    let dir = std::env::temp_dir().join(format!("vesta-phone-api-away-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(vesta_hub::AWAY_FILE);
+    std::fs::write(
+        &path,
+        br#"{"schema_version":1,"on":true,"doors_only_at_home":true}"#,
+    )
+    .unwrap();
+    let (hub, link) = home_with_away_file(path).await;
+    link.offer_away(true);
+    let mut phone = http_from_away(&link, MEMBER).await;
+    let open = json!({ "request_id": "c-1", "target": GARAGE, "command": open_cover() });
+    let reply = post_command(&mut phone, &open, Some("biometrics")).await;
+    assert!(rejected(&reply.json, "at_home_only"), "{}", reply.json);
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The admins hear when a phone first uses the home from away.
+#[tokio::test]
+async fn admins_hear_a_phones_first_use_from_away() {
+    let (_hub, link) = home().await;
+    let mut admin = Socket::open(&link, ADMIN).await;
+    let member = link.phone(MEMBER).await.unwrap();
+    link.tell_used_away(member.clone());
+    let news = admin.news_within(Duration::from_secs(1)).await;
+    assert!(
+        news.iter().any(|value| value["type"] == "pairing_alert"
+            && value["kind"] == "used_away"
+            && value["phone"]["id"] == member.id.as_str()),
+        "{news:?}"
+    );
 }
 
 #[tokio::test]

@@ -92,11 +92,13 @@ use tracing_subscriber::EnvFilter;
 use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
+use vesta_hub::{AWAY_FILE, AwayChoice, read_away_choice};
 use vesta_hub::{
     ApiAuth, HomeFolder, Hub, HubOptions, JsonFileStore, LOGIN_CODE_TTL, MemoryLink, StateStorage,
     UiFiles, bind_loopback,
 };
 use vesta_hub::{JsonPinFile, MemoryPinStore, PinRecord, PinStore};
+use vesta_link::away::{RELAYS_ENV, RelayList, default_for_build};
 use vesta_link::lookup::{Announcer, Mdns};
 use vesta_link::{LinkHost, LinkOptions};
 
@@ -205,6 +207,15 @@ struct Args {
     /// trying VESTA out, not for a real home. Always on with `--dev`.
     #[arg(long)]
     demo_app: bool,
+
+    /// The relays phones use to reach this home away from home (it is then
+    /// on by default; an admin switches it off in Settings, Phones):
+    /// `default` (the project's list), `none`, or relay URLs separated by
+    /// commas (a household's own relay). Unset: the default list in a
+    /// release build, none in a debug build. `VESTA_RELAYS` says the same.
+    /// With `--home` or `--data-dir` only.
+    #[arg(long, value_name = "LIST")]
+    relays: Option<String>,
 }
 
 /// One-off tools; without one, the hub runs.
@@ -427,11 +438,22 @@ async fn start_link(
     dir: &Path,
     home_name: &str,
     dev: bool,
+    away: Away,
     announcer: Arc<dyn Announcer>,
 ) -> anyhow::Result<Arc<LinkHost>> {
     prepare_data_dir(dir, dev)?;
     let mut options = LinkOptions::new(dir, home_name);
     options.announcer = Some(announcer);
+    match &away.relays {
+        Some(relays) if away.choice.on => tracing::info!(
+            relays = ?relays.to_strings(),
+            "phones can use this home away from home, through these relays"
+        ),
+        Some(_) => tracing::info!("away from home is switched off for this home"),
+        None => tracing::info!("this build offers no relay: phones use this home at home only"),
+    }
+    options.away = away.relays;
+    options.away_switched_off = !away.choice.on;
     let host = LinkHost::start(options)
         .await
         .context("could not start the link for phones")?;
@@ -440,6 +462,38 @@ async fn start_link(
         "phones can be added to this home, and use it through the link"
     );
     Ok(Arc::new(host))
+}
+
+/// What the link starts with for away from home: the relays this build
+/// offers and the household's choice.
+struct Away {
+    relays: Option<RelayList>,
+    choice: AwayChoice,
+}
+
+impl Away {
+    /// The relays for this build (`--relays`, else `VESTA_RELAYS`, else
+    /// the default list in a release build and none in a debug one or with
+    /// `--dev`), and the choice kept at `path`.
+    fn for_home(args: &Args, path: &Path) -> anyhow::Result<Self> {
+        let requested = args
+            .relays
+            .clone()
+            .or_else(|| std::env::var(RELAYS_ENV).ok());
+        let relays = default_for_build(offers_by_default(args), requested.as_deref())
+            .context("--relays (or VESTA_RELAYS) must be `default`, `none` or https relay URLs")?;
+        Ok(Self {
+            relays,
+            choice: read_away_choice(path),
+        })
+    }
+}
+
+/// Whether this run offers the default relays unless told otherwise: a
+/// release build, not for development (`--dev`). No development run ever
+/// reaches a real relay unless someone asks.
+fn offers_by_default(args: &Args) -> bool {
+    !cfg!(debug_assertions) && !args.dev
 }
 
 /// `--dev` and `--demo-app` offer a made-up app, so "connect an app" can
@@ -556,7 +610,8 @@ async fn start_home(
         args.port.unwrap_or(hub_settings.port),
     );
     let name = folder.name_for_phones().to_owned();
-    let link = start_link(dir, &name, false, announcer).await?;
+    let away = Away::for_home(args, &folder.away_path())?;
+    let link = start_link(dir, &name, false, away, announcer).await?;
     let mut options = options(args)?;
     options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
     tracing::info!(dir = %dir.display(), "the home's files and the devices' state are kept here");
@@ -587,7 +642,8 @@ async fn start_from_files(
 
     let link = match &args.data_dir {
         Some(dir) => {
-            let link = start_link(dir, &args.home_name, args.dev, announcer).await?;
+            let away = Away::for_home(args, &dir.join(AWAY_FILE))?;
+            let link = start_link(dir, &args.home_name, args.dev, away, announcer).await?;
             if args.dev {
                 // Sign-in is off, so any program on this machine can add a
                 // phone (even one that can change settings) to this
@@ -599,6 +655,7 @@ async fn start_from_files(
                 );
             }
             options.phone_link = Some(Arc::clone(&link) as Arc<dyn vesta_core::PhoneLink>);
+            options.away_file = Some(dir.join(AWAY_FILE));
             Some(link)
         }
         None => None,
@@ -633,6 +690,29 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    /// `--relays` names what the link offers away from home; a debug build
+    /// (this test) offers nothing unless asked, and a value that is not a
+    /// relay is refused rather than ignored.
+    #[test]
+    fn relays_are_offered_only_when_asked_in_a_debug_build() {
+        let path = std::env::temp_dir().join("vesta-hubd-no-away-file.json");
+        let away = |extra: &[&str]| {
+            let mut argv = vec!["vesta-hubd", "--home", "h"];
+            argv.extend_from_slice(extra);
+            Away::for_home(&Args::try_parse_from(argv).unwrap(), &path)
+        };
+        // Whatever the environment of the test run says otherwise.
+        let own = away(&["--relays", "https://relay.example"]).unwrap();
+        assert_eq!(own.relays.unwrap().to_strings(), ["https://relay.example/"]);
+        assert!(own.choice.on, "on by default");
+        assert!(away(&["--relays", "none"]).unwrap().relays.is_none());
+        assert!(away(&["--relays", "default"]).unwrap().relays.is_some());
+        assert!(away(&["--relays", "http://relay.example"]).is_err());
+        // `--dev` never offers them by default, not even in a release build.
+        let dev = Args::try_parse_from(["vesta-hubd", "--dev", "--data-dir", "d"]).unwrap();
+        assert!(!offers_by_default(&dev));
+    }
 
     #[test]
     fn cli_is_consistent() {
