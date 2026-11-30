@@ -1728,6 +1728,7 @@ async fn tick_loop(shared: Arc<Shared>) {
 }
 
 mod away_endpoint;
+mod invites;
 
 use away_endpoint::AwayCtl;
 
