@@ -79,17 +79,54 @@ fn what_the_household_may_set() {
     // An entry the driver cannot read offers nothing.
     assert!(v2c.settings(&json!({ "host": "" })).is_empty());
     // Every word in both languages.
+    let english = [SITE_USER_MENU_EN, SITE_API_MENU, SITE_KEY_BUTTON_EN];
+    let spanish = [SITE_API_MENU, SITE_KEY_BUTTON_ES];
     for setting in v2c.settings(&plain) {
         for text in std::iter::once(&setting.label).chain(&setting.help) {
             assert!(!text.en.trim().is_empty() && !text.es.trim().is_empty());
-            // A website's own label is quoted as it is; VESTA's own words
-            // never say "token".
-            for words in [&text.en, &text.es] {
-                let own = words.replace("“Get token”", "").replace("«Get token»", "");
+            // Only the website's own labels are quoted, each as the website
+            // shows it in that language; VESTA's own words never say "token".
+            for (words, open, close, labels) in [
+                (&text.en, '“', '”', &english[..]),
+                (&text.es, '«', '»', &spanish[..]),
+            ] {
+                let (quoted, own) = quotes(words, open, close);
+                // Each on one line on screen: no plain space inside a quote.
+                assert!(quoted.iter().all(|q| !q.contains(' ')), "{words}");
+                assert!(
+                    quoted
+                        .iter()
+                        .all(|q| labels.contains(&as_written(q).as_str())),
+                    "{words}"
+                );
+                assert!(!own.contains(['“', '”', '«', '»', '"']), "{words}");
                 assert!(!own.to_lowercase().contains("token"), "{words}");
             }
         }
     }
+    // The way to the key: every label on it, in the website's order. In
+    // Spanish the first step is the person's own user, said, not quoted.
+    let path = &key_help()[2];
+    let written = |quoted: Vec<&str>| quoted.into_iter().map(as_written).collect::<Vec<_>>();
+    assert_eq!(written(quotes(&path.en, '“', '”').0), english);
+    assert_eq!(written(quotes(&path.es, '«', '»').0), spanish);
+    assert!(path.es.starts_with("Pulsa en tu usuario "), "{}", path.es);
+}
+
+/// What a sentence quotes between `open` and `close`, and its own words.
+fn quotes(words: &str, open: char, close: char) -> (Vec<&str>, String) {
+    let mut quoted = Vec::new();
+    let mut own = String::new();
+    let mut rest = words;
+    while let Some(start) = rest.find(open) {
+        own.push_str(&rest[..start]);
+        let inside = &rest[start + open.len_utf8()..];
+        let end = inside.find(close).expect("every quote is closed");
+        quoted.push(&inside[..end]);
+        rest = &inside[end + close.len_utf8()..];
+    }
+    own.push_str(rest);
+    (quoted, own)
 }
 
 #[test]
@@ -275,4 +312,10 @@ async fn an_entry_without_its_id_learns_it_from_the_charger() {
         .apply(&gone, &[change("cloud_key", secret(RIGHT_KEY))])
         .unwrap();
     assert_eq!(v2c.check(&gone, after).await, Err(SettingRefusal::Offline));
+}
+
+/// A quoted label as the website writes it (a sentence keeps it on one line
+/// with no-break spaces).
+fn as_written(quoted: &str) -> String {
+    quoted.replace('\u{a0}', " ")
 }
