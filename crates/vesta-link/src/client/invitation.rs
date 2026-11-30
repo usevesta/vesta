@@ -491,7 +491,7 @@ fn closed(conn: &Connection) -> InvitationError {
 /// link's relays alone, no IP transport, no tickets, no address lookup, no
 /// captive-portal check, relay names resolved keeping global addresses
 /// only.
-async fn endpoint(
+pub(crate) async fn endpoint(
     key: SecretKey,
     relays: &RelayList,
     options: &ClientOptions,

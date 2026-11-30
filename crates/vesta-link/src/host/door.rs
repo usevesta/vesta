@@ -142,13 +142,18 @@ impl Shared {
     /// Whether `key` may never answer or use the invitation behind `door`:
     /// the home's own key, the door's, one of the home's phones (a guest
     /// whose time is over included), one removed in this run, or one that
-    /// answered another invitation.
-    fn refused_at(&self, state: &State, door: &Door, key: &EndpointId) -> bool {
+    /// answered another invitation. The phone that answered this one was
+    /// checked when it did, and stays welcome at its door (it becomes one
+    /// of the home's phones when it is let in) unless it was removed since.
+    pub(super) fn refused_at(&self, state: &State, door: &Door, key: &EndpointId) -> bool {
+        if state.invites.claimant(&door.id) == Some(*key) {
+            return state.denied.contains(key);
+        }
         *key == self.home_key
             || *key == door.key
             || state.store.has_key(key)
             || state.denied.contains(key)
-            || (state.invites.claimed_by(key) && state.invites.claimant(&door.id) != Some(*key))
+            || state.invites.claimed_by(key)
     }
 }
 
@@ -488,6 +493,9 @@ impl InviteCtl {
 /// Accepts at the door until its invitation leaves the book.
 async fn run_door(endpoint: Endpoint, shared: Arc<Shared>, door: Arc<Door>) {
     let mut changes = shared.invite_changes.subscribe();
+    // Look once now: whatever changed before this task first ran (it was
+    // cancelled in the meantime, say) is in the book, not in the watch.
+    changes.mark_changed();
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
@@ -717,7 +725,19 @@ async fn status(
                 value: Bytes(*value),
             },
             StatusNow::LetIn { role, guest_until } => {
-                let home_id = shared.lock().store.home_id().to_owned();
+                // Only while it is still one of the home's phones: one
+                // removed before it came for this learns nothing.
+                let home_id = {
+                    let now = shared.clock.now();
+                    let mut state = shared.lock();
+                    let current = !state.denied.contains(&remote)
+                        && state.store.by_key(&remote, now).is_some();
+                    current.then(|| state.store.home_id().to_owned())
+                };
+                let Some(home_id) = home_id else {
+                    conn.close(VarInt::from_u32(close::REMOVED), b"");
+                    return;
+                };
                 DoorAnswer::LetIn {
                     home: shared.home_key,
                     home_id,
@@ -798,4 +818,16 @@ impl Shared {
         }
         seen
     }
+}
+
+/// Tests only: a door with no endpoint, for its gate and its refusals.
+#[cfg(test)]
+pub(super) fn tests_door(id: &str, key: EndpointId) -> Door {
+    Door::new(id.to_owned(), key, None)
+}
+
+/// Tests only: the phone that answered, as the gate sees it.
+#[cfg(test)]
+pub(super) fn tests_set_claimant(door: &Door, key: EndpointId) {
+    door.set_claimant(Some(key));
 }

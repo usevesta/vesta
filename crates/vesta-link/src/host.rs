@@ -1955,13 +1955,16 @@ async fn tick_loop(shared: Arc<Shared>) {
         }
         // The gate's copy follows the list, whatever changed it.
         shared.refresh_gate(state, now);
-        // Invitations whose time is over, and their doors.
+        // Invitations whose time is over, and their doors (each looks
+        // again when told, announced or not).
+        let open = state.invites.len();
         let ended = state.invites.sweep(now, shared.clock.monotonic());
+        let swept = state.invites.len() != open;
         if let Err(err) = state.invites.flush() {
             tracing::debug!("could not save the invitations yet: {err}");
         }
         drop(guard);
-        if !ended.is_empty() {
+        if swept {
             shared.tell(ended);
         }
         if changed {
@@ -1980,6 +1983,8 @@ use away_endpoint::AwayCtl;
 // feature's.
 #[cfg(all(test, feature = "client"))]
 mod gate_tests;
+#[cfg(all(test, feature = "client"))]
+mod invite_tests;
 
 #[cfg(test)]
 mod tests {

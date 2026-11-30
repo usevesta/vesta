@@ -28,9 +28,38 @@ const HOME: &[u8] = b"vesta invite home v1";
 
 /// A fresh value from the operating system's CSPRNG.
 pub(crate) fn random_value() -> Result<Value, RandomError> {
+    #[cfg(test)]
+    if let Some(value) = fixed::next() {
+        return Ok(value);
+    }
     let mut value = [0u8; VALUE_LEN];
     crate::os_random(&mut value)?;
     Ok(value)
+}
+
+/// Tests only: values [`random_value`] hands out instead of random ones,
+/// in order, on the thread that set them (a test on tokio's
+/// current-thread runtime runs the door and the phone there), so a test
+/// of a party in the middle is decided by its inputs, not by one chance in
+/// a million.
+#[cfg(test)]
+pub(crate) mod fixed {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use super::Value;
+
+    thread_local! {
+        static VALUES: RefCell<VecDeque<Value>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    pub(crate) fn push(values: impl IntoIterator<Item = Value>) {
+        VALUES.with(|queue| queue.borrow_mut().extend(values));
+    }
+
+    pub(super) fn next() -> Option<Value> {
+        VALUES.with(|queue| queue.borrow_mut().pop_front())
+    }
 }
 
 /// `c = SHA-256("vesta invite commit v1" ‖ h)`: what the door sends before
