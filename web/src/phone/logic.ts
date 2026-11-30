@@ -81,6 +81,38 @@ export function sayNotAnswering(since: number | null, now: number): boolean {
   return since !== null && now - since >= QUIET_MS
 }
 
+/**
+ * How long the home must be reached the long way (through one of its
+ * relays) before the phone says so: a connection that becomes direct
+ * within moments needs no word.
+ */
+export const LONG_WAY_MS = 10_000
+
+/** Say "reaching <home> the long way" only once it has lasted a while. */
+export function sayLongWay(since: number | null, now: number): boolean {
+  return since !== null && now - since >= LONG_WAY_MS
+}
+
+/**
+ * What to say under "can't reach <home> right now", from whether the home
+ * can be reached away from home (as it last told this phone): check the
+ * internet when it can; "only at home" when it cannot; and, on an admin's
+ * phone, how to turn it on again when an admin switched it off.
+ */
+export function unreachableWords(home: Pick<PhoneHome, 'reach' | 'role'>): {
+  readonly body: 'body' | 'homeOnly'
+  readonly adminHint: boolean
+} {
+  switch (home.reach) {
+    case 'anywhere':
+      return { body: 'body', adminHint: false }
+    case 'switched_off':
+      return { body: 'homeOnly', adminHint: home.role === 'admin' }
+    case 'home_only':
+      return { body: 'homeOnly', adminHint: false }
+  }
+}
+
 /** What to call a home: its name, or the words for "your home" when it sent none. */
 export function homeName(home: Pick<PhoneHome, 'name'> | null | undefined, yourHome: string): string {
   const name = home?.name.trim() ?? ''

@@ -1,3 +1,4 @@
+import type { RejectReason } from '@/api/generated'
 import type { CommandFailure, PhoneRefusal } from '@/live/live-client'
 
 /** Translation keys for failed commands. Every one takes `{{name}}` except `notConnected`. */
@@ -16,6 +17,8 @@ export type CommandErrorKey =
   | 'commandError.phoneNotRecognised'
   | 'commandError.phoneCannotCheck'
   | 'commandError.homeTooOld'
+  | 'commandError.atHomeOnly'
+  | 'commandError.phonePromptRequired'
   | 'ev.hours.saveFailed'
 
 /** Plain-language message for why a command did not happen. */
@@ -36,9 +39,7 @@ export function commandErrorKey(
     case 'no_response':
       return 'widget.commandFailed'
     case 'rejected':
-      return failure.rejectReason === 'confirmation_required'
-        ? 'commandError.confirmationRequired'
-        : 'commandError.notAllowed'
+      return rejectedKey(failure.rejectReason)
     case 'device':
       return 'commandError.device'
     case 'not_connected':
@@ -66,5 +67,20 @@ function phoneRefusalKey(refusal: PhoneRefusal | undefined): CommandErrorKey {
     case 'cannot_check':
     case undefined:
       return 'commandError.phoneCannotCheck'
+  }
+}
+
+/** Why the home refused a command, in plain words. */
+function rejectedKey(reason: RejectReason | undefined): CommandErrorKey {
+  switch (reason) {
+    case 'confirmation_required':
+      return 'commandError.confirmationRequired'
+    case 'at_home_only':
+      return 'commandError.atHomeOnly'
+    case 'phone_prompt_required':
+      return 'commandError.phonePromptRequired'
+    case 'not_allowed':
+    case undefined:
+      return 'commandError.notAllowed'
   }
 }

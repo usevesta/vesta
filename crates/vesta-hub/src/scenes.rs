@@ -268,6 +268,7 @@ async fn run_step(
             // Scenes never hold a sensitive step (checked above and when
             // saved).
             Confirmation::None,
+            false,
         )
         .await
         .map_err(StepError::Command)

@@ -87,6 +87,20 @@ export const en = {
     display: 'This screen',
   },
   phones: {
+    // Away from home (away-from-home.md, sections 2 and 3).
+    away: {
+      title: 'Use it away from home',
+      body: "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, its messages pass through a computer on the internet. It can't read them, but it can see when your home and your phones are online.",
+      notOffered: 'This home can only be used at home, on its Wi-Fi.',
+      doorsTitle: 'Open doors only at home',
+      doorsBody:
+        "From away, doors, gates and the garage stay shut, even for a phone that confirms it's you. Everything else still works.",
+      pinTitle: 'Change how this home is used away from home',
+      pinBody: 'Type the settings PIN to change it.',
+      failed: "That couldn't be changed. Please try again.",
+      atHomeOnly: "This can only be changed at home, on the wall panel or on this phone on the home's Wi-Fi.",
+    },
+    usedAway: '{{name}} was just used away from home for the first time.',
     title: 'Phones',
     description: 'Phones and tablets that can use your home.',
     add: 'Add a phone',
@@ -390,6 +404,8 @@ export const en = {
       "{{name}} wasn't opened: this phone couldn't confirm it's you. Check in the phone's settings that VESTA may use face or fingerprint unlock. You can still do this from the wall panel, or with your key or remote as always.",
     homeTooOld:
       "{{name}} wasn't opened: your home needs an update before doors can be opened from this phone. You can still do this from the wall panel.",
+    atHomeOnly: '{{name}} can only be opened at home.',
+    phonePromptRequired: 'To open {{name}} from away, use the VESTA app on your phone: it checks it’s you first.',
   },
   // The sentence in the phone's own face or fingerprint prompt.
   phoneConfirm: {
@@ -709,8 +725,10 @@ export const en = {
       origin: {
         charger: 'Hours read from the charger {{age}}',
         saved: 'Hours saved from this screen {{age}}',
+        sent: "Hours sent from this screen {{age}}. The charger hasn't confirmed them yet: open them again in a minute to check.",
         restoredCharger: 'Last known hours, read from the charger {{age}}',
         restoredSaved: 'Last known hours, saved from this screen {{age}}',
+        restoredSent: "Last known hours, sent from this screen {{age}}. The charger hadn't confirmed them.",
       },
       justNow: 'just now',
       checking: "Checking the charger's hours…",
@@ -891,8 +909,13 @@ export const en = {
     },
     unreachable: {
       title: "Can't reach {{name}} right now",
-      body: 'This phone keeps trying. For now it only works at home, on the same Wi-Fi.',
+      // The home can be used away from home.
+      body: "This phone keeps trying. Check that it has internet. If it does, the wall panel may be off, or there may be no internet at home.",
+      // An admin switched it off (or the home never offered it).
+      homeOnly: 'This phone keeps trying. For now, {{name}} can only be used at home, on its Wi-Fi.',
+      homeOnlyAdmin: 'To use {{name}} from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones.',
     },
+    longWay: 'Reaching {{name}} the long way. It may be a little slower.',
     settingUp: {
       title: '{{name}} is still being set up',
       body: 'Finish setting it up on the wall panel, then come back.',
@@ -947,6 +970,7 @@ export const en = {
     },
     done: {
       hint: 'All set. To change anything later, tap the gear at the top of the screen.',
+      away: "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, its messages pass through a computer on the internet. It can't read them, but it can see when your home and your phones are online. To turn this off: Settings, Phones, Use it away from home.",
       ok: 'OK',
     },
     problem: {

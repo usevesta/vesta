@@ -120,12 +120,16 @@ The home keeps the endpoint it has today, unchanged: `RelayMode::Disabled`, the 
 - **`AGENTS.md`:** it meets the appliance promise. Rule 8, "secure by default", now means the gate, the pools and pairing at home only, no longer that nothing leaves the home network until someone decides.
 
 **The household is told, once and plainly.** At the end of the first run, a sentence and where to change it, not a question:
-- **en:** "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, a service on the internet passes its messages along. It can't read them, but it can see when your home and your phones are online. To turn this off: Settings, Phones, Use it away from home."
-- **es:** "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, un servicio en internet le hace llegar los mensajes. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles. Para desactivarlo: Ajustes, Móviles, Usar fuera de casa."
+- **en:** "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, its messages pass through a computer on the internet. It can't read them, but it can see when your home and your phones are online. To turn this off: Settings, Phones, Use it away from home."
+- **es:** "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, sus mensajes pasan por un ordenador en internet. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles. Para desactivarlo: Ajustes, Móviles, Usar fuera de casa."
 
 **The switch stays in Settings.** On the panel it takes the settings PIN, and from a phone it is for admins, like the other settings. It reads:
-- **en:** "Use it away from home". "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, a service on the internet passes its messages along. It can't read them, but it can see when your home and your phones are online."
-- **es:** "Usar fuera de casa". "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, un servicio en internet le hace llegar los mensajes. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles."
+- **en:** "Use it away from home". "Phones added to this home can use it from anywhere with internet. When a phone can't reach your home directly, its messages pass through a computer on the internet. It can't read them, but it can see when your home and your phones are online."
+- **es:** "Usar fuera de casa". "Los móviles añadidos a esta casa pueden usarla desde cualquier sitio con internet. Cuando un móvil no puede llegar directamente a tu casa, sus mensajes pasan por un ordenador en internet. No puede leerlos, pero sí ve cuándo están conectados tu casa y tus móviles."
+
+From away, a phone can only make the two switches stricter (the fourth pull request's code review). Switching this one off, or letting doors open from away again, is refused there with:
+- **en:** "This can only be changed at home, on the wall panel or on this phone on the home's Wi-Fi."
+- **es:** "Esto solo se puede cambiar en casa, en la pantalla o en este móvil con el wifi de casa."
 
 **Switching it:**
 - **Off:** the home first tells its connected phones that it has no relay any more, then stops the second endpoint. Connections at home are untouched. Phones that were not connected keep trying the relay where the home no longer is, until they next connect at home, so that relay keeps seeing their key and address. Their attempts through a relay that has not answered for an hour back off to once every 10 minutes.
@@ -199,7 +203,7 @@ The home's key is in every code the panel shows. So anyone who once photographed
     - The phone's proxy removes every `vesta-` header the page sends.
     - The home reads that header only on a phone's link (`Confirmation::PhoneBiometrics`). Anything else is a "yes" on screen (`Confirmation::OnScreen`) or nothing.
   - **It fails closed.** A cancel, a face or finger not recognised, nothing set up, a lockout, or an answer the page does not know: nothing is sent.
-  - **Biometrics only, by default.** The phone's screen-lock code standing in for it is the owner's decision (pending): one constant, `PHONE_CODE_ALLOWED`, off. What each choice allows is in the next paragraph.
+  - **Biometrics only** ([decision 7](#decisions-taken-by-the-owner-2026-11-30), the owner's, 2026-11-30): the phone's screen-lock code never stands in for it. One constant, `PHONE_CODE_ALLOWED`, off, offered as a setting nowhere. What each choice allows is in the next paragraph.
   - **Where there is no prompt** (the app on a computer, a browser, the wall panel), the on-screen "yes" still confirms, as before. The fourth pull request refuses that from away.
   - **It is still the app's word.** The home cannot tell whether a face or a finger was checked: a copied key, or an app built to lie, sends the same header without any prompt.
 
@@ -241,7 +245,7 @@ The home's key is in every code the panel shows. So anyone who once photographed
   - the role (guests have no sensitive commands);
   - removal, which takes effect at once wherever the phone is (the gate ignores it, the hook refuses it);
   - the admins' notice of a phone's first use from away;
-  - an admin's switch to keep these commands for use at home ("Open doors only at home", off by default: the home tells a request from away by the path in use and refuses the command; see the limit on QUIC migration above).
+  - an admin's switch to keep these commands for use at home ("Open doors only at home", off by default: the home refuses the command on a connection from away, that is one through its endpoint for away, since its own endpoint takes phones only on the home network; see the limit on QUIC migration above).
 
   **What the hardware-bound confirmation would take** (a plan, not built; `pairing.md`, Planned hardening):
   1. At pairing, at home, the phone makes a second key: P-256, in the Secure Enclave on iOS (`kSecAttrTokenIDSecureEnclave`, access control `.biometryCurrentSet`), or in StrongBox or the TEE on Android (`setUserAuthenticationRequired`, a strong biometric for every use). It registers the public half with the home.
@@ -337,7 +341,7 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 |---|---|---|
 | Connected through plan B for more than 10 s (a quiet line under the home's name, gone when a direct path takes over) | "Reaching {{name}} the long way. It may be a little slower." | "Llegando a {{name}} por el camino largo. Puede ir algo más lento." |
 | Cannot reach the home, and the home can be used away from home | "Can't reach {{name}} right now" (as now). "This phone keeps trying. Check that it has internet. If it does, the wall panel may be off, or there may be no internet at home." | "Ahora mismo no se puede conectar con {{name}}" (as now). "Este móvil lo sigue intentando. Comprueba que tiene internet. Si lo tiene, puede que la pantalla de casa esté apagada o que en casa no haya internet." |
-| Cannot reach the home, and an admin has switched "Use it away from home" off (the phone knows because the home told it it has no relay) | "Can't reach {{name}} right now". "This phone keeps trying. For now, {{name}} can only be used at home, on its Wi-Fi." On an admin's phone, also: "To use it from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones." | "Ahora mismo no se puede conectar con {{name}}". "Este móvil lo sigue intentando. Por ahora, {{name}} solo se puede usar en casa, con su wifi." En el móvil de un administrador, también: "Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles." |
+| Cannot reach the home, and an admin has switched "Use it away from home" off (the phone knows because the home told it it has no relay) | "Can't reach {{name}} right now". "This phone keeps trying. For now, {{name}} can only be used at home, on its Wi-Fi." On an admin's phone, also: "To use {{name}} from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones." | "Ahora mismo no se puede conectar con {{name}}". "Este móvil lo sigue intentando. Por ahora, {{name}} solo se puede usar en casa, con su wifi." En el móvil de un administrador, también: "Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles." |
 | A door, gate or garage pressed from away while an admin keeps them for use at home ("Open doors only at home", off by default) | "{{door}} can only be opened at home." | "{{door}} solo se puede abrir en casa." |
 | The phone's biometric prompt before a sensitive command | "Confirm it's you to open {{door}}" (a lock or a charger: "Confirm it's you to unlock {{name}}"; its button: "Cancel") | "Confirma que eres tú para abrir {{door}}" ("Confirma que eres tú para desbloquear {{name}}"; "Cancelar") |
 | The phone has no face or fingerprint set up (biometrics only) | "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always." | "Este móvil no puede confirmar que eres tú: configura el desbloqueo con la cara o la huella en sus ajustes y vuelve a abrir VESTA. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre." |
@@ -481,7 +485,7 @@ Each is one pull request with its tests, in this order.
    - **For a household:** nothing yet: the apps do not pass `away`.
    - **Tests:** CI tests 9 to 11, and a home with no internet (relay unreachable, its name not resolving).
    - **Needs the owner:** decision 1 (taken).
-   - **Built** (`pairing.md`, "Implementation status"). The test relay's own access control counts who the relay hears from, so "switched off, the relay never hears from the home" is checked at the relay. With the second endpoint, a connection at home can no longer gain a relayed path, so the guests' path rule of the first pull request only matters for `GuestReach::AtHome`.
+   - **Built** (`pairing.md`, "Implementation status"). The test relay's own access control counts who the relay hears from, so "switched off, the relay never hears from the home" is checked at the relay. With the second endpoint, a connection at home can no longer gain a relayed path, so the guests' path rule of the first pull request only matters for `GuestReach::AtHome`. (The fourth pull request applies the same rule to every phone on the home's own endpoint.)
 
 3. **The phone: home network first, plan B after.**
    - The head start, and the home network tried on Wi-Fi or Ethernet only.
@@ -504,10 +508,10 @@ Each is one pull request with its tests, in this order.
 
 3b. **The phone's biometric prompt** (asked for after the third, before the fourth).
    - The system's prompt before a sensitive command, on Android and iOS, through Tauri's biometric plugin called from Rust; the app sends the command itself only on success, with a header the page cannot send.
-   - Biometrics only by default (`PHONE_CODE_ALLOWED`), the owner's decision pending; both sets of words written.
+   - Biometrics only (`PHONE_CODE_ALLOWED` off; the owner's decision 7); both sets of words written.
    - The home records how a command was confirmed (`Confirmation`), for the fourth pull request to refuse anything but the phone's prompt from away.
    - **Tests:** the home's route and the header only from a phone's link; the proxy dropping the page's `vesta-` headers; the app's answers failing closed; the page's path through the phone.
-   - **Built** (`pairing.md`, "Implementation status"). Not run on a phone here: building the Android app fetches `androidx.biometric` from Google's Maven (a binary), which this work does not download; the owner's real test does.
+   - **Built** (`pairing.md`, "Implementation status"). Built into both debug APKs in the fourth pull request (Gradle fetches `androidx.biometric` from Google's Maven as part of the ordinary build); not run on a phone yet: the owner's real test does.
    - **Next, proposed:** tie the check to the faces and fingers set up when the phone joined (section 3, "What biometrics only does not stop yet"). It adds a prompt to joining a home and Swift of the app's own on iOS.
 
 4. **The switch, the doors and the words.**
@@ -519,6 +523,43 @@ Each is one pull request with its tests, in this order.
    - `network_change` and the kind of network from Android's callbacks (tablet and phone); the JNI context for iroh's DNS on Android.
    - **Tests:** CI test 5, web unit tests, end-to-end against `vesta-hubd`, `apps/tauri` unit tests.
    - **Needs the owner:** decisions 2, 3, 4 and 6 (taken).
+   - **Built** (`pairing.md`, "Implementation status"). Where it differs or adds:
+     - **The household's choice** lives in `away.json` in the home's folder (`vesta-hub`'s `away.rs`), read before the link starts.
+       - No file: on, doors from away.
+       - A file this version cannot read: off, and doors only at home. A damaged file never opens the home to the internet.
+       - `GET`/`PUT /api/v1/away` are admin settings, and changing either switch takes the settings PIN.
+       - Saved, then live: the file is put back if the link cannot switch.
+       - Read before the first phone is served (`HubOptions::away_file`): doors kept at home hold from the first request after a restart.
+       - What the switches show is what the link does: an endpoint for away that could not start shows as off, and "Yes" starts it again.
+       - **From away, an admin's phone can only make them stricter.** Switching use away from home off, or doors from away back on, is refused there (`at_home_only`, before the PIN is asked): the first would cut the phone's own connection halfway, and a copied key with the PIN must not undo the second. It is done on the wall panel or on a phone at home.
+     - **"From away"** means a connection that came in on the home's endpoint for away. Through it, a phone stays "from away" even after its path turns direct.
+       - **The home's own endpoint is for the home network only**, whoever the phone is: the gate checks the path at the handshake (`close::HOME_ONLY` otherwise), and the home closes the connection once none of its paths is on the home network any more (the rule guests kept at home already had; a global IPv6 address in the home's own /64 counts). Without it, a phone that reached that endpoint from the internet (a global IPv6 address the router lets in) would count as at home and skip the rules below; the code review found it. A phone that walks out with its connection open is cut off and comes back through the endpoint for away, "from away".
+       - **Not seen:** a path QUIC migrates to a new address (section 3's limit).
+       - **Stricter than needed:** a phone on plan B at home (an iPhone without "Local Network", a Wi-Fi that keeps devices apart) is "from away" there too: its own prompt opens doors, a "yes" on a screen does not.
+     - **Sensitive commands from away** are refused in two cases:
+       - when an admin keeps doors for use at home (`at_home_only`);
+       - unless the phone's own prompt confirmed them with a face or a finger (`phone_prompt_required`; a "yes" on a screen is not enough from away, nor the phone's code: decision 7).
+
+       The phone asks its prompt before it learns that doors are kept at home, so the person may confirm and then hear "can only be opened at home". The phone's check is still the app's word, and is not yet tied to the faces and fingers set up at joining (section 3). Both are as they stand today.
+     - **Which relays a build offers** is decided in one place, `away::default_for_build`:
+       - `vesta-hubd --relays default|none|URL,…` (or `VESTA_RELAYS`);
+       - the app with the hub: `VESTA_RELAYS` from its run, and on Android from its build too (a tablet has no environment of its own);
+       - `--dev` offers none unless asked, in any build;
+       - a value that is not a relay list: `vesta-hubd` refuses to start; the app offers no relay and logs why, and phones still use the home at home (`AGENTS.md`, rule 7).
+     - **The first use from away** is kept per phone (`clients.json`, `used_away`, optional), so admins hear it once. A restart before it is saved tells them once more, never not at all.
+     - **The network in use on Android:**
+       - The panel plugin follows `ConnectivityManager`'s default network (`NetworkWatch.kt`, `ACCESS_NETWORK_STATE`), and every Wi-Fi or Ethernet network. It says "mobile data" only while none of those is connected: a home whose internet is down leaves the phone on its Wi-Fi with mobile data in use, and there the home network is still tried first. Whether Android then sends to the home network (it sends through the network in use unless told otherwise) is for the real test.
+       - The phone's app tells its proxy the kind of network.
+       - The tablet's home has both its endpoints look at their paths again (`LinkHost::network_change`).
+       - iOS does not report it yet: there the phone tries its home network first everywhere, as before.
+     - **Left as they are** (the code review's smaller points):
+       - The first use from away is marked before anyone hears it: an admin whose panel is not connected at that moment does not hear it later.
+       - An admin's own phone hears about its own first use from away.
+       - The switches are read when Settings, Phones opens; another admin's change meanwhile shows when it opens again.
+       - A home that offers no relay (`--relays none`, a debug build) and one switched off look the same to a phone: an admin's phone there is told to turn on a switch the panel does not show.
+     - **iroh's DNS on Android** needs the app's JNI context. Tauri's window layer (tao) initialises the same `ndk-context` crate iroh's resolver reads, when the activity starts, so nothing is added: the alternative, `iroh::dns::install_android_jni_context`, is `unsafe`.
+       - The day the hub starts from its service without the panel (`android-hub.md`), this must be looked at again.
+       - The owner's real test shows whether relay names resolve on the tablet and the phone.
 
 5. **The real test** above, with its numbers written into this document, and the fixes it calls for.
    - **Tests:** by hand.
@@ -555,6 +596,10 @@ The owner read the six decisions and answered them. Three go against the recomme
    - **What n0 says:** the public relays are "suitable for development and testing", "we recommend that you do not use the public relays for production workloads", rate-limited by amounts n0 does not publish ("variable"), with "no uptime or performance guarantees", and run "for the latest major version" of iroh. That is what n0's documentation says (docs.iroh.computer, "Relays", "Add a relay", "Release policy"; iroh.computer, pricing), not a reading of it.
    - **Built:** the default list lives in one place (`away::default_relays`), so it can become "the project's relay first, n0's after it" without touching anything else. A household's own relay stays a setting.
 6. **The words:** the drafted sentences, adapted to decisions 2, 3 and 4. They are listed in [section 2](#2-on-by-default-switched-off-by-an-admin) and [section 5](#what-the-person-sees), and again, every sentence in English and Spanish, in each pull request that adds them, so that the owner can change them there.
+
+7. **The phone's code as a fallback for its biometric prompt: no, biometrics only** (the owner, 2026-11-30), knowing what the code review found: someone who knows the phone's code can add a face or finger of their own, and only the check tied to the faces and fingers set up at joining closes that (section 3).
+   - **Cost:** a phone with no face or fingerprint set up cannot send sensitive commands; the wall panel, the key and the remote still work.
+   - **Built:** `PHONE_CODE_ALLOWED` stays `false` and is offered as a setting nowhere.
 
 Decided here (say if not):
 - iroh's port mapper stays out;

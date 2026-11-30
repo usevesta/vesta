@@ -102,7 +102,10 @@ async fn run(
     // Like the WebSocket's: a command sent runs to completion even if the
     // phone went away meanwhile.
     let request_id = request.request_id.clone();
-    match tokio::spawn(async move { runtime.execute(&request, rights, confirmation).await }).await {
+    let away = crate::ws::from_away(&identity);
+    match tokio::spawn(async move { runtime.execute(&request, rights, confirmation, away).await })
+        .await
+    {
         Ok(result) => Json(CommandResult::new(request_id, result)).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "failed", None),
     }
@@ -137,7 +140,10 @@ mod tests {
     #[test]
     fn the_phones_prompt_counts_only_from_a_phone() {
         let phone = Identity {
-            kind: IdentityKind::Phone { id: "p".to_owned() },
+            kind: IdentityKind::Phone {
+                id: "p".to_owned(),
+                away: false,
+            },
             role: Role::Member,
         };
         assert_eq!(

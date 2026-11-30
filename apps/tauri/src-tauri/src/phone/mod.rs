@@ -185,6 +185,7 @@ impl Phone {
             &[],
             None,
             LinkState::NoHome,
+            false,
             &JoinStatus::Idle,
             settings.camera,
             settings.dev_join,
@@ -232,10 +233,10 @@ impl Phone {
 
     /// Works the view out again; the version moves only when it changed.
     fn refresh(&self) {
-        let (hub, link) = {
+        let (hub, link, long_way) = {
             let status = self.proxy.status();
             let now = status.borrow();
-            (now.hub, now.state)
+            (now.hub, now.state, now.long_way)
         };
         let join = self.join_status().clone();
         let mut next = state::view(
@@ -243,6 +244,7 @@ impl Phone {
             &self.proxy.homes().list(),
             hub.as_ref(),
             link,
+            long_way,
             &join,
             self.settings.camera,
             self.settings.dev_join,

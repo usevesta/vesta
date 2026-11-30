@@ -29,6 +29,8 @@ export interface PhoneStore {
   problem: 'scan_failed' | 'failed' | null
   /** Since when the home on screen has not answered (`watchNotAnswering`). */
   notAnsweringSince: number | null
+  /** Since when the home on screen has been reached the long way (through a relay); null while not. */
+  longWaySince: number | null
 }
 
 const INITIAL: PhoneStore = {
@@ -40,6 +42,7 @@ const INITIAL: PhoneStore = {
   busy: false,
   problem: null,
   notAnsweringSince: null,
+  longWaySince: null,
 }
 
 export const usePhoneStore = create<PhoneStore>()(() => INITIAL)
@@ -50,10 +53,13 @@ const get = usePhoneStore.getState
 /** After a failed wait, the next one starts this much later. */
 const RETRY_MS = 1_000
 
-function apply(state: PhoneState) {
+function apply(state: PhoneState, now: () => number = Date.now) {
   const joined = state.join.status === 'done' && state.join.outcome.outcome === 'joined'
+  // Since when the long way: kept while it lasts, gone once it ends.
+  const previous = get().longWaySince
+  const longWaySince = state.long_way ? (previous ?? now()) : null
   // A new home joined: "adding another" is over.
-  set({ state, adding: joined ? false : get().adding })
+  set({ state, adding: joined ? false : get().adding, longWaySince })
 }
 
 /** Follows the shell's view until the returned function is called. */

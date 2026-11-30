@@ -9,4 +9,5 @@ export type * from "./JoinOutcome";
 export type * from "./JoinStatus";
 export type * from "./PhoneHome";
 export type * from "./PhoneState";
+export type * from "./Reach";
 export type * from "./Scan";

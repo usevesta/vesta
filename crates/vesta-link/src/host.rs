@@ -40,7 +40,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use vesta_core::pairing::{
-    LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole, PhoneStream,
+    AwayState, LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole,
+    PhoneStream,
 };
 
 use crate::away::RelayList;
@@ -175,6 +176,10 @@ pub struct LinkOptions {
     /// (on by default for a household, off in tests and development).
     /// Changed while the link runs with [`LinkHost::set_away`].
     pub away: Option<RelayList>,
+    /// The household switched use away from home off (`away-from-home.md`,
+    /// section 2): `away` is kept as what this home offers, and nothing
+    /// starts until it is switched on again ([`PhoneLink::switch_away`]).
+    pub away_switched_off: bool,
     /// Tests only: the relay map the away endpoint uses instead of the
     /// one made from `away` (iroh's relay for tests, on loopback, with its
     /// own port for address discovery), trusted without checking its
@@ -198,6 +203,7 @@ impl LinkOptions {
             announcer: None,
             guests: GuestReach::Anywhere,
             away: None,
+            away_switched_off: false,
             #[cfg(test)]
             relays: None,
             #[cfg(test)]
@@ -419,6 +425,11 @@ impl Shared {
             .collect()
     }
 
+    /// Whether `phone` is a guest while guests are for use at home only.
+    fn guests_at_home_only(&self, phone: &Phone) -> bool {
+        phone.role == PhoneRole::Guest && self.guests == GuestReach::AtHome
+    }
+
     /// The home's own IP addresses right now.
     fn own_ips(&self) -> Vec<IpAddr> {
         self.own
@@ -552,9 +563,16 @@ impl Shared {
 }
 
 /// Decides right after the TLS handshake, when the remote key and the
-/// protocol are known and before any stream exists.
+/// protocol are known and before any stream exists. One for each endpoint:
+/// `home_endpoint` says which.
 #[derive(Clone)]
-struct Gate(Arc<Shared>);
+struct Gate {
+    shared: Arc<Shared>,
+    /// The home's endpoint on the home network: every phone on it must be
+    /// on the home network ([`at_home`]). The phones of the other one, the
+    /// endpoint for away, are "from away" whatever their path.
+    home_endpoint: bool,
+}
 
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -564,7 +582,7 @@ impl std::fmt::Debug for Gate {
 
 impl EndpointHooks for Gate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
-        let shared = &self.0;
+        let shared = &self.shared;
         let remote = conn.remote_id();
         let now = shared.clock.now();
         let mut state = shared.lock();
@@ -582,13 +600,16 @@ impl EndpointHooks for Gate {
         } else if conn.alpn() == ALPN_API
             && let Some(phone) = Shared::admitted(&mut state, &remote, now)
         {
-            if phone.role == PhoneRole::Guest
-                && shared.guests == GuestReach::AtHome
-                && !at_home(
-                    conn.paths().iter().map(|path| path.remote_addr().clone()),
-                    &shared.own_ips(),
-                )
-            {
+            // On the home's endpoint, the home network only: a phone that
+            // reaches it from the internet (a global IPv6 address the router
+            // lets in) would otherwise count as at home, and skip the rules
+            // for sensitive commands from away. Away from home is the other
+            // endpoint's, where the phone is "from away" whatever its path.
+            let here = at_home(
+                conn.paths().iter().map(|path| path.remote_addr().clone()),
+                &shared.own_ips(),
+            );
+            if !may_use(self.home_endpoint, shared.guests_at_home_only(&phone), here) {
                 return reject(close::HOME_ONLY);
             }
             AfterHandshakeOutcome::Accept
@@ -687,27 +708,37 @@ fn on_this_home_network(addr: &TransportAddr, own: &[IpAddr]) -> bool {
     }
 }
 
-/// A guest's connection is at home while at least one of its paths is on
-/// this home network ([`on_this_home_network`]). The same rule for the
-/// hook and for [`keep_guest_at_home`].
+/// Whether a paired phone's connection may go on, `at_home` or not
+/// ([`at_home`]): on the home's endpoint, only from the home network; on the
+/// endpoint for away, anyone paired, but a guest only from the home network
+/// while guests are for use at home only (`guest_home_only`).
+fn may_use(home_endpoint: bool, guest_home_only: bool, at_home: bool) -> bool {
+    at_home || !(home_endpoint || guest_home_only)
+}
+
+/// A connection is at home while at least one of its paths is on this home
+/// network ([`on_this_home_network`]). The same rule for the hook and for
+/// [`keep_at_home`].
 fn at_home(addrs: impl IntoIterator<Item = TransportAddr>, own: &[IpAddr]) -> bool {
     addrs
         .into_iter()
         .any(|addr| on_this_home_network(&addr, own))
 }
 
-/// Cuts a guest's connection off once none of its paths is on the home
-/// network any more, while guests are for use at home only. The hook only
-/// sees the path of the handshake, and iroh adds and drops paths
-/// afterwards (hole punching, a relay, a network that goes): a guest who
-/// connected at home and left would otherwise go on from away. A path
-/// elsewhere next to one at home (iroh trying every address it knows) is
-/// not a reason to cut: the guest is still at home.
+/// Cuts a connection off once none of its paths is on the home network any
+/// more: every connection on the home's endpoint, and a guest's anywhere
+/// while guests are for use at home only. The hook only sees the path of
+/// the handshake, and iroh adds and drops paths afterwards (hole punching,
+/// a network that goes): a phone that connected at home and left would
+/// otherwise go on as "at home". Cut off, it comes back through the
+/// endpoint for away, as "from away". A path elsewhere next to one at home
+/// (iroh trying every address it knows) is not a reason to cut: the phone
+/// is still at home.
 ///
 /// Not seen: a path that QUIC migrates to a new address keeps its old one
 /// in iroh's view, and iroh 1.5 cannot turn migration off on the home's
 /// side (`away-from-home.md`, "What else changes").
-async fn keep_guest_at_home(conn: Connection, own: Arc<RwLock<Vec<IpAddr>>>) {
+async fn keep_at_home(conn: Connection, own: Arc<RwLock<Vec<IpAddr>>>) {
     let own = || own.read().unwrap_or_else(PoisonError::into_inner).clone();
     let mut paths = conn.paths_stream();
     let away = paths
@@ -728,6 +759,9 @@ pub struct LinkHost {
     away: Arc<AwayCtl>,
     /// The invitations' doors.
     invites: Arc<door::InviteCtl>,
+    /// The relays this home offers for use away from home, whether the
+    /// household has it on or off; `None`: none in this build.
+    offered: Option<RelayList>,
     pairing_domain: String,
     /// Listens on every interface (the default), not on one address given
     /// in [`LinkOptions::bind`].
@@ -1167,11 +1201,13 @@ impl LinkHost {
             announcer,
             guests,
             away,
+            away_switched_off,
             #[cfg(test)]
             relays,
             #[cfg(test)]
             dns,
         } = options;
+        let offered = away.filter(|relays| !relays.is_empty());
         let dir = data_dir.clone();
         let wall = clock.now();
         let mono = clock.monotonic();
@@ -1247,7 +1283,10 @@ impl LinkHost {
                         .max_concurrent_uni_streams(VarInt::from_u32(0))
                         .build(),
                 )
-                .hooks(Gate(shared.clone()))
+                .hooks(Gate {
+                    shared: shared.clone(),
+                    home_endpoint: true,
+                })
         };
         let endpoint = match bind {
             Some(addr) => builder()
@@ -1296,6 +1335,7 @@ impl LinkHost {
             endpoint,
             away: Arc::new(away_ctl),
             invites: Arc::new(invite_ctl),
+            offered: offered.clone(),
             pairing_domain,
             everywhere,
             streams: Mutex::new(Some(streams_rx)),
@@ -1304,6 +1344,7 @@ impl LinkHost {
         };
         // Away from home is a convenience: a home whose second endpoint
         // cannot start runs at home as before (AGENTS.md, rule 7).
+        let away = offered.filter(|_| !away_switched_off);
         if let Err(err) = host.set_away(away).await {
             tracing::warn!(
                 "phones cannot reach this home away from home: {err}; at home nothing changes"
@@ -1500,6 +1541,20 @@ impl LinkHost {
         self.invites.door_endpoint(id).await
     }
 
+    /// The device's network changed (the system said so): both endpoints
+    /// look at their paths again at once instead of waiting for silent
+    /// ones to time out.
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+        let away = match &*self.away.state.lock().await {
+            away_endpoint::State::On { away, .. } => Some(away.endpoint.clone()),
+            _ => None,
+        };
+        if let Some(away) = away {
+            away.network_change().await;
+        }
+    }
+
     /// Tests only: the second endpoint, while it runs.
     #[cfg(test)]
     pub(crate) async fn away_endpoint(&self) -> Option<Endpoint> {
@@ -1609,6 +1664,27 @@ impl LinkHost {
 
 #[async_trait]
 impl PhoneLink for LinkHost {
+    async fn away(&self) -> AwayState {
+        match &self.offered {
+            None => AwayState::NotOffered,
+            Some(_) => AwayState::Switched {
+                on: self.is_away_on().await,
+            },
+        }
+    }
+
+    async fn switch_away(&self, on: bool) -> Result<(), LinkError> {
+        let Some(offered) = &self.offered else {
+            return Err(LinkError::AwayNotOffered);
+        };
+        self.set_away(on.then(|| offered.clone()))
+            .await
+            .map_err(|err| {
+                tracing::warn!("could not switch use away from home: {err}");
+                LinkError::Unavailable
+            })
+    }
+
     async fn phones(&self) -> Vec<Phone> {
         let now = self.shared.clock.now();
         let mut guard = self.shared.lock();
@@ -1799,7 +1875,7 @@ async fn accept_loop(
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(conn.weak_handle());
                 }
-                serve_api(&shared, conn).await;
+                serve_api(&shared, conn, registry.is_some()).await;
             }
         });
     }
@@ -1868,10 +1944,11 @@ async fn serve_pair(shared: &Shared, conn: &Connection) {
     }
 }
 
-async fn serve_api(shared: &Shared, conn: Connection) {
+/// `away`: the connection came in on the home's endpoint for away.
+async fn serve_api(shared: &Shared, conn: Connection, away: bool) {
     let remote = conn.remote_id();
     let conn_id = conn.stable_id();
-    let (phone_id, guest) = {
+    let (phone_id, guest_home_only, first_away) = {
         let now = shared.clock.now();
         let mut state = shared.lock();
         // The gate checked this a moment ago; the phone may have been
@@ -1892,9 +1969,15 @@ async fn serve_api(shared: &Shared, conn: Connection) {
         if state.invites.connected(&remote) {
             shared.tell([]);
         }
-        (phone.id, phone.role == PhoneRole::Guest)
+        let first_away = (away && state.store.mark_used_away(&remote)).then(|| phone.clone());
+        let guest_home_only = shared.guests_at_home_only(&phone);
+        (phone.id, guest_home_only, first_away)
     };
     shared.emit(LinkEvent::PhonesChanged);
+    // The admins hear the first time each phone uses the home from away.
+    if let Some(phone) = first_away {
+        shared.emit(LinkEvent::UsedAway(phone));
+    }
     // Where the home can be reached from away, so the phone can come back
     // from anywhere.
     tokio::spawn(away_endpoint::send_info(
@@ -1902,14 +1985,14 @@ async fn serve_api(shared: &Shared, conn: Connection) {
         shared.relays_info(),
         false,
     ));
-    let at_home = (guest && shared.guests == GuestReach::AtHome)
-        .then(|| tokio::spawn(keep_guest_at_home(conn.clone(), shared.own.clone())));
+    let at_home = (!away || guest_home_only)
+        .then(|| tokio::spawn(keep_at_home(conn.clone(), shared.own.clone())));
 
     while let Ok((send, recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
             break;
         }
-        let stream = PhoneStream::new(phone_id.clone(), ApiStream { recv, send });
+        let stream = PhoneStream::new(phone_id.clone(), ApiStream { recv, send }, away);
         // Nobody serving, or too many waiting: the stream is dropped,
         // which resets it for the phone.
         let _ = shared.streams.try_send(stream);
@@ -2284,6 +2367,22 @@ mod tests {
         assert!(!on_this_home_network(&ip("[::2]:4000"), &own));
         let relay = TransportAddr::Relay("https://relay.example.".parse().unwrap());
         assert!(!on_this_home_network(&relay, &own));
+    }
+
+    /// The home's endpoint is for the home network only, whoever the phone
+    /// is: one that reaches it from the internet would count as at home.
+    /// From away, the other endpoint: everyone paired, guests kept at home
+    /// excepted.
+    #[test]
+    fn the_home_endpoint_is_for_the_home_network_only() {
+        for guest_home_only in [false, true] {
+            assert!(may_use(true, guest_home_only, true));
+            assert!(!may_use(true, guest_home_only, false));
+        }
+        assert!(may_use(false, false, false));
+        assert!(may_use(false, false, true));
+        assert!(!may_use(false, true, false));
+        assert!(may_use(false, true, true));
     }
 
     /// A guest is at home while one path is: paths elsewhere next to it do

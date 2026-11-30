@@ -109,6 +109,10 @@ struct StoredPhone {
     expires_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen_at: Option<Timestamp>,
+    /// It has used the home from away at least once (its admins were told
+    /// then). Optional: a file without it reads as never.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    used_away: bool,
     /// Joined by invitation, from away: who invited it. Optional, so a hub
     /// of an older version reads the file (and writes it back without).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +415,7 @@ impl PhoneStore {
                 expires_at,
                 last_seen_at: None,
                 invited_by: None,
+                used_away: false,
             };
             next.phones.push(stored.clone());
             stored
@@ -449,6 +454,7 @@ impl PhoneStore {
             added_at: now.at,
             expires_at,
             last_seen_at: None,
+            used_away: false,
             invited_by: Some(invited_by),
         };
         next.phones.push(stored.clone());
@@ -505,6 +511,21 @@ impl PhoneStore {
         let now = self.observe(clock);
         if let Some(phone) = self.file.phones.iter_mut().find(|p| p.key == *key) {
             phone.last_seen_at = Some(now.at);
+        }
+    }
+
+    /// Notes that the phone used the home from away; `true` the first time.
+    /// Memory only, like [`PhoneStore::touch`]: it reaches the file with
+    /// the next save or [`PhoneStore::flush`] (a restart before that tells
+    /// the admins once more, never not at all).
+    pub fn mark_used_away(&mut self, key: &EndpointId) -> bool {
+        match self.file.phones.iter_mut().find(|p| p.key == *key) {
+            Some(phone) if !phone.used_away => {
+                phone.used_away = true;
+                self.retry = true;
+                true
+            }
+            _ => false,
         }
     }
 

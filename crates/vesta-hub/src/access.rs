@@ -181,7 +181,7 @@ impl Roles {
     /// and whatever it has open must end.
     pub(crate) async fn current(&self, identity: &Identity) -> Option<Role> {
         match &identity.kind {
-            IdentityKind::Phone { id } => self.of_phone(id).await,
+            IdentityKind::Phone { id, .. } => self.of_phone(id).await,
             IdentityKind::Dev | IdentityKind::LocalPanel => Some(identity.role),
         }
     }

@@ -54,6 +54,7 @@ use crate::cloud::{
 };
 use crate::config::{Address, V2cConfig};
 use crate::http::Http;
+use crate::settings::{SITE_API_MENU, SITE_KEY_BUTTON_EN, SITE_USER_MENU_EN};
 
 pub use experiment::Numbering;
 
@@ -432,13 +433,12 @@ fn find_charger(text: &str, wanted: Option<&str>, out: &mut Out<'_>) -> Result<C
             }
         })?;
     if config.cloud_api_key().is_none() {
-        return Err(
+        return Err(format!(
             "The charger has no \"cloud_api_key\" in the config. Make one on the v2c.cloud \
-             website (User, then API, then Get token) and put it in the charger's \"config\" in \
-             the hub's config file (the driver's README, \"Enabling it\"). Never on the command \
-             line."
-                .to_owned(),
-        );
+             website (\"{SITE_USER_MENU_EN}\", then \"{SITE_API_MENU}\", then \
+             \"{SITE_KEY_BUTTON_EN}\") and put it in the charger's \"config\" in the hub's \
+             config file (the driver's README, \"Enabling it\"). Never on the command line."
+        ));
     }
     Ok(Charger {
         device: id(charger),

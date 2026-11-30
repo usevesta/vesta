@@ -33,4 +33,9 @@ camera: Camera,
 /**
  * A development build that also takes the link from its terminal.
  */
-dev_join: boolean, };
+dev_join: boolean, 
+/**
+ * The connection to the home on screen goes through one of its
+ * relays right now ("the long way").
+ */
+long_way: boolean, };

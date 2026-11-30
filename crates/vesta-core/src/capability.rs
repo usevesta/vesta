@@ -718,6 +718,10 @@ pub enum ScheduleSource {
     Charger,
     /// Saved from VESTA (`set_charging_schedule`), and taken by the charger.
     Saved,
+    /// Sent from VESTA (`set_charging_schedule`) and accepted on the way
+    /// (e.g. by a vendor's cloud), but the charger has not shown them yet:
+    /// they may still arrive, or not. Reading them again tells.
+    Sent,
 }
 
 impl EvChargerFeatures {

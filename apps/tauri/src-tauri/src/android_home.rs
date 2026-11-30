@@ -100,6 +100,16 @@ fn on_event<R: Runtime>(app: &AppHandle<R>, event: PanelEvent) {
             let app = app.clone();
             Box::new(move || home_stopped(&app))
         }
+        // Another network: the home's link looks at its paths again.
+        PanelEvent::Network { .. } => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(hub) = app.try_state::<InProcessHub>() {
+                    hub.network_change().await;
+                }
+            });
+            return;
+        }
     };
     if let Err(error) = std::thread::Builder::new()
         .name("vesta-panel".to_owned())

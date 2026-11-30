@@ -1,14 +1,14 @@
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import type { PhoneState } from '@/api/generated/phone-shell'
+import type { PhoneHome, PhoneState } from '@/api/generated/phone-shell'
 import { LiveApp } from '@/app/LiveApp'
 import { setViewerRole } from '@/app/viewer'
 import { Icon } from '@/components/Icon'
 import { useNow } from '@/lib/use-now'
 import type { PhonePlatform } from '@/platform/phone'
 import { HomeMenu } from '@/phone/HomeMenu'
-import { homeName, sayNotAnswering, screenOf } from '@/phone/logic'
+import { homeName, sayLongWay, sayNotAnswering, screenOf, unreachableWords } from '@/phone/logic'
 import { startPhone, usePhoneStore, watchNotAnswering } from '@/phone/phone-store'
 import { GoneScreen, JoinedScreen, JoinFailedScreen, JoiningScreen } from '@/phone/ResultScreens'
 import { ScanScreen, Viewfinder } from '@/phone/ScanScreen'
@@ -18,12 +18,13 @@ import { ScanScreen, Viewfinder } from '@/phone/ScanScreen'
  * until then the phone keeps trying quietly. On a phone this takes the
  * place of the wall panel's connection banner.
  */
-function QuietNotice({ name }: { name: string }) {
+function QuietNotice({ name, home }: { name: string; home: PhoneHome }) {
   const { t } = useTranslation()
   const since = usePhoneStore((s) => s.notAnsweringSince)
   const now = useNow('second')
   useEffect(() => watchNotAnswering(), [])
   if (!sayNotAnswering(since, now.getTime())) return null
+  const words = unreachableWords(home)
   return (
     <div role="status" aria-live="polite" className="animate-in px-4 pb-3 duration-300 fade-in slide-in-from-top-2 md:px-6">
       <div className="glass-surface flex min-h-16 items-center gap-4 rounded-2xl border bg-card px-4 py-3">
@@ -34,9 +35,34 @@ function QuietNotice({ name }: { name: string }) {
           <span className="text-lg leading-snug font-medium text-balance break-words">
             {t('phone.unreachable.title', { name })}
           </span>
-          <span className="text-base text-muted-foreground">{t('phone.unreachable.body')}</span>
+          <span className="text-base text-muted-foreground">
+            {words.body === 'body' ? t('phone.unreachable.body') : t('phone.unreachable.homeOnly', { name })}
+          </span>
+          {words.adminHint && (
+            <span className="text-base text-muted-foreground">{t('phone.unreachable.homeOnlyAdmin', { name })}</span>
+          )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/**
+ * A quiet line while the home is reached the long way (through one of its
+ * relays) for more than a few seconds: it may be a little slower. Gone as
+ * soon as a direct path takes over.
+ */
+function LongWayNotice({ name }: { name: string }) {
+  const { t } = useTranslation()
+  const since = usePhoneStore((s) => s.longWaySince)
+  const now = useNow('second')
+  if (!sayLongWay(since, now.getTime())) return null
+  return (
+    <div role="status" aria-live="polite" className="px-4 pb-3 md:px-6">
+      <p className="flex min-h-12 items-center gap-3 rounded-2xl bg-muted px-4 py-2 text-base text-muted-foreground">
+        <Icon name="connection_lost" className="size-5 shrink-0" />
+        {t('phone.longWay', { name })}
+      </p>
     </div>
   )
 }
@@ -87,7 +113,12 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
           wallPanel={false}
           homeName={name}
           headerExtra={<HomeMenu home={screen.home} />}
-          connection={<QuietNotice name={name} />}
+          connection={
+            <>
+              <QuietNotice name={name} home={screen.home} />
+              <LongWayNotice name={name} />
+            </>
+          }
         />
       )
     }

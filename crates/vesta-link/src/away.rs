@@ -276,6 +276,34 @@ pub fn default_relays() -> RelayList {
     RelayList::new(urls).unwrap_or_default()
 }
 
+/// What `VESTA_RELAYS` (or `vesta-hubd --relays`) names.
+pub const RELAYS_ENV: &str = "VESTA_RELAYS";
+
+/// The relays a build offers for use away from home (`away-from-home.md`,
+/// section 8: no test, example or development run contacts a real relay
+/// unless a developer asks). `requested` is what [`RELAYS_ENV`] says:
+/// - `default`: the default list ([`default_relays`]);
+/// - `none`: no relay;
+/// - one or more relay URLs separated by commas: those (a household's own
+///   relay, or a developer's);
+/// - nothing: the default list in a release build, no relay in a debug
+///   build.
+pub fn default_for_build(
+    release: bool,
+    requested: Option<&str>,
+) -> Result<Option<RelayList>, RelayListError> {
+    match requested.map(str::trim) {
+        Some("default") => Ok(Some(default_relays())),
+        Some("none" | "") => Ok(None),
+        Some(urls) => {
+            RelayList::parse(urls.split(',').map(str::trim).filter(|url| !url.is_empty()))
+                .map(|list| Some(list).filter(|list| !list.is_empty()))
+        }
+        None if release => Ok(Some(default_relays())),
+        None => Ok(None),
+    }
+}
+
 /// `host[:port]` compared without case or a name's final dot.
 fn same_host(host: &str) -> String {
     let lower = host.to_ascii_lowercase();
@@ -645,5 +673,36 @@ mod tests {
         both[0] = 2;
         both.extend_from_slice(b"\x0b192.168.1.1");
         assert_eq!(RelayList::from_bytes(&both), Err(RelayListError::Inside));
+    }
+
+    /// A release build offers the default list; a debug build (tests, the
+    /// development loop) offers nothing unless asked.
+    #[test]
+    fn only_a_release_build_offers_the_default_relays_unasked() {
+        assert_eq!(
+            default_for_build(true, None).unwrap(),
+            Some(default_relays())
+        );
+        assert_eq!(default_for_build(false, None).unwrap(), None);
+        for release in [true, false] {
+            assert_eq!(
+                default_for_build(release, Some("default")).unwrap(),
+                Some(default_relays())
+            );
+            assert_eq!(default_for_build(release, Some("none")).unwrap(), None);
+            assert_eq!(default_for_build(release, Some(" ")).unwrap(), None);
+            let own = default_for_build(
+                release,
+                Some("https://relay.example, https://relay2.example:8443"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                own.to_strings(),
+                ["https://relay.example/", "https://relay2.example:8443/"]
+            );
+            assert!(default_for_build(release, Some("http://relay.example")).is_err());
+            assert!(default_for_build(release, Some("relay.example/path?x")).is_err());
+        }
     }
 }

@@ -24,6 +24,7 @@ const BASE: PhoneState = {
   join: { status: 'idle' },
   camera: 'system',
   dev_join: false,
+  long_way: false,
 }
 
 /** A shell that answers like the real one: one view, waited on by version. */
@@ -43,7 +44,7 @@ function fakeShell(start: PhoneState = BASE) {
     joined.push(link)
     const outcome: JoinOutcome = { outcome: 'joined', home: 'h1', name: 'Casa' }
     change({
-      homes: [{ id: 'h1', name: 'Casa', role: 'member' }],
+      homes: [{ id: 'h1', name: 'Casa', role: 'member', reach: 'anywhere' }],
       join: { status: 'done', outcome },
     })
     return outcome

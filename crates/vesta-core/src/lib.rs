@@ -85,10 +85,11 @@ pub use message::{
     AvailabilityChange, ClientMessage, DashboardChanged, ServerMessage, Snapshot, StateChange,
 };
 pub use pairing::{
-    LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS, OpenPairing,
+    AwayState, LinkError, LinkEvent, MAX_PAIRING_WINDOW_SECS, MAX_PHONE_NAME_CHARS, OpenPairing,
     PAIRING_SECRET_ROTATION_SECS, PairingAlert, PairingAlertKind, PairingGrant, PairingStatus,
     PairingTicket, PairingWindow, Phone, PhoneLink, PhoneList, PhoneRole, PhoneStream, PhoneUpdate,
-    PhonesChanged, QrMatrix, RemovePhone, SetPin, StreamIo, clean_phone_name, typed_phone_name,
+    PhonesChanged, QrMatrix, RemovePhone, SetPin, StreamIo, UseAway, UseAwayChange,
+    clean_phone_name, typed_phone_name,
 };
 pub use presentation::{DeviceUpdate, EndpointUpdate, MAX_DEVICE_NAME_CHARS, RoomChoice};
 pub use room::{MAX_ROOM_NAME_CHARS, Room};

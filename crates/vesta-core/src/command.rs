@@ -406,6 +406,13 @@ pub enum RejectReason {
     /// A sensitive command arrived without `"confirmed": true`. The UI asks
     /// the user to confirm and sends it again.
     ConfirmationRequired,
+    /// A sensitive command from away, and an admin keeps them for use at
+    /// home ("Open doors only at home"): "{{name}} can only be opened at
+    /// home".
+    AtHomeOnly,
+    /// A sensitive command from away confirmed only on a screen: from away
+    /// it takes the phone's own prompt (the app on a phone).
+    PhonePromptRequired,
 }
 
 impl fmt::Display for RejectReason {
@@ -413,6 +420,8 @@ impl fmt::Display for RejectReason {
         f.write_str(match self {
             Self::NotAllowed => "not allowed",
             Self::ConfirmationRequired => "confirmation required",
+            Self::AtHomeOnly => "only at home",
+            Self::PhonePromptRequired => "the phone's own prompt required",
         })
     }
 }

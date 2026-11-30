@@ -108,7 +108,7 @@ large type, controls at least 56 px tall, English and Spanish.
 | Settings PIN | The existing pad, choose and repeat, with one sentence on what it protects. A home that already has one says so and goes on | **No** |
 | Things | One button per app the home offers ("Connect an app", the same sign-in as in the settings, ending back here; with the Shelly driver, "Shelly", which looks for devices on the home network). With none: "You can add your things later from the settings." | Yes ("Later") |
 | First screen | "Make my screen for me" or "I'll arrange it myself" (finishes and opens arranging). A screen saved already: "Keep my screen" or "Make it again for me" | — |
-| Done | The everyday screen, with one line: where the settings are | — |
+| Done | The everyday screen, with one line: where the settings are; and, when the home can be used away from home (on by default), a sentence saying so and where to turn it off: Settings, Phones, Use it away from home (`away-from-home.md`, section 2) | — |
 
 **Make my screen for me** (`web/src/setup/make-screen.ts`, pure, tested) builds tiles for things
 only, never scene buttons (a new home has no scenes), with the editor's own

@@ -142,9 +142,10 @@ async fn session(
                             return close_removed(&mut tx).await;
                         };
                         let runtime = runtime.clone();
+                        let away = from_away(&identity);
                         commands.spawn(async move {
                             let confirmation = Confirmation::on_screen(&request);
-                            let result = runtime.execute(&request, rights, confirmation).await;
+                            let result = runtime.execute(&request, rights, confirmation, away).await;
                             CommandResult::new(request.request_id, result)
                         });
                     }
@@ -217,6 +218,11 @@ async fn session(
             }
         }
     }
+}
+
+/// Whether the caller is a phone whose connection came in from away.
+pub(crate) fn from_away(identity: &Identity) -> bool {
+    matches!(identity.kind, IdentityKind::Phone { away: true, .. })
 }
 
 /// What the caller may send now; `None` once it is no longer part of the
@@ -303,6 +309,7 @@ mod tests {
             let phone = Identity {
                 kind: IdentityKind::Phone {
                     id: "phone-1".to_owned(),
+                    away: false,
                 },
                 role,
             };
