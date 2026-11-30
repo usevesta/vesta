@@ -41,6 +41,16 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-features --locked
+      # Checked here too, before the phone's app exports its own: the
+      # workspace's tests alone must leave every crate's bindings as
+      # committed (one crate's export never deletes another's folder).
+      - name: TypeScript bindings are untouched by the workspace tests
+        run: |
+          if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
+            git status --porcelain -- web/src/api/generated
+            echo "::error::'cargo test --workspace --all-features' changed web/src/api/generated: bindings not committed (run 'cargo test -p vesta-core' and commit the result), or one crate's export deleted another crate's folder."
+            exit 1
+          fi
       # `--all-features` builds the app with the hub inside; the phone's app is
       # the same crate without it, and exports its own bindings.
       - name: The phone's app (vesta-app without hub)
