@@ -1044,7 +1044,16 @@ fn early_data_is_never_taken() {
         &mut files,
     );
     assert!(files.len() >= 7, "the sources were found");
+    // The relay tests' phone takes early data on its *outgoing* connection
+    // to try a 0-RTT pairing from outside; the home never does.
+    let phone_side_test = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("host")
+        .join("gate_tests.rs");
     for path in files {
+        if path == phone_side_test {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains(&needle),

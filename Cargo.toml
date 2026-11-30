@@ -78,6 +78,9 @@ hyper-util = { version = "0.1", default-features = false }
 # public keys). No metrics, no port mapping (nothing asks the router for
 # anything), ring like the rest of the workspace.
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+# Tests only (`vesta-link`): its client sends hand-made packets through the
+# relay for tests. The same version iroh itself depends on.
+iroh-relay = { version = "1.5", default-features = false, features = ["tls-ring"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 # Multicast DNS (RFC 6762/6763), so phones find their home again on the
 # home network when its address changes (`vesta-link`, feature `mdns`;

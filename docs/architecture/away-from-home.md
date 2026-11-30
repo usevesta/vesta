@@ -1,6 +1,6 @@
 # Reaching the home away from home
 
-Status: **design, revised after an adversarial review; for the owner's decisions; nothing built.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
+Status: **design, revised after an adversarial review; for the owner's decisions. Only the plan's first pull request is built: the gate and the separate pools, which need no decision (`pairing.md`, "Implementation status"); a real home still has no relay.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
 
 ## Why now
 The phone's app has joined and used a home on a real iPhone. Taken off the home's Wi-Fi, that iPhone could not find the home. That is v1 working as designed: both endpoints use `RelayMode::Disabled` with no address lookup, the phone only dials home-network addresses (`client.rs`, `connect_within`), and the home refuses anything that does not arrive over IP before the handshake (`host.rs`, `accept_loop`). It is also the first thing a household tries.
@@ -354,6 +354,7 @@ Each is one pull request with its tests, in this order.
    - **For a household:** production keeps relays off, so only the pools and the hook's order change.
    - **Tests:** CI tests 2 to 4, 6 to 8 (with relays switched on in the test only).
    - **Needs the owner:** no.
+   - **Built**, with the guests' rule both ways (`GuestReach`, default at home only) so that decision 3 is a configuration. The forging relay (CI test 7) is covered by the hook and a unit test of the pools, not by a relay double. Early data through the relay is refused by the hook before anything is read. A replayed flight could not be tested on one machine (`pairing.md`, "Differences", 0-RTT).
 
 2. **A home that can be reached away (library, off by default).**
    - `LinkOptions::away` (relays, or none).

@@ -59,6 +59,12 @@ hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 percent-encoding = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The relay for the tests (`iroh::test_utils::run_relay_server`: on loopback,
+# self-signed, no internet) and the TLS setting that trusts it. Tests only:
+# no build of the link carries a relay server.
+iroh = { workspace = true, features = ["test-utils"] }
+# Its client, to put hand-made packets through that relay.
+iroh-relay = { workspace = true, features = ["test-utils"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
