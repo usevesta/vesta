@@ -86,7 +86,7 @@ With a self-hosted relay, it hides the home as well.
 
 **The relay list also travels in a payload.** The owner asked about inviting someone who is not at home. That collides with "pairing stays home-only" and is designed separately. What it asks of this design: whatever a phone needs to reach the home from away must be something a payload can carry, not only something learned over the link. So the list has a compact binary form next to its JSON one:
 - `count (1 byte) ‖ for each relay: length (1 byte) ‖ host[:port]`, `https://` implied;
-- strict decoding: at most 6 relays, no empty or unknown entries, nothing left over.
+- strict decoding: at most 6 relays, no empty or unknown entries, nothing left over, and (since invitations, `invitations.md`) no relay inside a network: the rule of a list a phone receives from its home, so a link can never send a phone into the network it is on.
 
 An invitation's payload can embed it unchanged. Nothing here loosens pairing: the QR code still carries home-network addresses only, and the pull requests of this plan keep pairing home-only.
 
