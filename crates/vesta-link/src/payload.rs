@@ -210,13 +210,32 @@ impl PairingPayload {
 /// Pairing is only offered to, and only attempted at, such addresses, so a
 /// photographed code is useless from the internet even if the router
 /// forwards the port or lets IPv6 through.
+///
+/// Never iroh's own mapped addresses ([`is_iroh_mapped`]), although they
+/// are unique-local: no device has one, and iroh reports one only for a
+/// sender it could not place.
 pub fn is_home_network(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
             Some(v4) => is_home_network(IpAddr::V4(v4)),
-            None => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+            None => {
+                (ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+                    && !is_iroh_mapped(IpAddr::V6(ip))
+            }
         },
+    }
+}
+
+/// The unique-local range iroh 1.5 numbers its own stand-in addresses in
+/// (`socket/mapped_addrs.rs`: `fd15:70a:510b::/48`). They stand for a
+/// relayed sender or a custom transport inside iroh, and
+/// `Incoming::remote_addr` falls back to one when it cannot tell where a
+/// connection comes from: never a device on the home network.
+pub(crate) fn is_iroh_mapped(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd15, 0x070a, 0x510b],
     }
 }
 
@@ -279,6 +298,28 @@ mod tests {
             "::ffff:203.0.113.5",
         ] {
             assert!(!is_home_network(elsewhere.parse().unwrap()), "{elsewhere}");
+        }
+    }
+
+    /// iroh's stand-in addresses for relayed senders and custom transports
+    /// are unique-local, and still never the home network: a gate that took
+    /// one for a device at home would let a sender it could not place in.
+    #[test]
+    fn irohs_own_addresses_are_never_the_home_network() {
+        for mapped in [
+            "fd15:70a:510b::1",
+            "fd15:70a:510b:1::2a",
+            "fd15:70a:510b:3:ffff:ffff:ffff:ffff",
+        ] {
+            let ip = mapped.parse().unwrap();
+            assert!(is_iroh_mapped(ip), "{mapped}");
+            assert!(!is_home_network(ip), "{mapped}");
+        }
+        // Its neighbours are ordinary unique-local addresses.
+        for neighbour in ["fd15:70a:510c::1", "fd15:70b:510b::1", "fd16:70a:510b::1"] {
+            let ip = neighbour.parse().unwrap();
+            assert!(!is_iroh_mapped(ip), "{neighbour}");
+            assert!(is_home_network(ip), "{neighbour}");
         }
     }
 

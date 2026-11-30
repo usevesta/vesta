@@ -33,6 +33,9 @@ pub(crate) mod close {
     pub const BAD_REQUEST: u32 = 5;
     /// The phone was removed, or its time as a guest ended.
     pub const REMOVED: u32 = 6;
+    /// A guest's phone off the home network, while guests are for use at
+    /// home only (`GuestReach::AtHome`).
+    pub const HOME_ONLY: u32 = 7;
 }
 
 /// Longest suggested name on the wire, in bytes. The hub trims it to

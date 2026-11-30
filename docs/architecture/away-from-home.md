@@ -1,6 +1,6 @@
 # Reaching the home away from home
 
-Status: **design, revised after an adversarial review; for the owner's decisions; nothing built.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
+Status: **design, revised after an adversarial review; for the owner's decisions. Only the plan's first pull request is built: the gate and the separate pools, which need no decision (`pairing.md`, "Implementation status"); a real home still has no relay.** Reaching the home away from home is the roadmap's v1.1, first line. This document is its first step: what to build and why, what it changes for an attacker, how it will be tested, and the order of the pull requests. **It changes nothing in how the link behaves today**: both ends still run with relays off and publish nothing ([`pairing.md`](pairing.md), "Connecting after pairing"). The owner's decisions are listed at the end, in the order they block the work ([Decisions for the owner](#decisions-for-the-owner)), followed by an adversarial review and its answers. Statements about iroh carry where they were verified: [Sources](#sources-what-was-verified-and-where).
 
 ## Why now
 The phone's app has joined and used a home on a real iPhone. Taken off the home's Wi-Fi, that iPhone could not find the home. That is v1 working as designed: both endpoints use `RelayMode::Disabled` with no address lookup, the phone only dials home-network addresses (`client.rs`, `connect_within`), and the home refuses anything that does not arrive over IP before the handshake (`host.rs`, `accept_loop`). It is also the first thing a household tries.
@@ -117,14 +117,14 @@ Today the home is reachable only from the home network: the router stands betwee
 ### The gate before the handshake (new, and required)
 A packet that arrives through a relay carries the sender's key: the relay stamps every packet it forwards with the key that client proved it holds when it connected to the relay. iroh hands that key to the home **before** any handshake (`Incoming::remote_addr()` is `IncomingAddr::Relay { url, endpoint_id }`). The gate runs first on every `Incoming`, **before** the QUIC Retry that `accept_loop` sends today (otherwise every stranger would get a Retry back):
 
-1. **Through a relay, a key that is not one of the home's current phones: `Incoming::ignore()`.** No crypto, no state, nothing sent. Not `refuse()`, which answers.
+1. **Through a relay, a key that is not one of the home's current phones: `Incoming::ignore()`.** No handshake, no state, nothing sent. Not `refuse()`, which answers. (QUIC itself has already derived the packet's Initial keys and removed its header protection by then: cheap, and done for any packet before any gate.)
 2. **Through a relay, a phone's key:** a slot of its own, from a **pool of relayed handshakes**.
 3. **Through a relay, a key removed (the in-memory deny set) or whose guest time ended:** ignored as well.
    - Answering it would mean completing a handshake, and iroh registers a connection, and queues the home's address candidates to the other side (its public address and its home-network addresses), **before** the `after_handshake` hook runs.
    - Such a peer can also ask the home to probe addresses of its choosing (QUIC NAT traversal's "reach out").
    - So a removed phone away hears nothing and says it cannot reach the home. It hears "removed" when it is next on the home network, where the hook says so as today.
 4. **Over IP, two pools instead of one:**
-   - Senders at home-network addresses get a pool that senders elsewhere can never use.
+   - Senders at home-network addresses get a pool that senders elsewhere can never use. Strictly, senders whose address *looks* like the home network's: neighbours behind a carrier that numbers its customers in `10.0.0.0/8` would land in it too, once something maps the home's port (relays on; iroh's port mapper stays out).
    - Everyone else gets their own pool, with Retry and 8 per source as today.
    - This is needed because turning relays on also opens the home's port toward the internet. iroh learns its public address through the link's own socket (QUIC address discovery with the relays), which makes the router, or the carrier's NAT, map that port. Behind a NAT that filters by endpoint only (which RFC 6888 recommends for carrier NAT), or on IPv6 without a firewall, anyone who learns that address can send to the port.
    - With one shared pool, eight IPv6 /64 networks could hold all 64 handshakes, stalling each for 5 s, and keep phones out at home.
@@ -133,7 +133,7 @@ A packet that arrives through a relay carries the sender's key: the relay stamps
 
 Two smaller changes to the hook, also in the first pull request:
 - **Address before window state.** For `vesta/pair/1` the hook checks the address before it checks whether a window is open. Today it checks the window first, so someone reaching the port from the internet could tell when "Add a phone" is open.
-- **Guests' paths** (if guests are for use at home only, [decision 3](#decisions-for-the-owner)): a guest's connection must be on the home network too, and the home closes it as soon as a path off the home network appears. iroh adds paths to a connection after the hook, and a guest at home receives the home's public address among the candidates.
+- **Guests' paths** (if guests are for use at home only, [decision 3](#decisions-for-the-owner)): a guest's connection must be on the home network too, and the home closes it once none of its paths is on the home network any more. iroh adds and drops paths after the hook, and a guest at home receives the home's public address among the candidates. A path elsewhere next to one at home is no reason to cut: iroh tries every address it knows, and cutting then would throw guests at home off and back on in a loop (the code review found that; see below). **Not seen:** QUIC lets a client move a path to a new address (migration), iroh keeps the path's old address in view, and iroh 1.5 cannot turn migration off on the home's side. A modified phone could keep a guest's connection made at home going from away, until it ends. The same limit applies to telling a request "from away" for sensitive commands. To be raised upstream.
 
 **What it costs the home to refuse:**
 - A stranger's packet through a relay costs one set lookup and a small entry that iroh keeps for each (relay, key) pair it ever heard from and never frees. Made-up keys over weeks grow the home's memory slowly.
@@ -147,11 +147,13 @@ iroh's QUIC layer (noq) answers two kinds of malformed packet by itself, before 
 - **an unknown QUIC version:** a version negotiation packet;
 - **a first packet whose connection ID is shorter than 8 bytes:** a close.
 
+A third answer needs a Retry token the home gave out over IP in the last 15 seconds: an Initial carrying such a token from another address gets an `INVALID_TOKEN` close. It tells nothing to someone who could not already reach the home over IP.
+
 Through a relay, that tells anyone who knows the home's key that the home is online. Once the home has sent them anything, the relay also remembers it, and tells them the moment the home's connection to the relay goes (`EndpointGone`), whether from a power cut or the internet going down.
 
 The home's key is in every code the panel shows. So anyone who once photographed a code, a removed phone, and a guest whose time is over can watch when the home is on. They learn nothing else from it: no address, no handshake.
 
-**The fix belongs in iroh:** a filter, before QUIC, for relayed packets from senders the application does not list. It is to be raised upstream with the two items already there: delaying the address candidates until the hook accepts, and freeing the per-key entries. A household's own relay closes it for that home, because iroh's relay can be told which keys it carries (`AccessControl`). Until then it is a stated limit, in the threat model.
+**The fix belongs in iroh:** a filter, before QUIC, for relayed packets from senders the application does not list. It is to be raised upstream with the other items: delaying the address candidates until the hook accepts, freeing the per-key entries, and a way to turn off migration on the home's side (or an event when a path migrates). A household's own relay closes it for that home, because iroh's relay can be told which keys it carries (`AccessControl`). Until then it is a stated limit, in the threat model.
 
 ### Pairing stays impossible from outside, on every path
 | Path | Why it is refused |
@@ -354,6 +356,7 @@ Each is one pull request with its tests, in this order.
    - **For a household:** production keeps relays off, so only the pools and the hook's order change.
    - **Tests:** CI tests 2 to 4, 6 to 8 (with relays switched on in the test only).
    - **Needs the owner:** no.
+   - **Built**, with the guests' rule both ways (`GuestReach`, default at home only) so that decision 3 is a configuration. The forging relay (CI test 7) is covered by the hook and a unit test of the pools, not by a relay double. Early data through the relay is refused by the hook before anything is read. A replayed flight could not be tested on one machine (`pairing.md`, "Differences", 0-RTT).
 
 2. **A home that can be reached away (library, off by default).**
    - `LinkOptions::away` (relays, or none).
@@ -395,10 +398,11 @@ Each is one pull request with its tests, in this order.
 - Pull request 1 can be merged without any decision. It only tightens what the home accepts, and it is needed whatever is decided.
 - Pull requests 2 and 3 need only decision 1, and change nothing for a household until 4 switches them on.
 
-**Upstream, at iroh:** three requests, none blocking:
+**Upstream, at iroh:** four requests, none blocking:
 - a filter before QUIC for relayed packets from senders the application does not list;
 - address candidates sent only once the hook accepts;
-- the per-key entries freed.
+- the per-key entries freed;
+- turning migration off on the home's side, or an event when a path migrates.
 
 ## Decisions for the owner
 In the order they block the work.
@@ -415,7 +419,7 @@ In the order they block the work.
    - **Recommendation:** guests at home only, members and admins anywhere.
    - **Cost:** a guest who stays for a week cannot check the home from the street. Guests have no sensitive commands anyway.
    - **The alternative:** every phone anywhere, which widens what a guest's lost phone can do, until its end time.
-   - **How it is enforced:** not only by the relay gate. A guest's connection must be on the home network, and is closed when a path off it appears ([section 3](#the-gate-before-the-handshake-new-and-required)).
+   - **How it is enforced:** not only by the relay gate. A guest's connection must be on the home network, and is closed once no path at home is left ([section 3](#the-gate-before-the-handshake-new-and-required)). Built both ways (`GuestReach`), default at home only. A modified phone can get around it by QUIC migration until iroh lets the home turn that off.
 4. **Sensitive commands away from home: unlock, and open a door, gate or garage** (blocks pull request 4).
    - **Recommendation:** at home only, until the hardware-bound confirmation in `pairing.md`'s Planned hardening exists. An admin can allow them from away for the home, from Settings with the PIN.
    - **Cost:** opening the gate for a delivery from the office does not work out of the box. The phone says so on the button.
@@ -464,6 +468,17 @@ Each finding was checked against the sources before it was answered.
 | 10 | **Hardening:** iroh reports an unmapped address as an IP in `fd15:70a:510b::/48`, which `is_home_network` accepts as unique-local; custom transports should be ignored; the phone's plan-B endpoint needs `FallbackMode::Never`; the pairing hook says "window closed" before "not direct", telling an internet peer when "Add a phone" is open; Tailscale's IPv6 range counts as home network | **Adopted** in the first pull request: the range, custom transports, the hook's order. `FallbackMode::Never` on the phone is in the third. Tailscale's `fd7a:115c:a1e0::/48` is a v1 matter (the hub would have to be on the tailnet) and is recorded here rather than changed: a home that runs Tailscale on the hub lets its tailnet pair |
 
 Not adopted: dropping relayed `vesta/pair/1` attempts from known keys before the handshake by reading the ALPN with `Incoming::decrypt()`. The hook refuses them already, and the cost is a handshake from the relayed pool, which only the home's own phones can reach.
+
+### Review of the first pull request's code
+The gate was attacked the same way once built: a reviewer with only the diff, this design and iroh's sources, told to get a handshake past the gate or to keep a phone out at home. It found no way past the gate, and no way to pair from off the home network.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | A guest's connection made at home can go on from away by QUIC migration: the home allows it (noq's default), iroh 1.5 cannot turn it off, and iroh keeps the path's old address in view | **Confirmed in the sources; recorded** as a limit of "guests at home only" (decision 3) and of telling a request from away. Raised upstream as the fourth request. A stock phone opens a new path when its network changes, and that one is seen |
+| 2 | The guests' watcher cut a guest at home whenever any path elsewhere opened (iroh tries every address it knows: another subnet, a VPN, IPv6 over mobile data), and the phone reconnected at once, in a loop. With the default, that changed homes today | **Fixed.** A guest is cut only once no path at home is left, with one rule for the hook and the watcher (`at_home`). A test shows a guest at home keeping its connection beside a relayed path |
+| 3 | A guest whose time ended could get a relayed handshake for up to half a second (the gate's copy is refreshed on the tick), which would hand it the home's address candidates | **Fixed.** The copy holds each guest's end time and the gate compares it with the clock |
+| 4 | Section 3 said too much: noq also answers an Initial with a stale or foreign Retry token (`INVALID_TOKEN`); "no crypto" ignores the Initial keys QUIC derives; carrier neighbours in `10/8` look like the home network | **Corrected** in section 3. The token case needs a token given out over IP in the last 15 s, so it tells nothing new and is not pinned by a test |
+| 5 | Nits: an untyped refusal from `may_pair`; a clippy allowance in the builder | **Typed** (`PairRefusal`). The allowance stays: it keeps the tests' relay out of production code |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.
