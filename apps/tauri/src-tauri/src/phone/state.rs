@@ -473,7 +473,8 @@ mod tests {
     /// Writes the bindings to `TS_RS_EXPORT_DIR/phone-shell/` with an `index.ts`
     /// barrel. Only the app built without `hub` (the phone's side) has
     /// these types; `cargo test --workspace --all-features` leaves the
-    /// folder alone.
+    /// folder alone: its own `index.ts` is what tells `vesta-core`'s
+    /// bindings test that the folder is another crate's.
     #[test]
     fn export_typescript_bindings() -> Result<(), Box<dyn Error>> {
         let cfg = Config::from_env();

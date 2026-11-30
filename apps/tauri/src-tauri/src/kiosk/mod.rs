@@ -387,7 +387,8 @@ mod tests {
 
     /// Writes the bindings to `TS_RS_EXPORT_DIR/shell/` (set in
     /// `.cargo/config.toml`) with an `index.ts` barrel. `vesta-core`'s
-    /// bindings test leaves this folder alone.
+    /// bindings test leaves this folder alone: its own `index.ts` is what
+    /// tells it the folder is another crate's.
     #[test]
     fn export_typescript_bindings() -> Result<(), Box<dyn Error>> {
         let cfg = Config::from_env();
