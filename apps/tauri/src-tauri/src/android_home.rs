@@ -100,6 +100,8 @@ fn on_event<R: Runtime>(app: &AppHandle<R>, event: PanelEvent) {
             let app = app.clone();
             Box::new(move || home_stopped(&app))
         }
+        // iOS's only: never sent on Android.
+        PanelEvent::NetworkPath { .. } => return,
         // Another network: the home's link looks at its paths again.
         PanelEvent::Network { .. } => {
             let app = app.clone();
