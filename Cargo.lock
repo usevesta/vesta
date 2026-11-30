@@ -7034,6 +7034,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "vesta-core",
 ]
 
