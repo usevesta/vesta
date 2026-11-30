@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use vesta_core::{
     Capabilities, CapabilityState, ChargingSchedule, ChargingScheduleFeatures, ChargingWindow,
     Command, DeviceDescriptor, DeviceDriver, DriverContext, DriverError, Endpoint, EndpointId,
@@ -99,6 +99,16 @@ struct StoredSchedule {
     windows: Vec<ChargingWindow>,
     source: ScheduleSource,
     at: Timestamp,
+}
+
+/// What reading the cloud's copy found after a save's writes were accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBack {
+    /// The copy showed the new hours: the charger took them.
+    Shown,
+    /// It did not show them in time (or could not be read): they may still
+    /// arrive, or not. Never said to be a failure.
+    NotShownYet,
 }
 
 /// The charging hours VESTA last read from the charger or saved to it (the
@@ -170,6 +180,12 @@ struct Timing {
     /// The hours are read from the cloud at most this often; asking again
     /// sooner answers with the last read (V2C allows 1000 calls a day).
     read_every: Duration,
+    /// After a save's writes, the cloud's copy is read this often until it
+    /// shows the new hours...
+    read_back_every: Duration,
+    /// ...for at most this long after the last write (a read may start up
+    /// to then), and never past the cloud's share of `schedule_budget`.
+    read_back_for: Duration,
 }
 
 impl Timing {
@@ -187,9 +203,20 @@ impl Timing {
             cloud_timeout: Duration::from_secs(5),
             schedule_budget: Duration::from_secs(18),
             read_every: Duration::from_secs(30),
+            read_back_every: READ_BACK_EVERY,
+            read_back_for: READ_BACK_FOR,
         }
     }
 }
+
+/// After a save's writes, the cloud's copy is read this often until it
+/// shows the new hours, and the last read starts this long after the last
+/// write. Measured on a real charger (2026-11-30): the copy showed a write
+/// between 0.2 s and 2.1 s after it was accepted, and the put-back between
+/// 2.1 s and 4.1 s. Reads at 1.5, 3, 4.5 … 9 s: the slowest seen shows by
+/// the third, and the last starts at more than twice that.
+pub(crate) const READ_BACK_EVERY: Duration = Duration::from_millis(1_500);
+pub(crate) const READ_BACK_FOR: Duration = Duration::from_secs(9);
 
 /// Where to look when the charger moved.
 #[derive(Debug, Clone)]
@@ -542,19 +569,24 @@ impl V2cDriver {
             .map(|i| windows.get(i).or(windows.first()).cloned())
             .collect::<Option<_>>()
             .ok_or(DriverError::Unsupported)?;
-        {
+        let read_back = {
             // One cloud request at a time: a read never races this save.
             let mut cloud_use = self.cloud_use.lock().await;
-            timeout(
-                self.cloud_budget(started),
-                self.write_timers(cloud, &device_id, &timers),
-            )
-            .await
-            .map_err(|_| DriverError::Timeout)??;
+            let deadline = Instant::now() + self.cloud_budget(started);
+            let read_back = self
+                .write_timers(cloud, &device_id, &timers, deadline)
+                .await?;
             // The read-back counts as a read.
             cloud_use.last_read = Some((Instant::now(), true));
-        }
-        self.remember(unique(windows), ScheduleSource::Saved).await;
+            read_back
+        };
+        // Accepted but not shown yet is not a failure: the screen says the
+        // hours were sent and the charger has not confirmed them yet.
+        let source = match read_back {
+            ReadBack::Shown => ScheduleSource::Saved,
+            ReadBack::NotShownYet => ScheduleSource::Sent,
+        };
+        self.remember(unique(windows), source).await;
         // On or off, on the charger itself (no internet needed).
         self.send(Write::Timer(enabled)).await?;
         self.refresh(started, self.timing.schedule_budget).await;
@@ -647,41 +679,86 @@ impl V2cDriver {
         }
     }
 
-    /// Writes both timers, then reads them back: a 200 does not prove the
-    /// charger took them.
+    /// Writes both timers, then reads the cloud's copy until it shows them:
+    /// a 200 does not prove the charger took them, and the copy lags (a
+    /// real one showed a write after 2 to 4 s). Reads start every
+    /// `read_back_every` after the last write, for `read_back_for` at most,
+    /// and never past `deadline` (the cloud's share of the command's time).
+    /// A failed write fails the save; once both were accepted, nothing the
+    /// read-back finds makes it a failure: it is shown or not shown yet.
     async fn write_timers(
         &self,
         cloud: &Cloud,
         device_id: &str,
         timers: &[ChargingWindow],
-    ) -> Result<(), DriverError> {
+        deadline: Instant,
+    ) -> Result<ReadBack, DriverError> {
         for (slot, window) in TIMER_IDS.iter().zip(timers) {
             let request = CloudRequest::Timer {
                 slot: *slot,
                 window: window.clone(),
             };
-            cloud.send(device_id, &request).await?;
+            timeout_at(deadline, cloud.send(device_id, &request))
+                .await
+                .map_err(|_| DriverError::Timeout)??;
         }
-        let body = cloud.send(device_id, &CloudRequest::Reported).await?;
+        let written = Instant::now();
         let wanted: Vec<ReportedTimer> = timers.iter().cloned().map(ReportedTimer::Set).collect();
-        match cloud::reported_timers(&body) {
-            Some(reported) if reported == wanted => {
-                tracing::info!("charging hours saved in the charger");
-                Ok(())
+        let last_start = written + self.timing.read_back_for;
+        let mut reads: u32 = 0;
+        loop {
+            reads += 1;
+            let start = written + self.timing.read_back_every * reads;
+            if start > last_start || start >= deadline {
+                break;
             }
-            Some(reported) => {
-                tracing::warn!(?reported, "the charger did not take the new charging hours");
-                Err(DriverError::Protocol(
-                    "the charger did not take the new charging hours".to_owned(),
-                ))
+            sleep_until(start).await;
+            let answer = timeout_at(
+                deadline.min(start + self.timing.cloud_timeout),
+                cloud.exchange(device_id, &CloudRequest::Reported),
+            )
+            .await;
+            let Ok(Ok(reply)) = answer else {
+                // No answer in time, or none at all: maybe the next one.
+                continue;
+            };
+            match reply.status {
+                200..=299 => {}
+                // The day's calls are spent, or the key is no longer taken:
+                // reading again changes nothing.
+                401 | 403 | 429 => {
+                    tracing::info!(
+                        status = reply.status,
+                        "charging hours sent; the cloud no longer answers the read-back"
+                    );
+                    return Ok(ReadBack::NotShownYet);
+                }
+                _ => continue,
             }
-            None => {
-                tracing::info!(
-                    "charging hours sent; the cloud did not say whether the charger took them"
-                );
-                Ok(())
+            match cloud::reported_timers(&reply.body) {
+                Some(reported) if reported == wanted => {
+                    tracing::info!(
+                        reads,
+                        after_ms = written.elapsed().as_millis() as u64,
+                        "charging hours saved in the charger"
+                    );
+                    return Ok(ReadBack::Shown);
+                }
+                // The hours from before, most likely: the copy lags.
+                Some(_) => {}
+                None => {
+                    tracing::info!(
+                        "charging hours sent; the cloud's answer does not say whether the charger took them"
+                    );
+                    return Ok(ReadBack::NotShownYet);
+                }
             }
         }
+        tracing::info!(
+            reads = reads - 1,
+            "charging hours sent; the cloud's copy did not show them in time"
+        );
+        Ok(ReadBack::NotShownYet)
     }
 
     fn known_schedule(&self) -> Option<KnownSchedule> {

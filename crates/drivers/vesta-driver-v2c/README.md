@@ -230,8 +230,21 @@ accepted.
 - **Saving** (`set_charging_schedule`): VESTA writes both timers (`POST /device/timer`,
   `timerId` 0 and 1; one window goes into both, since a timer cannot be cleared), reads them back
   (`GET /device/reported`) because a `200` does not prove the charger took them, then switches the
-  schedule on or off **locally** (`/write/Timer`). Three cloud calls per save, well within the
-  daily limit.
+  schedule on or off **locally** (`/write/Timer`).
+- **The read-back waits for the cloud's copy**, which lags: on a real charger (2026-11-30) a write
+  showed between 0.2 s and 2.1 s after it was accepted, and the next between 2.1 s and 4.1 s. So
+  the copy is read 1.5 s after the last write and every 1.5 s after that, until it shows the new
+  hours; the last read starts 9 s after the last write (the slowest seen shows by the third read,
+  and reads go on to more than twice it), and never past the cloud's share of the command's time
+  (13.5 s of 18 s; the Hub gives a slow command 20 s). At most **eight cloud calls per save** (two
+  writes, six reads); usually four or five. Well within the daily limit.
+- **When the copy has not shown them by then** (or cannot be read: no answer, the daily limit, an
+  answer without the timer fields), the save is **not** reported as failed: the writes were
+  accepted and the hours may still arrive. The schedule is switched on or off as asked, the hours
+  are kept as **sent** (`origin.source: sent`), and the panel says so: "Hours sent from this screen
+  just now. The charger hasn't confirmed them yet: open them again in a minute to check." Opening
+  the hours reads the charger (after the usual 30 s), and the panel then shows what it really has.
+  Only a write that is refused or gets no answer fails the save.
 - **Reading** (`refresh_charging_schedule`, `refreshable: true`): the panel asks for it when
   someone opens the hours editor, and only then; nothing reads the cloud on a timer. One
   `GET /device/reported`, the same request as the read-back. **At most once per 30 s per
@@ -241,7 +254,8 @@ accepted.
   to the charger.
 - **One cloud request at a time**: a read never races a save.
 - **Where the hours came from**: the panel shows the hours with their source and time ("Hours
-  read from the charger just now", "saved from this screen"), from `state.charging_schedule.origin`.
+  read from the charger just now", "saved from this screen", "sent from this screen" and not
+  confirmed yet), from `state.charging_schedule.origin`.
 - **Kept across restarts**: the last known hours (windows, source, time) are kept in the
   device's state (one JSON file per device in the Hub's state folder; see `vesta-hubd
   --state-dir`) and restored at start, marked as the last known ones (`origin.restored`), with no
@@ -255,13 +269,14 @@ accepted.
   else; a test sends every command (and a read after each) and checks methods, paths, query
   keys and bodies. The live check's tool (`vesta-hubd v2c-hours`, [below](#the-live-check)) sends
   from the same list, and another test runs every mode of it against the same check.
-- **Errors**: no internet, a wrong key (`401`/`403`), the daily limit (`429`) or a charger that did
-  not take the hours: the save fails, the panel says so in plain words, and nothing is switched on
-  the charger. Each cloud request has 5 s and the cloud part 13.5 s; the whole save, local write
-  and fresh reading included, ends within 18 s (the Hub gives slow commands 20 s). A read that
-  fails (same reasons, or an answer without the timer fields) changes nothing: the editor still
-  opens with the last known hours and a gentle note asking whether the home's internet works.
-  Errors never quote the key or the charger's ID.
+- **Errors**: no internet, a wrong key (`401`/`403`) or the daily limit (`429`) when writing: the
+  save fails, the panel says so in plain words, and nothing is switched on the charger. Once the
+  writes were accepted, nothing the read-back finds is a failure (above). Each cloud request has
+  5 s and the cloud part 13.5 s; the whole save, local write and fresh reading included, ends
+  within 18 s (the Hub gives slow commands 20 s). A read that fails (same reasons, or an answer
+  without the timer fields) changes nothing: the editor still opens with the last known hours
+  and a gentle note asking whether the home's internet works. Errors never quote the key or the
+  charger's ID.
 - **Without a key**, the panel shows the schedule's on/off switch only, and the hours are set in
   V2C's app as before.
 
@@ -362,7 +377,7 @@ check answers them. On 2026-11-30 [it answered](#what-the-live-check-settled-202
 | # | Not known | Answered by |
 |---|---|---|
 | 1 | Whether the cloud numbers the timers 0/1 or 1/2 (`timerId`). VESTA uses 0 and 1 (V2C's only example uses `1`; the fields end in `_00`/`_01`; a community client says "0 or 1"). | step 3 |
-| 2 | How long after an accepted write `/device/reported` (the cloud's copy, its "shadow") shows it. The driver reads back once, right after saving: if the copy lags, a save that worked is reported as failed. | step 3 |
+| 2 | How long after an accepted write `/device/reported` (the cloud's copy, its "shadow") shows it. The driver now reads it until it shows the hours, for 9 s at most ([The design](#the-design)). | step 3 |
 | 3 | How quickly hours changed in V2C's app or website reach the copy, and whether hours set over Bluetooth alone reach it at all. | steps 3 and 4 |
 | 4 | Whether the cloud's `deviceId` is always the charger's local `ID`. | step 2 |
 | 5 | How the cloud's answer is shaped, and how it shows a timer that is not set (the driver expects `daysofweek` `"8"`). | step 2 |

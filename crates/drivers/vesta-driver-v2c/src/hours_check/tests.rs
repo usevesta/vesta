@@ -905,16 +905,25 @@ async fn one_timer_set_and_timer_id_0_refused_stops_with_nothing_changed() {
 
 #[tokio::test]
 async fn a_copy_that_lags_is_measured_and_what_it_means_for_the_driver_said() {
-    let setup = setup(timers(night(0), night(1))).await;
+    let first = setup(timers(night(0), night(1))).await;
     // Each write shows 70 ms ("7 s") after it was accepted.
-    setup.cloud.state.lag_ms.store(70, Ordering::SeqCst);
-    let ran = experiment_with(&setup, 120, Person::answering(&["change"])).await;
+    first.cloud.state.lag_ms.store(70, Ordering::SeqCst);
+    let ran = experiment_with(&first, 120, Person::answering(&["change"])).await;
     assert_eq!(ran.report.outcome, Outcome::Done, "{}", ran.said.join("\n"));
     assert_eq!(ran.report.numbering, Some(Numbering::FromZero));
     ran.assert_says("The copy showed the write only at read 5");
-    ran.assert_says("it would have reported such a save as failed although it worked");
+    // Within the 9 s the driver reads its copy after saving.
+    ran.assert_says("which reads its copy for up to 9 s after saving, would see it");
     ran.assert_says("The copy showed the put-back only at read 5");
     ran.assert_says("What this run found:");
+
+    // Later than that: the panel would say sent, not confirmed yet.
+    let later = setup(timers(night(0), night(1))).await;
+    later.cloud.state.lag_ms.store(120, Ordering::SeqCst);
+    let ran = experiment_with(&later, 120, Person::answering(&["change"])).await;
+    assert_eq!(ran.report.outcome, Outcome::Done, "{}", ran.said.join("\n"));
+    ran.assert_says("later than the driver reads its copy after saving (9 s)");
+    ran.assert_says("the hours were sent and not confirmed yet, not that the save failed");
 }
 
 /// The answer to the person's "press Enter when you have done that".

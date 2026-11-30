@@ -725,8 +725,10 @@ export const en = {
       origin: {
         charger: 'Hours read from the charger {{age}}',
         saved: 'Hours saved from this screen {{age}}',
+        sent: "Hours sent from this screen {{age}}. The charger hasn't confirmed them yet: open them again in a minute to check.",
         restoredCharger: 'Last known hours, read from the charger {{age}}',
         restoredSaved: 'Last known hours, saved from this screen {{age}}',
+        restoredSent: "Last known hours, sent from this screen {{age}}. The charger hadn't confirmed them.",
       },
       justNow: 'just now',
       checking: "Checking the charger's hours…",

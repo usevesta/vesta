@@ -1,6 +1,6 @@
 //! The write experiment: how the cloud numbers the timers (`timerId` 0/1
 //! or 1/2), and how long after an accepted write its copy shows it (the
-//! driver reads back once, right after saving).
+//! driver reads its copy for up to `READ_BACK_FOR` after saving).
 //!
 //! Every write is chosen so that, whichever way the cloud numbers the
 //! timers, what it can change is harmless:
@@ -34,6 +34,7 @@ use super::watch::{Followed, follow_reads};
 /// reaches it is not known.
 const BY_HAND_WAIT_S: u64 = 300;
 use super::{ExperimentPlan, Outcome, Session, Start, Trouble, capitalized, words};
+use crate::READ_BACK_FOR;
 use crate::cloud::{CloudRequest, ReportedTimer, TIMER_IDS};
 
 /// How the cloud numbers the two timers (`timerId`).
@@ -683,28 +684,37 @@ impl Session<'_> {
     }
 
     /// How long the copy took to show a write, and what that means for the
-    /// driver's read-back.
+    /// driver's read-back (it reads its copy for up to `READ_BACK_FOR`).
     fn say_lag(&mut self, what: &str, after: Duration, read: u32, accepted: bool) {
+        let bound = self.timing.second.mul_f64(READ_BACK_FOR.as_secs_f64());
+        let bound_words = format!("{} s", READ_BACK_FOR.as_secs());
+        let seen = after <= bound;
         let after = words::wait(after, self.timing.second);
         let accepted = if accepted { "accepted" } else { "sent" };
-        if read == 1 {
+        let at = if read == 1 {
+            "at the first read".to_owned()
+        } else {
+            format!("only at read {read}")
+        };
+        if seen {
             self.out.say(format!(
-                "  The copy showed {what} at the first read, {after} after it was {accepted}: \
-                 the driver, which reads back once right after saving, would see it."
+                "  The copy showed {what} {at}, {after} after it was {accepted}: the driver, \
+                 which reads its copy for up to {bound_words} after saving, would see it."
             ));
             self.found.push(format!(
-                "The copy showed {what} at the first read, {after} after it was {accepted}: the \
-                 driver's read-back would see it."
+                "The copy showed {what} {at}, {after} after it was {accepted}: the driver's \
+                 read-back would see it."
             ));
         } else {
             self.out.say(format!(
-                "  The copy showed {what} only at read {read}, {after} after it was {accepted}. \
-                 The driver reads back once, right after saving: it would have reported such a \
-                 save as failed although it worked."
+                "  The copy showed {what} {at}, {after} after it was {accepted}: later than the \
+                 driver reads its copy after saving ({bound_words}). The panel would say the hours \
+                 were sent and not confirmed yet, not that the save failed."
             ));
             self.found.push(format!(
-                "The copy showed {what} only at read {read}, {after} after it was {accepted}: \
-                 the driver's read-back would report such a save as failed."
+                "The copy showed {what} {at}, {after} after it was {accepted}: later than the \
+                 driver's read-back waits ({bound_words}); the panel would say the hours were sent, \
+                 not confirmed yet."
             ));
         }
     }
