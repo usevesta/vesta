@@ -34,6 +34,8 @@ use crate::wire::{
     close,
 };
 
+pub mod invitation;
+
 /// Longest home name this phone shows; a longer one from the home is cut.
 /// The home's own limit.
 pub const MAX_HOME_NAME_CHARS: usize = vesta_core::MAX_HOME_NAME_CHARS;

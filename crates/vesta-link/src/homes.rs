@@ -15,6 +15,14 @@
 //!   app's own stores), a `0600` file per home
 //!   ([`FileKeyStore`](crate::client::FileKeyStore)) where it has none.
 //!
+//! - The invitations this phone answered and is waiting on
+//!   ([`Claim`](crate::client::invitation::Claim): the door, its relays,
+//!   the door's commitment and this phone's value; never the invitation's
+//!   secret), in `invitations`, an optional field of version 2 that an
+//!   older app reads and writes back without. This phone's key for that
+//!   home waits in the [`KeyStore`] under the door's key until it is let
+//!   in.
+//!
 //! Every change locks `homes.lock` (an OS file lock) and reads the file
 //! again first, so two programs using the same folder (the developer's
 //! `phone` example, say) never undo each other's changes.
@@ -29,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use vesta_core::pairing::PhoneRole;
 
 use crate::away::RelayList;
+use crate::client::invitation::Claim;
 use crate::client::{Home, Joined, KeyStore, KeyStoreError, MAX_HOME_NAME_CHARS};
 use crate::lookup::LookupSecret;
 use crate::payload::is_home_network;
@@ -61,6 +70,10 @@ pub enum HomesError {
     KeyMissing,
     #[error(transparent)]
     Key(#[from] KeyStoreError),
+    /// An invitation named a home this phone already has (its key or its
+    /// id): an invitation never replaces a home.
+    #[error("this phone already uses that home")]
+    AlreadyHere,
 }
 
 impl HomesError {
@@ -113,6 +126,9 @@ struct HomesFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active: Option<EndpointId>,
     homes: Vec<StoredHome>,
+    /// Invitations this phone answered, waiting for an admin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invitations: Vec<Claim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,20 +253,7 @@ impl Homes {
 
     /// The entry for a home whose key is saved already.
     fn add_entry(&self, home: Home) -> Result<HomeEntry, HomesError> {
-        let now = Timestamp::now();
-        let stored = StoredHome {
-            hub: home.hub,
-            home_id: home.home_id,
-            home_name: vesta_core::clean_name(&home.home_name, MAX_HOME_NAME_CHARS)
-                .unwrap_or_default(),
-            name: None,
-            role: home.role,
-            expires_at: home.expires_at,
-            addrs: home_addrs(home.addrs.iter().copied()),
-            added_at: now,
-            lookup: home.lookup,
-            relays: home.relays.map(|relays| relays.to_strings()),
-        };
+        let stored = stored_home(home);
         let entry = stored.entry();
         self.change(|file| {
             if let Some(old) = file.homes.iter_mut().find(|h| h.hub == stored.hub) {
@@ -310,6 +313,109 @@ impl Homes {
             Err(err) => {
                 let _ = self.restore_key(kept);
                 Err(err)
+            }
+        }
+    }
+
+    /// Keeps this phone's new key for the home behind an invitation, under
+    /// the invitation's door, **before** it claims the invitation.
+    pub fn keep_invitation_key(
+        &self,
+        door: &EndpointId,
+        key: &SecretKey,
+    ) -> Result<(), HomesError> {
+        self.keys.save(door, key)?;
+        Ok(())
+    }
+
+    /// This phone's key for the home behind the invitation of `door`.
+    pub fn invitation_key(&self, door: &EndpointId) -> Result<SecretKey, HomesError> {
+        match self.keys.load(door) {
+            Ok(Some(key)) => Ok(key),
+            Ok(None) => Err(HomesError::KeyMissing),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Keeps an invitation this phone is answering, before its value is
+    /// sent (the `keep` of [`claim`](crate::client::invitation::claim)).
+    pub fn keep_claim(&self, claim: &Claim) -> Result<(), HomesError> {
+        let claim = claim.clone();
+        self.change(|file| {
+            file.invitations.retain(|kept| kept.door() != claim.door());
+            file.invitations.push(claim);
+            Ok(())
+        })
+    }
+
+    /// The invitations this phone answered and is waiting on.
+    pub fn claims(&self) -> Vec<Claim> {
+        self.lock().invitations.clone()
+    }
+
+    /// Forgets an invitation (not let in, ended, or someone else's) and
+    /// this phone's key for it.
+    pub fn forget_invitation(&self, door: &EndpointId) -> Result<(), HomesError> {
+        self.change(|file| {
+            file.invitations.retain(|kept| kept.door() != *door);
+            Ok(())
+        })?;
+        self.keys.remove(door)?;
+        Ok(())
+    }
+
+    /// Keeps the home this phone was let into by the invitation of `door`:
+    /// its key moves from the door's name to the home's, and the
+    /// invitation is forgotten. **Never replaces a home**: one with the
+    /// same key or the same opaque id is [`HomesError::AlreadyHere`], and
+    /// nothing changes.
+    pub fn add_invited(&self, joined: Joined, door: &EndpointId) -> Result<HomeEntry, HomesError> {
+        let Joined { home, key } = joined;
+        {
+            let file = self.lock();
+            if file
+                .homes
+                .iter()
+                .any(|kept| kept.hub == home.hub || kept.home_id == home.home_id)
+            {
+                return Err(HomesError::AlreadyHere);
+            }
+        }
+        if home.hub == *door {
+            return Err(HomesError::AlreadyHere);
+        }
+        self.keys.save(&home.hub, &key)?;
+        drop(key);
+        let hub = home.hub;
+        let home_id = home.home_id.clone();
+        let mut added = None;
+        let result = self.change(|file| {
+            // Read again under the lock: still no such home.
+            if file
+                .homes
+                .iter()
+                .any(|kept| kept.hub == hub || kept.home_id == home_id)
+            {
+                return Err(HomesError::AlreadyHere);
+            }
+            let stored = stored_home(home);
+            added = Some(stored.entry());
+            file.homes.push(stored);
+            if file.active.is_none() {
+                file.active = Some(hub);
+            }
+            file.invitations.retain(|kept| kept.door() != *door);
+            Ok(())
+        });
+        match (result, added) {
+            (Ok(()), Some(entry)) => {
+                let _ = self.keys.remove(door);
+                Ok(entry)
+            }
+            (result, _) => {
+                // Not kept: no key without an entry.
+                let _ = self.keys.remove(&hub);
+                Err(result.err().unwrap_or(HomesError::Damaged))
             }
         }
     }
@@ -493,6 +599,22 @@ impl Homes {
         crate::write_private(&self.dir.join(HOMES_FILE), &bytes).map_err(HomesError::Io)?;
         *memory = file;
         Ok(())
+    }
+}
+
+/// A home just joined, as stored.
+fn stored_home(home: Home) -> StoredHome {
+    StoredHome {
+        hub: home.hub,
+        home_id: home.home_id,
+        home_name: vesta_core::clean_name(&home.home_name, MAX_HOME_NAME_CHARS).unwrap_or_default(),
+        name: None,
+        role: home.role,
+        expires_at: home.expires_at,
+        addrs: home_addrs(home.addrs.iter().copied()),
+        added_at: Timestamp::now(),
+        lookup: home.lookup,
+        relays: home.relays.map(|relays| relays.to_strings()),
     }
 }
 
