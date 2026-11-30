@@ -46,6 +46,9 @@ mod session;
 mod ui;
 mod upstream;
 
+#[cfg(all(test, feature = "hub"))]
+mod away_tests;
+
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -82,7 +85,7 @@ use crate::lookup::Finder;
 
 pub use session::{LOGIN_CODE_TTL, LOGIN_PATH, SESSION_COOKIE};
 pub use ui::{UiFile, UiFiles, UiSource, mime_for};
-pub use upstream::{LinkState, LinkStatus, Now, Retry};
+pub use upstream::{LinkState, LinkStatus, NetworkKind, Now, Retry};
 
 use session::Sessions;
 use upstream::{Settings, Tunnel, Unavailable, Upstream};
@@ -180,6 +183,18 @@ pub struct ProxyOptions {
     /// than `min_gap`. A phone away from home asks for its home's name
     /// this often (see `pairing.md`).
     pub lookup_retry: Retry,
+    /// On Wi-Fi or Ethernet, how long the home network has to answer before
+    /// plan B (the home's relays) is tried as well (`away-from-home.md`).
+    /// On mobile data plan B starts at once.
+    pub head_start: Duration,
+    /// After plan B has found nothing that answers for this long...
+    pub relay_patience: Duration,
+    /// ...it is tried at most this often, so a phone whose home was
+    /// switched off, or is gone, stops knocking at a relay every minute.
+    pub relay_slow_retry: Duration,
+    /// The kind of network the phone is on when the proxy starts; later
+    /// changes through [`PhoneProxy::set_network`].
+    pub network: NetworkKind,
 }
 
 impl ProxyOptions {
@@ -200,6 +215,10 @@ impl ProxyOptions {
                 max: Duration::from_secs(60),
                 min_gap: Duration::from_secs(5),
             },
+            head_start: Duration::from_secs(1),
+            relay_patience: Duration::from_secs(60 * 60),
+            relay_slow_retry: Duration::from_secs(10 * 60),
+            network: NetworkKind::Unknown,
         }
     }
 }
@@ -285,6 +304,11 @@ struct Inner {
     finder: Option<Arc<dyn Finder>>,
     lookup_timeout: Duration,
     lookup_retry: Retry,
+    head_start: Duration,
+    relay_patience: Duration,
+    relay_slow_retry: Duration,
+    /// What the phone's system last said about the network.
+    network: watch::Sender<upstream::NetworkReport>,
     status: Arc<watch::Sender<LinkStatus>>,
     target: Mutex<Target>,
     connections: Arc<Semaphore>,
@@ -307,6 +331,10 @@ impl PhoneProxy {
             finder,
             lookup_timeout,
             lookup_retry,
+            head_start,
+            relay_patience,
+            relay_slow_retry,
+            network,
         } = options;
         let extra_origins = extra_origins
             .iter()
@@ -338,6 +366,7 @@ impl PhoneProxy {
         let (status, _) = watch::channel(LinkStatus {
             hub: None,
             state: LinkState::NoHome,
+            long_way: false,
             epoch: 0,
         });
         let inner = Arc::new(Inner {
@@ -358,6 +387,14 @@ impl PhoneProxy {
             finder,
             lookup_timeout,
             lookup_retry,
+            head_start,
+            relay_patience,
+            relay_slow_retry,
+            network: watch::channel(upstream::NetworkReport {
+                kind: network,
+                seq: 0,
+            })
+            .0,
             status: Arc::new(status),
             target: Mutex::new(Target {
                 epoch: 0,
@@ -382,6 +419,24 @@ impl PhoneProxy {
 
         let accept = tokio::spawn(accept_loop(listener, inner.clone()));
         Ok(Self { inner, accept })
+    }
+
+    /// What the phone's system says about the network, each time the
+    /// network the phone uses changes (Android's `ConnectivityManager`,
+    /// iOS's `NWPathMonitor`), even when the kind is the same: a report is
+    /// cheap, and iroh looks at its paths again on each.
+    ///
+    /// On mobile data the phone tries its home through its relays at once,
+    /// sends nothing to a home-network address and asks nothing by
+    /// multicast DNS (an attempt under way stops); a connection made on the
+    /// home network is dropped at once for a fresh attempt rather than left
+    /// to time out. A report of the home's kind of network never drops a
+    /// connection.
+    pub fn set_network(&self, kind: NetworkKind) {
+        self.inner.network.send_modify(|report| {
+            report.kind = kind;
+            report.seq = report.seq.wrapping_add(1);
+        });
     }
 
     /// Where the proxy listens (`127.0.0.1:<port>`).
@@ -495,7 +550,12 @@ impl Inner {
                 Some((entry, None)) => (Some(entry.home.hub), LinkState::AddAgain),
                 Some((entry, Some(_))) => (Some(entry.home.hub), LinkState::Connecting),
             };
-            self.status.send_replace(LinkStatus { hub, state, epoch });
+            self.status.send_replace(LinkStatus {
+                hub,
+                state,
+                long_way: false,
+                epoch,
+            });
             if let Some((entry, Some(key))) = next {
                 let (upstream, task) = Upstream::start(
                     entry.home,
@@ -511,6 +571,10 @@ impl Inner {
                         finder: self.finder.clone(),
                         lookup_timeout: self.lookup_timeout,
                         lookup_retry: self.lookup_retry,
+                        head_start: self.head_start,
+                        relay_patience: self.relay_patience,
+                        relay_slow_retry: self.relay_slow_retry,
+                        network: self.network.subscribe(),
                     },
                 );
                 target.upstream = Some(upstream);

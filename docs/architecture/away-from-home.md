@@ -263,17 +263,20 @@ Data and battery are not a concern on a wall. Reachability is: the real tablet m
 - A home-network connection has only its home-network path, so when the Wi-Fi goes, the phone does not wait for it to die: on the system's word that the network changed, it starts a fresh attempt at once.
 - On Android that word comes from the app, which forwards `ConnectivityManager`'s callbacks to `Endpoint::network_change()`, as on the tablet. On iOS, from `NWPathMonitor`, through the phone's plugin.
 
-**Back home:** once a plan-B connection's path in use is a home-network address, the phone makes a home-network connection, then closes the plan-B one **and its endpoint**. The relay then stops hearing from it, and the home is used the way it is at home.
+**Not what the phone sends: iroh's NAT traversal.** On a plan-B connection, iroh probes the addresses the home's second endpoint offers, to find a direct path; those include its home-network addresses, which is how a phone at home on plan B finds its way back. On mobile data those probes go out to private addresses that lead nowhere, and the carrier can see them. iroh 1.5 cannot filter the probes it sends; it is the fifth request upstream ([section 9](#9-the-implementation-plan)). Making plan B relay-only on mobile data would stop them, and with them every direct path on mobile data.
 
-**Where the home answered:** today the phone saves the addresses where the home answered once, right after connecting (`upstream.rs`, `client.rs` `remote_addrs`). A connection that starts through the relay has no home-network path at that moment, and gains one later by hole punching. So the phone watches its connection's paths and saves a home-network path whenever one comes into use.
+**Back home:** once a plan-B connection's path in use is a home-network address (or one in the phone's own IPv6 /64), the phone makes a home-network connection, then closes the plan-B one **and its endpoint**. The relay then stops hearing from it, and the home is used the way it is at home.
+
+**Where the home answered:** the phone saves the addresses where the home answered right after connecting at home (`upstream.rs`, `client.rs` `remote_addrs`). A connection made through plan B goes to the home's second endpoint, whose port is not the home endpoint's, so its paths are never saved: a phone back home must reach the home endpoint. Instead the home tells its phones its own home-network addresses (the ones a code carries) in `LinkInfo` (`addrs`), with the relays and whenever they change, and the phone keeps the home-network ones. A phone the long way thus comes home to the right place even when the home's address changed while it was away. (Built in the third pull request; the design first said the phone would save the plan-B connection's home-network path.)
 
 **The wait for a refusal:** after connecting, the phone waits 300 ms for a close from the home before calling the connection usable (`client.rs`). Over plan B that wait grows with the path's measured round trip. A refusal that does come over plan B (the phone already has 4 connections, or was removed at that very moment) is then told apart from a usable connection, instead of failing on the first request.
 
 **Looking the home up on the network** (multicast DNS), now that being away is normal:
 - **Never on mobile data:** the phone looks up only while the system says it is on Wi-Fi or Ethernet (Android: `NetworkCapabilities`; iOS: `NWPathMonitor`). Looking up on mobile data finds nothing anyway.
-- **Not while a connection through plan B lasts:** inside it, iroh's NAT traversal hands the phone the home's current addresses, home-network ones included, and the phone saves the home-network one when it comes into use (above). A home that changed address while the phone is at home is found that way, when the home has internet.
+- **Not while a connection through plan B lasts:** inside it, the home tells the phone its current home-network addresses (above). A home that changed address while the phone is at home is found that way, when the home has internet.
 - **Alongside plan B, not after it.** On Wi-Fi, when the cached addresses fail, the lookup runs at the same time as the plan-B attempt. A home whose internet is down and whose address has changed must be found by name at once, not after a relay attempt times out (`AGENTS.md`, rule 7).
-  - The cost: someone on a café's Wi-Fi sees the phone ask for the name once when it joins that Wi-Fi.
+  - As built, the lookup is part of the attempt at home: it starts once the cached addresses have failed, and is dropped when plan B connects first. Plan B usually connects first away from home, so there is often no lookup at all.
+  - The cost: someone on a café's Wi-Fi may see the phone ask for the name once when it joins that Wi-Fi.
   - After that, while plan B reaches the home, there are no more lookups. While it does not, at most once a minute, as today.
 - **With the switch off (an admin turned it off), as before this change but never on mobile data.** Holding lookups back on Wi-Fi networks where the home was never reached needs a network's identity: its name needs location permission on both systems, so this is not proposed.
 
@@ -365,7 +368,7 @@ Every endpoint gets an explicit `RelayMode::Custom` with that relay, so no test 
 9. **Switch off:** with the switch off, through joining and using the home, the test relay sees no connection at all from the home or its phones. Switching it off while a phone is connected tells that phone, and keeps a removal made just before.
 10. **Relay down:** with the relay stopped, everything at home still works (pair, connect, use, find by name). A home whose address changed while its relay is unreachable is found by name without waiting for a relay attempt.
 11. **The relay reaches the phone:** the phone learns the relay list at pairing and on connecting, and a change reaches a connected phone. `homes.json` keeps it as an optional field of version 2, which an older app reads and writes back without it.
-12. **Relayed, then direct:** a connection that starts relayed becomes direct on loopback, and the phone then saves the home-network path. Expected, since iroh's own tests do it; to be seen.
+12. **Relayed, then direct:** a connection that starts relayed becomes direct on loopback, and the phone then keeps the home endpoint's home-network address. Seen: within a second on one machine.
 13. **Back home:** once a home-network path is in use, the phone closes its plan-B connection and its endpoint (the test relay sees the phone's key leave).
 14. **Lookups:** none while the platform says mobile data (the network kind injected), and none while a plan-B connection lasts. On mobile data, no packet goes to a cached home-network address.
 15. **0-RTT:** the phone's plan-B endpoint keeps no TLS tickets, and a second connection sends no early data.
@@ -440,6 +443,14 @@ Each is one pull request with its tests, in this order.
    - "The long way" in `LinkState`.
    - **Tests:** CI tests 1, 12 to 15.
    - **Needs the owner:** decision 1 (taken).
+   - **Built** (`crates/vesta-link`, `proxy/upstream.rs`, `client.rs`; `pairing.md`, "Implementation status"). Where it differs:
+     - **The kind of network** comes from the app through `PhoneProxy::set_network` (`NetworkKind`: on the home's kind of network, on mobile data, or not known). Until the apps call it (the fourth pull request, from Android's callbacks), it is "not known" and counts as a network that may be the home's: the home network first, plan B after the head start.
+     - **Saving paths:** the home tells its home-network addresses in `LinkInfo` instead (section 5, "Where the home answered").
+     - **"The long way"** is `LinkStatus::long_way`, next to `LinkState`, so every place that reads the state is unchanged.
+     - **The plan-B endpoint** is also closed when the home says it has no relays any more, when the phone is removed, and between the rare tries once plan B has found nothing for an hour (any connection, network change or request on screen starts the hour again). A test caught the first: switched off while a phone was away, the phone's endpoint stayed on the relay.
+     - **A report from the system** drops a connection made at home only when it says mobile data; any other report makes iroh look at its paths again. An attempt under way stops the moment the phone says mobile data.
+     - **iroh's NAT traversal** still probes the home's private addresses from a plan-B connection on mobile data (section 5, "Not what the phone sends").
+     - **On one machine** hole punching turns a plan-B connection direct within a second, so the tests watch whether a connection was made through plan B, not only whether its path in use is a relay.
 
 4. **The switch, the doors and the words.**
    - The home's setting, on by default (a file in the home's folder; admin-only, PIN on the panel), and the notice at the end of the first run.
@@ -457,11 +468,12 @@ Each is one pull request with its tests, in this order.
 
 **Merging:** each can be merged on its own, in order. Pull requests 2 and 3 change nothing for a household until 4 passes the setting to the link.
 
-**Upstream, at iroh:** four requests, none blocking:
+**Upstream, at iroh:** five requests, none blocking:
 - a filter before QUIC for relayed packets from senders the application does not list;
 - address candidates sent only once the hook accepts;
 - the per-key entries freed;
-- turning migration off on the home's side, or an event when a path migrates.
+- turning migration off on the home's side, or an event when a path migrates;
+- a filter for the candidates a connection's NAT traversal probes (a phone on mobile data probes the home's private addresses).
 
 ## Decisions (taken by the owner, 2026-11-30)
 The owner read the six decisions and answered them. Three go against the recommendation; they are his to take, and he took them knowing the costs listed here before.
@@ -545,6 +557,26 @@ The home reachable away (the second endpoint, the relay list) was attacked the s
 | 7 | A home could keep the phone rewriting `homes.json`, a slow stream could stall the learner, and the learner kept the connection open after the proxy stopped | **Fixed:** at most one write every 5 s (the latest kept), 5 s to read each message, and the learner ends with the home's activation |
 | 8 | "Nothing changes for a household" was not quite true: guests now default to "from away", so the watcher that kept them at home is off today | **As decided** (decision 3). Also fixed: the same list twice no longer restarts the endpoint |
 | — | Nits: a misleading error, a dropped endpoint not closed, a name with and without its final dot counted twice | **Fixed** (`LinkHostError::Away`, a close spawned on drop, one relay) |
+
+### Review of the third pull request's code
+The phone's side was attacked the same way: a reviewer with only the diff, this design and iroh's sources, told to find a relay heard when it should not be, a packet or a lookup on mobile data, and races in the phone's connection loop.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | A phone removed (or a guest whose time ended) while connected the long way kept its plan-B endpoint on the relay for as long as the home stayed on screen | **Fixed:** plan B is closed before the phone says "removed"; a test removes a phone that is away and watches the relay |
+| 2 | The kind of network was read once per attempt: a phone that moved to mobile data during an attempt kept sending to home-network addresses (and could look the home up) for up to 20 s | **Fixed:** an attempt, and a try to come home, stop the moment the phone says mobile data, and plan B starts at once |
+| 3 | Coming home was never noticed on a home network with global IPv6 addresses, where iroh may prefer such a path | **Fixed:** a path in the phone's own /64 counts as at home (the rule the home already used for guests) |
+| 4 | Once plan B had found nothing for an hour, nothing brought it back: not reaching the home, not a new network, not a request on screen | **Fixed:** any connection and any network change start the hour again, and a request waiting on screen may always try plan B (attempts stay at least the backoff's shortest gap apart) |
+| 5 | On mobile data, iroh's own NAT traversal on a plan-B connection probes the addresses the home's second endpoint offers, home-network ones included | **A limit, written down** (section 5, "Not what the phone sends"): iroh 1.5 cannot filter the probes it sends. A fifth request upstream. Making plan B relay-only on mobile data would remove direct paths there altogether |
+| 6 | "The long way" could stay wrong after a race between a connection being taken and its paths changing, or be written by a connection already replaced | **Fixed:** the connection, the state and the long way change together under one lock; a connection's follower writes only while it is the one in use, from its first reading on |
+| 7 | A switch-off could be overwritten by a list the learner had not written yet | **Fixed:** the learner keeps no relays from a connection closed as switched off, and the loop waits for it (up to 2 s) before acting on the end |
+| 8 | The addresses a home tells could push out the one where it answered | **Fixed:** the address where it last answered stays first; told ones go after it |
+| 9 | A relay name could resolve to nothing usable on an IPv6-only network with NAT64 | **Fixed:** an address in NAT64's well-known prefix counts by the IPv4 address inside |
+| 10 | Every report from the system dropped a connection made at home, so chatty callbacks would keep dropping it | **Fixed:** only a move to mobile data drops it; any other report makes iroh look at its paths again |
+| 11 | Endpoints dropped without being closed (iroh logs an error and aborts): a connection made at home when it ends or is refused, an attempt cancelled halfway, a close cut short by the home leaving the screen | **Fixed:** a connection made at home closes its endpoint when dropped, and closes run in tasks of their own |
+| 12 | One address the phone could not read made it skip the whole message, relays and a switch-off included; the phone kept addresses a code would never carry; the write limit was per connection | **Fixed:** addresses travel as text and are read leniently, with the home's own rule; the write limit is per home |
+| 13 | Tests: the 0-RTT test ran two endpoints with one key on one relay at once; some assertions could not fail; three cases untested | **Fixed:** one endpoint at a time; the weak assertions replaced; new tests for the phone at home (the relay never hears from it), removed while away, and mobile data with nothing found (no packet, no lookup, the relay left between rare tries) |
+| — | Nits: indexing a list, waiting out the head start after the home network had already failed, binding an endpoint with no address to try, a network change cutting the backoff below its shortest gap | **Fixed** |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.

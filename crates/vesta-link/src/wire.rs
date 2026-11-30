@@ -130,6 +130,36 @@ pub(crate) struct LinkInfo {
     /// The home's relays, the one it is on first; empty when it cannot be
     /// reached away from home. Read leniently, like the pairing answer's.
     pub relays: Vec<String>,
+    /// Where the home answers on the home network (what its code carries):
+    /// a phone connected the long way comes home to these. As text, read
+    /// leniently like `relays`: what the phone cannot use is dropped, never
+    /// the whole message (`LinkInfo::home_addrs`).
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
+impl LinkInfo {
+    /// The addresses a phone may keep: those a home's code could carry
+    /// (`payload::is_home_hint`), loopback only from a home on loopback,
+    /// and no more than a code holds.
+    pub(crate) fn home_addrs(&self, home_on_loopback: bool) -> Vec<std::net::SocketAddr> {
+        let mut addrs = Vec::new();
+        for addr in &self.addrs {
+            let Ok(addr) = addr.parse::<std::net::SocketAddr>() else {
+                continue;
+            };
+            if crate::payload::is_home_hint(&addr)
+                && (home_on_loopback || !addr.ip().is_loopback())
+                && !addrs.contains(&addr)
+            {
+                addrs.push(addr);
+            }
+            if addrs.len() == crate::payload::MAX_ADDR_HINTS {
+                break;
+            }
+        }
+        addrs
+    }
 }
 
 /// Longest [`LinkInfo`] on the wire.
@@ -140,6 +170,30 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// What a home says about its addresses is read leniently: one entry
+    /// the phone cannot use never costs it the relays in the same message,
+    /// and only what a code could carry is kept.
+    #[test]
+    fn a_homes_addresses_are_read_leniently() {
+        let info: LinkInfo = serde_json::from_str(
+            r#"{"seq":3,"relays":["relay.example"],"addrs":["192.168.1.20:4000","not an address","[fe80::1]:4000","203.0.113.5:4000","10.0.0.2:0","127.0.0.1:4000","[fd00::2]:4000","192.168.1.20:4000","some newer form"]}"#,
+        )
+        .unwrap();
+        assert_eq!(info.relays, ["relay.example"]);
+        let want: Vec<std::net::SocketAddr> = vec![
+            "192.168.1.20:4000".parse().unwrap(),
+            "[fd00::2]:4000".parse().unwrap(),
+        ];
+        assert_eq!(info.home_addrs(false), want);
+        assert!(
+            info.home_addrs(true)
+                .contains(&"127.0.0.1:4000".parse().unwrap())
+        );
+        // From a home before this field: none.
+        let older: LinkInfo = serde_json::from_str(r#"{"seq":1,"relays":[]}"#).unwrap();
+        assert!(older.home_addrs(false).is_empty());
+    }
 
     /// A home and a phone of different versions: a newer phone refuses an
     /// answer without the lookup secret (`PairError::Protocol`, "the home

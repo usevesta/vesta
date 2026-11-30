@@ -239,6 +239,37 @@ pub(crate) fn is_iroh_mapped(ip: IpAddr) -> bool {
     }
 }
 
+/// `ip` is a global IPv6 address in the same /64 as one of `own` (a home
+/// network with global IPv6 addresses: its devices share that prefix, and
+/// nobody outside has an address in it).
+pub(crate) fn in_own_prefix(ip: IpAddr, own: &[IpAddr]) -> bool {
+    let IpAddr::V6(ip) = ip else {
+        return false;
+    };
+    if ip.to_ipv4_mapped().is_some() || ip.is_unspecified() || is_iroh_mapped(IpAddr::V6(ip)) {
+        return false;
+    }
+    own.iter().any(|own| match own {
+        IpAddr::V6(own) => {
+            !own.is_unspecified()
+                && !own.is_loopback()
+                && !is_iroh_mapped(IpAddr::V6(*own))
+                && own.segments()[..4] == ip.segments()[..4]
+        }
+        IpAddr::V4(_) => false,
+    })
+}
+
+/// An address a home may tell its phones to come home to, as its code
+/// would carry it: on the home network, with a port, and not link-local
+/// IPv6 (which needs a zone an address cannot carry).
+pub(crate) fn is_home_hint(addr: &SocketAddr) -> bool {
+    is_home_network(addr.ip())
+        && !addr.ip().is_unspecified()
+        && addr.port() != 0
+        && !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+}
+
 fn take<const N: usize>(bytes: &[u8]) -> Result<([u8; N], &[u8]), PayloadError> {
     let (head, tail) = bytes
         .split_first_chunk::<N>()
