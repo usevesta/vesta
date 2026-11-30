@@ -110,7 +110,7 @@ There are no push notifications yet (ntfy is v1.1, `ROADMAP.md`), so "announced 
 - **Each viewer has its own "seen" mark**: the panel, and each admin phone by its key. Marking a notice seen on one never clears it on another, so a thief with an admin's phone can clear that phone's own notices and nobody else's.
 - **The panel shows unseen notices on its main screen** as a quiet banner, not only inside Settings, until someone there taps "Seen". This is where the people at home see what was done from away. "Seen" needs no PIN; the notices stay listed under Phones for 30 days whatever anyone taps.
 - **Admin phones** get them live while the app is open (the WebSocket's `pairing_alert` grows these kinds) and as a list the next time it opens.
-- **With ntfy later**, the same notices are also pushed. Nothing here waits for it.
+- **With ntfy later**, the same notices are also pushed. Nothing here waits for it. The design is [`notifications.md`](notifications.md): a notification is a pointer to a notice, never a replacement for one.
 
 ## 2. The invitation: what it is, and who sees it
 
