@@ -336,7 +336,9 @@ export const es: Translation = {
       body: 'Para cambiarlos hace falta el PIN de ajustes.',
       yes: 'Sí',
       no: 'No',
-      added: 'Añadido',
+      // Under any driver's label, whatever its gender («clave», «código»):
+      // words that need no agreement, never «Añadido» or «Añadida».
+      added: 'Se ha añadido',
       notAdded: 'Sin añadir',
       add: 'Añadir',
       change: 'Cambiar',
