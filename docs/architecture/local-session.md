@@ -93,6 +93,10 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
 - On Android, plain HTTP is allowed only to `127.0.0.1` and `localhost`, in debug and release
   builds (a network security config in `apps/tauri/plugins/panel`); every other host needs TLS.
   The remembered port lives in the app's private data folder (`/data/user/0/com.usevesta.app/`).
+- On Android the Hub may run before the panel opens: its foreground service starts it when the
+  tablet has started and after Android restarted the process, without the panel. The panel then
+  signs in to that Hub (one per process), on its origin, with a fresh one-time code, exactly as
+  if it had started it ([`android-hub.md`](android-hub.md)).
 - On Android the Hub outlives the panel's window: a foreground service keeps the process
   running, and when Android destroys the window (the task swiped away from Recents, the panel
   moving to the tablet's Home screen) the shell opens a new one when an activity comes back,

@@ -1,58 +1,95 @@
 # The hub on the Android wall tablet
 
-How the app (`apps/tauri`, built with `--features hub`) keeps the home running on an Android
-tablet that is both the wall panel and the Hub, and where Android stops it without Device
-Owner; and how phones reach it ([Phones](#phones)). Code: `apps/tauri/plugins/panel/android/src/main/java/` (`HomeService.kt`,
-`HomeScreen.kt`, `KeepRunning.kt`, `PanelPlugin.kt`), `apps/tauri/src-tauri/src/android_home.rs`,
-`apps/tauri/src-tauri/src/kiosk/android.rs`.
+How the app (`apps/tauri`, built with `--features hub`) runs the home on an Android tablet that is
+both the wall panel and the Hub: started by the panel or by its own foreground service, kept
+running with the screen off, back by itself after a restart or a crash, and where Android stops
+it without Device Owner; and how phones reach it ([Phones](#phones)). Code:
+`apps/tauri/plugins/panel/android/src/main/java/` (`HomeService.kt`, `HomeStarter.kt`,
+`NativeHome.kt`, `NativeLog.kt`, `HomeScreen.kt`, `KeepRunning.kt`, `PanelPlugin.kt`),
+`apps/tauri/src-tauri/src/` (`entry.rs`, `android_service.rs`, `hub.rs`, `android_home.rs`,
+`kiosk/android.rs`).
 
 ## Where the hub runs
 
-Tauri starts the app's Rust side when the process's **first activity** is created
-(`ProcessLifecycleOwner` → `Rust.onFirstActivityCreate`), and ends the process
-(`process::exit`) when its last window is destroyed. The hub runs inside that Rust side, so it
-can only start with the panel. Nothing in this change alters that entry point.
+The hub (with its link to phones) runs inside the app's Rust library, in the app's process, and
+there are two ways into that library:
 
-Before this change the process had nothing but the activity to keep it alive. Measured on the
-Android 15 emulator (Pixel Tablet image) with `adb` and the hub's `/api/v1/health`:
+- **Tauri's**, for the panel: Tauri starts the app's Rust side when the process's first activity is
+  created (`ProcessLifecycleOwner` → `Rust.onFirstActivityCreate`), and its setup starts the hub
+  before opening the panel's window.
+- **The home's service** (`HomeService`), through a second entry point: Java's native methods
+  `com.usevesta.panel.NativeHome.start(dataDir)`, `waitUntilStopped()`, `stop()` and
+  `networkChanged()` ([below](#starting-the-home-from-the-service)). The service uses it when the
+  tablet has started, when Android starts it again after the process died, and when the panel
+  asks it to keep its home running.
 
-| Situation | Before | Now |
-|---|---|---|
-| Screen off, on power | answers (process "top sleeping", oom 0) | answers |
-| Screen off, battery, Doze forced (`dumpsys deviceidle force-idle`) | **no answer**, even on loopback: top-sleeping apps lose their network in Doze | answers (foreground service, oom 50; with or without the battery exemption) |
-| App in the background | answers while it is the "previous app" (oom 700); first to be killed, and frozen once another app is opened | answers (oom 50, later 200) |
-| `am kill` in the background | process killed; home gone until someone opens the app | nothing killed (`am kill` only kills background processes) |
-| Task swiped away from Recents (`am stack remove`) | process killed ("remove task") | process kept, window destroyed; the panel opens again with the app |
-| Rotation | fine (`configChanges`) | fine |
-| Real process death (`kill -9` as the app's user) | home gone until someone opens the app | see "When Android kills it" |
-| `am force-stop` | everything stops | everything stops, unless VESTA is the tablet's Home screen |
-| Tablet restarts | nothing starts | nothing starts, unless VESTA is the tablet's Home screen |
+**One home per process** (`hub.rs`, `OneHome`): whichever comes first starts it, from the app's
+data folder (`/data/user/0/com.usevesta.app/`, the folder Tauri gives the panel); whoever comes
+next uses the one running. A start waits for one in progress and uses it, never starts beside
+one that is still stopping (its folder, port and link still held), and a start that fails keeps
+nothing, so the next one tries again. The panel opened after the service started the home
+attaches to it for its one-time sign-in codes, on the same origin. The home runs the same whoever
+started it: the same folder, the same port (`panel-port`), the UI Tauri embedded at build time
+(read from Tauri's generated context, not from the running app), the link to phones with its
+away-from-home endpoint and relays, the settings PIN, the phones. Tests: `hub.rs` (the service
+first, the panel first, both at once with fakes and with two real hubs racing on one folder, a
+start while the last one is still stopping, a start that fails).
+
+Measured on the Android 15 emulator (Pixel Tablet image) with `adb`, the hub's `/api/v1/health`
+and a phone (the `phone` example on the computer, through the emulator's console redirect:
+[Phones](#phones)); "panel only" is before the app's foreground service (#25), "service keeps
+it" is #25, "now" is this design. VESTA is not the tablet's Home screen unless the row says so,
+and the battery exemption was not given.
+
+| Situation | Panel only | Service keeps it | Now |
+|---|---|---|---|
+| Screen off, on power | answers | answers | answers |
+| Screen off, battery, Doze forced (`dumpsys deviceidle force-idle`) | **no answer**, even on loopback | answers | answers, also with no VESTA activity opened since the tablet started; a phone reaches it |
+| App in the background | answers while it is the "previous app" (oom 700); first to be killed | answers (oom 50, later 200) | answers |
+| `am kill` in the background | process killed; home gone | nothing killed (`am kill` only kills background processes) | nothing killed |
+| Task swiped away from Recents (`am stack remove`) | process killed | process kept, window destroyed; the panel opens again with the app | the same |
+| Real process death (`kill -9` as the app's user) | home gone until someone opens the app | home gone, unless VESTA is the Home screen; "Your home stopped on this screen" after 15 s | Android starts the service again in a new process **1.1 s** later; it starts the home, which answers, and a phone reaches it ([below](#when-android-kills-it)) |
+| The app crashes (`am crash`: its WebView's process crashed and took the app with it) | home gone | as `kill -9` | the home is back **5.7 s** after the crash (Android's 4 s back-off for a second crash in a row); a phone reaches it |
+| Tablet restarts | nothing starts | nothing starts, unless VESTA is the Home screen | the service starts the home **3 s** after Android has started (`BOOT_COMPLETED`), with nothing opened; a phone reaches it; the panel opened later attaches to it |
+| Tablet restarts, VESTA as the Home screen | — | the panel and the home come back | the panel starts first (before `BOOT_COMPLETED`); its service and then the boot's start find that home running: one hub |
+| `kill -9`, VESTA as the Home screen and no other Home screen running | — | the panel and the home come back | Android starts one process for the Home screen and restarts the service in it at once: the service started the home and the panel asked 12 ms later and used it (one hub, one port) |
+| "Stop" in Android's "Active apps" | — | everything stops | the whole process ends (`fully stop ... by user request`), home and notice with it; it starts again at the next restart, or when VESTA is opened |
+| `am force-stop` | everything stops | everything stops, unless VESTA is the Home screen | everything stops until VESTA is opened, VESTA is the Home screen, or the tablet restarts (on this Android 15 image `BOOT_COMPLETED` still came after a force-stop, and the home started) |
+| The home cannot start (a damaged `dashboard.json`), Android restarting the service | — | — | the log says why; the notice says "Your home stopped on this screen. Tap to start it again." and never that it runs; the service stops. With the file fixed, tapping it opened the panel, which started the home in that same process |
 
 ## What keeps it running
 
 - **A foreground service** (`HomeService`, type `connectedDevice`: a hub watching and
-  controlling devices over the home's network, no time limit). The Rust side starts it right
-  after the hub starts (while the panel is on screen, as Android 12+ requires) and stops it
-  when the hub stops. It keeps the process at foreground priority: not frozen, not killed for
-  memory before almost anything else, and with its network in Doze.
-- **Its notice**: "Your home is running on this screen" / "Tu casa está funcionando en esta
-  pantalla", low importance (no sound, in the "Silent" group). It is shown only while the hub
-  runs; if the hub stops for any reason, the Rust side stops the service and the notice goes.
-  Android 13+ also lists VESTA under "Active apps" in quick settings, where the person can
-  stop it (that stops the home until VESTA is opened again).
+  controlling devices over the home's network, no time limit). It runs whenever the home does,
+  whoever started the home: it starts it itself (after the tablet started, after a restart by
+  Android), or finds it running (the panel asks it right after its own home started, while the
+  panel is on screen, as Android 12+ requires). It waits for the home in the library
+  (`waitUntilStopped`) and stops when the home stops. It keeps the process at foreground
+  priority: not frozen, not killed for memory before almost anything else, and with its network
+  in Doze.
+- **Its notice**: "Starting your home on this screen…" for the moment the library takes to
+  answer, then "Your home is running on this screen" / "Tu casa está funcionando en esta
+  pantalla", low importance (no sound, in the "Silent" group). It is shown only while the home
+  runs; when the home stops, the service stops and the notice goes. If the home cannot start,
+  the notice says so instead ("Your home stopped on this screen. Tap to start it again."). Android
+  13+ also lists VESTA under "Active apps" in quick settings, where the person can stop it (that
+  ends the app's process, home included, until VESTA is opened again or the tablet restarts).
 - **Locks while it runs**: a partial wake lock (the hub answers the panel and phones and asks
   devices for their state all night; the tablet is on mains power), Wi-Fi's multicast lock
   (devices announce themselves by broadcast or multicast, which Wi-Fi drops with the screen off
   otherwise), and a high-performance Wi-Fi lock, which keeps Wi-Fi out of power save up to
   Android 13 and is a screen-on low-latency lock from Android 14 on.
+- **The network in use** (`NetworkWatch`): the service tells the home when it changes, so the
+  link to phones looks at its paths again, with or without the panel (the panel tells it instead
+  in the rare case Android refused the service while the panel was on screen).
 - **The window can go and come back**: when Android destroys the panel's window while the hub
   runs (the task swiped away, "Don't keep activities", the panel moving between the app and the
   Home screen), the shell keeps the process (`RunEvent::ExitRequested` is prevented) and opens
   the window again, signed in with a fresh one-time code, when an activity comes back. Each
   reopened window gets a new label (`main-1`, `main-2`, ...; see `local-session.md`, "The app
   shell").
-- **If Android stops the service** while the hub runs, the hub stops cleanly and the app closes:
-  the home never runs behind a notice that is gone.
+- **If Android stops the service** while the home runs, the service stops the home (it must not
+  run behind a notice that is gone) and, if the panel is open, the app closes.
 
 ## What the person is asked (once)
 
@@ -60,6 +97,8 @@ Once the home is set up (right after the first run, which takes the whole screen
 interrupted), the panel offers, once per screen, two of Android's own questions, each with one
 sentence on why (Settings, "This screen" keeps them afterwards). The service runs from the first
 start, first run included; on Android 13+ its notice only shows once notifications are allowed.
+Neither answer is needed for the home to start by itself after a restart or a crash (measured
+without the battery exemption, [below](#when-android-kills-it)).
 
 - **Notifications** (Android 13+): so the notice can show that the home is running, and that it
   stopped. If the answer is no, the home still runs; the person just doesn't see the notice or
@@ -76,9 +115,13 @@ panel's activity with the `HOME` category, disabled in the manifest, and hands o
 own "Set VESTA as your default home app?" dialog (the system's Home app setting after a "no").
 Then:
 
-- After a **power cut**, Android starts the Home screen when the tablet has started: the panel,
-  and so the hub, are back about a second after boot, signed in.
-- **`am force-stop`**: Android restarts the Home screen at once (about a second).
+- After a **power cut** the home starts with the tablet either way (the service, [below](#starting-the-home-from-the-service));
+  with this on, Android also starts the Home screen when the tablet has started, so the panel is
+  on screen about a second after boot, signed in, attached to that home (or starting it, if it
+  comes first).
+- **`am force-stop`**: Android restarts the Home screen at once (about a second), and the home
+  with it. Without this setting a force-stopped home waits for someone to open VESTA, or for the
+  tablet to restart.
 - The tablet's **Home button** shows the panel. Other apps stay reachable from Android's
   Settings.
 - **Turning it off** disables the alias (written to disk at once, Android 13+:
@@ -143,50 +186,110 @@ library's manifest cannot override the app's.
 ## When Android kills it
 
 A real process death (a crash, Android out of memory, or a maker's battery killer) ends the hub
-with the process. Android restarts the sticky service in a new process about a second later, but
-the service cannot start the hub: our Rust side only starts with an activity, and Android 10+
-forbids starting an activity from the background.
+with the process. The service is sticky: Android starts it again in a new process, about a second
+later the first time (then 4 s, 16 s, ... while it keeps dying, and back to a second once it has
+run for a while), and it starts the home there itself. Measured on the emulator without the
+battery exemption: after `kill -9`, the new process 1.1 s later and the home answering 0.3 s after
+that; after a crash, 5.7 s (a second crash in a row). Android let the restarted service go to the
+foreground each time, whether the service had first been started when the tablet started or by
+the panel (after a restart, `dumpsys activity services` still showed the first start's reason,
+`BOOT_COMPLETED`). Should a maker's Android refuse it after all, the service shows the "stopped"
+notice instead of running a home in a process Android is about to freeze; the battery exemption
+the panel asks for is one of Android's reasons to allow it.
 
-- With VESTA as the Home screen and no other Home screen still open (the normal state after the
-  tablet started with VESTA as Home), Android restarts VESTA's Home screen at once: the hub
-  answers again after about a second.
-- If the tablet's own Home screen is still running (someone used it since the tablet started),
-  Android shows that one instead, and VESTA comes back with the next press of the Home button.
-  The restarted service may not reopen the panel itself, not even as the default Home app (seen
-  on Android 15: "Background activity launch blocked").
-- Otherwise, 15 seconds after the restart, the service shows "Your home stopped on this screen.
-  Tap to start it again." (never claiming it runs); tapping it opens the panel and starts the
-  home.
+- With VESTA as the Home screen and no other Home screen running, Android also starts the panel
+  in the same process at once; the two ask for the home within milliseconds of each other and
+  get one (measured: the service first, the panel 12 ms later).
+- The panel itself does not come back by itself unless VESTA is the Home screen: Android 10+
+  forbids starting an activity from the background (seen on Android 15: "Background activity
+  launch blocked"). The home and the phones do not need it.
+- If the home cannot start in the new process (a damaged file), the service shows "Your home
+  stopped on this screen. Tap to start it again." and stops; tapping it opens the panel.
 
-## What only Device Owner (or a second entry point) can do
+## Starting the home from the service
 
-Without Device Owner, Android lets VESTA keep running and come back where described above, and
-no more: it cannot start the hub after a restart unless it is the Home screen, cannot reopen the
-panel from the background, cannot survive a force-stop as a normal app, and cannot stop the
-person from stopping it in "Active apps". Device Owner (v2: provisioning, LockTask, silent
-updates) adds a locked kiosk and starting from the background.
+**The second entry point.** `HomeService` calls the app's library directly: `NativeHome.kt`
+loads `libvesta_app_lib.so` (the library Tauri loads for the panel; loading it twice is a no-op)
+and declares four native methods; `apps/tauri/src-tauri/src/entry.rs` exports them as
+`Java_com_usevesta_panel_NativeHome_*`, and `android_service.rs` does the work in safe Rust.
 
-### Next step: start the hub from the service
+- **The workspace's one `unsafe` exception.** The workspace denies `unsafe_code`. A native method
+  Java can call must be exported under its exact JNI name, `#[unsafe(no_mangle)]`, which Rust
+  counts as unsafe code (two such names could clash), and there is no safe way to give Java a
+  native method. So `entry.rs` is allowed `unsafe` code, the only module in the workspace that
+  is, and it holds nothing but argument conversion and one hand-over: four functions of two to
+  six lines, each reading its arguments with the `jni` crate's safe API (a Java string, the data
+  folder; the application context) and calling safe code, and one `unsafe` call giving Android's
+  context to `ndk-context` ([below](#androids-context-for-a-home-the-service-started)). Tauri's own entry point (`#[tauri::mobile_entry_point]`, which generates
+  the symbols Tauri's activity and iOS's launcher look up) moved into the same module: before,
+  `lib.rs` allowed `unsafe` code in the whole crate on Android and iOS for it.
+- **`jni`** (0.21, no default features) is a direct dependency of the app with `hub` on Android
+  only; it is the version Tauri's own Android glue is built with, so nothing new is compiled.
+- **Panics never cross into Java**: each call catches them (`android_service.rs`) and answers as
+  a failure; one would otherwise end the process, and Android would start the service again into
+  the same panic.
+- **What the service does**: foreground first with "Starting your home on this screen…" (Android
+  wants that within seconds of the start), then `NativeHome.start` on a thread of its own; on
+  success the running notice, the locks, the network watch and a thread waiting in
+  `waitUntilStopped`; on failure the "stopped" notice and the service stops. When Android stops
+  the service while the home runs, it calls `NativeHome.stop` (and the panel, if open, closes).
+- **When the tablet has started**: `HomeStarter` receives `BOOT_COMPLETED` and starts the service
+  (starting a `connectedDevice` foreground service from it is allowed, Android 15 included). It
+  is off in the manifest, since the phone's build shares the panel plugin and has no home, and
+  the service turns it on (`setComponentEnabledSetting`, written at once on Android 13+) the
+  first time a home has run, so a tablet starts the home once it is one. Android sends
+  `BOOT_COMPLETED` once the person's storage is unlocked: at once on a tablet without a screen
+  lock (a wall panel), after the first unlock otherwise (the home's folder is encrypted until
+  then). Not after an app update: nothing starts the home then until VESTA is opened (Android's
+  `MY_PACKAGE_REPLACED` would; not part of this change).
+- **Its log**: Rust logs to stderr, which an Android app sends nowhere until Tauri redirects it to
+  logcat when the first activity starts. Before that, `NativeLog.kt` does the same with
+  `android.system.Os` (`pipe`, `dup2`), only if stderr still goes to `/dev/null`; when Tauri
+  redirects it later, its pipe replaces this one, which ends. `adb logcat -s RustStdoutStderr:V`
+  shows the home whoever started it.
 
-What would make the home independent of the panel entirely: a second entry point into the Rust
-library that the service calls, so the hub runs before anyone unlocks or opens anything, after a
-restart without VESTA being the Home screen, and when Android restarts the service after a crash.
-It takes:
+### Android's context for a home the service started
 
-- a JNI function exported by `libvesta_app_lib.so` (`Java_com_usevesta_panel_…`), called by
-  `HomeService` with the app's data folder. That needs `unsafe` (the exported symbol and the JNI
-  types) and the `jni` crate as a direct dependency; the workspace denies `unsafe_code`, so the
-  exception would be one small module, `#[allow(unsafe_code)]`, with nothing but argument
-  conversion in it;
-- the hub as a process-wide singleton that whichever comes first (service or panel) starts, and
-  that the panel attaches to for its sign-in codes; the embedded UI read from Tauri's generated
-  context instead of the running app's asset resolver;
-- a `BOOT_COMPLETED` receiver that starts the service (allowed for `connectedDevice` on Android
-  15).
+Some native libraries the link uses read Android through JNI with the process's "Android context"
+(`ndk-context`): iroh's DNS reader (the system's DNS servers, from `LinkProperties`) and `netdev`
+(extras about network interfaces). Tauri's Android glue (tao) sets that context when the panel's
+first activity is created; nothing did when the service started the home first. Then, seen on the
+emulator with a debug build given a placeholder relay (`VESTA_RELAYS=https://relay.example.invalid`,
+so the away endpoint runs without contacting any real relay): "android context was not
+initialized" and "failed to read system DNS configuration". The away endpoint uses the system's
+DNS only (`FallbackMode::Never`), so it had no DNS server and could not resolve its relays: use
+away from home did not work after a restart or a crash until a panel had opened and the network
+changed.
 
-Its value has arrived: the app's hub now serves phones too (below), so a hub that runs only
-while the panel has been opened since the tablet started leaves phones without their home after
-a crash or a restart that did not bring the panel back. It belongs in its own pull request.
+Now `NativeHome.start` also takes the **application** context (never the service itself), and
+`entry.rs` hands it, with the process's Java VM, to `ndk-context` before the home starts, as
+tao does (it too gives the application context). Both libraries that read it only ask it for
+system services (`CONNECTIVITY_SERVICE`, `WIFI_SERVICE`) and network details; nothing in the
+build needs an Activity from it (tao's and Tauri's own activity handling go through their own
+records, not `ndk-context`; wry, the barcode scanner and VESTA's plugins do not read it).
+
+tao sets the context once per process, but `ndk-context` itself asserts that nobody set it
+before, so the service setting it first would end the app as the panel opens. The workspace
+therefore builds a **patched copy of `ndk-context` 0.1.1** (`vendor/ndk-context`,
+`[patch.crates-io]`, pinned to that exact version): the first context set stays (behind a
+`OnceLock`, no data race) and setting it again does nothing, where the original panics. Its code
+differs from upstream only in `src/lib.rs`, in lines marked `VESTA:`; the published crate ships
+no licence files, so both come from the upstream repository at the same commit, and its README
+says where the copy comes from and when it can be deleted.
+Cargo only warns when a patch stops applying (say, once Tauri moves to another `ndk-context`),
+and the original crate would then end the app as the panel opens after the service: a test
+fails then instead (`apps/tauri/src-tauri/tests/patched_ndk_context.rs`: one `ndk-context` in
+the lock file, the copy's version, no registry source, no unused patch; and the copy's source
+still keeps the first context and asserts nothing, should it ever be refreshed from upstream).
+A test calling the copy would need `unsafe` code in a test, so it reads the source instead.
+
+## What only Device Owner can do
+
+Without Device Owner, Android now lets VESTA run its home with nothing opened, start it when the
+tablet has started and after the process died, and keep it running with the screen off. What it
+still cannot do: reopen the panel from the background (unless VESTA is the Home screen), survive
+a force-stop as a normal app, or stop the person from stopping it in "Active apps". Device Owner
+(v2: provisioning, LockTask, silent updates) adds a locked kiosk and starting from the background.
 
 ## Phones
 

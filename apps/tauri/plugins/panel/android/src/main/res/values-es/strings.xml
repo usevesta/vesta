@@ -2,6 +2,7 @@
 <resources>
     <string name="vesta_channel_name">Tu casa</string>
     <string name="vesta_channel_description">Muestra que tu casa está funcionando en esta pantalla.</string>
+    <string name="vesta_home_starting">Poniendo en marcha tu casa en esta pantalla…</string>
     <string name="vesta_home_running">Tu casa está funcionando en esta pantalla</string>
     <string name="vesta_home_stopped">Tu casa se ha detenido en esta pantalla</string>
     <string name="vesta_home_stopped_tap">Toca para volver a ponerla en marcha.</string>

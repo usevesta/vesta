@@ -14,6 +14,9 @@ members = [
     "apps/tauri/plugins/panel",
     "apps/tauri/plugins/phone",
 ]
+# Third-party code kept here as patched copies ([patch.crates-io] below):
+# not ours, so neither built nor linted as part of the workspace.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -82,6 +85,18 @@ iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 # relay for tests. The same version iroh itself depends on.
 iroh-relay = { version = "1.5", default-features = false, features = ["tls-ring"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
+# Java's native methods for the wall tablet's home service (`apps/tauri`,
+# `entry.rs`): the argument and return types Java hands a native method,
+# and reading a Java string, with a safe API. The version Tauri itself
+# builds on Android (Tauri's Android glue is written with it), so nothing
+# new is compiled; no default features (no JVM launching).
+jni = { version = "0.21", default-features = false }
+# Android's context for the native libraries that read it through JNI
+# (iroh's DNS reader, `netdev`), set by the wall tablet's home service when
+# it starts the home before the panel (`apps/tauri`, `entry.rs`); Tauri's
+# glue sets it otherwise. Already in the build (tao, iroh, netdev). Exactly
+# this version: it is the patched copy below.
+ndk-context = "=0.1.1"
 # Multicast DNS (RFC 6762/6763), so phones find their home again on the
 # home network when its address changes (`vesta-link`, feature `mdns`;
 # `pairing.md`, "Finding the hub on the home network"). The most used
@@ -161,3 +176,11 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# A patched copy of `ndk-context` 0.1.1 (vendor/ndk-context/README.md): the
+# first Android context set stays and a later one is ignored, where the
+# original panics; Tauri's glue sets it again after the home's service did.
+# Cargo only warns when a patch stops applying, so a test fails then
+# (`apps/tauri/src-tauri/tests/patched_ndk_context.rs`).
+[patch.crates-io]
+ndk-context = { path = "vendor/ndk-context" }

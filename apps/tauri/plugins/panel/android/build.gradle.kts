@@ -11,6 +11,8 @@ android {
 
     defaultConfig {
         minSdk = 24
+        // Keeps the names the app's Rust library implements (NativeHome).
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
