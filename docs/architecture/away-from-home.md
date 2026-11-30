@@ -606,7 +606,7 @@ Decided here (say if not):
 - a household's own relay replaces n0's rather than adding to them;
 - a home's relay list holds at most 6 (n0's four, and room for the project's own);
 - the second endpoint for away, use only;
-- admins are told the first time each phone uses the home from away (pull request 4).
+- admins are told the first time each phone uses the home from away (pull request 4), and, once notifications exist, it is pushed to their phones ([`notifications.md`](notifications.md)).
 
 ## Adversarial review
 Before hand-in, a reviewer was given only this document, `AGENTS.md`, the code and the iroh sources, and told to break the design. It checked every iroh claim against the sources.
