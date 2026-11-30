@@ -82,6 +82,12 @@ iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 # relay for tests. The same version iroh itself depends on.
 iroh-relay = { version = "1.5", default-features = false, features = ["tls-ring"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
+# Java's native methods for the wall tablet's home service (`apps/tauri`,
+# `entry.rs`): the argument and return types Java hands a native method,
+# and reading a Java string, with a safe API. The version Tauri itself
+# builds on Android (Tauri's Android glue is written with it), so nothing
+# new is compiled; no default features (no JVM launching).
+jni = { version = "0.21", default-features = false }
 # Multicast DNS (RFC 6762/6763), so phones find their home again on the
 # home network when its address changes (`vesta-link`, feature `mdns`;
 # `pairing.md`, "Finding the hub on the home network"). The most used

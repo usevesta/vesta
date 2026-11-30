@@ -6805,6 +6805,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "jiff 0.2.46",
+ "jni 0.21.1",
  "keepawake",
  "security-framework",
  "serde",
