@@ -86,6 +86,8 @@ describe('charging hours', () => {
     expect(originKey({ source: 'saved', at, restored: false })).toBe('ev.hours.origin.saved')
     expect(originKey({ source: 'charger', at, restored: true })).toBe('ev.hours.origin.restoredCharger')
     expect(originKey({ source: 'saved', at, restored: true })).toBe('ev.hours.origin.restoredSaved')
+    expect(originKey({ source: 'sent', at, restored: false })).toBe('ev.hours.origin.sent')
+    expect(originKey({ source: 'sent', at, restored: true })).toBe('ev.hours.origin.restoredSent')
   })
 
   it('says how long ago in plain words', () => {

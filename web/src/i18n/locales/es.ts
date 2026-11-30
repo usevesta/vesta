@@ -351,7 +351,9 @@ export const es: Translation = {
       body: 'Para cambiarlos hace falta el PIN de ajustes.',
       yes: 'Sí',
       no: 'No',
-      added: 'Añadido',
+      // Under any driver's label, whatever its gender («clave», «código»):
+      // words that need no agreement, never «Añadido» or «Añadida».
+      added: 'Se ha añadido',
       notAdded: 'Sin añadir',
       add: 'Añadir',
       change: 'Cambiar',
@@ -722,12 +724,15 @@ export const es: Translation = {
       unknown: 'Las horas del cargador se verán aquí cuando se guarden desde esta pantalla.',
       unknownAsk: 'Abre «Cambiar horas» para ver las horas puestas en el cargador.',
       noneSet: 'El cargador no tiene horas de carga puestas.',
+      setElsewhere: 'El cargador también sigue estas horas. Se pusieron fuera de esta pantalla y solo se pueden cambiar allí.',
       otherAppHint: 'Los cambios hechos en la app del propio cargador no se ven aquí.',
       origin: {
         charger: 'Leídas del cargador {{age}}',
         saved: 'Guardadas desde esta pantalla {{age}}',
+        sent: 'Enviadas desde esta pantalla {{age}}. El cargador aún no las ha confirmado: vuelve a abrirlas en un minuto para comprobarlo.',
         restoredCharger: 'Últimas horas conocidas, leídas del cargador {{age}}',
         restoredSaved: 'Últimas horas conocidas, guardadas desde esta pantalla {{age}}',
+        restoredSent: 'Últimas horas conocidas, enviadas desde esta pantalla {{age}}. El cargador no las había confirmado.',
       },
       justNow: 'ahora mismo',
       checking: 'Consultando las horas del cargador…',

@@ -12,7 +12,7 @@ import type { IconName } from '@/lib/icons'
 import { useCommand } from '@/lib/use-command'
 import { cn } from '@/lib/utils'
 import { formatAmps } from '@/widgets/ev-charger/energy'
-import { HoursOrigin, ScheduleEditor, ScheduleSummary } from '@/widgets/ev-charger/ScheduleEditor'
+import { HoursOrigin, HoursSetElsewhere, ScheduleEditor, ScheduleSummary } from '@/widgets/ev-charger/ScheduleEditor'
 import { LabeledSlider } from '@/widgets/parts/LabeledSlider'
 
 export interface CurrentRange {
@@ -269,7 +269,10 @@ export function ChargerControls({
                   </p>
                 )
               ) : (
-                <ScheduleSummary windows={chargingSchedule.windows} />
+                // "None set" only when the charger follows no hours at all.
+                (chargingSchedule.windows.length > 0 || (chargingSchedule.set_elsewhere ?? []).length === 0) && (
+                  <ScheduleSummary windows={chargingSchedule.windows} />
+                )
               )}
               {!scheduleFeatures.reports_windows && (
                 <HoursOrigin
@@ -279,6 +282,8 @@ export function ChargerControls({
                   known={chargingSchedule !== undefined}
                 />
               )}
+              {/* Under the origin line, which is about the hours above. */}
+              <HoursSetElsewhere windows={chargingSchedule?.set_elsewhere ?? []} />
               {chargingSchedule?.origin !== undefined && !scheduleFeatures.refreshable && (
                 <p className="text-sm leading-snug text-muted-foreground">{t('ev.hours.otherAppHint')}</p>
               )}

@@ -1,6 +1,6 @@
 //! The write experiment: how the cloud numbers the timers (`timerId` 0/1
 //! or 1/2), and how long after an accepted write its copy shows it (the
-//! driver reads back once, right after saving).
+//! driver reads its copy for up to `READ_BACK_FOR` after saving).
 //!
 //! Every write is chosen so that, whichever way the cloud numbers the
 //! timers, what it can change is harmless:
@@ -11,10 +11,14 @@
 //!   the second, 1/2: the first). Otherwise `timerId` 0 moves the first
 //!   timer under 0/1 and does not exist under 1/2; only if the cloud
 //!   refuses it outright, `timerId` 2 does the same for the second timer.
-//! - **No timer is set**: one is stored, `timerId` 1 (it lands in one of the
-//!   two either way), only while the charger's schedule is off, with the
-//!   hours that restrict charging least, and the person is told before and
-//!   after that only they can clear it (on V2C's website).
+//! - **No timer is set**: it does not run. It used to store one (`timerId`
+//!   1, which lands in a timer under either numbering) to learn the
+//!   numbering in one write, leaving a timer only the person could clear.
+//!   The numbering is known (0/1, a real charger, 2026-11-30), and under it
+//!   that write would land in the second timer, which VESTA never writes
+//!   and V2C's app never shows. The person is told to set a timer first
+//!   (one tap in V2C's app), which this tool then moves and puts back
+//!   itself.
 //!
 //! After each write the copy is read again and again within a bound. If it
 //! shows exactly what one numbering predicts, that is the answer. Anything
@@ -25,7 +29,7 @@
 use std::time::Duration;
 
 use tokio::time::Instant;
-use vesta_core::{ChargingWindow, TimeOfDay, Weekday};
+use vesta_core::{ChargingWindow, TimeOfDay};
 
 use super::watch::{Followed, follow_reads};
 
@@ -34,6 +38,7 @@ use super::watch::{Followed, follow_reads};
 /// reaches it is not known.
 const BY_HAND_WAIT_S: u64 = 300;
 use super::{ExperimentPlan, Outcome, Session, Start, Trouble, capitalized, words};
+use crate::READ_BACK_FOR;
 use crate::cloud::{CloudRequest, ReportedTimer, TIMER_IDS};
 
 /// How the cloud numbers the two timers (`timerId`).
@@ -125,26 +130,15 @@ impl Probe {
     }
 }
 
-/// What the experiment will write.
+/// What the experiment will write: one timer moved by a minute and put
+/// back. The second probe is sent only if the cloud refuses the first
+/// outright. With no timer set there is nothing to move, and it does not
+/// run: storing one was only ever a way to learn the numbering in one
+/// write, and the numbering is known (0/1, checked on a real charger on
+/// 2026-11-30).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
-    /// Timers are set: one is moved by a minute and put back. The second
-    /// probe is sent only if the cloud refuses the first outright.
     Nudge(Vec<Probe>),
-    /// No timer is set: one is stored, which only the person can clear.
-    Store(Probe),
-}
-
-/// The timer stored when none is: it restricts charging least of all
-/// (everything but the day's last minute), every day. 00:00 to 00:00 is not
-/// used: nobody knows whether a timer that starts and ends at the same
-/// time means all day or never.
-pub(crate) fn widest() -> ChargingWindow {
-    ChargingWindow {
-        start: TimeOfDay::MIDNIGHT,
-        end: TimeOfDay::from_minutes(24 * 60 - 1).unwrap_or(TimeOfDay::MIDNIGHT),
-        days: Weekday::ALL.to_vec(),
-    }
 }
 
 /// `window` ending one minute later, or one minute earlier where later
@@ -180,10 +174,6 @@ pub(crate) fn plan(before: &[ReportedTimer]) -> Option<Plan> {
         }
         [Set(first), NotSet] => Some(Plan::Nudge(vec![probe(0, first)?])),
         [NotSet, Set(second)] => Some(Plan::Nudge(vec![probe(2, second)?])),
-        [NotSet, NotSet] => Some(Plan::Store(Probe {
-            timer_id: 1,
-            window: widest(),
-        })),
         _ => None,
     }
 }
@@ -241,6 +231,17 @@ impl Session<'_> {
             );
             return (Outcome::Stopped, None);
         };
+        if before.iter().all(|timer| *timer == ReportedTimer::NotSet) {
+            self.out.say(
+                "No timer is set on the charger, so there is nothing to move by a minute and put \
+                 back. The experiment no longer stores one (which only you could clear): it did \
+                 that to learn how the cloud numbers its timers, and that is known (0/1). To run \
+                 it, set a timer first: activate a preset in V2C's app, or set a timer on V2C's \
+                 website, then run this again; it moves that timer by a minute and puts it back \
+                 itself. Nothing was written.",
+            );
+            return (Outcome::Stopped, None);
+        }
         let Some(plan) = plan(&before) else {
             self.out.say(
                 "The timers hold hours that cannot be moved by one minute without changing them \
@@ -248,35 +249,9 @@ impl Session<'_> {
             );
             return (Outcome::Stopped, None);
         };
-        if let Plan::Store(_) = plan {
-            match start.schedule_on {
-                Some(false) => {}
-                Some(true) => {
-                    self.out.say(
-                        "No timer is set on the charger, and its schedule is switched ON. With no \
-                         timer, it presumably charges whenever a car is plugged in; the moment a \
-                         timer is stored, it would charge only within it. So the experiment does \
-                         not run while the schedule is on, and this tool never switches it. If \
-                         you decide to, switch the schedule off (on the panel or the charger) \
-                         and run this again. Nothing was written.",
-                    );
-                    return (Outcome::Stopped, None);
-                }
-                None => {
-                    self.out.say(
-                        "No timer is set on the charger, and it could not be told whether its \
-                         schedule is off: a stored timer would limit charging if it is on, so the \
-                         experiment does not run. Nothing was written.",
-                    );
-                    return (Outcome::Stopped, None);
-                }
-            }
-        }
         let wait = settings.wait_s();
-        let writes = match &plan {
-            Plan::Nudge(probes) => probes.len() as u64 + 1,
-            Plan::Store(_) => 1,
-        };
+        let Plan::Nudge(probes) = &plan;
+        let writes = probes.len() as u64 + 1;
         // Reads after each write, and until the person set things right.
         let needed = 1 + follow_reads(wait) * writes + follow_reads(wait.max(BY_HAND_WAIT_S));
         if !self.calls_fit(needed) {
@@ -288,10 +263,7 @@ impl Session<'_> {
             return (Outcome::Stopped, None);
         }
         self.say_plan(&plan, &before, wait, writes, needed);
-        let word = match plan {
-            Plan::Nudge(_) => "change",
-            Plan::Store(_) => "store",
-        };
+        let word = "change";
         let answer = self
             .out
             .ask(format!(
@@ -323,10 +295,8 @@ impl Session<'_> {
                 return (Outcome::Stopped, None);
             }
         }
-        match plan {
-            Plan::Nudge(probes) => self.nudge(&probes, &before, wait).await,
-            Plan::Store(probe) => self.store(&probe, &before, wait).await,
-        }
+        let Plan::Nudge(probes) = plan;
+        self.nudge(&probes, &before, wait).await
     }
 
     fn say_plan(
@@ -394,47 +364,6 @@ impl Session<'_> {
                      shows them (up to {wait_words})."
                 ));
             }
-            Plan::Store(probe) => {
-                self.out.say(
-                    "No timer is set on the charger, so there is nothing to move by a minute and \
-                     put back. The experiment instead STORES ONE TIMER, AND CANNOT REMOVE IT: \
-                     the cloud has no way to clear a timer. You will clear it yourself on V2C's \
-                     website afterwards (the steps follow), and this tool can read until the \
-                     cloud shows it gone.",
-                );
-                self.out.say(format!(
-                    "  1. Write timerId {}: {}.",
-                    probe.timer_id,
-                    words::window(&probe.window)
-                ));
-                self.out.say(
-                    "     These hours restrict charging as little as a timer can (all but the \
-                     last minute of each day) if someone switches the schedule on before the \
-                     timer is cleared. A timer from 00:00 to 00:00 might mean all day or never: \
-                     nobody knows, so it is not used.",
-                );
-                self.out.say(
-                    "     The charger's schedule is switched off, so a stored timer does nothing; \
-                     it is read again just before writing, and nothing is written if it is on.",
-                );
-                for numbering in Numbering::BOTH {
-                    if let Some(slot) = numbering.slot(probe.timer_id) {
-                        self.out.say(format!(
-                            "     If the cloud numbers its timers {}, it lands in {}.",
-                            numbering.words(),
-                            words::timer_name(slot)
-                        ));
-                    }
-                }
-                self.out.say(format!(
-                    "  2. Read the cloud's copy until it shows the timer (up to {wait_words}), and \
-                     see where it landed."
-                ));
-                self.out.say(
-                    "  3. Nothing is put back from here. You clear the timer on V2C's website; \
-                     the tool then reads until the cloud shows it gone.",
-                );
-            }
         }
         self.out.say(
             "  If anything else happens (nothing shows, or something else changes), it stops, \
@@ -482,63 +411,6 @@ impl Session<'_> {
             }
         }
         (Outcome::Stopped, None)
-    }
-
-    /// Stores the widest timer (none is set) and leaves the person to
-    /// clear it on V2C's website.
-    async fn store(
-        &mut self,
-        probe: &Probe,
-        before: &[ReportedTimer],
-        wait: u64,
-    ) -> (Outcome, Option<Numbering>) {
-        // The schedule must still be off at the moment of writing.
-        match self.read_local().await {
-            Ok(reading) if reading.timer == Some(false) => {}
-            Ok(reading) if reading.timer == Some(true) => {
-                self.out
-                    .say("The charger's schedule has just been switched on: nothing was written.");
-                return (Outcome::Stopped, None);
-            }
-            _ => {
-                self.out.say(
-                    "The charger could not be read again to make sure its schedule is still off: \
-                     nothing was written.",
-                );
-                return (Outcome::Stopped, None);
-            }
-        }
-        if self.stop.is_pressed() {
-            self.out.say("Stopped before writing. Nothing was written.");
-            return (Outcome::Stopped, None);
-        }
-        match self.try_probe(probe, before, wait).await {
-            Tried::Landed(numbering) => {
-                let slot = numbering.slot(probe.timer_id).unwrap_or_default();
-                let outcome = self
-                    .by_hand(
-                        Left::Landed {
-                            probe: probe.clone(),
-                            slot,
-                        },
-                        before,
-                        wait,
-                    )
-                    .await;
-                (outcome, Some(numbering))
-            }
-            Tried::Refused => {
-                self.out.say(
-                    "The cloud refused the write, and nothing was stored. Both numberings have a \
-                     timerId 1, so the refusal is about something else (the hours or days as \
-                     sent): nothing more is tried.",
-                );
-                self.say_found();
-                (Outcome::Stopped, None)
-            }
-            Tried::Left(left) => (self.by_hand(left, before, wait).await, None),
-            Tried::NothingWritten => (Outcome::Stopped, None),
-        }
     }
 
     /// Sends one probe and reads until the copy says where it landed.
@@ -683,28 +555,37 @@ impl Session<'_> {
     }
 
     /// How long the copy took to show a write, and what that means for the
-    /// driver's read-back.
+    /// driver's read-back (it reads its copy for up to `READ_BACK_FOR`).
     fn say_lag(&mut self, what: &str, after: Duration, read: u32, accepted: bool) {
+        let bound = self.timing.second.mul_f64(READ_BACK_FOR.as_secs_f64());
+        let bound_words = format!("{} s", READ_BACK_FOR.as_secs());
+        let seen = after <= bound;
         let after = words::wait(after, self.timing.second);
         let accepted = if accepted { "accepted" } else { "sent" };
-        if read == 1 {
+        let at = if read == 1 {
+            "at the first read".to_owned()
+        } else {
+            format!("only at read {read}")
+        };
+        if seen {
             self.out.say(format!(
-                "  The copy showed {what} at the first read, {after} after it was {accepted}: \
-                 the driver, which reads back once right after saving, would see it."
+                "  The copy showed {what} {at}, {after} after it was {accepted}: the driver, \
+                 which reads its copy for up to {bound_words} after saving, would see it."
             ));
             self.found.push(format!(
-                "The copy showed {what} at the first read, {after} after it was {accepted}: the \
-                 driver's read-back would see it."
+                "The copy showed {what} {at}, {after} after it was {accepted}: the driver's \
+                 read-back would see it."
             ));
         } else {
             self.out.say(format!(
-                "  The copy showed {what} only at read {read}, {after} after it was {accepted}. \
-                 The driver reads back once, right after saving: it would have reported such a \
-                 save as failed although it worked."
+                "  The copy showed {what} {at}, {after} after it was {accepted}: later than the \
+                 driver reads its copy after saving ({bound_words}). The panel would say the hours \
+                 were sent and not confirmed yet, not that the save failed."
             ));
             self.found.push(format!(
-                "The copy showed {what} only at read {read}, {after} after it was {accepted}: \
-                 the driver's read-back would report such a save as failed."
+                "The copy showed {what} {at}, {after} after it was {accepted}: later than the \
+                 driver's read-back waits ({bound_words}); the panel would say the hours were sent, \
+                 not confirmed yet."
             ));
         }
     }
@@ -832,13 +713,10 @@ impl Session<'_> {
     /// read until the cloud shows the hours as before, and ends with what
     /// is left if it does not.
     async fn by_hand(&mut self, left: Left, before: &[ReportedTimer], wait: u64) -> Outcome {
-        let stored = before.iter().all(|timer| *timer == ReportedTimer::NotSet);
         self.say_found();
         self.out.say("");
-        self.out.say(match (&left, stored) {
-            (Left::Landed { .. }, true) => "What is left: a timer that only you can clear.",
-            _ => "Nothing more is written. What may be left changed, and how to set it right:",
-        });
+        self.out
+            .say("Nothing more is written. What may be left changed, and how to set it right:");
         let lasting = match &left {
             Left::Maybe(probe) => {
                 self.out.say(format!(
@@ -858,19 +736,11 @@ impl Session<'_> {
                         )
                     })
                     .collect();
-                if stored {
-                    format!(
-                        "A timer may be stored on the charger that was not there before: {}, in {}.",
-                        words::window(&probe.window),
-                        places.join(", or in ")
-                    )
-                } else {
-                    format!(
-                        "One timer may now end at {} instead of as before: {}.",
-                        probe.window.end,
-                        places.join(", or ")
-                    )
-                }
+                format!(
+                    "One timer may now end at {} instead of as before: {}.",
+                    probe.window.end,
+                    places.join(", or ")
+                )
             }
             Left::Landed { probe, slot } | Left::PuttingBack { probe, slot } => {
                 if matches!(left, Left::PuttingBack { .. }) {
@@ -879,23 +749,15 @@ impl Session<'_> {
                          them.",
                     );
                 }
-                if stored {
-                    format!(
-                        "A timer is stored on the charger that was not there before: {}, in {}.",
-                        words::window(&probe.window),
-                        words::timer_name(*slot)
-                    )
-                } else {
-                    format!(
-                        "{} may still end at {} instead of {}.",
-                        capitalized(&words::timer_name(*slot)),
-                        probe.window.end,
-                        match before.get(*slot) {
-                            Some(ReportedTimer::Set(original)) => original.end.to_string(),
-                            _ => "as before".to_owned(),
-                        }
-                    )
-                }
+                format!(
+                    "{} may still end at {} instead of {}.",
+                    capitalized(&words::timer_name(*slot)),
+                    probe.window.end,
+                    match before.get(*slot) {
+                        Some(ReportedTimer::Set(original)) => original.end.to_string(),
+                        _ => "as before".to_owned(),
+                    }
+                )
             }
             Left::Unexpected { now } => {
                 match now {
@@ -916,31 +778,10 @@ impl Session<'_> {
             "  The hours before the experiment were: {}.",
             words::timers(before)
         ));
-        if stored {
-            self.out.say(
-                "  To clear it, on V2C's website (v2c.cloud), signed in with the charger's \
-                 account:",
-            );
-            self.out
-                .say("    1. Open \"Programar carga\" (the charging schedule).");
-            self.out.say(
-                "    2. Find the timer that shows 00:00 to 23:59 with every day selected (the \
-                 website may list the timers in another order than the cloud numbers them).",
-            );
-            self.out.say(
-                "    3. Deselect all its days, so it looks like a timer that is not set (no day \
-                 selected, 00:00 to 00:00), and Save.",
-            );
-            self.out.say(
-                "  The website can clear a timer; this tool cannot (the cloud's API has no way \
-                 to). While the charger's schedule is off, the timer does nothing.",
-            );
-        } else {
-            self.out.say(
-                "  To set it right, in V2C's app (or on v2c.cloud, \"Programar carga\"), set the \
-                 timers back to the hours before the experiment, above.",
-            );
-        }
+        self.out.say(
+            "  To set it right, in V2C's app (or on v2c.cloud, \"Programar carga\"), set the \
+             timers back to the hours before the experiment, above.",
+        );
         if let Left::Maybe(_) = left {
             // The copy still shows the hours as before: reading until it
             // does would prove nothing while the write may still land.

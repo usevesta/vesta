@@ -665,13 +665,22 @@ impl ChargingWindow {
 }
 
 /// A charger's schedule of charging hours: while `enabled`, it charges
-/// only within its `windows`. No windows: no hours are set on the charger.
+/// only within its `windows` (and its `set_elsewhere` ones). No windows:
+/// no hours are set on the charger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
 pub struct ChargingSchedule {
     /// Same as `state.schedule_enabled`.
     pub enabled: bool,
+    /// The hours VESTA shows and can change (`set_charging_schedule`).
     pub windows: Vec<ChargingWindow>,
+    /// Hours the charger also follows that VESTA does not change: set
+    /// outside VESTA (e.g. in the charger's own app or website), in a place
+    /// VESTA never writes. Shown next to `windows`, never editable. Omitted
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<ChargingWindow>>", optional)]
+    pub set_elsewhere: Vec<ChargingWindow>,
     /// Where `windows` come from and when, for a charger that does not
     /// report its hours by itself (`features.charging_schedule.reports_windows`
     /// is `false`). Omitted when it does: they are always current.
@@ -718,6 +727,10 @@ pub enum ScheduleSource {
     Charger,
     /// Saved from VESTA (`set_charging_schedule`), and taken by the charger.
     Saved,
+    /// Sent from VESTA (`set_charging_schedule`) and accepted on the way
+    /// (e.g. by a vendor's cloud), but the charger has not shown them yet:
+    /// they may still arrive, or not. Reading them again tells.
+    Sent,
 }
 
 impl EvChargerFeatures {

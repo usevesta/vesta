@@ -131,14 +131,21 @@ export function sameHours(a: readonly ChargingWindow[], b: readonly ChargingWind
 export type OriginKey =
   | 'ev.hours.origin.charger'
   | 'ev.hours.origin.saved'
+  | 'ev.hours.origin.sent'
   | 'ev.hours.origin.restoredCharger'
   | 'ev.hours.origin.restoredSaved'
+  | 'ev.hours.origin.restoredSent'
 
 export function originKey(origin: ScheduleOrigin): OriginKey {
-  if (origin.restored) {
-    return origin.source === 'charger' ? 'ev.hours.origin.restoredCharger' : 'ev.hours.origin.restoredSaved'
+  switch (origin.source) {
+    case 'charger':
+      return origin.restored ? 'ev.hours.origin.restoredCharger' : 'ev.hours.origin.charger'
+    case 'saved':
+      return origin.restored ? 'ev.hours.origin.restoredSaved' : 'ev.hours.origin.saved'
+    // Sent and accepted on the way, but the charger has not shown them yet.
+    case 'sent':
+      return origin.restored ? 'ev.hours.origin.restoredSent' : 'ev.hours.origin.sent'
   }
-  return origin.source === 'charger' ? 'ev.hours.origin.charger' : 'ev.hours.origin.saved'
 }
 
 /** How long ago, in plain words: "just now" (a key), or "5 minutes ago", "yesterday", "3 days ago". */

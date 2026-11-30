@@ -85,7 +85,8 @@ driver declares any:
 - **A switch**: its label, the driver's line of help, and **Yes / No**.
 - **A secret**: its label and whether it is **Added**. With **Add** (or **Change** and
   **Remove**). Add and Change show the driver's numbered instructions and a hidden input that
-  can be shown while typing.
+  can be shown while typing. The panel's words go under any driver's label, so in Spanish they
+  need no gender: «Se ha añadido» / «Sin añadir», never «Añadido» under «Clave…».
 - **Every change asks for the settings PIN** on the usual pad. A home without one chooses it there
   first: the pad starts by choosing, as the first run does. A PIN this home cannot check says so
   and changes nothing.

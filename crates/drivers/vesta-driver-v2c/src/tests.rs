@@ -42,6 +42,8 @@ fn fast_timing() -> Timing {
         cloud_timeout: Duration::from_millis(400),
         schedule_budget: Duration::from_millis(3_000),
         read_every: Duration::from_millis(400),
+        read_back_every: Duration::from_millis(50),
+        read_back_for: Duration::from_millis(300),
     }
 }
 
@@ -873,6 +875,8 @@ pub(crate) struct CloudState {
     status: AtomicUsize,
     /// Answer `/device/reported` with nothing useful.
     pub silent: AtomicBool,
+    /// Answer `/device/reported` with this status instead (0: normal).
+    pub reads_status: AtomicUsize,
     /// The `timerId` of the first timer: 0 (ids 0 and 1) or 1 (ids 1 and
     /// 2). Others are refused with 400, or ignored with `ignores_bad_ids`.
     pub first_timer_id: AtomicUsize,
@@ -1043,6 +1047,12 @@ async fn cloud_handler(
             (limits, "Command executed successfully").into_response()
         }
         ("GET", "/device/reported") => {
+            let reads_status = state.reads_status.load(Ordering::SeqCst);
+            if reads_status != 0 {
+                return StatusCode::from_u16(u16::try_from(reads_status).unwrap())
+                    .unwrap()
+                    .into_response();
+            }
             if state.silent.load(Ordering::SeqCst) {
                 return "{}".into_response();
             }
@@ -1161,7 +1171,7 @@ fn charging_hours_are_editable_only_with_a_cloud_key() {
     assert_eq!(schedule_features(&plain), None, "set in V2C's app");
     let keyed = driver(json!({ "host": "192.0.2.10", "cloud_api_key": CLOUD_KEY }));
     let features = schedule_features(&keyed).unwrap();
-    assert_eq!(features.max_windows, 2);
+    assert_eq!(features.max_windows, 1, "the first timer only");
     assert!(features.editable && features.weekdays && features.overnight);
     assert!(
         !features.reports_windows,
@@ -1195,13 +1205,9 @@ async fn saves_charging_hours_in_the_charger_through_the_cloud() {
         .collect();
     assert_eq!(
         summary,
-        [
-            ("POST", "/device/timer"),
-            ("POST", "/device/timer"),
-            ("GET", "/device/reported")
-        ]
+        [("POST", "/device/timer"), ("GET", "/device/reported")]
     );
-    for (call, timer) in calls.iter().zip(["0", "1", ""]) {
+    for (call, timer) in calls.iter().zip(["0", ""]) {
         assert_eq!(call.key.as_deref(), Some(CLOUD_KEY));
         assert!(
             call.query
@@ -1212,7 +1218,7 @@ async fn saves_charging_hours_in_the_charger_through_the_cloud() {
                 call.query
                     .contains(&("timerId".to_owned(), timer.to_owned()))
             );
-            // One window: the same hours in both timers.
+            // One window, into the first timer only.
             assert_eq!(
                 call.body,
                 Some(json!({ "timeStart": "22:00", "timeEnd": "06:00", "daysOfWeek": "12345" }))
@@ -1232,35 +1238,86 @@ async fn saves_charging_hours_in_the_charger_through_the_cloud() {
 }
 
 #[tokio::test]
-async fn two_windows_go_to_the_two_timers() {
+async fn only_the_first_timer_is_written_and_a_second_set_elsewhere_is_shown() {
     use Weekday::*;
     let (mock, cloud, charger, mut running) = with_cloud(json!({})).await;
+    // Two windows would need the second timer: refused before anything is
+    // sent.
     let weekend = window("10:00", "16:30", &[Sunday, Saturday]);
+    let refused = charger
+        .execute(&charger_ep(), save(true, vec![night(), weekend.clone()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, DriverError::Unsupported), "{refused:?}");
+    assert!(cloud.calls().is_empty());
+    assert!(mock.writes().is_empty());
+
+    // The second timer set elsewhere (on V2C's website, say).
+    set_elsewhere(
+        &cloud,
+        json!({ "hourstart_01": 10, "minutestart_01": 0, "hourend_01": 16, "minuteend_01": 30,
+                "daysofweek_01": "67" }),
+    );
     charger
-        .execute(&charger_ep(), save(false, vec![night(), weekend]))
+        .execute(&charger_ep(), save(false, vec![night()]))
         .await
         .unwrap();
-    let bodies: Vec<Value> = cloud.calls().into_iter().filter_map(|c| c.body).collect();
+    // One write, to the first timer; the second is as it was.
+    let writes: Vec<(String, Option<Value>)> = cloud
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "POST")
+        .map(|c| (c.query("timerId").unwrap().to_owned(), c.body))
+        .collect();
     assert_eq!(
-        bodies,
-        [
-            json!({ "timeStart": "22:00", "timeEnd": "06:00", "daysOfWeek": "12345" }),
-            json!({ "timeStart": "10:00", "timeEnd": "16:30", "daysOfWeek": "67" }),
-        ]
+        writes,
+        [(
+            "0".to_owned(),
+            Some(json!({ "timeStart": "22:00", "timeEnd": "06:00", "daysOfWeek": "12345" }))
+        )]
     );
+    assert_eq!(cloud.reported()["daysofweek_01"], json!("67"));
+    assert_eq!(cloud.reported()["hourend_01"], json!(16));
     assert_eq!(mock.writes(), ["/write/Timer=0"]);
-    let state = loop {
-        let state = running.charger().await;
-        if state.charging_schedule.is_some() {
-            break state;
+    // Shown: the saved hours, and the second timer's as set elsewhere.
+    let weekend = window("10:00", "16:30", &[Saturday, Sunday]);
+    let schedule = loop {
+        let schedule = schedule_of(&mut running).await;
+        if schedule
+            .origin
+            .is_some_and(|o| o.source == ScheduleSource::Saved)
+        {
+            break schedule;
         }
     };
-    let schedule = state.charging_schedule.unwrap();
     assert!(!schedule.enabled);
-    assert_eq!(
-        schedule.windows,
-        [night(), window("10:00", "16:30", &[Saturday, Sunday])]
+    assert_eq!(schedule.windows, [night()]);
+    assert_eq!(schedule.set_elsewhere, std::slice::from_ref(&weekend));
+
+    // Read again: the same. The same hours in both timers show once.
+    tokio::time::sleep(fast_timing().read_every).await;
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let known = charger.known_schedule().unwrap();
+    assert_eq!(known.windows, [night()]);
+    assert_eq!(known.set_elsewhere, [weekend]);
+    tokio::time::sleep(fast_timing().read_every).await;
+    set_elsewhere(
+        &cloud,
+        json!({ "hourstart_01": 22, "minutestart_01": 0, "hourend_01": 6, "minuteend_01": 0,
+                "daysofweek_01": "12345" }),
     );
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let known = charger.known_schedule().unwrap();
+    assert_eq!(known.windows, [night()]);
+    assert!(known.set_elsewhere.is_empty());
+    // Only the second timer set: the first shows no hours, the second as
+    // set elsewhere.
+    tokio::time::sleep(fast_timing().read_every).await;
+    set_elsewhere(&cloud, json!({ "daysofweek_00": "8" }));
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let known = charger.known_schedule().unwrap();
+    assert!(known.windows.is_empty());
+    assert_eq!(known.set_elsewhere, [night()]);
 }
 
 #[tokio::test]
@@ -1312,26 +1369,179 @@ async fn no_internet_is_an_error_not_a_charger_offline() {
     assert!(mock.writes().is_empty());
 }
 
-#[tokio::test]
-async fn a_charger_that_did_not_take_the_hours_is_an_error() {
-    let (mock, cloud, charger, _running) = with_cloud(json!({})).await;
-    // The cloud says OK but the charger keeps its old (empty) timers.
-    cloud.state.applies.store(false, Ordering::SeqCst);
-    let error = charger
+// ---------------------------------------------------------------------------
+// The read-back: the cloud's copy lags (on a real charger, 2026-11-30, a
+// write showed after 2.1 s and the put-back after 4.1 s)
+// ---------------------------------------------------------------------------
+
+/// The read-back timed as on a real charger (and the cloud's share of the
+/// command's time); everything else fast.
+fn real_read_back() -> Timing {
+    let real = Timing::new(&V2cConfig::from_value(&json!({ "host": "192.0.2.10" })).unwrap());
+    Timing {
+        read_back_every: real.read_back_every,
+        read_back_for: real.read_back_for,
+        cloud_timeout: real.cloud_timeout,
+        schedule_budget: real.schedule_budget,
+        command_budget: real.command_budget,
+        ..fast_timing()
+    }
+}
+
+fn reads_of(cloud: &CloudMock) -> usize {
+    cloud
+        .calls()
+        .iter()
+        .filter(|call| call.path == "/device/reported")
+        .count()
+}
+
+/// Saves the night's hours, switched on, against a cloud whose copy shows
+/// a write `lag` after it was accepted (`None`: never), with the read-back
+/// timed as on a real charger. Returns how long the save took.
+async fn save_with_lag(
+    lag: Option<Duration>,
+) -> (Mock, CloudMock, Arc<V2cDriver>, Running, Duration) {
+    let (mock, cloud, charger, running) =
+        with_cloud_and(json!({}), real_read_back(), DriverContext::in_memory()).await;
+    match lag {
+        Some(lag) => cloud
+            .state
+            .lag_ms
+            .store(usize::try_from(lag.as_millis()).unwrap(), Ordering::SeqCst),
+        None => cloud.state.applies.store(false, Ordering::SeqCst),
+    }
+    let began = Instant::now();
+    charger
         .execute(&charger_ep(), save(true, vec![night()]))
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("did not take"), "{error}");
-    assert!(mock.writes().is_empty());
-    assert_eq!(charger.known_schedule(), None);
+        .unwrap();
+    (mock, cloud, charger, running, began.elapsed())
+}
 
-    // A read-back that says nothing: the write is trusted.
+fn source_of(charger: &V2cDriver) -> ScheduleSource {
+    charger.known_schedule().unwrap().origin.source
+}
+
+#[tokio::test]
+async fn a_copy_that_shows_the_hours_after_2_s_is_a_save() {
+    let (mock, cloud, charger, _running, took) =
+        save_with_lag(Some(Duration::from_millis(2_100))).await;
+    // Read at 1.5 s (not yet) and 3 s (there).
+    assert_eq!(reads_of(&cloud), 2);
+    assert_eq!(source_of(&charger), ScheduleSource::Saved);
+    assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_copy_that_shows_the_hours_after_4_s_is_a_save() {
+    let (mock, cloud, charger, _running, took) =
+        save_with_lag(Some(Duration::from_millis(4_100))).await;
+    // Read at 1.5, 3 and 4.5 s.
+    assert_eq!(reads_of(&cloud), 3);
+    assert_eq!(source_of(&charger), ScheduleSource::Saved);
+    assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    assert!(took < Duration::from_secs(7), "{took:?}");
+}
+
+#[tokio::test]
+async fn hours_the_copy_shows_only_after_the_bound_are_sent_not_failed() {
+    let (mock, cloud, charger, mut running, took) =
+        save_with_lag(Some(Duration::from_secs(10))).await;
+    // Six reads (1.5 s to 9 s), then it stops: one write and six reads,
+    // inside the time the Hub gives a slow command.
+    assert_eq!(reads_of(&cloud), 6);
+    assert_eq!(cloud.calls().len(), 7);
+    assert!(took < Duration::from_secs(18), "{took:?}");
+    // Not a failure: sent, not confirmed yet; switched on as asked.
+    assert_eq!(source_of(&charger), ScheduleSource::Sent);
+    assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    let shown = loop {
+        let schedule = schedule_of(&mut running).await;
+        if schedule
+            .origin
+            .is_some_and(|o| o.source == ScheduleSource::Sent)
+        {
+            break schedule;
+        }
+    };
+    assert_eq!(shown.windows, [night()]);
+    // Once the copy shows them, reading tells: they were taken.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let known = charger.known_schedule().unwrap();
+    assert_eq!(known.origin.source, ScheduleSource::Charger);
+    assert_eq!(known.windows, [night()]);
+}
+
+#[tokio::test]
+async fn hours_the_copy_never_shows_are_sent_not_failed() {
+    let (mock, cloud, charger, _running, took) = save_with_lag(None).await;
+    assert_eq!(reads_of(&cloud), 6);
+    assert!(took < Duration::from_secs(18), "{took:?}");
+    assert_eq!(source_of(&charger), ScheduleSource::Sent);
+    assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    // Reading tells (the read-back counts as a read, so after the usual
+    // interval): the charger still has no hours.
+    tokio::time::sleep(fast_timing().read_every).await;
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let known = charger.known_schedule().unwrap();
+    assert_eq!(known.origin.source, ScheduleSource::Charger);
+    assert!(known.windows.is_empty(), "{:?}", known.windows);
+}
+
+#[tokio::test]
+async fn a_read_back_that_cannot_tell_is_sent_not_failed() {
+    // The day's calls spent (or the key no longer taken) after the writes:
+    // one read, then no more.
+    for status in [429, 401] {
+        let (mock, cloud, charger, _running) = with_cloud(json!({})).await;
+        cloud.state.reads_status.store(status, Ordering::SeqCst);
+        charger
+            .execute(&charger_ep(), save(true, vec![night()]))
+            .await
+            .unwrap();
+        assert_eq!(reads_of(&cloud), 1, "{status}");
+        assert_eq!(source_of(&charger), ScheduleSource::Sent, "{status}");
+        assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    }
+    // An answer without the timer fields: it cannot say.
+    let (_mock, cloud, charger, _running) = with_cloud(json!({})).await;
     cloud.state.silent.store(true, Ordering::SeqCst);
     charger
         .execute(&charger_ep(), save(true, vec![night()]))
         .await
         .unwrap();
-    assert_eq!(mock.writes(), ["/write/Timer=1"]);
+    assert_eq!(reads_of(&cloud), 1);
+    assert_eq!(source_of(&charger), ScheduleSource::Sent);
+    // The internet gone right after the writes: reads go unanswered until
+    // the cloud's share of the time is spent.
+    let (_mock, cloud, charger, _running) = with_cloud(json!({})).await;
+    cloud.state.down_after_writes.store(1, Ordering::SeqCst);
+    let began = Instant::now();
+    charger
+        .execute(&charger_ep(), save(true, vec![night()]))
+        .await
+        .unwrap();
+    assert!(began.elapsed() < fast_timing().schedule_budget);
+    assert_eq!(source_of(&charger), ScheduleSource::Sent);
+}
+
+#[test]
+fn the_read_back_is_bounded_by_what_was_measured_and_the_commands_time() {
+    let t = Timing::new(&V2cConfig::from_value(&json!({ "host": "192.0.2.10" })).unwrap());
+    let slowest_seen = Duration::from_millis(4_100);
+    // The slowest seen shows by the third read; reads go on to twice it.
+    assert!(t.read_back_every * 3 >= slowest_seen);
+    assert!(t.read_back_for >= slowest_seen * 2);
+    // At most six reads: a save spends at most seven of the day's calls.
+    let reads = t.read_back_for.as_millis() / t.read_back_every.as_millis();
+    assert_eq!(1 + reads, 7);
+    // The write keeps at least 4 s of the cloud's share; the whole save
+    // stays under the 20 s the Hub gives a slow command.
+    assert!(t.schedule_budget - t.command_budget - t.read_back_for >= Duration::from_secs(4));
+    assert!(t.schedule_budget < Duration::from_secs(20));
 }
 
 #[tokio::test]
@@ -1508,9 +1718,13 @@ async fn the_cloud_only_ever_gets_timers() {
         let _ = charger.execute(&charger_ep(), ev(cmd)).await;
     }
 
+    // A one-window save is one write and its read-back; two windows are
+    // refused before anything is sent.
+    let accepted = saves.iter().filter(|windows| windows.len() == 1).count();
     let calls = cloud.calls();
-    assert_eq!(calls.len(), saves.len() * 2 * 3 + reads, "{calls:?}");
-    assert_only_the_closed_list(&calls, &["0", "1"], CLOUD_KEY);
+    assert_eq!(calls.len(), accepted * 2 * 2 + reads, "{calls:?}");
+    // Only ever the first timer.
+    assert_only_the_closed_list(&calls, &["0"], CLOUD_KEY);
     // Locally, still only the allowed writes, and reading the hours wrote
     // nothing.
     for path in mock.writes() {
@@ -1532,8 +1746,8 @@ async fn the_cloud_only_ever_gets_timers() {
         .count();
     assert_eq!(
         timers,
-        2 + saves.len() * 2,
-        "one Timer write per on/off and per save"
+        2 + accepted * 2,
+        "one Timer write per on/off and per save taken"
     );
 }
 
@@ -1607,6 +1821,98 @@ async fn reads_the_hours_set_on_the_charger_when_asked() {
         }
     };
     assert_eq!(none.origin.unwrap().source, ScheduleSource::Charger);
+}
+
+/// `/device/reported` exactly as the real cloud shaped it (2026-11-30, a
+/// Trydan on firmware 2.5.2): one plain JSON object, 94 fields, every
+/// value a string. The names as the live check saved them; the values
+/// made up, the timers as the cloud sent them when neither was set.
+const REPORTED_AS_SEEN: &str = include_str!("../fixtures/cloud-reported.json");
+
+/// The next charger state whose hours were read from the charger.
+async fn read_schedule_of(running: &mut Running) -> ChargingSchedule {
+    loop {
+        let schedule = schedule_of(running).await;
+        if schedule
+            .origin
+            .is_some_and(|origin| origin.source == ScheduleSource::Charger)
+        {
+            return schedule;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reads_the_hours_from_an_answer_shaped_like_the_real_clouds() {
+    use Weekday::*;
+    let seen: Value = serde_json::from_str(REPORTED_AS_SEEN).unwrap();
+    let fields = seen.as_object().unwrap();
+    assert_eq!(fields.len(), 94);
+    assert!(
+        fields.values().all(Value::is_string),
+        "every value a string"
+    );
+    for slot in 0..TIMER_IDS.len() {
+        for name in crate::cloud::TIMER_FIELDS {
+            let field = crate::cloud::timer_field(name, slot);
+            assert!(fields.contains_key(&field), "{field}");
+        }
+    }
+    let (how, _) = crate::cloud::reported_object(REPORTED_AS_SEEN.as_bytes()).unwrap();
+    assert_eq!(
+        how,
+        crate::cloud::Wrapping {
+            as_text: false,
+            outer: crate::cloud::Outer::Object
+        }
+    );
+
+    let (_mock, cloud, charger, mut running) = with_cloud(json!({})).await;
+    // Neither timer set, as the real cloud sent it: hours and minutes
+    // "0", days "8".
+    *cloud.state.reported.lock().unwrap() = seen.clone();
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let schedule = read_schedule_of(&mut running).await;
+    assert!(schedule.windows.is_empty(), "{:?}", schedule.windows);
+
+    // The same answer with the first timer set: still 94 fields, all
+    // strings.
+    tokio::time::sleep(fast_timing().read_every).await;
+    let mut set = seen;
+    for (name, value) in [
+        ("hourstart_00", "22"),
+        ("minutestart_00", "0"),
+        ("hourend_00", "6"),
+        ("minuteend_00", "30"),
+        ("daysofweek_00", "12345"),
+    ] {
+        set[name] = json!(value);
+    }
+    assert_eq!(set.as_object().unwrap().len(), 94);
+    *cloud.state.reported.lock().unwrap() = set;
+    charger.execute(&charger_ep(), refresh()).await.unwrap();
+    let schedule = loop {
+        let schedule = read_schedule_of(&mut running).await;
+        if !schedule.windows.is_empty() {
+            break schedule;
+        }
+    };
+    assert_eq!(
+        schedule.windows,
+        [window(
+            "22:00",
+            "06:30",
+            &[Monday, Tuesday, Wednesday, Thursday, Friday]
+        )]
+    );
+    // One read each time, and nothing else.
+    let calls = cloud.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| (call.method.as_str(), call.path.as_str()) == ("GET", "/device/reported"))
+    );
 }
 
 #[tokio::test]
@@ -1754,12 +2060,22 @@ async fn unreadable_or_unusable_kept_hours_are_ignored() {
     let known = restored(kept.clone(), keyed.clone()).unwrap();
     assert!(known.origin.restored);
     assert_eq!(known.origin.at.to_string(), "2026-11-28T09:30:00Z");
+    assert!(known.set_elsewhere.is_empty());
+    let mut with_second = kept.clone();
+    with_second["set_elsewhere"] =
+        json!([{ "start": "01:00", "end": "02:00", "days": ["sunday"] }]);
+    let known = restored(with_second, keyed.clone()).unwrap();
+    assert_eq!(known.set_elsewhere.len(), 1);
     for broken in [
         json!("not hours"),
         json!({ "windows": [], "source": "elsewhere", "at": "2026-11-28T09:30:00Z" }),
         json!({ "windows": [{ "start": "25:00", "end": "06:00", "days": [] }],
                 "source": "saved", "at": "2026-11-28T09:30:00Z" }),
         json!({ "windows": [kept["windows"][0], kept["windows"][0], kept["windows"][0]],
+                "source": "saved", "at": "2026-11-28T09:30:00Z" }),
+        // Kept by an older VESTA that wrote both timers: which was which is
+        // not known.
+        json!({ "windows": [kept["windows"][0], { "start": "01:00", "end": "02:00", "days": ["sunday"] }],
                 "source": "saved", "at": "2026-11-28T09:30:00Z" }),
     ] {
         assert_eq!(restored(broken.clone(), keyed.clone()), None, "{broken}");
@@ -1825,7 +2141,13 @@ async fn the_kept_state_never_holds_secrets() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["at", "source", "windows"], "{kept}");
+        assert!(
+            keys.iter()
+                .all(|key| ["at", "set_elsewhere", "source", "windows"].contains(key)),
+            "{kept}"
+        );
     }
     assert!(after_read.contains("\"charger\""), "{after_read}");
+    // The second timer, set elsewhere, is kept too.
+    assert!(after_read.contains("\"set_elsewhere\""), "{after_read}");
 }

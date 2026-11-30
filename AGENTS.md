@@ -57,6 +57,8 @@ Open-source (Apache-2.0), local-first smart home wall panel built with **Tauri v
    | Endpoint | its name, e.g. "Living room light" | su nombre, p. ej. "Luz del salón" |
    | Driver, capability, endpoint, IP, port, server, token, relay, tunnel | never shown | nunca se muestra |
 
+   A label the person has to find on someone else's website or app is quoted exactly as it appears there, in quotation marks (“Get Token”, «Obtener Token»), even a word listed above; the glossary governs VESTA's own words around it.
+
 ## Connectivity
 - **At home:** direct LAN connection through iroh (local discovery). No cloud round-trip.
 - **Away:** iroh NAT traversal; relay fallback (n0 public relays by default, self-hosted relay configurable). Relays only see encrypted traffic. Design so the relay is plan B, not the normal path.

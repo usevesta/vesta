@@ -3,4 +3,4 @@
 /**
  * How VESTA learned a charger's hours.
  */
-export type ScheduleSource = "charger" | "saved";
+export type ScheduleSource = "charger" | "saved" | "sent";
