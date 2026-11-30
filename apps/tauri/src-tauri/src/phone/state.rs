@@ -497,6 +497,7 @@ mod tests {
         HomeLink::export(&cfg)?;
         JoinStatus::export(&cfg)?;
         JoinOutcome::export(&cfg)?;
+        super::super::confirm::ConfirmOutcome::export(&cfg)?;
 
         let mut modules = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -515,6 +516,7 @@ mod tests {
             [
                 "Camera",
                 "CameraAccess",
+                "ConfirmOutcome",
                 "HomeLink",
                 "JoinOutcome",
                 "JoinStatus",

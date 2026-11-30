@@ -298,6 +298,7 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         "allow-phone-show",
         "allow-phone-remove",
         "allow-phone-dismiss",
+        "allow-phone-confirm-command",
     ];
     let own_scanner = [
         "allow-phone-camera",
@@ -319,13 +320,16 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     assert_eq!(android, expected);
     // iOS: the system's scanner only, as before.
     let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
-    assert_eq!(&ios[..5], common);
-    assert_eq!(ios.len(), 10);
+    assert_eq!(&ios[..6], common);
+    assert_eq!(ios.len(), 11);
     for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");
         assert_ne!(permission, "barcode-scanner:default");
         assert_ne!(permission, "barcode-scanner:allow-vibrate");
+        // The prompt is shown from Rust only (`confirm.rs`): the page could
+        // otherwise ask it for anything, or pretend it answered.
+        assert!(!permission.starts_with("biometric:"), "{permission}");
     }
     // This build's own.
     let here = super::permissions();

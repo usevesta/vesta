@@ -83,6 +83,7 @@ mod accounts;
 mod api;
 mod assets;
 mod auth;
+mod commands;
 mod dashboard;
 mod devices;
 mod folder;

@@ -263,6 +263,65 @@ pub struct CommandRequest {
     pub confirmed: bool,
 }
 
+/// How a sensitive command was confirmed, as the home sees it
+/// (`AGENTS.md`, rule 8). The phone's own prompt is the phone app's word
+/// that the person passed the phone's check: the home cannot verify it
+/// until a hardware-bound confirmation exists (`away-from-home.md`,
+/// "What else changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    /// Not confirmed.
+    None,
+    /// "Yes" on a screen: the wall panel, a computer, or a phone without
+    /// the prompt (`"confirmed": true`).
+    OnScreen,
+    /// The phone's own prompt, its face or fingerprint check only.
+    PhoneBiometrics,
+    /// The phone's own prompt, which also accepted the phone's screen-lock
+    /// code.
+    PhoneBiometricsOrCode,
+}
+
+/// The header that says a command was confirmed by the phone's own prompt
+/// (`biometrics` or `biometrics-or-code`). Only the phone app's own code
+/// sets it: the phone's proxy removes every `vesta-` header the page sends,
+/// and the home reads it only on a phone's link.
+pub const CONFIRMED_BY_HEADER: &str = "vesta-confirmed-by";
+
+impl Confirmation {
+    /// Whether a sensitive command may go on.
+    pub const fn is_given(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// The value of [`CONFIRMED_BY_HEADER`] for the phone's prompt.
+    pub const fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::PhoneBiometrics => Some("biometrics"),
+            Self::PhoneBiometricsOrCode => Some("biometrics-or-code"),
+            Self::None | Self::OnScreen => None,
+        }
+    }
+
+    /// Reads [`CONFIRMED_BY_HEADER`]; anything else says nothing.
+    pub fn from_header(value: &str) -> Option<Self> {
+        match value {
+            "biometrics" => Some(Self::PhoneBiometrics),
+            "biometrics-or-code" => Some(Self::PhoneBiometricsOrCode),
+            _ => None,
+        }
+    }
+
+    /// How `request` was confirmed when nothing but the request says so.
+    pub const fn on_screen(request: &CommandRequest) -> Self {
+        if request.confirmed {
+            Self::OnScreen
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// Hub → client outcome of a [`CommandRequest`]. `error` is present exactly
 /// when `ok` is `false`. `ok` means the device accepted the command; the
 /// pending UI state resolves when the matching `state` message arrives.
@@ -386,6 +445,22 @@ impl From<DriverError> for CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phones_prompt_travels_as_a_header_value() {
+        for confirmation in [
+            Confirmation::PhoneBiometrics,
+            Confirmation::PhoneBiometricsOrCode,
+        ] {
+            let value = confirmation.header_value().unwrap();
+            assert_eq!(Confirmation::from_header(value), Some(confirmation));
+            assert!(confirmation.is_given());
+        }
+        assert_eq!(Confirmation::OnScreen.header_value(), None);
+        assert_eq!(Confirmation::from_header("yes"), None);
+        assert_eq!(Confirmation::from_header("Biometrics"), None);
+        assert!(!Confirmation::None.is_given());
+    }
 
     const ALL_TYPES: [EndpointType; 15] = [
         EndpointType::Light,

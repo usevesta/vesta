@@ -21,6 +21,7 @@ use vesta_core::Snapshot;
 
 use crate::access::Roles;
 use crate::accounts::{self, Accounts};
+use crate::commands::{self, CommandsState};
 use crate::dashboard::{self, Dashboards};
 use crate::devices;
 use crate::home::{self, HomeState};
@@ -57,6 +58,10 @@ pub(crate) fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(dashboard::MAX_BODY_BYTES)),
         )
         .route("/api/v1/ws", get(ws::upgrade))
+        .merge(commands::routes(CommandsState {
+            runtime: Arc::clone(&state.runtime),
+            roles: state.roles.clone(),
+        }))
         .merge(phones::routes(Arc::clone(&state.phones)))
         .merge(accounts::routes(Arc::clone(&state.accounts)))
         .merge(devices::routes(

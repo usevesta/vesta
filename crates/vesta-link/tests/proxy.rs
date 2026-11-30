@@ -24,11 +24,13 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use vesta_core::pairing::{PairingGrant, PhoneLink, PhoneRole};
+use vesta_core::{CommandRequest, Confirmation};
 use vesta_link::Clock;
 use vesta_link::client::{self, ClientOptions, FileKeyStore, KeyStore};
 use vesta_link::homes::{HomeEntry, Homes};
 use vesta_link::proxy::{
-    LinkState, LinkStatus, PhoneProxy, ProxyOptions, Retry, SESSION_COOKIE, UiFiles,
+    CommandSendError, LinkState, LinkStatus, PhoneProxy, ProxyOptions, Retry, SESSION_COOKIE,
+    UiFiles,
 };
 
 const UI_INDEX: &str = "<!doctype html><title>the app's own UI</title>";
@@ -347,6 +349,118 @@ async fn the_webview_reads_its_home_through_the_proxy() {
     assert!(asked.is_ok(), "the proxy asks the home's name");
     assert_eq!(home.log.names_asked(), 1);
     home.stop().await;
+}
+
+/// Only the app's own code can tell the home that the phone's prompt
+/// confirmed a command: its command reaches the home as
+/// `POST /api/v1/commands` with the confirmation header, and the home's
+/// result comes back. The same header sent by the page never reaches the
+/// home, nor does any other `vesta-` header; and without the prompt nothing
+/// is sent.
+#[tokio::test]
+async fn only_the_apps_own_code_says_the_phones_prompt_confirmed() {
+    let home = HomeDouble::start("Test home").await;
+    let phone = Phone::new();
+    phone.join_as_member(&home).await;
+    let proxy = phone.proxy(options()).await;
+    connected(&proxy).await;
+    let cookie = sign_in(&proxy).await;
+
+    let mut headers = webview(&proxy, Some(&cookie));
+    headers.push(("vesta-confirmed-by", "biometrics".to_owned()));
+    headers.push(("Vesta-Anything", "x".to_owned()));
+    let reply = get(&proxy, "/api/v1/echo", &headers).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    let request: CommandRequest = serde_json::from_value(serde_json::json!({
+        "request_id": "c-9",
+        "target": "garage/main",
+        "command": { "capability": "cover", "action": "open" },
+    }))
+    .unwrap();
+    let home_on_screen = proxy.home_on_screen();
+    for not_the_prompt in [Confirmation::None, Confirmation::OnScreen] {
+        assert_eq!(
+            proxy
+                .send_confirmed_command(&request, not_the_prompt, home_on_screen)
+                .await,
+            Err(CommandSendError::NotConfirmed)
+        );
+    }
+    let result = proxy
+        .send_confirmed_command(&request, Confirmation::PhoneBiometrics, home_on_screen)
+        .await
+        .unwrap();
+    assert!(result.ok);
+    assert_eq!(result.request_id, "c-9");
+
+    let seen = home.log.all();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the page's request and one command: {seen:?}"
+    );
+    assert!(
+        !seen[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name.starts_with("vesta-")),
+        "the page's vesta- headers never reach the home: {:?}",
+        seen[0].headers
+    );
+    assert_eq!(seen[1].method, "POST");
+    assert_eq!(seen[1].target, "/api/v1/commands");
+    assert!(
+        seen[1]
+            .headers
+            .contains(&("vesta-confirmed-by".to_owned(), "biometrics".to_owned()))
+    );
+    home.stop().await;
+}
+
+/// A command confirmed for the home on screen goes to that home or
+/// nowhere: switched to another home while the phone was asking, nothing
+/// reaches either.
+#[tokio::test]
+async fn a_confirmed_command_never_reaches_a_home_switched_to_meanwhile() {
+    let first = HomeDouble::start("Home A").await;
+    let second = HomeDouble::start("Home B").await;
+    let phone = Phone::new();
+    phone.join_as_member(&first).await;
+    let b = phone.join_as_member(&second).await;
+    let proxy = phone.proxy(options()).await;
+    connected(&proxy).await;
+
+    let asked_on = proxy.home_on_screen();
+    proxy.switch_home(Some(b.home.hub)).await.unwrap();
+    wait_for(&proxy, |s| {
+        s.state == LinkState::Connected && s.hub == Some(b.home.hub)
+    })
+    .await;
+    let request: CommandRequest = serde_json::from_value(serde_json::json!({
+        "request_id": "c-1",
+        "target": "garage/main",
+        "command": { "capability": "cover", "action": "open" },
+    }))
+    .unwrap();
+    assert_eq!(
+        proxy
+            .send_confirmed_command(&request, Confirmation::PhoneBiometrics, asked_on)
+            .await,
+        Err(CommandSendError::NoHome)
+    );
+    for home in [&first, &second] {
+        assert!(
+            !home
+                .log
+                .all()
+                .iter()
+                .any(|seen| seen.target == "/api/v1/commands"),
+            "nothing reached either home"
+        );
+    }
+    first.stop().await;
+    second.stop().await;
 }
 
 #[tokio::test]

@@ -59,6 +59,10 @@ fn try_run() -> anyhow::Result<()> {
     // Android the link from the camera app and the Keystore (`phone`).
     #[cfg(all(mobile, not(feature = "hub")))]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    // The system's own prompt before a sensitive command, called from Rust
+    // only (`phone/confirm.rs`): the page is granted none of its commands.
+    #[cfg(all(mobile, not(feature = "hub")))]
+    let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(all(target_os = "android", not(feature = "hub")))]
     let builder = builder.plugin(tauri_plugin_vesta_phone::init());
     #[cfg(feature = "hub")]
@@ -98,6 +102,7 @@ fn try_run() -> anyhow::Result<()> {
         phone::phone_camera_settings,
         phone::phone_scan,
         phone::phone_scan_cancel,
+        phone::phone_confirm_command,
     ]);
     let app = builder
         .setup(|app| setup(app).map_err(Into::into))

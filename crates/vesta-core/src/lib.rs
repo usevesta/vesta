@@ -58,9 +58,10 @@ pub use capability::{
     ScheduleSource, TemperatureCapability, TemperatureState, TriggerCapability, Weekday,
 };
 pub use command::{
-    ColorCommand, ColorTemperatureCommand, Command, CommandError, CommandRequest, CommandResult,
-    CoverCommand, EvChargerCommand, FanCommand, LevelCommand, LockCommand, OnOffCommand,
-    RejectReason, RobotVacuumCommand, SLOW_COMMAND_TIMEOUT, TriggerCommand,
+    CONFIRMED_BY_HEADER, ColorCommand, ColorTemperatureCommand, Command, CommandError,
+    CommandRequest, CommandResult, Confirmation, CoverCommand, EvChargerCommand, FanCommand,
+    LevelCommand, LockCommand, OnOffCommand, RejectReason, RobotVacuumCommand,
+    SLOW_COMMAND_TIMEOUT, TriggerCommand,
 };
 pub use config::{
     CONFIG_SCHEMA_VERSION, ConfigError, DeviceConfig, EndpointOverride, Go2rtcSettings, HubConfig,

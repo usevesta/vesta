@@ -32,6 +32,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod confirm;
 #[cfg(all(desktop, debug_assertions))]
 mod dev;
 #[cfg(any(all(target_os = "ios", debug_assertions), test))]
@@ -61,12 +62,13 @@ use scan::CodeReader;
 use state::{Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 9] = [
+pub const COMMANDS: [&str; 10] = [
     "phone_state",
     "phone_join",
     "phone_show",
     "phone_remove",
     "phone_dismiss",
+    "phone_confirm_command",
     "phone_camera",
     "phone_camera_settings",
     "phone_scan",
@@ -738,6 +740,30 @@ pub async fn phone_remove<R: Runtime>(
         })?;
     }
     Ok(())
+}
+
+/// `phone_confirm_command`: a sensitive command the person asked for on
+/// the home on screen. The app asks the phone whether it is the person
+/// (`confirm.rs`) and, only if so, sends the command itself; the page gets
+/// what became of it. `prompt` is the sentence the system shows (already
+/// in the person's language), `cancel` its cancel button.
+#[tauri::command]
+pub async fn phone_confirm_command<R: Runtime>(
+    app: AppHandle<R>,
+    shell: State<'_, PhoneShell>,
+    prompt: String,
+    cancel: String,
+    request: vesta_core::CommandRequest,
+) -> Result<confirm::ConfirmOutcome, PhoneError> {
+    // The home on screen as the person asks: the command goes to it or to
+    // nowhere, never to one put on screen while the phone was asking.
+    let home = shell.phone.proxy().home_on_screen();
+    match confirm::check(&app, prompt, cancel).await {
+        Ok(confirmation) => {
+            Ok(confirm::send(shell.phone.proxy(), &request, confirmation, home).await)
+        }
+        Err(outcome) => Ok(outcome),
+    }
 }
 
 /// `phone_dismiss`: the page showed how the last join went.

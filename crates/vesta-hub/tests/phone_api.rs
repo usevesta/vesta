@@ -24,7 +24,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tower::ServiceExt;
-use vesta_core::{Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp};
+use vesta_core::{
+    CONFIRMED_BY_HEADER, Dashboard, HubConfig, Phone, PhoneLink, PhoneRole, Timestamp,
+};
 use vesta_hub::{Hub, HubOptions, MemoryLink, MemoryPinStore, Registry};
 
 const HOME: &str = r#"{
@@ -588,6 +590,119 @@ async fn everyone_switches_a_light_and_only_guests_cannot_open_doors() {
     // Closing the garage is not sensitive.
     let close = json!({ "capability": "cover", "action": "close" });
     assert!(ok(&guest.command(GARAGE, close, false).await));
+}
+
+/// One command over HTTP, as the phone app's own code sends it after the
+/// phone's prompt; `prompt` is the confirmation header's value, if any.
+async fn post_command(sender: &mut SendRequest<Body>, body: &Value, prompt: Option<&str>) -> Reply {
+    timeout(Duration::from_secs(5), sender.ready())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = Request::post("/api/v1/commands")
+        .header(HOST, "phone.invalid")
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(prompt) = prompt {
+        request = request.header(CONFIRMED_BY_HEADER, prompt);
+    }
+    let response = sender
+        .send_request(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(Body::new(response.into_body()), 1 << 20)
+        .await
+        .unwrap();
+    Reply {
+        status,
+        json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+/// The phone app's own code sends a sensitive command once the phone's
+/// prompt said it is the person: through the phone's link the header
+/// confirms it, with or without `"confirmed": true`. An unknown value
+/// confirms nothing, a guest still never opens a door, and the panel on
+/// this device saying the same counts for nothing.
+#[tokio::test]
+async fn the_phones_own_prompt_confirms_a_sensitive_command() {
+    let (hub, link) = home().await;
+    // Every device online first (the socket waits for it).
+    let _socket = Socket::open(&link, MEMBER).await;
+    let open = json!({
+        "request_id": "c-1",
+        "target": GARAGE,
+        "command": open_cover(),
+        "confirmed": false,
+    });
+
+    let mut member = http(&link, MEMBER).await;
+    for prompt in ["biometrics", "biometrics-or-code"] {
+        let reply = post_command(&mut member, &open, Some(prompt)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(ok(&reply.json), "{prompt}: {}", reply.json);
+        assert_eq!(reply.json["request_id"], "c-1");
+    }
+    for prompt in [None, Some("yes")] {
+        let reply = post_command(&mut member, &open, prompt).await;
+        assert!(
+            rejected(&reply.json, "confirmation_required"),
+            "{prompt:?}: {}",
+            reply.json
+        );
+    }
+    // The WebSocket's request ids: never empty, at most 64 characters.
+    for request_id in [String::new(), "c".repeat(65)] {
+        let mut bad = open.clone();
+        bad["request_id"] = json!(request_id);
+        let reply = post_command(&mut member, &bad, Some("biometrics")).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    // Everyday commands need nothing, as on the WebSocket.
+    let light = json!({ "request_id": "c-2", "target": LIGHT, "command": on() });
+    assert!(ok(&post_command(&mut member, &light, None).await.json));
+
+    let mut guest = http(&link, GUEST).await;
+    let reply = post_command(&mut guest, &open, Some("biometrics")).await;
+    assert!(rejected(&reply.json, "not_allowed"), "{}", reply.json);
+
+    // The panel on this device, signed in: the header is not its to give.
+    let code = hub.login_codes().unwrap().issue().unwrap();
+    let signed_in = hub
+        .router()
+        .oneshot(
+            Request::get(code.login_path())
+                .header(HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = signed_in.headers()[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let response = hub
+        .router()
+        .oneshot(
+            Request::post("/api/v1/commands")
+                .header(HOST, "127.0.0.1:8080")
+                .header(COOKIE, cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONFIRMED_BY_HEADER, "biometrics")
+                .body(Body::from(open.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(rejected(&result, "confirmation_required"), "{result}");
 }
 
 #[tokio::test]

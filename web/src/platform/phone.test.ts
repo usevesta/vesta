@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { PhoneState } from '@/api/generated/phone-shell'
-import { probePhone, shellPhone } from '@/platform/phone'
+import { confirmOnThisDevice, decodeConfirmOutcome, probePhone, shellPhone } from '@/platform/phone'
 import type { Invoke } from '@/platform/platform'
 
 const STATE: PhoneState = {
@@ -196,5 +196,74 @@ describe('the phone shell', () => {
     })
     expect(await shellPhone(shell.invoke).join('x')).toEqual({ outcome: 'failed' })
     await expect(shellPhone(shell.invoke).state()).rejects.toBeDefined()
+  })
+})
+
+describe('the phone’s own check before a sensitive command', () => {
+  const REQUEST = {
+    request_id: 'c-1',
+    target: 'garage_door/main',
+    command: { capability: 'cover', action: 'open' },
+    confirmed: true,
+  } as const
+
+  it('hands the app the sentence, its cancel button and the command, and returns its answer', async () => {
+    const answer = { outcome: 'sent', result: { request_id: 'c-1', ok: true } }
+    const phone = fakeInvoke(() => answer)
+    const outcome = await shellPhone(phone.invoke).confirmCommand('Confirm it’s you to open Garage', 'Cancel', REQUEST)
+    expect(outcome).toEqual(answer)
+    expect(phone.calls).toEqual([
+      ['phone_confirm_command', { prompt: 'Confirm it’s you to open Garage', cancel: 'Cancel', request: REQUEST }],
+    ])
+  })
+
+  it('fails closed: an error, or anything it does not know, confirms nothing', async () => {
+    const failing = fakeInvoke(() => refuse('this phone could not do that'))
+    expect(await shellPhone(failing.invoke).confirmCommand('x', 'Cancel', REQUEST)).toEqual({ outcome: 'cannot_check' })
+    for (const odd of [null, 'sent', {}, { outcome: 'sent' }, { outcome: 'sent', result: { ok: 'yes' } }, { outcome: 'ok' }]) {
+      expect(decodeConfirmOutcome(odd)).toEqual({ outcome: 'cannot_check' })
+    }
+  })
+
+  it('reads every answer the app gives', () => {
+    for (const outcome of [
+      'unavailable',
+      'cancelled',
+      'not_set_up',
+      'no_screen_lock',
+      'locked_out',
+      'not_recognised',
+      'cannot_check',
+      'not_sent',
+      'home_too_old',
+      'unanswered',
+    ] as const) {
+      expect(decodeConfirmOutcome({ outcome })).toEqual({ outcome })
+    }
+  })
+
+  it('asks the phone wherever it may be one, and confirms on screen only in a browser or on the wall panel', async () => {
+    // A browser: no app at all.
+    const browser = fakeInvoke(() => refuse('no app'))
+    expect(await confirmOnThisDevice(browser.invoke, false, 'x', 'Cancel', REQUEST)).toEqual({ outcome: 'unavailable' })
+    expect(browser.calls).toEqual([])
+
+    // The phone: its answer, whatever the page thought it was.
+    const phone = fakeInvoke((command) => (command === 'phone_confirm_command' ? { outcome: 'not_recognised' } : refuse('not allowed')))
+    expect(await confirmOnThisDevice(phone.invoke, true, 'x', 'Cancel', REQUEST)).toEqual({ outcome: 'not_recognised' })
+
+    // The phone that cannot check stays "cannot check": its page may not
+    // use the wall panel's commands.
+    const cannot = fakeInvoke((command) => (command === 'phone_confirm_command' ? { outcome: 'cannot_check' } : refuse('not allowed')))
+    expect(await confirmOnThisDevice(cannot.invoke, true, 'x', 'Cancel', REQUEST)).toEqual({ outcome: 'cannot_check' })
+
+    // The app with the home inside (the wall panel): no phone commands, the
+    // panel's answer.
+    const panel = fakeInvoke((command) => (command === 'kiosk_capabilities' ? { keep_awake: true } : refuse('not allowed')))
+    expect(await confirmOnThisDevice(panel.invoke, true, 'x', 'Cancel', REQUEST)).toEqual({ outcome: 'unavailable' })
+
+    // Neither answers: nothing is sent.
+    const neither = fakeInvoke(() => refuse('not allowed'))
+    expect(await confirmOnThisDevice(neither.invoke, true, 'x', 'Cancel', REQUEST)).toEqual({ outcome: 'cannot_check' })
   })
 })

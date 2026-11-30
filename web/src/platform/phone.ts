@@ -10,7 +10,8 @@
  * page, which passes it straight to `phone_join` and keeps nothing. Types are
  * generated from Rust.
  */
-import type { CameraAccess, JoinOutcome, PhoneState, Scan } from '@/api/generated/phone-shell'
+import type { CommandRequest } from '@/api/generated'
+import type { CameraAccess, ConfirmOutcome, JoinOutcome, PhoneState, Scan } from '@/api/generated/phone-shell'
 import type { Invoke } from '@/platform/platform'
 
 export type { CameraAccess }
@@ -59,6 +60,14 @@ export interface PhonePlatform {
   remove: (home: string) => Promise<boolean>
   /** The page showed how the last join went. */
   dismiss: () => Promise<void>
+  /**
+   * A sensitive command the person asked for: the app asks the phone
+   * whether it is the person (the system's face or fingerprint prompt,
+   * showing `prompt`, with `cancel` on its cancel button) and only then
+   * sends `request` itself. Anything but `sent` means nothing was sent;
+   * `unavailable` means this app has no prompt (a computer).
+   */
+  confirmCommand: (prompt: string, cancel: string, request: CommandRequest) => Promise<ConfirmOutcome>
   cameras: Cameras
 }
 
@@ -66,6 +75,67 @@ function isPhoneState(value: unknown): value is PhoneState {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
   return typeof record.version === 'number' && Array.isArray(record.homes) && typeof record.link === 'object'
+}
+
+const REFUSALS = [
+  'unavailable',
+  'cancelled',
+  'not_set_up',
+  'no_screen_lock',
+  'locked_out',
+  'not_recognised',
+  'cannot_check',
+  'not_sent',
+  'home_too_old',
+  'unanswered',
+] as const
+
+/**
+ * The app's answer to `phone_confirm_command`, read strictly: anything this
+ * page does not know is `cannot_check` (nothing was confirmed), never a
+ * result and never `unavailable`.
+ */
+export function decodeConfirmOutcome(value: unknown): ConfirmOutcome {
+  if (typeof value !== 'object' || value === null) return { outcome: 'cannot_check' }
+  const record = value as Record<string, unknown>
+  if (record.outcome === 'sent') {
+    const result = record.result
+    if (typeof result !== 'object' || result === null) return { outcome: 'cannot_check' }
+    const fields = result as Record<string, unknown>
+    if (typeof fields.request_id !== 'string' || typeof fields.ok !== 'boolean') return { outcome: 'cannot_check' }
+    return { outcome: 'sent', result: result as Extract<ConfirmOutcome, { outcome: 'sent' }>['result'] }
+  }
+  const refusal = REFUSALS.find((known) => known === record.outcome)
+  return refusal === undefined ? { outcome: 'cannot_check' } : { outcome: refusal }
+}
+
+/**
+ * The phone's own check of a sensitive command, from whatever page this is
+ * (`inApp`: running inside the app shell). It never relies on knowing in
+ * advance that this is a phone, so a phone whose first question to the app
+ * failed still asks the phone:
+ * - in a browser there is no app: `unavailable`, the "yes" on screen;
+ * - in the app, the phone's check (`phone_confirm_command`); where the page
+ *   may not ask it and the wall panel's commands answer instead, this is
+ *   the wall panel: `unavailable` too;
+ * - anything else that fails is `cannot_check`: nothing is sent.
+ */
+export async function confirmOnThisDevice(
+  invoke: Invoke,
+  inApp: boolean,
+  prompt: string,
+  cancel: string,
+  request: CommandRequest,
+): Promise<ConfirmOutcome> {
+  if (!inApp) return { outcome: 'unavailable' }
+  const answer = await shellPhone(invoke).confirmCommand(prompt, cancel, request)
+  if (answer.outcome !== 'cannot_check') return answer
+  try {
+    await invoke<unknown>('kiosk_capabilities')
+    return { outcome: 'unavailable' }
+  } catch {
+    return answer
+  }
 }
 
 /** The scanner plugin's permission states. */
@@ -218,6 +288,14 @@ export function shellPhone(invoke: Invoke): PhonePlatform {
     remove: (home) => ok('phone_remove', { home }),
     dismiss: async () => {
       await ok('phone_dismiss')
+    },
+    confirmCommand: async (prompt, cancel, request) => {
+      try {
+        return decodeConfirmOutcome(await invoke<unknown>('phone_confirm_command', { prompt, cancel, request }))
+      } catch {
+        // The app did not answer: nothing was confirmed.
+        return { outcome: 'cannot_check' }
+      }
     },
     cameras: { system, app: appCamera(invoke, system) },
   }

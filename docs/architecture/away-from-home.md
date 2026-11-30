@@ -192,13 +192,50 @@ The home's key is in every code the panel shows. So anyone who once photographed
 - **A copied phone key** (the phone stolen unlocked, or malware with root, which is out of scope) works from anywhere until the phone is removed, no longer only on the home network. This is the largest change. Removal works at once, wherever the phone is. **Admins are told** the first time each phone uses the home from away (the fourth pull request).
 - **Sensitive commands from away** (unlock; open a door, gate or garage). Decided: they work from away ([decision 4](#decisions-taken-by-the-owner-2026-11-30)), with what `AGENTS.md` demands for them anywhere: an authorized role (members and admins, never guests) and the biometric confirmation on the phone.
 
-  **Found while building on the decision:** the phone's app has no biometric check at all today. The door button asks for confirmation in a plain dialog, its comment says the biometric check happens "upstream", and nothing implements it on Android or iOS. The fourth pull request adds it (the system's biometric prompt before a sensitive command is sent). It is still the app's word: the home sees `confirmed: true` and cannot tell whether a face or a finger was checked.
+  **Found while building on the decision:** the phone's app had no biometric check at all. The door button asked for confirmation in a plain dialog, its comment said the biometric check happens "upstream", and nothing implemented it on Android or iOS.
+
+  **Built since** (its own pull request, before the fourth; `apps/tauri/src-tauri/src/phone/confirm.rs`):
+  - **How it works.** After the on-screen question, the page asks the app (`phone_confirm_command`). The app shows the system's prompt (Tauri's biometric plugin, called from Rust; the page has none of its commands). Only on success does the app send the command itself, `POST /api/v1/commands` with `vesta-confirmed-by: biometrics`.
+    - The phone's proxy removes every `vesta-` header the page sends.
+    - The home reads that header only on a phone's link (`Confirmation::PhoneBiometrics`). Anything else is a "yes" on screen (`Confirmation::OnScreen`) or nothing.
+  - **It fails closed.** A cancel, a face or finger not recognised, nothing set up, a lockout, or an answer the page does not know: nothing is sent.
+  - **Biometrics only, by default.** The phone's screen-lock code standing in for it is the owner's decision (pending): one constant, `PHONE_CODE_ALLOWED`, off. What each choice allows is in the next paragraph.
+  - **Where there is no prompt** (the app on a computer, a browser, the wall panel), the on-screen "yes" still confirms, as before. The fourth pull request refuses that from away.
+  - **It is still the app's word.** The home cannot tell whether a face or a finger was checked: a copied key, or an app built to lie, sends the same header without any prompt.
+
+  **What each choice allows**, from the platforms' own documentation (Apple's LocalAuthentication headers in the iOS SDK; Android's `BiometricPrompt` and `BiometricManager.Authenticators` reference):
+
+  | | Biometrics only (the default) | With the phone's code allowed |
+  |---|---|---|
+  | **iOS: the policy** | `deviceOwnerAuthenticationWithBiometrics`, its fallback button hidden (`localizedFallbackTitle` set to an empty string, which hides it) | `deviceOwnerAuthentication`: "Biometric or passcode authentication is required … Otherwise they are asked to enter device passcode" |
+  | **iOS: after failed tries** | "Biometric authentication will get locked after 5 unsuccessful attempts. After that, users have to unlock it by entering passcode … either at Lock Screen or … by the means of LAPolicyDeviceOwnerAuthentication." Evaluation then "will fail with … LAErrorBiometryLockout". The code is never accepted for the command; the phone shows "Too many tries". (`LAErrorBiometryLockout`'s own comment adds that evaluating this policy "will ask for passcode as a prerequisite" to unlock biometry. Whether a code typed there also confirms is not documented: item 16 of the real test checks that it does not open the door) | The prompt offers "Enter Passcode" after a failure. When biometry is locked out the passcode is asked instead and confirms the command. "Passcode authentication will get locked after 6 unsuccessful attempts with progressively increased backoff delay" |
+  | **iOS: no Face ID or Touch ID set up** | Fails (`LAErrorBiometryNotEnrolled`): "This phone can't confirm it's you…" | The passcode alone confirms; no passcode either: "set a screen lock" |
+  | **Android: what is allowed** | `BIOMETRIC_STRONG` (Class 3) only, through a Keystore key that only that check unlocks (the plugin's `biometric_cipher`); no "use PIN" button. A phone with only a weak (Class 2) face unlock cannot confirm | `BIOMETRIC_WEAK \| DEVICE_CREDENTIAL`: any enrolled face or fingerprint, or the PIN, pattern or password ("Lets the user authenticate using either … biometric or their lock screen credential") |
+  | **Android: after failed tries** | `ERROR_LOCKOUT`: "This occurs after 5 failed attempts, and lasts for 30 seconds." Then `ERROR_LOCKOUT_PERMANENT`: "Biometric authentication is disabled until the user unlocks with their device credential (i.e. PIN, pattern, or password)", on the lock screen. The prompt itself never takes the PIN (`DEVICE_CREDENTIAL` is not among the allowed authenticators) | The prompt offers the PIN, pattern or password, and it confirms the command |
+  | **Android: no face or fingerprint set up** | Fails: "This phone can't confirm it's you…" | The PIN, pattern or password alone confirms; no screen lock: "set a screen lock" |
+
+  The reason for the default: the commonest theft is someone who watched the code being typed and then took the phone. With the code allowed, that person opens the home's doors from anywhere at once.
+
+  **What biometrics only does not stop yet** (found by the code review): the same person can use the code to **add a face or finger of their own** in the phone's settings, which then passes the prompt.
+  - On Android, adding a fingerprint or face makes the plugin's Keystore key invalid, but the plugin quietly makes a new one when it next encrypts.
+  - On iOS nothing compares the faces and fingers set up.
+  - The phones' own protections stop this only when they are on: iOS's Stolen Device Protection and Android's Identity Check ask for the face or finger itself, not the code, before biometrics can be changed away from familiar places.
+
+  So biometrics only makes the thief's work longer and leaves a trace (a new face or finger on the phone), but does not by itself keep them out.
+
+  **The fix, next:** tie the check to the faces and fingers set up when the phone joined the home.
+  - Android: a key made at joining that a new face or finger invalidates, and that is only ever used to decrypt afterwards, never re-created. When it is invalid, the phone says it cannot confirm until it is added to the home again.
+  - iOS: the biometry state LocalAuthentication reports (`domainState.biometry.stateHash`), kept at joining and compared on each check. That needs Swift of the app's own.
+  - It adds a face or fingerprint prompt to joining a home.
+  - It is also most of the way to the hardware-bound confirmation below.
+
+  **What a phone with no face or fingerprint set up says** (biometrics only): "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always." (Spanish in section 5.) On iOS the plugin reads what is set up when the app starts, hence "open VESTA again".
 
   **What a stolen unlocked phone can do from away, until it is removed:**
   - everything its role allows (see every device, switch everything, run scenes; an admin's phone also the settings);
-  - a member's or admin's phone: open the doors, if the thief passes the phone's biometric prompt. The prompt asks for the phone's owner's face or finger and does not fall back to the passcode, so a thief who only knows the passcode cannot.
+  - a member's or admin's phone: open the doors, if the thief passes the phone's biometric prompt. By default the prompt does not take the passcode, but a thief who knows the passcode can add a face or finger of their own first (above: what biometrics only does not stop yet).
 
-  **What a copied key can do from away:** the same without any prompt, since a modified app simply sends `confirmed: true`. Keys sit in the Keychain and the Android Keystore, which do not give them up. On Windows and Linux they are `0600` files that same-user malware can read (`pairing.md`, "Keys, platform by platform").
+  **What a copied key can do from away:** the same without any prompt, since a modified app simply sends the confirmation header. Keys sit in the Keychain and the Android Keystore, which do not give them up. On Windows and Linux they are `0600` files that same-user malware can read (`pairing.md`, "Keys, platform by platform").
 
   **What limits it today:**
   - the role (guests have no sensitive commands);
@@ -302,7 +339,15 @@ In the glossary's words; nothing says relay, tunnel, server or IP. The state com
 | Cannot reach the home, and the home can be used away from home | "Can't reach {{name}} right now" (as now). "This phone keeps trying. Check that it has internet. If it does, the wall panel may be off, or there may be no internet at home." | "Ahora mismo no se puede conectar con {{name}}" (as now). "Este móvil lo sigue intentando. Comprueba que tiene internet. Si lo tiene, puede que la pantalla de casa esté apagada o que en casa no haya internet." |
 | Cannot reach the home, and an admin has switched "Use it away from home" off (the phone knows because the home told it it has no relay) | "Can't reach {{name}} right now". "This phone keeps trying. For now, {{name}} can only be used at home, on its Wi-Fi." On an admin's phone, also: "To use it from anywhere again, turn on Use it away from home on the wall panel: Settings, Phones." | "Ahora mismo no se puede conectar con {{name}}". "Este móvil lo sigue intentando. Por ahora, {{name}} solo se puede usar en casa, con su wifi." En el móvil de un administrador, también: "Para volver a usar {{name}} desde cualquier sitio, activa Usar fuera de casa en la pantalla: Ajustes, Móviles." |
 | A door, gate or garage pressed from away while an admin keeps them for use at home ("Open doors only at home", off by default) | "{{door}} can only be opened at home." | "{{door}} solo se puede abrir en casa." |
-| The phone's biometric prompt before a sensitive command | "Confirm it's you to open {{door}}" | "Confirma que eres tú para abrir {{door}}" |
+| The phone's biometric prompt before a sensitive command | "Confirm it's you to open {{door}}" (a lock or a charger: "Confirm it's you to unlock {{name}}"; its button: "Cancel") | "Confirma que eres tú para abrir {{door}}" ("Confirma que eres tú para desbloquear {{name}}"; "Cancelar") |
+| The phone has no face or fingerprint set up (biometrics only) | "This phone can't confirm it's you: set up face or fingerprint unlock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always." | "Este móvil no puede confirmar que eres tú: configura el desbloqueo con la cara o la huella en sus ajustes y vuelve a abrir VESTA. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre." |
+| The phone has no screen lock (either choice) | "This phone can't confirm it's you: set a screen lock in its settings, then open VESTA again. You can still do this from the wall panel, or with your key or remote as always." | "Este móvil no puede confirmar que eres tú: pon un bloqueo de pantalla en sus ajustes y vuelve a abrir VESTA. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre." |
+| Too many failed tries | "Too many tries. Unlock this phone with its code, then open VESTA again and retry." | "Demasiados intentos. Desbloquea el móvil con su código, vuelve a abrir VESTA e inténtalo otra vez." |
+| Face or finger not recognised | "{{door}} wasn't opened: this phone didn't recognise you. Please try again." | "{{door}} no se ha abierto: este móvil no te ha reconocido. Inténtalo de nuevo." |
+| The phone could not check (Face ID turned off for VESTA; Android with only a weak face unlock) | "{{door}} wasn't opened: this phone couldn't confirm it's you. Check in the phone's settings that VESTA may use face or fingerprint unlock. You can still do this from the wall panel, or with your key or remote as always." | "{{door}} no se ha abierto: este móvil no ha podido confirmar que eres tú. Comprueba en los ajustes del móvil que VESTA puede usar el desbloqueo con la cara o la huella. Puedes hacerlo desde la pantalla, o con tu llave o mando como siempre." |
+| The home does not know the phone's way of sending yet (an older home) | "{{door}} wasn't opened: your home needs an update before doors can be opened from this phone. You can still do this from the wall panel." | "{{door}} no se ha abierto: tu casa necesita una actualización para poder abrir puertas desde este móvil. Puedes hacerlo desde la pantalla." |
+| The person cancelled the prompt | Nothing is shown ("{{door}} wasn't opened." is kept for quiet callers) | No se muestra nada ("{{door}} no se ha abierto.") |
+| iOS, the first time Face ID is used | "VESTA uses Face ID to make sure it's you before opening or unlocking anything." | "VESTA usa Face ID para asegurarse de que eres tú antes de abrir o desbloquear algo." |
 | An iPhone taking the long way at home (Local Network off, as above) | Under the line above: "If you're at home, VESTA may not be allowed on your local network: Settings, VESTA, Local Network." | "Si estás en casa, puede que VESTA no tenga permiso para la red local: Ajustes, VESTA, Red local." |
 | A code scanned away from home | Unchanged: "You need to be at home, on the same Wi-Fi" | Unchanged: "Tienes que estar en casa, en la misma wifi" |
 
@@ -407,6 +452,11 @@ The run must show, and write down:
     - after a minute in the background, the seconds until the panel is live again.
 14. **A guest's iPhone on mobile data** (a guest until tomorrow): it reaches the home, cannot open a door, and is cut off at its end time.
 15. **The Android tablet, when there is one:** a night in Doze with the screen off, counting relay reconnections in the log, and a phone on mobile data reaching it in the morning.
+16. **The phone's prompt, failing closed** (biometrics only, the default), on the real iPhone at home:
+    - opening a door asks for Face ID, and the door opens only after it;
+    - cancelling opens nothing and says nothing;
+    - Face ID failed until it locks: the door does not open with the passcode, whatever iOS asks for, and the phone says "Too many tries";
+    - with Face ID switched off for VESTA in the phone's settings, the phone says it cannot confirm, and the wall panel still opens the door.
 
 ## 9. The implementation plan
 Each is one pull request with its tests, in this order.
@@ -452,10 +502,18 @@ Each is one pull request with its tests, in this order.
      - **iroh's NAT traversal** still probes the home's private addresses from a plan-B connection on mobile data (section 5, "Not what the phone sends").
      - **On one machine** hole punching turns a plan-B connection direct within a second, so the tests watch whether a connection was made through plan B, not only whether its path in use is a relay.
 
+3b. **The phone's biometric prompt** (asked for after the third, before the fourth).
+   - The system's prompt before a sensitive command, on Android and iOS, through Tauri's biometric plugin called from Rust; the app sends the command itself only on success, with a header the page cannot send.
+   - Biometrics only by default (`PHONE_CODE_ALLOWED`), the owner's decision pending; both sets of words written.
+   - The home records how a command was confirmed (`Confirmation`), for the fourth pull request to refuse anything but the phone's prompt from away.
+   - **Tests:** the home's route and the header only from a phone's link; the proxy dropping the page's `vesta-` headers; the app's answers failing closed; the page's path through the phone.
+   - **Built** (`pairing.md`, "Implementation status"). Not run on a phone here: building the Android app fetches `androidx.biometric` from Google's Maven (a binary), which this work does not download; the owner's real test does.
+   - **Next, proposed:** tie the check to the faces and fingers set up when the phone joined (section 3, "What biometrics only does not stop yet"). It adds a prompt to joining a home and Swift of the app's own on iOS.
+
 4. **The switch, the doors and the words.**
    - The home's setting, on by default (a file in the home's folder; admin-only, PIN on the panel), and the notice at the end of the first run.
    - `vesta-hubd` and the app with the hub pass it to the link: the default list in release builds, none in debug builds unless `VESTA_RELAYS` asks; the household's own relay as an option for now.
-   - Sensitive commands from away: the biometric prompt on Android and iOS phones (it does not exist yet), and "Open doors only at home" for admins, off by default.
+   - Sensitive commands from away: refused unless the phone's own prompt confirmed them (`Confirmation::PhoneBiometrics`, built in the pull request before this one), so a build without the prompt cannot open from away; and "Open doors only at home" for admins, off by default.
    - Admins told of each phone's first use from away.
    - The phone's sentences in English and Spanish.
    - `network_change` and the kind of network from Android's callbacks (tablet and phone); the JNI context for iroh's DNS on Android.
@@ -577,6 +635,27 @@ The phone's side was attacked the same way: a reviewer with only the diff, this 
 | 12 | One address the phone could not read made it skip the whole message, relays and a switch-off included; the phone kept addresses a code would never carry; the write limit was per connection | **Fixed:** addresses travel as text and are read leniently, with the home's own rule; the write limit is per home |
 | 13 | Tests: the 0-RTT test ran two endpoints with one key on one relay at once; some assertions could not fail; three cases untested | **Fixed:** one endpoint at a time; the weak assertions replaced; new tests for the phone at home (the relay never hears from it), removed while away, and mobile data with nothing found (no packet, no lookup, the relay left between rare tries) |
 | — | Nits: indexing a list, waiting out the head start after the home network had already failed, binding an endpoint with no address to try, a network change cutting the backoff below its shortest gap | **Fixed** |
+
+### Review of the biometric pull request's code
+Attacked the same way: a reviewer with only the diff, this design, the plugin's sources and Apple's headers, told to get a sensitive command past the phone's check. It found **no way for the page, or another app on the phone, to send the confirmation**:
+- the header is dropped in every spelling;
+- the home reads it only on a phone's link;
+- the page has none of the plugin's commands;
+- every failure of the prompt sends nothing.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | Biometrics only does not stop a thief who knows the phone's code: they can add their own face or finger, which then passes (Android's plugin re-creates its key; iOS compares nothing) | **Written down** (section 3), with the fix proposed as the next step: it changes joining, so it is for the owner to see first |
+| 2 | A phone whose first question to the app failed would, for the whole session, confirm on screen instead of with the prompt | **Fixed:** the page asks the phone whenever it runs in the app, and confirms on screen only in a browser or where the wall panel's commands answer |
+| 3 | A command confirmed for one home could go to another put on screen while the prompt was up | **Fixed:** it goes to the home on screen when the person asked, or nowhere (a test switches homes meanwhile) |
+| 4 | A command whose answer was lost was reported as "nothing was sent", inviting a second pulse on a gate | **Fixed:** "sent, no answer" waits for the device to show it, as on the WebSocket |
+| 5 | The page chooses the sentence the prompt shows, and nothing ties it to the command | **Written down:** the page is the app's own; the hardware-bound confirmation signs the command |
+| 6 | iOS reads whether Face ID can be used once, when the app starts | **Words fixed:** the phone says to open VESTA again |
+| 7 | Some failures gave the wrong advice (Face ID turned off for VESTA said "set it up") | **Fixed:** "cannot check", with where to look |
+| 8 | An empty sentence would stop the app on iOS | **Fixed:** a fixed sentence instead |
+| 9 | A prompt that never answers left the button waiting | **Fixed:** two minutes, then nothing is sent |
+| 10 | The new route did not check request ids as the WebSocket does | **Fixed** |
+| — | Nits: an older home answered as "cannot reach your home"; the Face ID sentence said only doors | **Fixed:** "your home needs an update"; "opening or unlocking anything" |
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-relay 1.5.0, iroh-dns 1.5.0 and n0-dns-resolver 0.1.1, the versions in `Cargo.lock`, from the cargo registry; and iroh's documentation online. Nothing was sent to n0's relays or DNS service from this machine.

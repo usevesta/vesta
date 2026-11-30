@@ -2,3 +2,5 @@
 "NSLocalNetworkUsageDescription" = "VESTA uses your home network to connect to your home.";
 /* The camera question, when the code scanner first opens. */
 "NSCameraUsageDescription" = "VESTA uses the camera to scan the code shown on the wall panel.";
+/* The Face ID question, the first time a door is opened from this phone. */
+"NSFaceIDUsageDescription" = "VESTA uses Face ID to make sure it's you before opening or unlocking anything.";
