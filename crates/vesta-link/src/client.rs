@@ -13,19 +13,20 @@
 //! (the macOS keychain) are the app's (`apps/tauri`).
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use iroh::endpoint::{
-    Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
+    Connection, ConnectionError, NetReportConfig, QuicTransportConfig, RecvStream, SendStream,
+    VarInt, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use jiff::Timestamp;
 use vesta_core::pairing::PhoneRole;
 
 use crate::RandomError;
-use crate::away::RelayList;
+use crate::away::{RelayList, is_global};
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingPayload, PayloadError, is_home_network};
 use crate::wire::{
@@ -122,6 +123,11 @@ pub enum PairError {
 pub struct ClientOptions {
     /// Local address to bind. `None`: any interface, any port.
     pub bind: Option<SocketAddr>,
+    /// Tests only: the relay map the plan-B endpoint uses instead of the
+    /// home's list (iroh's relay for tests, with its own port for address
+    /// discovery), trusted without checking its self-signed certificate.
+    #[cfg(test)]
+    pub(crate) test_relays: Option<iroh::RelayMap>,
 }
 
 /// Joins the home in `link` (the text of the QR code) and returns what the
@@ -298,6 +304,27 @@ pub enum ConnectError {
 pub struct HomeConnection {
     endpoint: Endpoint,
     conn: Connection,
+    /// Plan B: made through the home's relays, on an endpoint that outlives
+    /// it (the proxy's, kept while the phone is away). Otherwise the
+    /// connection owns its endpoint.
+    through_relay: bool,
+}
+
+impl Drop for HomeConnection {
+    /// A connection made at home owns its endpoint: closed in the
+    /// background when the connection is dropped without [`close`]
+    /// (it ended, or the task holding it was ended), never aborted.
+    ///
+    /// [`close`]: HomeConnection::close
+    fn drop(&mut self) {
+        if !self.through_relay
+            && !self.endpoint.is_closed()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let endpoint = self.endpoint.clone();
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
 }
 
 impl HomeConnection {
@@ -341,6 +368,14 @@ impl HomeConnection {
         (connect_error(&reason), away_off)
     }
 
+    /// The home closed this connection saying it can no longer be reached
+    /// away from home.
+    pub(crate) fn switched_off(&self) -> bool {
+        self.conn
+            .close_reason()
+            .is_some_and(|reason| close_code(&reason) == Some(close::AWAY_OFF))
+    }
+
     /// Where the home answers on this connection: worth remembering for
     /// the next one. The path in use first (the cache is tried in this
     /// order), home-network addresses only, as everywhere else.
@@ -362,7 +397,184 @@ impl HomeConnection {
 
     pub async fn close(&self) {
         self.conn.close(VarInt::from_u32(close::DONE), b"");
-        self.endpoint.close().await;
+        if !self.through_relay {
+            self.endpoint.close().await;
+        }
+    }
+
+    /// The system says the network changed: iroh looks at its paths again.
+    pub(crate) async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    /// This phone's own IP addresses for the endpoint of this connection.
+    pub(crate) fn own_ips(&self) -> Vec<IpAddr> {
+        self.endpoint
+            .addr()
+            .ip_addrs()
+            .map(|addr| addr.ip())
+            .collect()
+    }
+
+    /// Made through the home's relays (plan B), not on the home network.
+    pub(crate) fn through_relay(&self) -> bool {
+        self.through_relay
+    }
+
+    /// The path in use goes through a relay right now ("the long way").
+    pub(crate) fn on_relay_path(&self) -> bool {
+        self.conn
+            .paths()
+            .iter()
+            .any(|path| path.is_selected() && path.is_relay())
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// The phone's endpoint for plan B, one per home while the phone is away:
+/// its key for that home, the home's relays alone (its own home relay is
+/// one of them, so no other relay learns its key), no address lookup, no
+/// TLS session tickets (nothing can go as early data), no captive-portal
+/// check, and relay names resolved by the system's resolver only, keeping
+/// only global addresses (a home cannot point the phone inside a network
+/// by a name either).
+pub(crate) async fn away_endpoint(
+    key: SecretKey,
+    relays: &RelayList,
+    options: &ClientOptions,
+) -> Result<Endpoint, String> {
+    let map = relays.relay_map();
+    #[cfg(test)]
+    let map = options.test_relays.clone().unwrap_or(map);
+    let system = iroh::dns::DnsResolver::builder()
+        .with_system_defaults()
+        .with_fallback_mode(iroh::dns::FallbackMode::Never)
+        .build();
+    let mut report = NetReportConfig::default();
+    report.captive_portal_check = false;
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .relay_mode(RelayMode::Custom(map))
+        .dns_resolver(iroh::dns::DnsResolver::custom(GlobalOnly(system)))
+        .net_report_config(report)
+        .max_tls_tickets(0)
+        .clear_address_lookup()
+        .transport_config(
+            QuicTransportConfig::builder()
+                .max_concurrent_uni_streams(VarInt::from_u32(2))
+                .build(),
+        );
+    #[cfg(test)]
+    if options.test_relays.is_some() {
+        builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
+    }
+    if let Some(addr) = options.bind {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(addr)
+            .map_err(|err| err.to_string())?;
+    }
+    builder.bind().await.map_err(|err| err.to_string())
+}
+
+/// Connects to `home` through `relays` from the plan-B `endpoint`. The
+/// wait for a refusal grows with the round trip, since a relay adds to it.
+pub(crate) async fn connect_through(
+    endpoint: &Endpoint,
+    home: &Home,
+    relays: &[RelayUrl],
+    timeout: Duration,
+) -> Result<HomeConnection, ConnectError> {
+    if relays.is_empty() {
+        return Err(ConnectError::Unreachable);
+    }
+    let addr = EndpointAddr::from_parts(home.hub, relays.iter().cloned().map(TransportAddr::Relay));
+    let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, ALPN_API)).await {
+        Ok(Ok(conn)) => conn,
+        _ => return Err(ConnectError::Unreachable),
+    };
+    let rtt = conn
+        .paths()
+        .iter()
+        .find(|path| path.is_selected())
+        .map(|path| path.rtt())
+        .unwrap_or_default();
+    if let Ok(reason) = tokio::time::timeout(refusal_wait(rtt), conn.closed()).await {
+        return Err(connect_error(&reason));
+    }
+    Ok(HomeConnection {
+        endpoint: endpoint.clone(),
+        conn,
+        through_relay: true,
+    })
+}
+
+/// How long to wait for a refusal after connecting: 300 ms on the home
+/// network, three round trips through a relay, never more than 3 s.
+pub(crate) fn refusal_wait(rtt: Duration) -> Duration {
+    (rtt * 3).clamp(Duration::from_millis(300), Duration::from_secs(3))
+}
+
+/// A resolver that keeps only global addresses: a relay's name that
+/// resolves inside a network is as good as no answer.
+#[derive(Debug, Clone)]
+struct GlobalOnly(iroh::dns::DnsResolver);
+
+/// How long one lookup through [`GlobalOnly`] may take.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+type DnsAnswer<T> = std::pin::Pin<
+    Box<dyn Future<Output = Result<iroh::dns::BoxIter<T>, iroh::dns::DnsError>> + Send + 'static>,
+>;
+
+impl iroh::dns::Resolver for GlobalOnly {
+    fn lookup_ipv4(&self, host: String) -> DnsAnswer<std::net::Ipv4Addr> {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            let found = inner.lookup_ipv4(host, DNS_TIMEOUT).await?;
+            let kept: Vec<std::net::Ipv4Addr> = found
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(ip) if is_global(IpAddr::V4(ip)) => Some(ip),
+                    _ => None,
+                })
+                .collect();
+            Ok(Box::new(kept.into_iter()) as iroh::dns::BoxIter<_>)
+        })
+    }
+
+    fn lookup_ipv6(&self, host: String) -> DnsAnswer<std::net::Ipv6Addr> {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            let found = inner.lookup_ipv6(host, DNS_TIMEOUT).await?;
+            let kept: Vec<std::net::Ipv6Addr> = found
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(ip) if is_global(IpAddr::V6(ip)) => Some(ip),
+                    _ => None,
+                })
+                .collect();
+            Ok(Box::new(kept.into_iter()) as iroh::dns::BoxIter<_>)
+        })
+    }
+
+    fn lookup_txt(&self, host: String) -> DnsAnswer<iroh::dns::TxtRecordData> {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            let found: Vec<iroh::dns::TxtRecordData> =
+                inner.lookup_txt(host, DNS_TIMEOUT).await?.collect();
+            Ok(Box::new(found.into_iter()) as iroh::dns::BoxIter<_>)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.0.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn iroh::dns::Resolver> {
+        self.0.reset();
+        Box::new(self.clone())
     }
 }
 
@@ -383,10 +595,7 @@ pub async fn connect_within(
     options: &ClientOptions,
     timeout: Duration,
 ) -> Result<HomeConnection, ConnectError> {
-    let endpoint = endpoint(key, options)
-        .await
-        .map_err(|_| ConnectError::Unreachable)?;
-    // v1: at home only, whatever was stored.
+    // At home: home-network addresses only, whatever was stored.
     let addrs: Vec<SocketAddr> = home
         .addrs
         .iter()
@@ -394,28 +603,62 @@ pub async fn connect_within(
         .filter(|addr| is_home_network(addr.ip()))
         .collect();
     if addrs.is_empty() {
-        endpoint.close().await;
         return Err(ConnectError::Unreachable);
     }
+    let attempt = Attempt {
+        endpoint: endpoint(key, options)
+            .await
+            .map_err(|_| ConnectError::Unreachable)?,
+        kept: false,
+    };
     let addr = hub_addr(home.hub, &addrs);
-    let connecting = tokio::time::timeout(timeout, endpoint.connect(addr, ALPN_API)).await;
-    let conn = match connecting {
-        Ok(Ok(conn)) => conn,
-        _ => {
-            // Nobody answered, so nobody waits for a goodbye: iroh's close
-            // would take seconds here (it waits for unanswered handshakes
-            // to time out), and the caller wants to try again sooner.
-            tokio::spawn(async move { endpoint.close().await });
-            return Err(ConnectError::Unreachable);
-        }
+    let connecting = tokio::time::timeout(timeout, attempt.endpoint.connect(addr, ALPN_API)).await;
+    let Ok(Ok(conn)) = connecting else {
+        // Nobody answered, so nobody waits for a goodbye: the attempt's
+        // endpoint is closed in the background.
+        return Err(ConnectError::Unreachable);
     };
     // The home decides right after the handshake; a refusal arrives as a
     // close. Give it a moment before calling the connection usable.
     if let Ok(reason) = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await {
-        endpoint.close().await;
+        attempt.keep().close().await;
         return Err(connect_error(&reason));
     }
-    Ok(HomeConnection { endpoint, conn })
+    Ok(HomeConnection {
+        endpoint: attempt.keep(),
+        conn,
+        through_relay: false,
+    })
+}
+
+/// The endpoint of an attempt at home, closed in the background unless the
+/// attempt keeps it: when nobody answered (iroh's close waits for the
+/// unanswered handshake to time out, and the caller wants to try again
+/// sooner), and when the attempt is given up on halfway (it lost a race to
+/// plan B, or its task was ended), where dropping the endpoint would abort
+/// it without a goodbye.
+struct Attempt {
+    endpoint: Endpoint,
+    kept: bool,
+}
+
+impl Attempt {
+    fn keep(mut self) -> Endpoint {
+        self.kept = true;
+        self.endpoint.clone()
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.kept
+            && !self.endpoint.is_closed()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let endpoint = self.endpoint.clone();
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
 }
 
 fn connect_error(reason: &ConnectionError) -> ConnectError {

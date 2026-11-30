@@ -541,6 +541,50 @@ async fn early_data_through_the_relay_never_pairs() {
     home.stop().await;
 }
 
+/// The phone's plan-B endpoint keeps no TLS session tickets
+/// (`away-from-home.md`, CI test 15): its second connection to the home can
+/// never carry early data (0-RTT), which a recorded flight could replay.
+/// The same two connections from an endpoint with iroh's default do get
+/// early data, so the test can fail.
+#[tokio::test]
+async fn plan_b_never_sends_early_data() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::AtHome).await;
+    let member = home.add(PhoneRole::Member).await;
+
+    let list = RelayList::new(relays.urls::<Vec<RelayUrl>>()).unwrap();
+    let options = crate::client::ClientOptions {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        test_relays: Some(relays.clone()),
+    };
+    // One endpoint at a time: two with one key on one relay would race for
+    // the relay's route to that key.
+    for keeps_tickets in [true, false] {
+        let endpoint = if keeps_tickets {
+            relay_only(member.clone(), &relays).await
+        } else {
+            crate::client::away_endpoint(member.clone(), &list, &options)
+                .await
+                .unwrap()
+        };
+        let first = dial(&endpoint, home.through(&relay), ALPN_API).await.open();
+        // The home sends its tickets just after the handshake.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.close(0u32.into(), b"");
+        let connecting = endpoint
+            .connect_with_opts(home.through(&relay), ALPN_API, Default::default())
+            .await
+            .unwrap();
+        let early = connecting.into_0rtt().is_ok();
+        assert_eq!(
+            early, keeps_tickets,
+            "early data with tickets: {keeps_tickets}"
+        );
+        endpoint.close().await;
+    }
+    home.stop().await;
+}
+
 /// What iroh's QUIC layer still answers by itself, before any `Incoming`
 /// exists and so before the gate (`away-from-home.md`, "What the gate
 /// cannot stop yet"): through the relay, a stranger who knows the home's

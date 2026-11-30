@@ -397,6 +397,43 @@ impl Homes {
         })
     }
 
+    /// Keeps the home-network addresses the home says it has now, after
+    /// the one where it last answered (which stays first) and before the
+    /// rest: told addresses can never push out the one that works.
+    /// Nothing is written when nothing changed.
+    pub fn learn_home_addrs(
+        &self,
+        hub: &EndpointId,
+        told: &[SocketAddr],
+    ) -> Result<(), HomesError> {
+        let merge = |current: &[SocketAddr]| {
+            home_addrs(
+                current
+                    .iter()
+                    .take(1)
+                    .chain(told)
+                    .chain(current.iter().skip(1))
+                    .copied(),
+            )
+        };
+        let current = match self.get(hub) {
+            Some(entry) => entry.home.addrs,
+            None => return Err(HomesError::NotFound),
+        };
+        if merge(&current) == current {
+            return Ok(());
+        }
+        self.change(|file| {
+            let home = file
+                .homes
+                .iter_mut()
+                .find(|home| home.hub == *hub)
+                .ok_or(HomesError::NotFound)?;
+            home.addrs = merge(&home.addrs);
+            Ok(())
+        })
+    }
+
     /// The home's own name as it says it now: it may have been named or
     /// renamed after this phone joined. Cleaned like the name it sent then;
     /// one with nothing left to show is ignored. A name given on this phone
@@ -875,6 +912,28 @@ mod tests {
             .collect();
         homes.remember_addrs(&hub, &many).unwrap();
         assert_eq!(homes.get(&hub).unwrap().home.addrs.len(), MAX_CACHED_ADDRS);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the home says it has now goes after where it last answered,
+    /// never before it, and the cache stays as long as a code at most.
+    #[test]
+    fn told_addresses_never_push_out_the_one_that_works() {
+        let dir = temp_dir();
+        let homes = open(&dir);
+        let home = homes.add(joined("Home", PhoneRole::Member)).unwrap();
+        let hub = home.home.hub;
+        let works: SocketAddr = "192.168.1.20:4000".parse().unwrap();
+        let older: SocketAddr = "192.168.1.30:4000".parse().unwrap();
+        homes.remember_addrs(&hub, &[works, older]).unwrap();
+        let told: Vec<SocketAddr> = (1..20)
+            .map(|i| format!("172.17.0.{i}:4000").parse().unwrap())
+            .collect();
+        homes.learn_home_addrs(&hub, &told).unwrap();
+        let kept = homes.get(&hub).unwrap().home.addrs;
+        assert_eq!(kept[0], works);
+        assert_eq!(kept[1], told[0]);
+        assert_eq!(kept.len(), MAX_CACHED_ADDRS);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

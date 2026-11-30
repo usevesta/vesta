@@ -13,12 +13,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use iroh::EndpointId;
 use iroh::endpoint::{RecvStream, SendStream};
+use iroh::{Endpoint, EndpointId, TransportAddr};
 use jiff::Timestamp;
 use tokio::io::Join;
 use tokio::sync::{Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use vesta_core::pairing::PhoneRole;
 
@@ -27,6 +27,7 @@ use crate::away::RelayList;
 use crate::client::{self, ClientOptions, ConnectError, Home, HomeConnection};
 use crate::homes::Homes;
 use crate::lookup::{self, Finder, LookupSecret};
+use crate::payload::{in_own_prefix, is_home_network};
 
 /// What the app shows about the active home. Typed: nothing to parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,9 +68,35 @@ pub struct LinkStatus {
     /// The active home, if any (look its name up in [`Homes`]).
     pub hub: Option<EndpointId>,
     pub state: LinkState,
+    /// Connected, and the path in use goes through a relay right now:
+    /// "the long way" (`away-from-home.md`). False on a direct path, at
+    /// home or away.
+    pub long_way: bool,
     /// Which activation of a home this is about: a home switched away from
     /// never changes the status any more.
     pub(crate) epoch: u64,
+}
+
+/// What kind of network the phone is on, as its system says
+/// ([`PhoneProxy::set_network`](super::PhoneProxy::set_network)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkKind {
+    /// Wi-Fi or Ethernet: there may be a home network.
+    Local,
+    /// Mobile data: there is no home network to try, and nothing is sent to
+    /// a home-network address or asked by multicast DNS.
+    Mobile,
+    /// The app does not say (a computer): treated as [`NetworkKind::Local`].
+    #[default]
+    Unknown,
+}
+
+/// The latest word from the system about the network, numbered so that the
+/// same kind reported twice still counts as a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NetworkReport {
+    pub kind: NetworkKind,
+    pub seq: u64,
 }
 
 /// How often to try again while the home does not answer.
@@ -128,7 +155,11 @@ pub(crate) struct Upstream {
     nudge: Notify,
     /// What learns from the home for as long as a connection lasts; ended
     /// with this home's activation, so no connection outlives it.
-    learners: Mutex<Vec<JoinHandle<()>>>,
+    learners: Mutex<Vec<AbortHandle>>,
+    /// The plan-B endpoint, here so hanging up closes it too.
+    plan_b: PlanBSlot,
+    /// When what this home says may next be written, across connections.
+    next_write: super::relays::NextWrite,
 }
 
 impl Drop for Upstream {
@@ -141,7 +172,36 @@ impl Drop for Upstream {
         {
             task.abort();
         }
+        let left = lock(&self.plan_b).stop();
+        if let Some(endpoint) = left
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { endpoint.close().await });
+        }
     }
+}
+
+/// Where the plan-B endpoint is kept: by the run loop, and by whoever
+/// hangs up on the home (the run task is aborted, so it cannot close it).
+type PlanBSlot = Arc<Mutex<PlanBEndpoint>>;
+
+#[derive(Default)]
+struct PlanBEndpoint {
+    current: Option<(Endpoint, RelayList)>,
+    /// Hung up: an endpoint made after this is closed straight away.
+    stopped: bool,
+}
+
+impl PlanBEndpoint {
+    /// Hangs up: the endpoint to close, if any.
+    fn stop(&mut self) -> Option<Endpoint> {
+        self.stopped = true;
+        self.current.take().map(|(endpoint, _)| endpoint)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) struct Settings {
@@ -156,6 +216,11 @@ pub(crate) struct Settings {
     pub lookup_timeout: Duration,
     /// How often lookups are made while they find nothing that answers.
     pub lookup_retry: Retry,
+    /// See [`ProxyOptions`](super::ProxyOptions).
+    pub head_start: Duration,
+    pub relay_patience: Duration,
+    pub relay_slow_retry: Duration,
+    pub network: watch::Receiver<NetworkReport>,
 }
 
 /// When the home was last looked up, and how many lookups in a row found
@@ -192,6 +257,263 @@ impl Lookups {
     }
 }
 
+/// After a failed try to make a home-network connection for a phone the
+/// long way, how long before the next. Short: it only happens while a path
+/// on the home network is in use, and the first try can come before the
+/// phone has kept the address the home told it.
+const HOME_AGAIN_GAP: Duration = Duration::from_secs(5);
+
+/// How long a connection's learner may take to keep what the home said
+/// last, once the connection ended.
+const LEARNER_END: Duration = Duration::from_secs(2);
+
+/// Plan B for one home while it is active: the endpoint (made when first
+/// needed; closed when the phone is back home, when the home has no relays
+/// any more, and between the rare tries once it has found nothing for a
+/// long time), and how long it has found nothing that answers.
+struct PlanB {
+    endpoint: PlanBSlot,
+    failing_since: Option<Instant>,
+    last: Option<Instant>,
+    /// The relay the home was on did not answer: try them all next time.
+    all_next: bool,
+    patience: Duration,
+    slow_retry: Duration,
+}
+
+impl PlanB {
+    fn new(endpoint: PlanBSlot, patience: Duration, slow_retry: Duration) -> Self {
+        Self {
+            endpoint,
+            failing_since: None,
+            last: None,
+            all_next: false,
+            patience,
+            slow_retry,
+        }
+    }
+
+    /// Plan B may be tried now. A request waiting on screen always may
+    /// (attempts are already kept apart by the backoff's shortest gap).
+    fn due(&self, waiting: bool) -> bool {
+        waiting
+            || plan_b_due(
+                self.failing_since,
+                self.last,
+                Instant::now(),
+                self.patience,
+                self.slow_retry,
+            )
+    }
+
+    /// Something changed (the phone reached the home, or moved to another
+    /// network): what plan B found before says nothing about now.
+    fn reset(&mut self) {
+        self.failing_since = None;
+        self.all_next = false;
+    }
+
+    async fn connect(
+        &mut self,
+        home: &Home,
+        key: &SecretKey,
+        client: &ClientOptions,
+        relays: &RelayList,
+        timeout: Duration,
+    ) -> Result<HomeConnection, ConnectError> {
+        self.last = Some(Instant::now());
+        // A new list from the home: a new endpoint for it.
+        let stale = lock(&self.endpoint)
+            .current
+            .as_ref()
+            .is_some_and(|(_, list)| list != relays);
+        if stale {
+            self.close().await;
+        }
+        let current = lock(&self.endpoint)
+            .current
+            .as_ref()
+            .map(|(endpoint, _)| endpoint.clone());
+        let endpoint = match current {
+            Some(endpoint) => endpoint,
+            None => {
+                let endpoint = client::away_endpoint(key.clone(), relays, client)
+                    .await
+                    .map_err(|_| ConnectError::Unreachable)?;
+                let mut slot = lock(&self.endpoint);
+                if slot.stopped {
+                    // Hung up meanwhile: this task is ending.
+                    drop(slot);
+                    tokio::spawn(async move { endpoint.close().await });
+                    return Err(ConnectError::Unreachable);
+                }
+                slot.current = Some((endpoint.clone(), relays.clone()));
+                endpoint
+            }
+        };
+        // The relay the home was on first; all of them once that one did
+        // not answer. (The endpoint also registers with the nearest of the
+        // home's relays: only the home's relays ever learn this key.)
+        let which: &[iroh::RelayUrl] = match relays.urls().first() {
+            Some(first) if !self.all_next => std::slice::from_ref(first),
+            _ => relays.urls(),
+        };
+        let result = client::connect_through(&endpoint, home, which, timeout).await;
+        match &result {
+            Err(ConnectError::Unreachable) => {
+                let since = *self.failing_since.get_or_insert_with(Instant::now);
+                self.all_next = true;
+                // Tried only now and then from here on: in between, no
+                // relay hears from this phone.
+                if since.elapsed() >= self.patience {
+                    self.close().await;
+                }
+            }
+            _ => {
+                self.failing_since = None;
+                self.all_next = false;
+            }
+        }
+        result
+    }
+
+    /// Back home, or the home switched away from: the relay hears from
+    /// this phone no more.
+    async fn close(&mut self) {
+        let current = lock(&self.endpoint).current.take();
+        if let Some((endpoint, _)) = current {
+            // In a task of its own: if this home leaves the screen now
+            // (this task aborted), the endpoint is still closed, not
+            // dropped halfway.
+            let _ = tokio::spawn(async move { endpoint.close().await }).await;
+        }
+    }
+
+    async fn network_change(&self) {
+        let current = lock(&self.endpoint)
+            .current
+            .as_ref()
+            .map(|(endpoint, _)| endpoint.clone());
+        if let Some(endpoint) = current {
+            endpoint.network_change().await;
+        }
+    }
+}
+
+/// Plan B may be tried now: always, until it has found nothing that
+/// answers for `patience`; then once every `slow_retry`.
+pub(super) fn plan_b_due(
+    failing_since: Option<Instant>,
+    last: Option<Instant>,
+    now: Instant,
+    patience: Duration,
+    slow_retry: Duration,
+) -> bool {
+    match (failing_since, last) {
+        (Some(since), Some(last)) if now.duration_since(since) >= patience => {
+            now.duration_since(last) >= slow_retry
+        }
+        _ => true,
+    }
+}
+
+/// The first of two attempts that reaches the home wins; a refusal from
+/// the home ("not paired") counts at once; otherwise the better failure.
+pub(super) async fn first_ok(
+    a: impl Future<Output = Result<HomeConnection, ConnectError>>,
+    b: impl Future<Output = Result<HomeConnection, ConnectError>>,
+) -> Result<HomeConnection, ConnectError> {
+    tokio::pin!(a, b);
+    let (mut first, mut second) = (None, None);
+    loop {
+        tokio::select! {
+            result = &mut a, if first.is_none() => {
+                if !matches!(result, Err(ConnectError::Unreachable | ConnectError::Busy)) {
+                    return result;
+                }
+                first = Some(result);
+            }
+            result = &mut b, if second.is_none() => {
+                if !matches!(result, Err(ConnectError::Unreachable | ConnectError::Busy)) {
+                    return result;
+                }
+                second = Some(result);
+            }
+        }
+        if let (Some(first), Some(second)) = (&first, &second) {
+            // Busy says the home is there: better than nobody.
+            return Err(match (first, second) {
+                (Err(ConnectError::Busy), _) | (_, Err(ConnectError::Busy)) => ConnectError::Busy,
+                _ => ConnectError::Unreachable,
+            });
+        }
+    }
+}
+
+/// Resolves once the phone says it is on mobile data (at once if it is
+/// now). Holds no borrow of the report while waiting.
+async fn on_mobile_data(network: &mut watch::Receiver<NetworkReport>) {
+    if network
+        .wait_for(|report| report.kind == NetworkKind::Mobile)
+        .await
+        .is_err()
+    {
+        // The proxy is gone; it ends this task.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves once the path in use of a connection the long way is a
+/// home-network address: the phone is at home.
+async fn home_path_in_use(conn: &HomeConnection) {
+    // A home network with global IPv6 addresses: the home's address shares
+    // the phone's /64 (iroh may well prefer it over a private IPv4 one).
+    let own = conn.own_ips();
+    let mut paths = conn.connection().paths_stream();
+    let found = paths
+        .wait_any(|path| {
+            path.is_selected()
+                && matches!(path.remote_addr(), TransportAddr::Ip(addr)
+                    if is_home_network(addr.ip()) || in_own_prefix(addr.ip(), &own))
+        })
+        .await
+        .is_some();
+    if !found {
+        // The connection ended: its end is seen elsewhere.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Keeps "the long way" in the status in step with the path in use, from
+/// its first reading on, and only while `conn` is the connection in use: a
+/// connection that was replaced or ended never changes what is shown.
+async fn follow_long_way(conn: Arc<HomeConnection>, upstream: std::sync::Weak<Upstream>) {
+    let mut paths = conn.connection().paths_stream();
+    let mut long_way = conn.on_relay_path();
+    loop {
+        {
+            let Some(upstream) = upstream.upgrade() else {
+                return;
+            };
+            let current = upstream.conn();
+            if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                return;
+            }
+            upstream.set_long_way(long_way);
+        }
+        // Each time the path in use changes between a relay and a direct
+        // one (the current paths are checked first).
+        if paths
+            .wait_any(|path| path.is_selected() && path.is_relay() != long_way)
+            .await
+            .is_none()
+        {
+            return;
+        }
+        long_way = !long_way;
+    }
+}
+
 impl Upstream {
     pub(crate) fn start(
         home: Home,
@@ -207,12 +529,14 @@ impl Upstream {
             conn: Mutex::new(None),
             nudge: Notify::new(),
             learners: Mutex::new(Vec::new()),
+            plan_b: PlanBSlot::default(),
+            next_write: Arc::new(Mutex::new(Instant::now())),
         });
         let task = tokio::spawn(upstream.clone().run(home, key, homes, settings));
         (upstream, task)
     }
 
-    fn conn(&self) -> MutexGuard<'_, Option<Arc<HomeConnection>>> {
+    pub(super) fn conn(&self) -> MutexGuard<'_, Option<Arc<HomeConnection>>> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -225,6 +549,95 @@ impl Upstream {
             status.state = state;
             true
         });
+    }
+
+    /// Marks whether the connection in use goes the long way (through a
+    /// relay right now).
+    fn set_long_way(&self, long_way: bool) {
+        self.status.send_if_modified(|status| {
+            if status.epoch != self.epoch || status.long_way == long_way {
+                return false;
+            }
+            status.long_way = long_way;
+            true
+        });
+    }
+
+    /// Keeps a task that learns from the home for as long as this home is
+    /// active.
+    fn keep_learner(&self, task: AbortHandle) {
+        let mut learners = self.learners.lock().unwrap_or_else(PoisonError::into_inner);
+        learners.retain(|task| !task.is_finished());
+        learners.push(task);
+    }
+
+    /// Takes `conn` into use: where the home answered is saved first, then
+    /// the connection, then the status, and what is learnt from the home
+    /// runs in the background. Returns the task that keeps what the home
+    /// says about where it can be reached, which ends with the connection.
+    async fn take(
+        self: &Arc<Self>,
+        conn: Arc<HomeConnection>,
+        home: &Home,
+        homes: &Arc<Homes>,
+    ) -> JoinHandle<()> {
+        // Where the home answered is saved before anyone hears "connected":
+        // the next attempt, and whoever reads the homes, finds it first,
+        // and two connections in a row can never save their addresses out
+        // of order. Not for plan B: its paths go to the home's endpoint for
+        // away, and an at-home attempt over that address and the home
+        // endpoint's together would be answered by both (one key, two
+        // endpoints) and could fail. The home tells its own addresses
+        // instead (`relays::learn`).
+        if !conn.through_relay() {
+            remember_addrs(homes, home.hub, conn.remote_addrs()).await;
+        }
+        // The connection first, then the status, in one change and under
+        // the connection's lock: whoever sees "connected" finds it, and a
+        // follower of the connection before can no longer change it.
+        {
+            let mut current = self.conn();
+            *current = Some(conn.clone());
+            let long_way = conn.on_relay_path();
+            self.status.send_if_modified(|status| {
+                if status.epoch != self.epoch
+                    || (status.state == LinkState::Connected && status.long_way == long_way)
+                {
+                    return false;
+                }
+                status.state = LinkState::Connected;
+                status.long_way = long_way;
+                true
+            });
+        }
+        // What the home is called now, in the background.
+        tokio::spawn(super::home_name::learn(
+            conn.clone(),
+            homes.clone(),
+            home.hub,
+        ));
+        // Where it can be reached, for as long as the connection lasts.
+        let relays = tokio::spawn(super::relays::learn(
+            conn.clone(),
+            homes.clone(),
+            home.hub,
+            client::on_loopback(&home.addrs),
+            self.next_write.clone(),
+        ));
+        self.keep_learner(relays.abort_handle());
+        // Whether it goes the long way, as its paths change.
+        if conn.through_relay() {
+            let follow = tokio::spawn(follow_long_way(conn, Arc::downgrade(self)));
+            self.keep_learner(follow.abort_handle());
+        }
+        relays
+    }
+
+    /// Lets go of the connection in use; nothing shown goes the long way.
+    fn drop_conn(&self) {
+        let mut current = self.conn();
+        current.take();
+        self.set_long_way(false);
     }
 
     async fn run(
@@ -242,9 +655,14 @@ impl Upstream {
             finder,
             lookup_timeout,
             lookup_retry,
+            head_start,
+            relay_patience,
+            relay_slow_retry,
+            mut network,
         } = settings;
         let mut failures: u32 = 0;
         let mut lookups = Lookups::default();
+        let mut plan_b = PlanB::new(self.plan_b.clone(), relay_patience, relay_slow_retry);
         // A request is waiting for the home (it cut the last wait short).
         let mut waiting = false;
         loop {
@@ -259,62 +677,172 @@ impl Upstream {
                 .get(&home.hub)
                 .map(|entry| entry.home)
                 .unwrap_or_else(|| home.clone());
-            let mut result =
-                client::connect_within(&current, key.clone(), &client, connect_timeout).await;
-            // Nobody answered where the home used to be: look for it.
-            if matches!(result, Err(ConnectError::Unreachable))
-                && let (Some(finder), Some(secret)) = (&finder, &current.lookup)
-                && lookups.due(&lookup_retry, waiting)
-            {
-                let found = look_up(finder.as_ref(), secret, lookup_timeout).await;
-                if !found.is_empty() {
-                    result = connect_found(&current, found, &key, &client, connect_timeout).await;
-                }
-                // Reached means the home answered, even to refuse.
-                lookups.done(!matches!(result, Err(ConnectError::Unreachable)));
+            let local = network.borrow_and_update().kind != NetworkKind::Mobile;
+            let relays = current.relays.clone().unwrap_or_default();
+            if relays.is_empty() {
+                // Switched off (or never told): no relay hears from this
+                // phone for this home.
+                plan_b.close().await;
             }
+            // The cached addresses failed: plan B need not wait out the
+            // rest of its head start.
+            let home_failed = Notify::new();
+
+            // The home network first: never on mobile data, where a packet to
+            // a home-network address would only mark the phone.
+            let at_home = async {
+                if !local {
+                    return Err(ConnectError::Unreachable);
+                }
+                let mut result =
+                    client::connect_within(&current, key.clone(), &client, connect_timeout).await;
+                if result.is_err() {
+                    home_failed.notify_one();
+                }
+                // Nobody answered where the home used to be: look for it,
+                // alongside plan B rather than after it.
+                if matches!(result, Err(ConnectError::Unreachable))
+                    && let (Some(finder), Some(secret)) = (&finder, &current.lookup)
+                    && lookups.due(&lookup_retry, waiting)
+                {
+                    let found = look_up(finder.as_ref(), secret, lookup_timeout).await;
+                    if !found.is_empty() {
+                        result =
+                            connect_found(&current, found, &key, &client, connect_timeout).await;
+                    }
+                    // Reached means the home answered, even to refuse.
+                    lookups.done(!matches!(result, Err(ConnectError::Unreachable)));
+                }
+                result
+            };
+            // Plan B: the home's relays, after a head start on Wi-Fi or
+            // Ethernet, at once on mobile data.
+            let away = async {
+                if relays.is_empty() || !plan_b.due(waiting) {
+                    return Err(ConnectError::Unreachable);
+                }
+                if local {
+                    tokio::select! {
+                        () = tokio::time::sleep(head_start) => {}
+                        () = home_failed.notified() => {}
+                    }
+                }
+                plan_b
+                    .connect(&current, &key, &client, &relays, connect_timeout)
+                    .await
+            };
+            let attempt = first_ok(at_home, away);
+            let result = if local {
+                tokio::select! {
+                    result = attempt => result,
+                    // On mobile data now: nothing more goes to the home
+                    // network or asks for its name; plan B at once.
+                    () = on_mobile_data(&mut network) => {
+                        plan_b.reset();
+                        continue;
+                    }
+                }
+            } else {
+                attempt.await
+            };
             waiting = false;
             match result {
                 Ok(conn) => {
                     failures = 0;
-                    let conn = Arc::new(conn);
-                    // Where the home answered is saved before anyone hears
-                    // "connected": the next attempt, and whoever reads the
-                    // homes, finds it first, and two connections in a row
-                    // can never save their addresses out of order.
-                    remember_addrs(&homes, home.hub, conn.remote_addrs()).await;
-                    // The connection first, then the status: whoever sees
-                    // "connected" finds it.
-                    *self.conn() = Some(conn.clone());
-                    self.set(LinkState::Connected);
-                    // What the home is called now, in the background.
-                    tokio::spawn(super::home_name::learn(
-                        conn.clone(),
-                        homes.clone(),
-                        home.hub,
-                    ));
-                    // Where it can be reached away from home, for as long
-                    // as the connection lasts.
-                    let learner = tokio::spawn(super::relays::learn(
-                        conn.clone(),
-                        homes.clone(),
-                        home.hub,
-                        client::on_loopback(&home.addrs),
-                    ));
-                    {
-                        let mut learners =
-                            self.learners.lock().unwrap_or_else(PoisonError::into_inner);
-                        learners.retain(|task| !task.is_finished());
-                        learners.push(learner);
+                    plan_b.reset();
+                    if !conn.through_relay() {
+                        // At home: no relay hears from this phone.
+                        plan_b.close().await;
                     }
-                    let (why, away_off) = conn.ended().await;
-                    self.conn().take();
+                    let mut conn = Arc::new(conn);
+                    let mut learner = self.take(conn.clone(), &home, &homes).await;
+                    // Until the connection ends, the phone leaves the home's
+                    // kind of network, or a phone the long way finds itself
+                    // at home.
+                    let mut home_again_after = Instant::now();
+                    let why = loop {
+                        // Coming home only means anything where there
+                        // can be a home network.
+                        let local = network.borrow().kind != NetworkKind::Mobile;
+                        let watch_home =
+                            conn.through_relay() && local && Instant::now() >= home_again_after;
+                        tokio::select! {
+                            ended = conn.ended() => break ended,
+                            // The gap after a failed try is over: watch again.
+                            () = tokio::time::sleep_until(home_again_after),
+                                if conn.through_relay() && local && !watch_home => {}
+                            changed = network.changed() => {
+                                if changed.is_err() {
+                                    // The proxy is gone; it ends this task.
+                                    std::future::pending::<()>().await;
+                                }
+                                plan_b.reset();
+                                let mobile = network.borrow().kind == NetworkKind::Mobile;
+                                if !conn.through_relay() && mobile {
+                                    // The home network is gone: a fresh
+                                    // attempt now, not after a time-out.
+                                    let gone = conn.clone();
+                                    let _ = tokio::spawn(async move { gone.close().await }).await;
+                                    break (ConnectError::Unreachable, false);
+                                }
+                                // iroh looks at its paths again, and moves
+                                // the connection if this one is gone.
+                                conn.network_change().await;
+                            }
+                            () = home_path_in_use(&conn), if watch_home => {
+                                let current = homes
+                                    .get(&home.hub)
+                                    .map(|entry| entry.home)
+                                    .unwrap_or_else(|| home.clone());
+                                let attempt = client::connect_within(
+                                    &current,
+                                    key.clone(),
+                                    &client,
+                                    connect_timeout,
+                                );
+                                tokio::select! {
+                                    got = attempt => match got {
+                                        Ok(at_home) => {
+                                            // Back home: the home-network
+                                            // connection takes over, and the
+                                            // relay hears from this phone no
+                                            // more.
+                                            let old =
+                                                std::mem::replace(&mut conn, Arc::new(at_home));
+                                            learner = self.take(conn.clone(), &home, &homes).await;
+                                            let _ = tokio::spawn(async move { old.close().await })
+                                                .await;
+                                            plan_b.close().await;
+                                        }
+                                        // Not reachable at home after all:
+                                        // look again in a while.
+                                        Err(_) => {
+                                            home_again_after = Instant::now() + HOME_AGAIN_GAP;
+                                        }
+                                    },
+                                    // On mobile data now: nothing more to
+                                    // the home network.
+                                    () = on_mobile_data(&mut network) => {
+                                        plan_b.reset();
+                                        conn.network_change().await;
+                                    }
+                                    ended = conn.ended() => break ended,
+                                }
+                            }
+                        }
+                    };
+                    self.drop_conn();
+                    // What the home said last is kept before anything
+                    // reads it again (and before "switched off" below).
+                    let _ = tokio::time::timeout(LEARNER_END, &mut learner).await;
+                    let (why, away_off) = why;
                     if away_off {
                         // Switched off: kept even if what the home said
                         // before closing did not arrive.
                         super::relays::keep(&homes, home.hub, RelayList::default()).await;
                     }
                     if why == ConnectError::NotPaired {
+                        plan_b.close().await;
                         self.set(refused(&home, &now));
                         return;
                     }
@@ -322,6 +850,7 @@ impl Upstream {
                     // straight back to it, backing off only if that fails.
                 }
                 Err(ConnectError::NotPaired) => {
+                    plan_b.close().await;
                     self.set(refused(&home, &now));
                     return;
                 }
@@ -335,6 +864,16 @@ impl Upstream {
                             self.nudge.notified().await;
                             tokio::time::sleep_until(earliest).await;
                         } => waiting = true,
+                        // A new network: try again now, though never
+                        // closer than the shortest gap.
+                        changed = network.changed() => {
+                            if changed.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                            plan_b.reset();
+                            plan_b.network_change().await;
+                            tokio::time::sleep_until(earliest).await;
+                        }
                     }
                 }
             }
@@ -391,6 +930,10 @@ impl Upstream {
         let conn = self.conn().take();
         if let Some(conn) = conn {
             conn.close().await;
+        }
+        let plan_b = lock(&self.plan_b).stop();
+        if let Some(endpoint) = plan_b {
+            endpoint.close().await;
         }
     }
 }

@@ -221,7 +221,7 @@ impl RelayList {
     }
 
     /// The relays as iroh takes them.
-    #[cfg(feature = "hub")]
+    #[cfg(any(feature = "hub", feature = "client"))]
     pub(crate) fn relay_map(&self) -> iroh::RelayMap {
         self.0.iter().cloned().collect()
     }
@@ -309,6 +309,12 @@ pub(crate) fn is_global(ip: IpAddr) -> bool {
             Some(v4) => is_global(IpAddr::V4(v4)),
             None => {
                 let [first, second, ..] = ip.segments();
+                // NAT64's well-known prefix (an IPv6-only network reaching
+                // IPv4 hosts): what counts is the IPv4 address inside.
+                if ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                    let [.., a, b, c, d] = ip.octets();
+                    return is_global(IpAddr::V4([a, b, c, d].into()));
+                }
                 (first & 0xe000) == 0x2000 && !(first == 0x2001 && second == 0x0db8)
             }
         },
@@ -431,6 +437,18 @@ mod tests {
     /// What a phone receives from a home is read leniently and narrowed:
     /// anything unusable or pointing inside a network is dropped, never an
     /// error.
+    /// NAT64's well-known prefix counts by the IPv4 address inside: an
+    /// IPv6-only network with DNS64 still reaches a relay on the internet.
+    #[test]
+    fn nat64_addresses_count_by_the_ipv4_inside() {
+        let global: IpAddr = "64:ff9b::cb00:7105".parse().unwrap(); // 203.0.113.5 inside
+        let public: IpAddr = "64:ff9b::808:808".parse().unwrap(); // 8.8.8.8 inside
+        let private: IpAddr = "64:ff9b::c0a8:114".parse().unwrap(); // 192.168.1.20 inside
+        assert!(!is_global(global), "a documentation address inside");
+        assert!(is_global(public));
+        assert!(!is_global(private));
+    }
+
     #[test]
     fn a_received_list_keeps_only_relays_on_the_internet() {
         let got = |urls: &[&str], loopback: bool| {

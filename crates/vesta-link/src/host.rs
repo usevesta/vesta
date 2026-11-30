@@ -46,7 +46,8 @@ use vesta_core::pairing::{
 use crate::away::RelayList;
 use crate::lookup::{Announcement, Announcer, LookupSecret};
 use crate::payload::{
-    DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, is_home_network, is_iroh_mapped,
+    DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, in_own_prefix, is_home_hint,
+    is_home_network, is_iroh_mapped,
 };
 use crate::store::{
     LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port, load_or_create_identity,
@@ -287,7 +288,27 @@ struct Shared {
     /// The relays phones are told, the one the home is on first (empty
     /// while the home cannot be reached away from home), numbered so a
     /// phone keeps the latest.
-    relays: RwLock<(u64, RelayList)>,
+    relays: RwLock<Told>,
+}
+
+/// What phones are told about where the home can be reached, numbered.
+#[derive(Default)]
+struct Told {
+    seq: u64,
+    relays: RelayList,
+    /// The home endpoint's addresses on the home network (what a code
+    /// carries), so a phone the long way comes home to it.
+    addrs: Vec<SocketAddr>,
+}
+
+impl Told {
+    fn info(&self) -> LinkInfo {
+        LinkInfo {
+            seq: self.seq,
+            relays: self.relays.to_strings(),
+            addrs: self.addrs.iter().map(ToString::to_string).collect(),
+        }
+    }
 }
 
 impl Shared {
@@ -311,28 +332,36 @@ impl Shared {
         relayable(until, self.clock.now())
     }
 
-    /// The relays phones are told now, as [`LinkInfo`].
+    /// What phones are told now.
     fn relays_info(&self) -> LinkInfo {
-        let current = self.relays.read().unwrap_or_else(PoisonError::into_inner);
-        LinkInfo {
-            seq: current.0,
-            relays: current.1.to_strings(),
-        }
+        self.relays
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .info()
     }
 
     /// Makes `relays` what phones are told from now on. `None` when that
     /// is already what they are told; otherwise what to send them.
     fn publish(&self, relays: RelayList) -> Option<LinkInfo> {
-        let mut current = self.relays.write().unwrap_or_else(PoisonError::into_inner);
-        if current.1 == relays {
+        let mut told = self.relays.write().unwrap_or_else(PoisonError::into_inner);
+        if told.relays == relays {
             return None;
         }
-        current.0 = current.0.wrapping_add(1);
-        current.1 = relays;
-        Some(LinkInfo {
-            seq: current.0,
-            relays: current.1.to_strings(),
-        })
+        told.seq = told.seq.wrapping_add(1);
+        told.relays = relays;
+        Some(told.info())
+    }
+
+    /// Makes `addrs` the home-network addresses phones are told; like
+    /// [`Shared::publish`].
+    fn publish_addrs(&self, addrs: Vec<SocketAddr>) -> Option<LinkInfo> {
+        let mut told = self.relays.write().unwrap_or_else(PoisonError::into_inner);
+        if told.addrs == addrs {
+            return None;
+        }
+        told.seq = told.seq.wrapping_add(1);
+        told.addrs = addrs;
+        Some(told.info())
     }
 
     /// Every phone connection open now, wherever it came from.
@@ -612,25 +641,6 @@ fn on_this_home_network(addr: &TransportAddr, own: &[IpAddr]) -> bool {
     }
 }
 
-/// `ip` is a global IPv6 address in the same /64 as one of `own`.
-fn in_own_prefix(ip: IpAddr, own: &[IpAddr]) -> bool {
-    let IpAddr::V6(ip) = ip else {
-        return false;
-    };
-    if ip.to_ipv4_mapped().is_some() || ip.is_unspecified() || is_iroh_mapped(IpAddr::V6(ip)) {
-        return false;
-    }
-    own.iter().any(|own| match own {
-        IpAddr::V6(own) => {
-            !own.is_unspecified()
-                && !own.is_loopback()
-                && !is_iroh_mapped(IpAddr::V6(*own))
-                && own.segments()[..4] == ip.segments()[..4]
-        }
-        IpAddr::V4(_) => false,
-    })
-}
-
 /// A guest's connection is at home while at least one of its paths is on
 /// this home network ([`on_this_home_network`]). The same rule for the
 /// hook and for [`keep_guest_at_home`].
@@ -772,13 +782,15 @@ fn home_addrs(endpoint: &Endpoint) -> Vec<SocketAddr> {
             addrs.push(*addr);
         }
     }
+    home_network_hints(addrs)
+}
+
+/// Of `addrs`, those a code carries, in its order: phones are given no
+/// other.
+fn home_network_hints(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     // Only addresses of the home network (or this device): a public
     // address in the code would invite pairing from outside.
-    addrs.retain(|a| {
-        is_home_network(a.ip())
-            // Link-local IPv6 needs a zone the link cannot carry.
-            && !matches!(a.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
-    });
+    addrs.retain(is_home_hint);
     // Private IPv4 first, this device last.
     addrs.sort_by_key(|a| match a.ip() {
         ip if ip.is_loopback() => 3,
@@ -1146,7 +1158,7 @@ impl LinkHost {
             guests,
             relayed: RwLock::new(HashMap::new()),
             own: Arc::new(RwLock::new(Vec::new())),
-            relays: RwLock::new((0, RelayList::default())),
+            relays: RwLock::new(Told::default()),
         });
         {
             let now = shared.clock.now();
@@ -1193,7 +1205,10 @@ impl LinkHost {
                 None,
             )),
             tokio::spawn(tick_loop(shared.clone())),
-            tokio::spawn(follow_own_addrs(endpoint.watch_addr(), shared.own.clone())),
+            tokio::spawn(follow_own_addrs(
+                endpoint.watch_addr(),
+                Arc::downgrade(&shared),
+            )),
         ];
         let announcement = announcer.and_then(|announcer| {
             let (announcement, follow) = announce(&endpoint, &shared.lookup, announcer.as_ref())?;
@@ -1544,13 +1559,23 @@ async fn accept_loop(
 
 /// Keeps `own` at the endpoint's current IP addresses for as long as the
 /// link runs.
-async fn follow_own_addrs(
-    mut addrs: impl Watcher<Value = EndpointAddr>,
-    own: Arc<RwLock<Vec<IpAddr>>>,
-) {
+async fn follow_own_addrs(mut addrs: impl Watcher<Value = EndpointAddr>, shared: Weak<Shared>) {
     loop {
-        let now: Vec<IpAddr> = addrs.get().ip_addrs().map(|addr| addr.ip()).collect();
-        *own.write().unwrap_or_else(PoisonError::into_inner) = now;
+        let current = addrs.get();
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let now: Vec<IpAddr> = current.ip_addrs().map(|addr| addr.ip()).collect();
+        *shared.own.write().unwrap_or_else(PoisonError::into_inner) = now;
+        // The home-network addresses a code would carry: phones are told
+        // when they change, so one the long way comes home to them.
+        let hints = home_network_hints(current.ip_addrs().copied().collect());
+        if let Some(info) = shared.publish_addrs(hints) {
+            for conn in shared.connections() {
+                tokio::spawn(away_endpoint::send_info(conn, info.clone(), false));
+            }
+        }
+        drop(shared);
         if addrs.updated().await.is_err() {
             return;
         }
