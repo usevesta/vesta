@@ -239,6 +239,20 @@ impl PhoneStore {
         &self.file.home_id
     }
 
+    /// The latest time this home has seen, as far as this list knows.
+    pub fn latest_time(&self) -> Option<Timestamp> {
+        self.floor
+    }
+
+    /// The id of the phone with this key, if it joined by invitation.
+    pub fn invited_phone(&self, key: &EndpointId) -> Option<String> {
+        self.file
+            .phones
+            .iter()
+            .find(|p| p.key == *key && p.invited_by.is_some())
+            .map(|p| p.id.clone())
+    }
+
     /// Every phone that may still use the home, oldest first. `connected`
     /// says which keys have a connection open right now.
     pub fn list(

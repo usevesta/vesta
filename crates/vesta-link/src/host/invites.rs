@@ -49,6 +49,9 @@ pub const MAX_INVITED_GUEST_STAY: SignedDuration = SignedDuration::from_hours(31
 pub const MAX_WRONG_NUMBERS: u8 = 3;
 /// Version of `invitations.json`.
 pub const INVITATIONS_SCHEMA_VERSION: u32 = 1;
+/// How often the latest time seen reaches the file while invitations are
+/// open and nothing else is saved.
+const FLUSH_EVERY_SECS: i64 = 60;
 
 /// What an admin asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,7 +385,8 @@ pub(super) enum ClaimSaved {
 pub(super) enum StatusNow {
     /// Not the phone that answered (or the invitation is gone): no answer.
     NotYours,
-    Waiting(Value),
+    /// The door's value, again (never printed).
+    Waiting(Bytes<{ invite::VALUE_LEN }>),
     LetIn {
         role: PhoneRole,
         guest_until: Option<Timestamp>,
@@ -410,6 +414,8 @@ pub(super) struct Book {
     entries: Vec<Entry>,
     /// The latest time seen: time never counts as earlier.
     floor: Option<Timestamp>,
+    /// The floor as last written.
+    saved_floor: Option<Timestamp>,
     /// Memory holds a removal the file does not: save again.
     retry: bool,
 }
@@ -418,7 +424,15 @@ impl Book {
     /// Loads `invitations.json` from `dir`. The flag says the file could
     /// not be read (damaged, or from a newer version): every invitation in
     /// it is dropped.
-    pub fn open(dir: &Path, clock: Timestamp, mono: Duration) -> (Self, bool) {
+    ///
+    /// `latest` is the latest time the home has seen elsewhere (the list of
+    /// phones keeps its own): time never counts as earlier than either.
+    pub fn open(
+        dir: &Path,
+        clock: Timestamp,
+        mono: Duration,
+        latest: Option<Timestamp>,
+    ) -> (Self, bool) {
         let path = dir.join(INVITATIONS_FILE);
         let (file, lost) = match std::fs::read(&path) {
             Ok(bytes) => match read(&bytes) {
@@ -438,19 +452,20 @@ impl Book {
                 (None, true)
             }
         };
-        let (latest, stored) = file.map_or((None, Vec::new()), |file| {
+        let (latest_in_file, stored) = file.map_or((None, Vec::new()), |file| {
             (file.latest_time, file.invitations)
         });
         let floor = stored
             .iter()
             .flat_map(|s| [Some(s.made_at), s.claim.as_ref().map(|c| c.at)])
-            .chain([latest])
+            .chain([latest_in_file, latest])
             .flatten()
             .max();
         let mut book = Self {
             path,
             entries: Vec::new(),
             floor,
+            saved_floor: latest_in_file,
             retry: lost,
         };
         let now = book.observe(clock);
@@ -551,6 +566,7 @@ impl Book {
         &mut self,
         id: &str,
         secret: &PairingSecret,
+        remote: &EndpointId,
         refused: bool,
         clock: Timestamp,
         mono: Duration,
@@ -566,9 +582,12 @@ impl Book {
             return (Seen::Ended, None);
         }
         let entry = &mut self.entries[at];
-        if entry.stored.claim.is_some() {
+        if let Some(claim) = &entry.stored.claim {
             // Answered: whoever this is, it is used. The admins hear of it
-            // once.
+            // once, and only when it is another phone.
+            if claim.key == *remote {
+                return (Seen::Used, None);
+            }
             let event = (!entry.tried_again).then(|| {
                 entry.tried_again = true;
                 InvitationEvent::TriedAgain {
@@ -670,7 +689,7 @@ impl Book {
             },
             Some(Outcome::NotLetIn { .. }) => StatusNow::NotLetIn,
             None if self.over(entry, now, mono) => StatusNow::Ended,
-            None => StatusNow::Waiting(claim.door_value.0),
+            None => StatusNow::Waiting(claim.door_value),
         }
     }
 
@@ -875,12 +894,46 @@ impl Book {
     }
 
     /// Writes what only memory holds: a removal or a count whose save
-    /// failed, or a file that could not be read at start.
-    pub fn flush(&mut self) -> Result<(), StoreError> {
-        if self.retry {
+    /// failed, a file that could not be read at start, and, at most once a
+    /// minute while any invitation is open, the latest time seen (so a
+    /// restart with the clock set back gives no invitation its time
+    /// again).
+    pub fn flush(&mut self, clock: Timestamp) -> Result<(), StoreError> {
+        let now = self.observe(clock);
+        let due = self
+            .saved_floor
+            .is_none_or(|saved| now.duration_since(saved).as_secs() >= FLUSH_EVERY_SECS);
+        if self.retry || (due && !self.entries.is_empty()) {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// The last change could not be saved (it holds in memory, and is
+    /// saved again by [`Book::flush`]).
+    pub fn unsaved(&self) -> bool {
+        self.retry
+    }
+
+    /// A restart after a crash between the two saves of letting a phone in
+    /// (`clients.json` first): an answered invitation whose phone is
+    /// already listed, as one invited (`listed` gives its id), counts as
+    /// let in.
+    pub fn reconcile(&mut self, listed: impl Fn(&EndpointId) -> Option<String>) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.stored.outcome.is_none()
+                && let Some(claim) = &entry.stored.claim
+                && let Some(phone_id) = listed(&claim.key)
+            {
+                entry.stored.outcome = Some(Outcome::LetIn { phone_id });
+                changed = true;
+            }
+        }
+        if changed && let Err(err) = self.save() {
+            tracing::warn!("could not save the invitations: {err}");
+            self.retry = true;
+        }
     }
 
     fn remove_at(&mut self, at: usize) -> Stored {
@@ -905,6 +958,7 @@ impl Book {
             file: INVITATIONS_FILE,
             source,
         })?;
+        self.saved_floor = self.floor;
         self.retry = false;
         Ok(())
     }
@@ -980,11 +1034,11 @@ mod tests {
     fn a_claim_survives_a_restart() {
         let dir = dir();
         let now = t("2026-12-01T12:00:00Z");
-        let (mut book, lost) = Book::open(&dir, now, MONO);
+        let (mut book, lost) = Book::open(&dir, now, MONO, None);
         assert!(!lost);
         let (stored, secret) = invitation(&mut book, now);
         let phone = SecretKey::generate().public();
-        let (seen, _) = book.seen(&stored.id, &secret, false, now, MONO);
+        let (seen, _) = book.seen(&stored.id, &secret, &phone, false, now, MONO);
         assert!(matches!(seen, Seen::Offer { .. }));
         assert!(matches!(
             book.claim(&stored.id, phone, [[1; 16], [2; 16]], false, now, MONO),
@@ -1016,11 +1070,11 @@ mod tests {
             Typed::Wrong(LetInOutcome::WrongNumber { tries_left: 2 }, None)
         ));
 
-        let (mut again, lost) = Book::open(&dir, now, Duration::ZERO);
+        let (mut again, lost) = Book::open(&dir, now, Duration::ZERO, None);
         assert!(!lost);
         assert_eq!(
             again.status(&stored.id, &phone, now, Duration::ZERO),
-            StatusNow::Waiting([1; 16])
+            StatusNow::Waiting(Bytes([1; 16]))
         );
         assert!(matches!(
             again
@@ -1042,7 +1096,7 @@ mod tests {
     fn the_first_claim_wins_and_the_rest_are_told_once() {
         let dir = dir();
         let now = t("2026-12-01T12:00:00Z");
-        let (mut book, _) = Book::open(&dir, now, MONO);
+        let (mut book, _) = Book::open(&dir, now, MONO, None);
         let (stored, secret) = invitation(&mut book, now);
         let first = SecretKey::generate().public();
         let second = SecretKey::generate().public();
@@ -1055,12 +1109,12 @@ mod tests {
             again,
             ClaimSaved::Refused(Seen::Used, Some(InvitationEvent::TriedAgain { .. }))
         ));
-        let (seen, event) = book.seen(&stored.id, &secret, false, now, MONO);
+        let (seen, event) = book.seen(&stored.id, &secret, &second, false, now, MONO);
         assert_eq!((seen, event), (Seen::Used, None));
         // The values of the first claim stand.
         assert_eq!(
             book.status(&stored.id, &first, now, MONO),
-            StatusNow::Waiting([1; 16])
+            StatusNow::Waiting(Bytes([1; 16]))
         );
         assert_eq!(
             book.status(&stored.id, &second, now, MONO),
@@ -1069,7 +1123,7 @@ mod tests {
         // A wrong secret is no answer at all.
         let wrong = PairingSecret::generate().unwrap();
         assert_eq!(
-            book.seen(&stored.id, &wrong, false, now, MONO).0,
+            book.seen(&stored.id, &wrong, &second, false, now, MONO).0,
             Seen::Wrong
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1081,7 +1135,7 @@ mod tests {
     fn the_clock_set_back_keeps_nothing_open() {
         let dir = dir();
         let now = t("2026-12-01T12:00:00Z");
-        let (mut book, _) = Book::open(&dir, now, MONO);
+        let (mut book, _) = Book::open(&dir, now, MONO, None);
         let (stored, _) = invitation(&mut book, now);
         let back = t("2026-11-01T12:00:00Z");
         let a_day_later = MONO + Duration::from_secs(24 * 3600);
@@ -1095,7 +1149,7 @@ mod tests {
                 ..
             }]
         ));
-        let (mut again, _) = Book::open(&dir, back, Duration::ZERO);
+        let (mut again, _) = Book::open(&dir, back, Duration::ZERO, None);
         assert!(again.get(&stored.id).is_none());
         assert!(again.list(back, Duration::ZERO).is_empty());
         // The latest time seen is kept: the clock read back is not believed.
@@ -1109,7 +1163,7 @@ mod tests {
     fn the_end_follows_the_answer_and_the_guests_end() {
         let dir = dir();
         let now = t("2026-12-01T12:00:00Z");
-        let (mut book, _) = Book::open(&dir, now, MONO);
+        let (mut book, _) = Book::open(&dir, now, MONO, None);
         let (stored, _) = invitation(&mut book, now);
         let later = t("2026-12-02T11:00:00Z");
         assert!(matches!(
@@ -1159,11 +1213,11 @@ mod tests {
         ] {
             let dir = dir();
             std::fs::write(dir.join(INVITATIONS_FILE), content).unwrap();
-            let (mut book, lost) = Book::open(&dir, now, MONO);
+            let (mut book, lost) = Book::open(&dir, now, MONO, None);
             assert!(lost);
             assert_eq!(book.len(), 0);
-            book.flush().unwrap();
-            let (_, lost) = Book::open(&dir, now, MONO);
+            book.flush(now).unwrap();
+            let (_, lost) = Book::open(&dir, now, MONO, None);
             assert!(!lost);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1175,7 +1229,7 @@ mod tests {
     fn three_wrong_numbers_and_it_is_over() {
         let dir = dir();
         let now = t("2026-12-01T12:00:00Z");
-        let (mut book, _) = Book::open(&dir, now, MONO);
+        let (mut book, _) = Book::open(&dir, now, MONO, None);
         let (stored, _) = invitation(&mut book, now);
         let phone = SecretKey::generate().public();
         assert!(matches!(

@@ -45,7 +45,7 @@ use super::{GuestReach, Sender, Shared, SourceSlot, Sources, State, handshake, r
 use crate::away::RelayList;
 use crate::invite::{self, Value};
 use crate::payload::{InvitationPayload, PairingSecret, to_minute};
-use crate::store::clean_name;
+use crate::store::{Inviter, clean_name};
 use crate::wire::{
     ALPN_INVITE, Bytes, DoorAnswer, Request, close, invite as frame, read_frame, write_frame,
 };
@@ -245,6 +245,9 @@ impl InviteCtl {
         let relays = self.relays().ok_or(InviteError::Unavailable)?;
         let now = self.shared.clock.now();
         let invite = self.checked(invite, now)?;
+        if !inviter_current(&mut self.shared.lock(), &invite.by, now) {
+            return Err(InviteError::Unavailable);
+        }
         if self.shared.lock().invites.len() >= MAX_OPEN_INVITATIONS {
             return Err(InviteError::TooMany);
         }
@@ -274,13 +277,21 @@ impl InviteCtl {
             endpoint.close().await;
             return Err(InviteError::Unavailable);
         }
-        // Kept under the home's lock, nothing awaited while it is held.
+        // Kept under the home's lock, nothing awaited while it is held. What
+        // may have changed while the door was opening is checked again
+        // there: the home switched off for away (which cancels what is in
+        // the book, and this was not in it yet), or the inviting phone
+        // removed.
         let kept = {
             let mono = self.shared.clock.monotonic();
             let mut state = self.shared.lock();
-            keep_new(
-                &mut state, &id, &door_key, &secret, &invite, &relays, now, mono,
-            )
+            if self.relays().is_none() || !inviter_current(&mut state, &invite.by, now) {
+                Err(InviteError::Unavailable)
+            } else {
+                keep_new(
+                    &mut state, &id, &door_key, &secret, &invite, &relays, now, mono,
+                )
+            }
         };
         let (stored, ends_at) = match kept {
             Ok(kept) => kept,
@@ -467,6 +478,21 @@ impl InviteCtl {
     }
 }
 
+/// Whether whoever makes an invitation may still: the panel, or a phone
+/// still listed and not removed.
+fn inviter_current(state: &mut State, by: &Inviter, now: jiff::Timestamp) -> bool {
+    match by {
+        Inviter::Panel => true,
+        Inviter::Phone { id } => {
+            state
+                .store
+                .key_of(id)
+                .is_some_and(|key| !state.denied.contains(&key))
+                && state.store.by_id(id, now).is_some()
+        }
+    }
+}
+
 /// Puts a new invitation in the book, if there is room: its end is a day
 /// from now, or the guest's end if sooner, in whole minutes.
 #[allow(clippy::too_many_arguments)]
@@ -576,7 +602,8 @@ async fn serve(shared: Arc<Shared>, door: Arc<Door>, incoming: Incoming, slot: D
     };
     match request {
         Request::Look(secret) => {
-            let looked = tokio::time::timeout_at(deadline, look(&shared, &door, &secret, send));
+            let looked =
+                tokio::time::timeout_at(deadline, look(&shared, &door, remote, &secret, send));
             finish(&conn, looked.await.ok().flatten()).await;
         }
         Request::Claim(secret) => {
@@ -639,10 +666,11 @@ fn seen_answer(shared: &Shared, door: &Door, seen: Seen) -> Option<DoorAnswer> {
 async fn look(
     shared: &Shared,
     door: &Door,
+    remote: EndpointId,
     secret: &PairingSecret,
     mut send: SendStream,
 ) -> Option<()> {
-    let seen = shared.seen(door, secret);
+    let seen = shared.seen_by(door, secret, &remote, false);
     let reply = seen_answer(shared, door, seen)?;
     answer(&mut send, &reply).await?;
     send.finish().ok()
@@ -661,7 +689,7 @@ async fn claim(
 ) -> Option<()> {
     // 1. The secret, the invitation still open and unanswered, the key
     //    allowed.
-    let seen = shared.seen_by(door, secret, Some(&remote));
+    let seen = shared.seen_by(door, secret, &remote, true);
     if !matches!(seen, Seen::Offer { .. }) {
         let reply = seen_answer(shared, door, seen)?;
         answer(&mut send, &reply).await?;
@@ -743,9 +771,7 @@ async fn status(
                 conn.close(VarInt::from_u32(close::BAD_REQUEST), b"");
                 return;
             }
-            StatusNow::Waiting(value) => DoorAnswer::Waiting {
-                value: Bytes(*value),
-            },
+            StatusNow::Waiting(value) => DoorAnswer::Waiting { value: *value },
             StatusNow::LetIn { role, guest_until } => {
                 // Only while it is still one of the home's phones: one
                 // removed before it came for this learns nothing.
@@ -820,20 +846,23 @@ async fn hold(shared: &Shared, door: &Door, remote: &EndpointId) -> StatusNow {
 }
 
 impl Shared {
-    /// [`Shared::seen_by`] without a key to refuse (a look).
-    fn seen(&self, door: &Door, secret: &PairingSecret) -> Seen {
-        self.seen_by(door, secret, None)
-    }
-
-    /// The book's view of someone showing `secret` at `door`, from
-    /// `remote` when it means to claim.
-    fn seen_by(&self, door: &Door, secret: &PairingSecret, remote: Option<&EndpointId>) -> Seen {
+    /// The book's view of `remote` showing `secret` at `door`, to look or
+    /// (`claiming`) to claim.
+    fn seen_by(
+        &self,
+        door: &Door,
+        secret: &PairingSecret,
+        remote: &EndpointId,
+        claiming: bool,
+    ) -> Seen {
         let now = self.clock.now();
         let mono = self.clock.monotonic();
         let (seen, event) = {
             let mut state = self.lock();
-            let refused = remote.is_some_and(|key| self.refused_at(&state, door, key));
-            state.invites.seen(&door.id, secret, refused, now, mono)
+            let refused = claiming && self.refused_at(&state, door, remote);
+            state
+                .invites
+                .seen(&door.id, secret, remote, refused, now, mono)
         };
         if event.is_some() {
             self.tell(event);

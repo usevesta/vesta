@@ -1187,7 +1187,8 @@ impl LinkHost {
                 };
                 // After the list of phones: its lock keeps a second hub off
                 // this folder.
-                let book = invites::Book::open(&dir, wall, mono);
+                let mut book = invites::Book::open(&dir, wall, mono, store.latest_time());
+                book.0.reconcile(|key| store.invited_phone(key));
                 Ok::<_, StoreError>((key, store, last_port, lookup, book))
             })
             .await
@@ -1364,14 +1365,22 @@ impl LinkHost {
 
     /// Cancels an invitation, whatever its state: its door closes at once.
     /// Needs no PIN (it only takes access away).
+    /// Cancelled at once even when it cannot be saved: then the door is
+    /// closed all the same, the save is tried again on every tick, and the
+    /// caller is told ([`InviteError::Storage`]).
     pub fn cancel_invitation(&self, id: &str) -> Result<(), InviteError> {
-        let event = self
-            .shared
-            .lock()
-            .invites
-            .cancel(id, CancelReason::ByAdmin)
-            .ok_or(InviteError::Unknown)?;
+        let (event, unsaved) = {
+            let mut state = self.shared.lock();
+            let event = state
+                .invites
+                .cancel(id, CancelReason::ByAdmin)
+                .ok_or(InviteError::Unknown)?;
+            (event, state.invites.unsaved())
+        };
         self.shared.tell([event]);
+        if unsaved {
+            return Err(InviteError::Storage);
+        }
         Ok(())
     }
 
@@ -1435,11 +1444,20 @@ impl LinkHost {
 
     /// Does not let in the phone that answered invitation `id`. Needs no
     /// PIN; the phone is told on its next status request.
+    /// Refused at once even when it cannot be saved (then the caller is
+    /// told, as for [`LinkHost::cancel_invitation`]).
     pub fn refuse_invitation(&self, id: &str) -> Result<(), InviteError> {
         let now = self.shared.clock.now();
         let mono = self.shared.clock.monotonic();
-        let event = self.shared.lock().invites.refuse(id, now, mono)?;
+        let (event, unsaved) = {
+            let mut state = self.shared.lock();
+            let event = state.invites.refuse(id, now, mono)?;
+            (event, state.invites.unsaved())
+        };
         self.shared.tell([event]);
+        if unsaved {
+            return Err(InviteError::Storage);
+        }
         Ok(())
     }
 
@@ -1960,7 +1978,7 @@ async fn tick_loop(shared: Arc<Shared>) {
         let open = state.invites.len();
         let ended = state.invites.sweep(now, shared.clock.monotonic());
         let swept = state.invites.len() != open;
-        if let Err(err) = state.invites.flush() {
+        if let Err(err) = state.invites.flush(now) {
             tracing::debug!("could not save the invitations yet: {err}");
         }
         drop(guard);

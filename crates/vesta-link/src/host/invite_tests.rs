@@ -307,10 +307,9 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
     assert_eq!(listed[0].state, InvitationState::Open);
     assert_eq!(listed[0].ends_at, made.ends_at);
 
-    // "Open": a key for the home, kept first under the door's id.
+    // "Open": a key for the home, in memory; "Not now" would keep nothing.
     let invitation = Invitation::read(&made.link).unwrap();
     let key = SecretKey::generate();
-    homes.keep_invitation_key(&invitation.door(), &key).unwrap();
     let offer = invitation::look(&invitation, &key, &phone(&relays))
         .await
         .unwrap();
@@ -327,12 +326,24 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
     ));
     early.close().await;
 
+    // "Join": the key is kept first, under the door's id.
+    homes.keep_invitation_key(&invitation.door(), &key).unwrap();
     let claimed = invitation::claim(&invitation, &offer, &key, &phone(&relays), |claim| {
         homes.keep_claim(claim).is_ok()
     })
     .await
     .unwrap();
     let number = claimed.number.expect("the door's value arrived");
+    // Opened again from the message while it waits: refused here, so the
+    // claim and its key stay as they are.
+    assert!(matches!(
+        homes.keep_invitation_key(&invitation.door(), &SecretKey::generate()),
+        Err(HomesError::AlreadyOpened)
+    ));
+    assert!(matches!(
+        homes.keep_claim(&claimed.claim),
+        Err(HomesError::AlreadyOpened)
+    ));
     assert_eq!(homes.claims(), vec![claimed.claim.clone()]);
     assert!(matches!(
         &drain(&mut events)[..],
@@ -436,12 +447,19 @@ async fn an_invitation_is_used_once() {
     let (first_key, first) = answer(&made.link, &relays).await;
     let (first_claim, number) = first.unwrap();
     let number = number.unwrap();
-    let (_, second) = answer(&made.link, &relays).await;
-    assert_eq!(second.unwrap_err(), InvitationError::Used);
-    // The first phone claiming again (it never would): used too.
+    // The first phone looking again (it never would): used, and nobody is
+    // told someone else tried.
     let invitation = Invitation::read(&made.link).unwrap();
     let offer_again = invitation::look(&invitation, &first_key, &phone(&relays)).await;
     assert_eq!(offer_again.unwrap_err(), InvitationError::Used);
+    assert!(
+        !drain(&mut events)
+            .iter()
+            .any(|event| matches!(event, InvitationEvent::TriedAgain { .. })),
+        "the same phone is not someone else"
+    );
+    let (_, second) = answer(&made.link, &relays).await;
+    assert_eq!(second.unwrap_err(), InvitationError::Used);
 
     home.host.let_in(&made.id, &number.to_string()).unwrap();
     let (_, third) = answer(&made.link, &relays).await;
@@ -1093,6 +1111,7 @@ async fn a_door_that_misbehaves_gets_one_value_and_no_home() {
         let offer = invitation::look(&invitation, &key, &phone(&relays))
             .await
             .unwrap();
+        homes.keep_invitation_key(&invitation.door(), &key).unwrap();
         let claimed = invitation::claim(&invitation, &offer, &key, &phone(&relays), |claim| {
             homes.keep_claim(claim).is_ok()
         })
@@ -1673,5 +1692,215 @@ async fn a_relay_that_stamps_another_key_gets_nothing_for_it() {
         invitation::status(&claim, &claimant, &phone(&relays)).await,
         Ok(Status::Waiting(_))
     ));
+    home.stop().await;
+}
+
+/// A link whose door is the key of a home this phone already has never
+/// touches that home's key: not when it is opened, not when it is
+/// forgotten. And a link is answered once from a phone: opened again, or
+/// after it was forgotten, it is refused before anything is kept.
+#[test]
+fn a_link_never_takes_a_homes_key_and_is_answered_once() {
+    let dir = temp_dir("phone");
+    let homes = Homes::open(&dir, FileKeyStore::new(dir.join("keys"))).unwrap();
+    let home_key = SecretKey::generate();
+    let hub = SecretKey::generate().public();
+    homes
+        .add(crate::client::Joined {
+            home: crate::client::Home {
+                hub,
+                home_id: "a home here".to_owned(),
+                home_name: "Here".to_owned(),
+                role: PhoneRole::Member,
+                expires_at: None,
+                addrs: vec!["192.168.1.20:4000".parse().unwrap()],
+                lookup: None,
+                relays: None,
+            },
+            key: home_key.clone(),
+        })
+        .unwrap();
+    let kept = || homes.key(&hub).map(|key| key.to_bytes());
+
+    // A link naming that home's key as its door.
+    assert!(matches!(
+        homes.keep_invitation_key(&hub, &SecretKey::generate()),
+        Err(HomesError::AlreadyHere)
+    ));
+    homes.forget_invitation(&hub).unwrap();
+    assert_eq!(kept().unwrap(), home_key.to_bytes(), "the home's key stays");
+
+    // An invitation of its own: once.
+    let door = SecretKey::generate().public();
+    homes
+        .keep_invitation_key(&door, &SecretKey::generate())
+        .unwrap();
+    assert!(matches!(
+        homes.keep_invitation_key(&door, &SecretKey::generate()),
+        Err(HomesError::AlreadyOpened)
+    ));
+    homes.forget_invitation(&door).unwrap();
+    assert!(matches!(
+        homes.invitation_key(&door),
+        Err(HomesError::KeyMissing)
+    ));
+    assert!(matches!(
+        homes.keep_invitation_key(&door, &SecretKey::generate()),
+        Err(HomesError::AlreadyOpened)
+    ));
+    assert_eq!(kept().unwrap(), home_key.to_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What may change while an invitation's door is opening is checked again
+/// before it is kept: the home switched off for away meanwhile leaves no
+/// invitation open; a removed phone invites nobody.
+#[tokio::test]
+async fn nothing_is_kept_for_a_home_switched_off_meanwhile() {
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays).await;
+    let ask = || Invite {
+        name: "Sam".to_owned(),
+        role: PhoneRole::Member,
+        guest_until: None,
+        by: Inviter::Panel,
+    };
+    let (made, _) = tokio::join!(home.host.invite(ask()), async {
+        tokio::task::yield_now().await;
+        home.host.set_away(None).await.unwrap();
+    });
+    assert_eq!(made.unwrap_err(), InviteError::Unavailable);
+    assert!(home.host.invitations().is_empty());
+    home.stop().await;
+
+    let home = Home::start(&relays).await;
+    home.add_at_home(PhoneRole::Admin).await;
+    let id = PhoneLink::phones(&home.host).await[0].id.clone();
+    PhoneLink::remove_phone(&home.host, &id).await.unwrap();
+    let by_removed = Invite {
+        by: Inviter::Phone { id },
+        ..ask()
+    };
+    assert_eq!(
+        home.host.invite(by_removed).await.unwrap_err(),
+        InviteError::Unavailable
+    );
+    home.stop().await;
+}
+
+/// A restart with the clock set back gives no invitation its time again:
+/// the latest time seen is saved while invitations are open.
+#[tokio::test]
+async fn a_restart_with_the_clock_back_gives_no_time_again() {
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let dir = temp_dir("clock");
+    let start = |clock: Arc<TestClock>| {
+        let relays = relays.clone();
+        let dir = dir.clone();
+        async move {
+            let mut options = options(&relays, dir.clone());
+            options.clock = clock;
+            Home {
+                host: LinkHost::start(options).await.unwrap(),
+                dir,
+            }
+        }
+    };
+    let clock = TestClock::new();
+    let made_at = clock.now();
+    let home = start(clock.clone()).await;
+    let made = home.invite(PhoneRole::Member).await;
+    // 23 hours pass; the tick saves the latest time seen.
+    clock.advance(Duration::from_secs(23 * 3600));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    home.host.shutdown().await;
+    drop(home);
+
+    // Back up with the clock where it was when the invitation was made.
+    let clock = TestClock::new();
+    clock.set_wall(made_at);
+    let home = start(clock.clone()).await;
+    assert_eq!(home.host.invitations().len(), 1);
+    // An hour and a minute later on the monotonic clock: over.
+    clock.advance_monotonic(Duration::from_secs(3600 + 60));
+    eventually("the invitation ends on time", async || {
+        home.host.door_endpoint(&made.id).await.is_none()
+    })
+    .await;
+    assert!(home.host.invitations().is_empty());
+    home.stop().await;
+}
+
+/// A crash between the two saves of letting a phone in (the list of
+/// phones first): after the restart the invitation counts as let in, and
+/// the phone collects what it needs.
+#[tokio::test]
+async fn a_crash_while_letting_in_leaves_the_phone_let_in() {
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let dir = temp_dir("crash");
+    let start = || {
+        let relays = relays.clone();
+        let dir = dir.clone();
+        async move {
+            Home {
+                host: LinkHost::start(options(&relays, dir.clone()))
+                    .await
+                    .unwrap(),
+                dir,
+            }
+        }
+    };
+    let home = start().await;
+    let made = home.invite(PhoneRole::Member).await;
+    let (key, claimed) = answer(&made.link, &relays).await;
+    let (claim, number) = claimed.unwrap();
+    let file = dir.join(crate::store::INVITATIONS_FILE);
+    let before = std::fs::read(&file).unwrap();
+    assert!(matches!(
+        home.host.let_in(&made.id, &number.unwrap().to_string()),
+        Ok(LetInOutcome::LetIn(_))
+    ));
+    home.host.shutdown().await;
+    drop(home);
+    // As if the second save had never happened.
+    std::fs::write(&file, before).unwrap();
+
+    let home = start().await;
+    assert!(matches!(
+        home.host.invitations()[0].state,
+        InvitationState::LetIn { .. }
+    ));
+    assert!(matches!(
+        invitation::status(&claim, &key, &phone(&relays)).await,
+        Ok(Status::LetIn(_))
+    ));
+    home.stop().await;
+}
+
+/// A cancel that cannot be saved still closes the door at once, says it
+/// was not saved, and is saved by the next tick once it can be.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_that_cannot_be_saved_still_closes_the_door() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays).await;
+    let made = home.invite(PhoneRole::Member).await;
+    std::fs::set_permissions(&home.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let cancelled = home.host.cancel_invitation(&made.id);
+    std::fs::set_permissions(&home.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(cancelled, Err(InviteError::Storage));
+    assert!(home.host.invitations().is_empty());
+    eventually("the door closes", async || {
+        home.host.door_endpoint(&made.id).await.is_none()
+    })
+    .await;
+    eventually("the file follows", async || {
+        !std::fs::read_to_string(home.dir.join(crate::store::INVITATIONS_FILE))
+            .unwrap()
+            .contains(&made.id)
+    })
+    .await;
     home.stop().await;
 }

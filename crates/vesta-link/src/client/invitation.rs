@@ -86,8 +86,9 @@ impl Invitation {
     }
 }
 
-/// What an invitation is for, as its door says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What an invitation is for, as its door says. `Debug` does not print
+/// the door.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Offer {
     /// The home's name, cleaned like any name from elsewhere; empty when
     /// nothing is left.
@@ -98,6 +99,17 @@ pub struct Offer {
     pub ends_at: Timestamp,
     home_tag: Bytes<32>,
     door: EndpointId,
+}
+
+impl fmt::Debug for Offer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Offer")
+            .field("home_name", &self.home_name)
+            .field("role", &self.role)
+            .field("guest_until", &self.guest_until)
+            .field("ends_at", &self.ends_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Offer {

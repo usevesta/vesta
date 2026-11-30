@@ -21,7 +21,9 @@
 //!   secret), in `invitations`, an optional field of version 2 that an
 //!   older app reads and writes back without. This phone's key for that
 //!   home waits in the [`KeyStore`] under the door's key until it is let
-//!   in.
+//!   in; `invitation_keys` names those keys (the only ones an invitation
+//!   may write or remove) and `spent_invitations` the doors this phone is
+//!   done with, so a link is never answered twice from it.
 //!
 //! Every change locks `homes.lock` (an OS file lock) and reads the file
 //! again first, so two programs using the same folder (the developer's
@@ -74,6 +76,9 @@ pub enum HomesError {
     /// id): an invitation never replaces a home.
     #[error("this phone already uses that home")]
     AlreadyHere,
+    /// This phone opened that invitation before: it is answered once.
+    #[error("this phone already opened that invitation")]
+    AlreadyOpened,
 }
 
 impl HomesError {
@@ -129,6 +134,28 @@ struct HomesFile {
     /// Invitations this phone answered, waiting for an admin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     invitations: Vec<Claim>,
+    /// The doors this phone keeps a key for (an invitation joined, not yet
+    /// let in or forgotten): the keystore names it may write and remove.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invitation_keys: Vec<EndpointId>,
+    /// Doors of invitations this phone is done with, the latest
+    /// [`MAX_SPENT_INVITATIONS`]: never answered again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spent_invitations: Vec<EndpointId>,
+}
+
+/// Spent invitations remembered: far more than anyone opens.
+pub const MAX_SPENT_INVITATIONS: usize = 64;
+
+/// Remembers `door` as spent, the latest kept.
+fn spend(file: &mut HomesFile, door: EndpointId) {
+    file.spent_invitations.retain(|kept| *kept != door);
+    file.spent_invitations.push(door);
+    let extra = file
+        .spent_invitations
+        .len()
+        .saturating_sub(MAX_SPENT_INVITATIONS);
+    file.spent_invitations.drain(..extra);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,18 +345,56 @@ impl Homes {
     }
 
     /// Keeps this phone's new key for the home behind an invitation, under
-    /// the invitation's door, **before** it claims the invitation.
+    /// the invitation's door, when the person taps "Join" (before the
+    /// claim; "Not now" keeps nothing). A door this phone has seen before
+    /// is [`HomesError::AlreadyOpened`] (an invitation is answered once from
+    /// a phone, never again after it is forgotten), and one whose id is the
+    /// key of a home this phone has is [`HomesError::AlreadyHere`]: a link
+    /// can never make this phone overwrite or forget a home's key. Keys of
+    /// homes and of invitations share the keystore's names, so this is what
+    /// keeps them apart.
     pub fn keep_invitation_key(
         &self,
         door: &EndpointId,
         key: &SecretKey,
     ) -> Result<(), HomesError> {
-        self.keys.save(door, key)?;
+        let door = *door;
+        let keys = &self.keys;
+        self.change(|file| {
+            if file.homes.iter().any(|home| home.hub == door) {
+                return Err(HomesError::AlreadyHere);
+            }
+            if file.invitation_keys.contains(&door)
+                || file.spent_invitations.contains(&door)
+                || file.invitations.iter().any(|claim| claim.door() == door)
+            {
+                return Err(HomesError::AlreadyOpened);
+            }
+            // A key under that name that this file does not account for:
+            // never overwritten.
+            match keys.load(&door) {
+                Ok(None) | Err(KeyStoreError::Damaged) => {}
+                Ok(Some(_)) => return Err(HomesError::AlreadyOpened),
+                Err(err) => return Err(err.into()),
+            }
+            file.invitation_keys.push(door);
+            Ok(())
+        })?;
+        if let Err(err) = self.keys.save(&door, key) {
+            let _ = self.change(|file| {
+                file.invitation_keys.retain(|kept| *kept != door);
+                Ok(())
+            });
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// This phone's key for the home behind the invitation of `door`.
     pub fn invitation_key(&self, door: &EndpointId) -> Result<SecretKey, HomesError> {
+        if !self.lock().invitation_keys.contains(door) {
+            return Err(HomesError::KeyMissing);
+        }
         match self.keys.load(door) {
             Ok(Some(key)) => Ok(key),
             Ok(None) => Err(HomesError::KeyMissing),
@@ -338,11 +403,22 @@ impl Homes {
     }
 
     /// Keeps an invitation this phone is answering, before its value is
-    /// sent (the `keep` of [`claim`](crate::client::invitation::claim)).
+    /// sent (the `keep` of [`claim`](crate::client::invitation::claim)):
+    /// only for a door whose key [`Homes::keep_invitation_key`] kept, and
+    /// only once.
     pub fn keep_claim(&self, claim: &Claim) -> Result<(), HomesError> {
         let claim = claim.clone();
         self.change(|file| {
-            file.invitations.retain(|kept| kept.door() != claim.door());
+            if !file.invitation_keys.contains(&claim.door()) {
+                return Err(HomesError::KeyMissing);
+            }
+            if file
+                .invitations
+                .iter()
+                .any(|kept| kept.door() == claim.door())
+            {
+                return Err(HomesError::AlreadyOpened);
+            }
             file.invitations.push(claim);
             Ok(())
         })
@@ -354,13 +430,23 @@ impl Homes {
     }
 
     /// Forgets an invitation (not let in, ended, or someone else's) and
-    /// this phone's key for it.
+    /// this phone's key for it. Its door is remembered as spent, so the
+    /// same link is never answered again from this phone. Only a key this
+    /// file kept for an invitation is removed: never a home's.
     pub fn forget_invitation(&self, door: &EndpointId) -> Result<(), HomesError> {
+        let door = *door;
+        let mut ours = false;
         self.change(|file| {
-            file.invitations.retain(|kept| kept.door() != *door);
+            ours = file.invitation_keys.contains(&door)
+                && !file.homes.iter().any(|home| home.hub == door);
+            file.invitations.retain(|kept| kept.door() != door);
+            file.invitation_keys.retain(|kept| *kept != door);
+            spend(file, door);
             Ok(())
         })?;
-        self.keys.remove(door)?;
+        if ours {
+            self.keys.remove(&door)?;
+        }
         Ok(())
     }
 
@@ -381,7 +467,7 @@ impl Homes {
                 return Err(HomesError::AlreadyHere);
             }
         }
-        if home.hub == *door {
+        if home.hub == *door || !self.lock().invitation_keys.contains(door) {
             return Err(HomesError::AlreadyHere);
         }
         self.keys.save(&home.hub, &key)?;
@@ -405,6 +491,8 @@ impl Homes {
                 file.active = Some(hub);
             }
             file.invitations.retain(|kept| kept.door() != *door);
+            file.invitation_keys.retain(|kept| kept != door);
+            spend(file, *door);
             Ok(())
         });
         match (result, added) {
