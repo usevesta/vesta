@@ -214,3 +214,120 @@ async fn write(
     }
     state.write_reply.lock().unwrap().clone().into_response()
 }
+
+/// A pretend V2C cloud on `127.0.0.1`: `GET /device/reported` answers `200`
+/// (no timer set) for one key and any charger, `401` for any other key.
+/// Records what was asked, never the key. Stopped when dropped.
+pub struct MockCloud {
+    addr: SocketAddr,
+    state: Arc<CloudState>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct CloudState {
+    key: String,
+    /// Every request, as `METHOD /path?query`.
+    calls: Mutex<Vec<String>>,
+    /// Answer everything with this status instead (0: normal).
+    status: AtomicUsize,
+    /// Answer requests with one of these keys with its status instead.
+    by_key: Mutex<Vec<(String, u16)>>,
+}
+
+impl Drop for MockCloud {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockCloud {
+    /// Starts one that takes `key`.
+    pub async fn start(key: &str) -> Self {
+        let state = Arc::new(CloudState {
+            key: key.to_owned(),
+            ..CloudState::default()
+        });
+        let app = Router::new().fallback(cloud).with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self { addr, state, task }
+    }
+
+    /// Its address, as the driver's cloud base.
+    pub fn base(&self) -> String {
+        format!("http://{}/kong/v2c_service", self.addr)
+    }
+
+    /// Every request, as `METHOD /path?query`.
+    pub fn calls(&self) -> Vec<String> {
+        self.state.calls.lock().unwrap().clone()
+    }
+
+    /// Answers every request with `key` with `status` (a key that stands
+    /// for "no internet", say), whatever else it does.
+    pub fn answer(&self, key: &str, status: u16) {
+        self.state
+            .by_key
+            .lock()
+            .unwrap()
+            .push((key.to_owned(), status));
+    }
+
+    /// Answers everything with `status` (0: normal again).
+    pub fn set_status(&self, status: u16) {
+        self.state
+            .status
+            .store(usize::from(status), Ordering::SeqCst);
+    }
+}
+
+async fn cloud(
+    State(state): State<Arc<CloudState>>,
+    method: axum::http::Method,
+    OriginalUri(uri): OriginalUri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let path = uri.path().trim_start_matches("/kong/v2c_service");
+    let query = uri.query().unwrap_or_default();
+    state
+        .calls
+        .lock()
+        .unwrap()
+        .push(format!("{method} {path}?{query}"));
+    let forced = state.status.load(Ordering::SeqCst);
+    if forced != 0 {
+        let status = u16::try_from(forced).unwrap_or(500);
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    let key = headers.get("apikey").and_then(|key| key.to_str().ok());
+    let by_key = state
+        .by_key
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(known, _)| Some(known.as_str()) == key)
+        .map(|(_, status)| *status);
+    if let Some(status) = by_key {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    if key != Some(state.key.as_str()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if method != axum::http::Method::GET || path != "/device/reported" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let none = json!({
+        "programed": 0, "daysofweek_00": "8", "daysofweek_01": "8",
+        "hourstart_00": 0, "minutestart_00": 0, "hourend_00": 0, "minuteend_00": 0,
+        "hourstart_01": 0, "minutestart_01": 0, "hourend_01": 0, "minuteend_01": 0
+    });
+    ([("content-type", "application/json")], none.to_string()).into_response()
+}

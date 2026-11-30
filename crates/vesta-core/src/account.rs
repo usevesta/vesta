@@ -32,8 +32,9 @@ use crate::pairing::QrMatrix;
 pub const MAX_ACCOUNT_SESSIONS: usize = 4;
 /// A sign-in nobody touched for this long is dropped.
 pub const ACCOUNT_SESSION_IDLE_SECS: u64 = 900;
-/// Longest answer a person can type into an [`AccountInput`].
-pub const MAX_ACCOUNT_ANSWER_CHARS: usize = 128;
+/// Longest answer a person can type into an [`AccountInput`] (a key made
+/// on a vendor's website can be long; a code or a password is shorter).
+pub const MAX_ACCOUNT_ANSWER_CHARS: usize = 512;
 
 /// Text a provider supplies in every UI language. Brand-specific words
 /// ("Open the app, then Me → Settings") can only come from the driver.
@@ -86,6 +87,12 @@ pub struct AccountInput {
     pub kind: AccountInputKind,
     pub label: LocalizedText,
     pub max_chars: u16,
+    /// The answer is optional: the panel also offers a way to go on
+    /// without it, with this label ("Go on without it"), which sends
+    /// `POST …/skip` ([`AccountFlow::skip`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skip: Option<LocalizedText>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -131,6 +138,9 @@ pub enum AccountFailure {
     /// No internet, or the app's service did not answer.
     #[error("the app's service could not be reached")]
     Offline,
+    /// The app's service takes no more requests for now (a daily limit).
+    #[error("the app's service takes no more requests for now")]
+    TryLater,
     /// The app has no things.
     #[error("nothing was found")]
     NothingFound,
@@ -285,6 +295,23 @@ pub trait AccountFlow: Send + 'static {
 
     /// The person typed `value` for the current [`FlowStep::Ask`].
     async fn answer(&mut self, value: &str) -> Result<(), AccountFailure>;
+
+    /// The person chose to go on without answering the current
+    /// [`FlowStep::Ask`], whose input offers it ([`AccountInput::skip`]).
+    /// A flow that offers no such thing refuses (the default).
+    async fn skip(&mut self) -> Result<(), AccountFailure> {
+        Err(AccountFailure::Other)
+    }
+
+    /// The person chose these [`FoundThing::id`]s in [`FlowStep::Review`].
+    /// A flow with something more to ask about them (an optional key, say)
+    /// returns `true`: its [`step`](Self::step) is then an `Ask`, and once
+    /// that is answered or skipped the Hub calls this again with the same
+    /// choice. `false` (the default): nothing more to ask, the Hub goes on
+    /// to [`finish`](Self::finish).
+    async fn more_to_ask(&mut self, _chosen: &[String]) -> Result<bool, AccountFailure> {
+        Ok(false)
+    }
 
     /// The person chose these [`FoundThing::id`]s in [`FlowStep::Review`]:
     /// the device entries to add to the home, with ids that are not in

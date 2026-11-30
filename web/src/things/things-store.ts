@@ -10,8 +10,8 @@
  */
 import { create } from 'zustand'
 
-import type { DeviceId } from '@/api/generated'
-import type { ChangeResult, HomeThings, Thing, ThingsApi } from '@/things/api'
+import type { DeviceId, SettingChange } from '@/api/generated'
+import type { ChangeResult, HomeThings, SettingsResult, Thing, ThingsApi } from '@/things/api'
 import { shownAfter, updateFor, type PendingChange, type ThingDraft } from '@/things/logic'
 
 export interface ThingsState {
@@ -63,6 +63,27 @@ export async function saveThing(thing: Thing, draft: ThingDraft): Promise<Change
   // A newer change to the same thing owns the pending entry now.
   if (useThingsStore.getState().pending[thing.id] === change) setPending(thing.id, null)
   return result
+}
+
+/** What may be set on a thing from here. */
+export async function loadSettings(id: DeviceId): Promise<SettingsResult> {
+  const current = api
+  if (current === null) return { ok: false, problem: 'failed' }
+  return current.settings(id)
+}
+
+/**
+ * Change some of a thing's settings, with the settings PIN. Nothing is
+ * kept here, neither the PIN nor what was typed: they go to the home once.
+ */
+export async function changeSettings(
+  id: DeviceId,
+  changes: readonly SettingChange[],
+  pin: string | null,
+): Promise<SettingsResult> {
+  const current = api
+  if (current === null) return { ok: false, problem: 'failed' }
+  return current.changeSettings(id, { changes: [...changes], ...(pin === null ? {} : { pin }) })
 }
 
 /** Take a thing out of the home. It leaves the list at once; it comes back if the home refuses. */

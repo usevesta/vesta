@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use vesta_core::{
     AccountFailure, AccountFlow, AccountProvider, AccountProviderInfo, DeviceConfig, DeviceDriver,
-    DeviceId, DriverContext, DriverError,
+    DeviceId, DriverContext, DriverError, HouseholdSettings,
 };
 
 /// The built-in simulated home (`config.json` + `dashboard.json`), for
@@ -225,11 +225,13 @@ pub enum BuildError {
     },
 }
 
-/// Driver keys and the factories behind them. Cheap to clone (the Hub keeps
+/// Driver keys and the factories behind them, and the settings each driver
+/// lets the household change from the screen. Cheap to clone (the Hub keeps
 /// one to build devices that are added while it runs).
 #[derive(Clone)]
 pub struct Registry {
     factories: BTreeMap<String, Arc<DriverFactory>>,
+    settings: BTreeMap<String, Arc<dyn HouseholdSettings>>,
 }
 
 impl Registry {
@@ -237,6 +239,7 @@ impl Registry {
     pub fn empty() -> Self {
         Self {
             factories: BTreeMap::new(),
+            settings: BTreeMap::new(),
         }
     }
 
@@ -245,19 +248,28 @@ impl Registry {
         #[allow(unused_mut)]
         let mut registry = Self::empty();
         #[cfg(feature = "sim")]
-        registry.register("sim", |config, context| {
-            Ok(
-                Arc::new(vesta_driver_sim::SimDriver::from_config(config, context)?)
-                    as Arc<dyn DeviceDriver>,
-            )
-        });
+        registry
+            .register("sim", |config, context| {
+                Ok(
+                    Arc::new(vesta_driver_sim::SimDriver::from_config(config, context)?)
+                        as Arc<dyn DeviceDriver>,
+                )
+            })
+            // The simulated charger's solar panels and battery.
+            .register_settings("sim", Arc::new(vesta_driver_sim::SimSettings));
         #[cfg(feature = "v2c")]
-        registry.register(vesta_driver_v2c::DRIVER, |config, context| {
-            Ok(
-                Arc::new(vesta_driver_v2c::V2cDriver::from_config(config, context)?)
-                    as Arc<dyn DeviceDriver>,
-            )
-        });
+        registry
+            .register(vesta_driver_v2c::DRIVER, |config, context| {
+                Ok(
+                    Arc::new(vesta_driver_v2c::V2cDriver::from_config(config, context)?)
+                        as Arc<dyn DeviceDriver>,
+                )
+            })
+            // Solar panels, a home battery, the key for the charging hours.
+            .register_settings(
+                vesta_driver_v2c::DRIVER,
+                Arc::new(vesta_driver_v2c::V2cSettings::new()),
+            );
         #[cfg(feature = "tuya")]
         registry.register(vesta_driver_tuya::import::DRIVER, |config, _context| {
             Ok(
@@ -284,6 +296,22 @@ impl Registry {
     {
         self.factories.insert(driver.into(), Arc::new(factory));
         self
+    }
+
+    /// Lets the household change some of `driver`'s settings from the
+    /// screen (or replaces what it could change).
+    pub fn register_settings(
+        &mut self,
+        driver: impl Into<String>,
+        settings: Arc<dyn HouseholdSettings>,
+    ) -> &mut Self {
+        self.settings.insert(driver.into(), settings);
+        self
+    }
+
+    /// What the household may change on a device of `driver`, if anything.
+    pub fn settings(&self, driver: &str) -> Option<Arc<dyn HouseholdSettings>> {
+        self.settings.get(driver).cloned()
     }
 
     pub fn contains(&self, driver: &str) -> bool {
@@ -326,6 +354,7 @@ impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registry")
             .field("drivers", &self.factories.keys().collect::<Vec<_>>())
+            .field("settings", &self.settings.keys().collect::<Vec<_>>())
             .finish()
     }
 }

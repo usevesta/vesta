@@ -22,6 +22,7 @@ import {
   type PlainKind,
   type ThingDraft,
 } from '@/things/logic'
+import { ThingSettings } from '@/things/ThingSettings'
 import { removeThing, saveThing } from '@/things/things-store'
 
 /** Large choices that look pressed when chosen. */
@@ -162,8 +163,10 @@ function RoomPicker({
 
 /**
  * One thing: its name (and its parts' names), the kind a plain on/off part
- * is shown as, its room, and "Remove from your home". Saving closes the
- * sheet at once; the list shows the change while the home saves it.
+ * is shown as, its room, the settings its driver lets the household
+ * change (each saved on its own, with the settings PIN), and "Remove from
+ * your home". Saving closes the sheet at once; the list shows the change
+ * while the home saves it.
  */
 export function ThingSheet({ thing, rooms, onClose }: { thing: Thing; rooms: readonly Room[]; onClose: () => void }) {
   const { t } = useTranslation()
@@ -300,6 +303,8 @@ export function ThingSheet({ thing, rooms, onClose }: { thing: Thing; rooms: rea
                 {t('things.save')}
               </Button>
             </div>
+
+            <ThingSettings thing={thing} />
 
             <Button
               type="button"

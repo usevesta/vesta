@@ -7,6 +7,7 @@ import {
   closeFlow,
   retryFlow,
   setFlowVisible,
+  skipAnswer,
   submitAnswer,
   useAccountsStore,
   type AccountFlow,
@@ -211,6 +212,19 @@ function AskStep({
           </Button>
         </div>
         {problem !== null && <Problem id={problemId}>{problem}</Problem>}
+        {input.skip !== undefined && (
+          <Button
+            type="button"
+            variant="secondary"
+            className="h-auto min-h-14 w-full text-lg whitespace-normal"
+            disabled={busy}
+            onClick={() => {
+              void skipAnswer()
+            }}
+          >
+            {say(input.skip)}
+          </Button>
+        )}
       </Footer>
     </form>
   )

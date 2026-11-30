@@ -37,6 +37,7 @@ const FAILURES: Readonly<Record<AccountFailure, true>> = {
   wrong_answer: true,
   declined: true,
   offline: true,
+  try_later: true,
   nothing_found: true,
   gone: true,
   save_failed: true,
@@ -105,7 +106,10 @@ function decodeInput(value: unknown): AccountInput | null {
   const label = decodeText(value.label)
   const maxChars = value.max_chars
   if (label === null || typeof maxChars !== 'number' || !Number.isInteger(maxChars) || maxChars <= 0) return null
-  return { kind: value.kind, label, max_chars: maxChars }
+  if (value.skip === undefined || value.skip === null) return { kind: value.kind, label, max_chars: maxChars }
+  // A way on without an answer that cannot be shown is not offered.
+  const skip = decodeText(value.skip)
+  return skip === null ? { kind: value.kind, label, max_chars: maxChars } : { kind: value.kind, label, max_chars: maxChars, skip }
 }
 
 /**

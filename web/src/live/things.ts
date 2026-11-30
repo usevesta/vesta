@@ -4,16 +4,18 @@
  * the change is applied to the device store at once, so tiles show the new
  * name without waiting; the home also sends every screen a fresh snapshot.
  */
-import type { Device, DeviceId, DeviceUpdate, Endpoint } from '@/api/generated'
+import type { Device, DeviceId, DeviceUpdate, Endpoint, SettingsChange } from '@/api/generated'
 import { API_BASE_PATH, type RequestOptions } from '@/api/http'
 import { decodeDevice } from '@/api/protocol'
 import { makeTarget, parseTarget } from '@/api/target'
 import { useDeviceStore, type DeviceData, type DeviceStore, type DeviceSummary } from '@/live/device-store'
-import type { ChangeResult, HomeThings, ThingsApi } from '@/things/api'
+import { retryAt } from '@/live/phones'
+import type { ChangeResult, HomeThings, SettingsResult, ThingsApi } from '@/things/api'
 import { thingsOf } from '@/things/logic'
+import { decodeDeviceSettings, settingsProblemOf } from '@/things/settings'
 import { connectThings } from '@/things/things-store'
 
-type Options = Omit<RequestOptions, 'signal'>
+type Options = Omit<RequestOptions, 'signal'> & { now?: () => number }
 
 /** How long the home gets to answer one request. */
 const REQUEST_TIMEOUT_MS = 15_000
@@ -100,7 +102,20 @@ async function problemOf(response: Response | null): Promise<ChangeResult> {
   }
 }
 
+/** What the home answered about a thing's settings. Never holds what was typed. */
+async function settingsOf(response: Response | null, now: () => number): Promise<SettingsResult> {
+  if (response === null) return { ok: false, problem: 'failed' }
+  if (response.ok) {
+    const settings = decodeDeviceSettings(await json(response))
+    return settings === null ? { ok: false, problem: 'failed' } : { ok: true, settings }
+  }
+  const problem = settingsProblemOf(await errorCode(response))
+  const at = problem === 'pin_locked' ? retryAt(response, now) : undefined
+  return { ok: false, problem, ...(at === undefined ? {} : { retryAt: at }) }
+}
+
 export function createLiveThingsApi(options: Options = {}, store: DeviceStore = useDeviceStore): ThingsApi {
+  const now = options.now ?? Date.now
   const request = async (method: string, path: string, body?: unknown): Promise<Response | null> => {
     const fetchImpl = options.fetch ?? fetch
     try {
@@ -150,6 +165,14 @@ export function createLiveThingsApi(options: Options = {}, store: DeviceStore = 
       if (!response.ok && !(await isGone(response))) return problemOf(response)
       store.setState((data) => withoutDevice(data, id))
       return { ok: true }
+    },
+
+    async settings(id) {
+      return settingsOf(await request('GET', `${path(id)}/settings`), now)
+    },
+
+    async changeSettings(id, change: SettingsChange) {
+      return settingsOf(await request('PUT', `${path(id)}/settings`, change), now)
     },
   }
 }

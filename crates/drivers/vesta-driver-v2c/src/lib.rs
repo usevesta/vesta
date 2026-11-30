@@ -36,6 +36,7 @@ pub mod hours_check;
 mod http;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +65,7 @@ pub use crate::config::{
     MAX_REQUEST_TIMEOUT_MS, MIN_POLL_INTERVAL_MS, MIN_REQUEST_TIMEOUT_MS, Meters, V2cConfig,
 };
 use crate::http::Http;
+pub use crate::settings::V2cSettings;
 
 /// The `driver` key of a V2C charger in the hub's config.
 pub const DRIVER: &str = "v2c";

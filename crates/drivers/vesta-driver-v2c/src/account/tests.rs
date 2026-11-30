@@ -424,3 +424,143 @@ fn the_words_are_plain() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The key, once chargers are chosen
+// ---------------------------------------------------------------------------
+
+use crate::tests::{CLOUD_KEY as RIGHT_KEY, CloudMock, assert_only_the_closed_list};
+
+/// A flow at its list, with a pretend cloud for the key.
+async fn at_the_list(
+    chargers: &[&MockCharger],
+    cloud: &CloudMock,
+) -> (Box<dyn AccountFlow>, Vec<String>) {
+    let mut flow = at(chargers)
+        .with_cloud(&cloud.base())
+        .begin(Vec::new())
+        .await
+        .unwrap();
+    let step = settled(&mut flow).await;
+    (flow, ids(&step))
+}
+
+fn the_key_step(step: &FlowStep) -> Option<AccountFailure> {
+    let FlowStep::Ask {
+        input, help, error, ..
+    } = step
+    else {
+        panic!("expected the key's step, got {step:?}");
+    };
+    assert_eq!(input.kind, vesta_core::AccountInputKind::Secret);
+    assert_eq!(
+        input.skip,
+        Some(text("Go on without it", "Seguir sin ella"))
+    );
+    assert_eq!(*help, key_help());
+    *error
+}
+
+#[tokio::test]
+async fn the_key_is_asked_for_and_can_be_left_out() {
+    let charger = MockCharger::start(MockCharger::sample()).await;
+    let cloud = CloudMock::start().await;
+    let (mut flow, chosen) = at_the_list(&[&charger], &cloud).await;
+    assert!(flow.more_to_ask(&chosen).await.unwrap());
+    assert_eq!(the_key_step(&flow.step().await), None);
+    // Asked again while asking: still asking.
+    assert!(flow.more_to_ask(&chosen).await.unwrap());
+
+    flow.skip().await.unwrap();
+    assert!(!flow.more_to_ask(&chosen).await.unwrap());
+    let entries = flow.finish(&chosen).await.unwrap();
+    assert_eq!(entries[0].config.get("cloud_api_key"), None);
+    assert!(cloud.calls().is_empty(), "nothing asked of the cloud");
+    // Nothing left to skip.
+    assert_eq!(flow.skip().await, Err(AccountFailure::Other));
+}
+
+#[tokio::test]
+async fn a_key_is_checked_before_it_is_taken() {
+    let charger = MockCharger::start(MockCharger::sample()).await;
+    let other = MockCharger::start(with_id("DEF456")).await;
+    let cloud = CloudMock::start().await;
+    let (mut flow, chosen) = at_the_list(&[&charger, &other], &cloud).await;
+    assert!(flow.more_to_ask(&chosen).await.unwrap());
+
+    // Not a key at all: refused without asking the cloud.
+    assert_eq!(
+        flow.answer("SECRET has spaces").await,
+        Err(AccountFailure::WrongAnswer)
+    );
+    assert!(cloud.calls().is_empty());
+    // A key the cloud does not take; the daily limit; no answer.
+    assert_eq!(
+        flow.answer("SECRET-not-the-key").await,
+        Err(AccountFailure::WrongAnswer)
+    );
+    assert_eq!(
+        the_key_step(&flow.step().await),
+        Some(AccountFailure::WrongAnswer)
+    );
+    cloud.set_status(429);
+    assert_eq!(flow.answer(RIGHT_KEY).await, Err(AccountFailure::TryLater));
+    cloud.set_status(503);
+    assert_eq!(flow.answer(RIGHT_KEY).await, Err(AccountFailure::Offline));
+    cloud.set_status(0);
+
+    // The right key: one read per chosen charger, then taken.
+    let before = cloud.calls().len();
+    flow.answer(&format!("  {RIGHT_KEY} ")).await.unwrap();
+    assert!(!flow.more_to_ask(&chosen).await.unwrap());
+    let calls = cloud.calls().split_off(before);
+    let asked: Vec<&str> = calls.iter().map(|call| call.query[0].1.as_str()).collect();
+    assert_eq!(asked, ["ABC123", "DEF456"]);
+    assert_only_the_closed_list(&calls, &[], RIGHT_KEY);
+    // Every check, refused ones too, was that one read.
+    assert!(
+        cloud
+            .calls()
+            .iter()
+            .all(|call| call.method == "GET" && call.path == "/device/reported")
+    );
+    let entries = flow.finish(&chosen).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        assert_eq!(entry.config["cloud_api_key"], RIGHT_KEY);
+        // An entry the driver builds, hours editable.
+        let driver = V2cDriver::from_config(&entry.config, &DriverContext::in_memory()).unwrap();
+        let charger = driver.describe().endpoints[0]
+            .capabilities
+            .ev_charger
+            .clone()
+            .unwrap();
+        assert!(charger.features.charging_schedule.is_some());
+    }
+    // Nothing was written to the chargers.
+    assert!(charger.writes().is_empty() && other.writes().is_empty());
+}
+
+#[tokio::test]
+async fn no_key_is_asked_for_without_a_charger_to_add() {
+    let charger = MockCharger::start(MockCharger::sample()).await;
+    let cloud = CloudMock::start().await;
+    let home = vec![home_charger(
+        "garage",
+        "Garage charger",
+        &charger.host(),
+        None,
+    )];
+    let mut flow = at(&[&charger])
+        .with_cloud(&cloud.base())
+        .begin(home)
+        .await
+        .unwrap();
+    let step = settled(&mut flow).await;
+    assert_eq!(
+        listed(&step),
+        owned(&[("Garage charger", FoundStatus::AlreadyAdded)])
+    );
+    assert!(!flow.more_to_ask(&ids(&step)).await.unwrap());
+    assert!(flow.finish(&ids(&step)).await.unwrap().is_empty());
+}

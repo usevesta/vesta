@@ -153,8 +153,9 @@ impl Phones {
         }
     }
 
-    /// Passes when `pin` is the settings PIN.
-    async fn require_pin(&self, pin: Option<&str>) -> Result<(), PinRefused> {
+    /// Passes when `pin` is the settings PIN (also for other settings that
+    /// take it, such as a device's).
+    pub(crate) async fn require_pin(&self, pin: Option<&str>) -> Result<(), PinRefused> {
         let household = self.household().await;
         match self.pins.state(household) {
             PinState::NotSet => Err(PinRefused::Pin(PinError::NotSet)),
@@ -265,7 +266,7 @@ async fn admins_only(request: Request, next: Next) -> Response {
 
 /// Why something that takes the settings PIN was refused.
 #[derive(Debug)]
-enum PinRefused {
+pub(crate) enum PinRefused {
     /// None was sent.
     Required,
     Pin(PinError),

@@ -217,12 +217,24 @@ async fn a_v2c_charger_is_found_added_and_paused() {
         [("Car charger", EndpointType::EvCharger, FoundStatus::Ready)]
     );
 
-    // Added.
-    let done = panel
+    // Chosen: the key is asked for, and left out.
+    let asked = panel
         .session(
             Method::POST,
             &format!("/api/v1/account-sessions/{id}/add"),
             Some(json!({ "things": [found[0].id] })),
+        )
+        .await;
+    assert!(
+        matches!(&asked.step, AccountStep::Ask { input, .. } if input.skip.is_some()),
+        "{:?}",
+        asked.step
+    );
+    let done = panel
+        .session(
+            Method::POST,
+            &format!("/api/v1/account-sessions/{id}/skip"),
+            None,
         )
         .await;
     assert_eq!(done.step, AccountStep::Done { added: 1 });

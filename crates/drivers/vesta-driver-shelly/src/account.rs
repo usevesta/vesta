@@ -575,6 +575,7 @@ fn password_step(error: Option<AccountFailure>) -> FlowStep {
             kind: AccountInputKind::Secret,
             label: text("Password", "Contraseña"),
             max_chars: u16::try_from(MAX_PASSWORD_CHARS).unwrap_or(u16::MAX),
+            skip: None,
         },
         error,
     }

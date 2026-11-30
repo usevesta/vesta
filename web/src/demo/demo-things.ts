@@ -11,7 +11,7 @@ import type { DeviceId, DeviceUpdate, Room, RoomChoice, Target } from '@/api/gen
 import { parseTarget } from '@/api/target'
 import { demoItems } from '@/demo/demo-home'
 import type { HomeItem } from '@/editor/model'
-import type { ChangeResult, HomeThings, Thing, ThingPart, ThingsApi } from '@/things/api'
+import type { ChangeResult, HomeThings, SettingsResult, Thing, ThingPart, ThingsApi } from '@/things/api'
 import { kindChoices, roomNamed } from '@/things/logic'
 import { connectThings } from '@/things/things-store'
 
@@ -168,6 +168,15 @@ export function createDemoThingsApi(): ThingsApi {
       const { things } = useDemoThingsStore.getState()
       if (things !== null) useDemoThingsStore.setState({ things: things.filter((thing) => thing.id !== id) })
       return { ok: true }
+    },
+
+    // The sample home's things have nothing to set from here.
+    settings(): Promise<SettingsResult> {
+      return Promise.resolve({ ok: true, settings: { settings: [] } })
+    },
+
+    changeSettings(): Promise<SettingsResult> {
+      return Promise.resolve({ ok: false, problem: 'unknown_setting' })
     },
   }
 }

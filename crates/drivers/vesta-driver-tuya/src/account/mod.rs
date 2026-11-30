@@ -272,6 +272,7 @@ fn ask(error: Option<AccountFailure>) -> FlowStep {
             kind: AccountInputKind::Code,
             label: text("User Code", "Código de usuario"),
             max_chars: MAX_USER_CODE_CHARS,
+            skip: None,
         },
         error,
     }
