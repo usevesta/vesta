@@ -33,7 +33,8 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 use vesta_core::{
-    BusRecv, ClientMessage, CommandError, CommandRequest, CommandResult, LinkEvent, ServerMessage,
+    BusRecv, ClientMessage, CommandError, CommandRequest, CommandResult, Confirmation, LinkEvent,
+    ServerMessage,
 };
 
 use crate::access::{self, CommandRights, Roles};
@@ -142,7 +143,8 @@ async fn session(
                         };
                         let runtime = runtime.clone();
                         commands.spawn(async move {
-                            let result = runtime.execute(&request, rights).await;
+                            let confirmation = Confirmation::on_screen(&request);
+                            let result = runtime.execute(&request, rights, confirmation).await;
                             CommandResult::new(request.request_id, result)
                         });
                     }
@@ -252,7 +254,7 @@ enum Incoming {
     Malformed,
 }
 
-fn usable_request_id(id: &str) -> bool {
+pub(crate) fn usable_request_id(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= MAX_REQUEST_ID_CHARS
 }
 

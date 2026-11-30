@@ -63,9 +63,9 @@ use axum::{Extension, Json, Router};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use vesta_core::{
-    CaptureScene, CapturedScene, CommandError, CommandRequest, DeviceId, RejectReason, Scene,
-    SceneError, SceneFailure, SceneId, SceneResult, SceneStep, SceneUpdate, Scenes, Target,
-    typed_scene_name, valid_scene_icon,
+    CaptureScene, CapturedScene, CommandError, CommandRequest, Confirmation, DeviceId,
+    RejectReason, Scene, SceneError, SceneFailure, SceneId, SceneResult, SceneStep, SceneUpdate,
+    Scenes, Target, typed_scene_name, valid_scene_icon,
 };
 
 use crate::access::CommandRights;
@@ -265,6 +265,9 @@ async fn run_step(
                 confirmed: false,
             },
             rights,
+            // Scenes never hold a sensitive step (checked above and when
+            // saved).
+            Confirmation::None,
         )
         .await
         .map_err(StepError::Command)

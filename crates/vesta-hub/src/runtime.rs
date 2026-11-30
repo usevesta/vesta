@@ -37,12 +37,12 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 use vesta_core::config::room_name;
 use vesta_core::{
-    AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, DeviceConfig,
-    DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext, DriverError, Endpoint,
-    EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig, MAX_DEVICE_NAME_CHARS,
-    MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice, RoomConfig, RoomId,
-    SettingChange, SettingRefusal, SetupState, Snapshot, Subscription, Target, Timestamp,
-    typed_home_name, typed_name,
+    AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, Confirmation,
+    DeviceConfig, DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext,
+    DriverError, Endpoint, EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig,
+    MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice,
+    RoomConfig, RoomId, SettingChange, SettingRefusal, SetupState, Snapshot, Subscription, Target,
+    Timestamp, typed_home_name, typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -783,17 +783,18 @@ impl Runtime {
         Some(look(device, endpoint))
     }
 
-    /// Runs one command for a caller with `rights` (`access.rs`). Checks, in
-    /// order: the target exists and supports the command (`unsupported`),
-    /// the caller may send it (`rejected` / `not_allowed`), sensitive
-    /// commands carry `confirmed: true` (`rejected` /
-    /// `confirmation_required`), the device is online (`offline`); then the
-    /// driver gets `command_timeout` (`slow_command_timeout` for a slow
-    /// command) to accept it (`timeout`).
+    /// Runs one command for a caller with `rights` (`access.rs`), confirmed
+    /// as `confirmation` says. Checks, in order: the target exists and
+    /// supports the command (`unsupported`), the caller may send it
+    /// (`rejected` / `not_allowed`), a sensitive command was confirmed
+    /// (`rejected` / `confirmation_required`), the device is online
+    /// (`offline`); then the driver gets `command_timeout`
+    /// (`slow_command_timeout` for a slow command) to accept it (`timeout`).
     pub(crate) async fn execute(
         &self,
         request: &CommandRequest,
         rights: CommandRights,
+        confirmation: Confirmation,
     ) -> Result<(), CommandError> {
         let target = &request.target;
         let (endpoint_type, online) = {
@@ -815,10 +816,15 @@ impl Runtime {
                 reason: RejectReason::NotAllowed,
             });
         }
-        if request.command.is_sensitive(endpoint_type) && !request.confirmed {
-            return Err(CommandError::Rejected {
-                reason: RejectReason::ConfirmationRequired,
-            });
+        if request.command.is_sensitive(endpoint_type) {
+            if !confirmation.is_given() {
+                return Err(CommandError::Rejected {
+                    reason: RejectReason::ConfirmationRequired,
+                });
+            }
+            // Where the confirmation came from, for whoever reads the log:
+            // the phone's own prompt, or a "yes" on a screen.
+            tracing::info!(target = %request.target, ?confirmation, "sensitive command confirmed");
         }
         if !online {
             return Err(CommandError::Offline);
@@ -1848,7 +1854,10 @@ mod tests {
             "command": { "capability": "on_off", "action": "on" }
         }))
         .unwrap();
-        runtime.execute(&request, CommandRights::All).await.unwrap();
+        runtime
+            .execute(&request, CommandRights::All, Confirmation::None)
+            .await
+            .unwrap();
 
         runtime.stop().await;
         tasks.shutdown().await;
@@ -2524,7 +2533,9 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            runtime.execute(&request, CommandRights::All).await,
+            runtime
+                .execute(&request, CommandRights::All, Confirmation::None)
+                .await,
             Err(CommandError::Unsupported)
         );
         assert!(!runtime.has_target(&"old_plug/main".parse().unwrap()));

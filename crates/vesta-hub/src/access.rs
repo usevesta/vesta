@@ -5,16 +5,17 @@
 //! | | Admin | Member | Guest |
 //! |---|---|---|---|
 //! | See the home: `GET /api/v1/devices`, `GET /api/v1/dashboard`, `GET /api/v1/home` (its name, whether it is set up), the WebSocket's updates | yes | yes | yes |
-//! | Everyday commands (lights, blinds, fans, the charger's hours…) | yes | yes | yes |
+//! | Everyday commands (lights, blinds, fans, the charger's hours…), on the WebSocket or one at a time with `POST /api/v1/commands` | yes | yes | yes |
 //! | Sensitive commands (unlock, open a door, gate or garage; see [`Command::is_sensitive`]) | yes | yes | **no** |
 //! | See the scenes: `GET /api/v1/scenes` | yes | yes | yes |
 //! | Activate a scene: `POST /api/v1/scenes/{id}/activate` | yes | yes | **no** |
 //! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`, naming the home and finishing its first run: `PATCH /api/v1/home`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
 //!
-//! - Sensitive commands also need `"confirmed": true` from everyone
-//!   (`docs/architecture/capabilities.md`); the runtime checks that after
-//!   the role.
+//! - Sensitive commands also need a confirmation from everyone
+//!   (`docs/architecture/capabilities.md`): `"confirmed": true`, or on a
+//!   phone's link the phone's own prompt (`commands.rs`); the runtime
+//!   checks that after the role.
 //! - `pairing.md` says a guest may use "only what the admin allowed".
 //!   Choosing that per guest is a later feature; until then a guest gets
 //!   every everyday command and **no** sensitive one, the conservative
@@ -59,6 +60,10 @@ const HOME: [&str; 5] = [
     "/api/v1/home",
 ];
 
+/// Routes every member of the household (guests included) may use. Only
+/// `POST`: a command, whose rights the runtime checks as on the WebSocket.
+const HOME_USE: [&str; 1] = ["/api/v1/commands"];
+
 /// Routes for the household, admins and members but not guests: using
 /// what the household set up for itself. Only `POST`.
 const HOUSEHOLD: [&str; 1] = ["/api/v1/scenes/{id}/activate"];
@@ -81,7 +86,9 @@ pub(crate) enum Access {
 pub(crate) fn route_access(method: &Method, path: &str) -> Access {
     if PUBLIC.contains(&path) {
         Access::Public
-    } else if (method == Method::GET || method == Method::HEAD) && HOME.contains(&path) {
+    } else if ((method == Method::GET || method == Method::HEAD) && HOME.contains(&path))
+        || (method == Method::POST && HOME_USE.contains(&path))
+    {
         Access::Home
     } else if method == Method::POST && HOUSEHOLD.contains(&path) {
         Access::Household
@@ -195,6 +202,18 @@ mod tests {
             assert_eq!(route_access(&get, path), Access::Home, "{path}");
             assert_eq!(route_access(&Method::HEAD, path), Access::Home, "{path}");
             for method in [Method::PUT, Method::POST, Method::PATCH, Method::DELETE] {
+                assert_eq!(
+                    route_access(&method, path),
+                    Access::Settings,
+                    "{method} {path}"
+                );
+            }
+        }
+        // A command, one at a time: anyone of the home (rights checked by
+        // the runtime); any other method is a setting.
+        for path in HOME_USE {
+            assert_eq!(route_access(&Method::POST, path), Access::Home, "{path}");
+            for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
                 assert_eq!(
                     route_access(&method, path),
                     Access::Settings,
