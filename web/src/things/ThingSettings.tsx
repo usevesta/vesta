@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type SubmitEvent } from 'react'
+import { useEffect, useId, useRef, useState, type SubmitEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -256,6 +256,8 @@ export function ThingSettings({ thing }: { thing: Thing }) {
   const titleId = useId()
   const [settings, setSettings] = useState<DeviceSettings | null>(null)
   const [step, setStep] = useState<Step | null>(null)
+  /** Bumped when the dialog closes: an answer that arrives later opens nothing. */
+  const shown = useRef(0)
 
   useEffect(() => {
     let current = true
@@ -270,13 +272,17 @@ export function ThingSettings({ thing }: { thing: Thing }) {
   if (settings === null || settings.settings.length === 0) return null
 
   const close = () => {
+    shown.current += 1
     setStep(null)
   }
 
   const send = async (current: Extract<Step, { step: 'pin' }>, pin: string) => {
+    const mine = shown.current
+    const open = () => shown.current === mine
     setStep({ ...current, busy: true })
     if (current.pin.mode === 'choose') {
       const chosen = await chooseFirstPin(pin)
+      if (!open()) return
       if (!chosen.ok && chosen.problem === 'failed') {
         setStep({ ...current, pin: { ...current.pin, problem: 'failed' }, busy: false })
         return
@@ -290,11 +296,13 @@ export function ThingSettings({ thing }: { thing: Thing }) {
     }
     const result = await changeSettings(thing.id, current.changes, pin)
     if (result.ok) {
+      // Done even if the dialog was closed meanwhile: the list says so.
       setSettings(result.settings)
-      setStep(null)
+      if (open()) setStep(null)
       toast.success(t('things.settings.saved'))
       return
     }
+    if (!open()) return
     const next = pinStepAfter(current.pin, result.problem, result.retryAt ?? null)
     if (next !== null) {
       setStep({ ...current, pin: next, busy: false })
