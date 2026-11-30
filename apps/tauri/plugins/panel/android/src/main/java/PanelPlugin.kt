@@ -55,7 +55,9 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
 
         /**
          * Listened to by Rust (`registerListener`):
-         * `{"kind": "shown" | "moved" | "recreated" | "home_stopped"}`.
+         * `{"kind": "shown" | "moved" | "recreated" | "home_stopped"}`, and
+         * `{"kind": "network", "network": "local" | "mobile" | "unknown"}`
+         * ([NetworkWatch]).
          */
         const val PANEL_EVENT = "panel"
 
@@ -68,6 +70,17 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private val context = activity.applicationContext
+
+    /** The network in use, told to Rust as it changes. */
+    private val network = NetworkWatch(context) { kind ->
+        trigger(PANEL_EVENT, JSObject().put("kind", "network").put("network", kind))
+    }.also { it.start() }
+
+    /** `{"network": "local" | "mobile" | "unknown"}`: the network in use now. */
+    @Command
+    fun networkKind(invoke: Invoke) {
+        invoke.resolve(JSObject().put("network", network.kind))
+    }
     private val keepRunning = KeepRunning(context)
 
     /**

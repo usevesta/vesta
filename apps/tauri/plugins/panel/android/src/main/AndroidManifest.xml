@@ -12,6 +12,9 @@
     <!-- The CPU, and Wi-Fi broadcast and multicast packets (devices announcing
          themselves), with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Which network is in use (Wi-Fi, mobile data), for reaching the home
+         away from home: NetworkWatch.kt. Granted at install. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Android's own "let it always run in the background?" dialog. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />

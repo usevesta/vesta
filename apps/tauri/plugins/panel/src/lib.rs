@@ -81,6 +81,23 @@ pub enum PanelEvent {
     Recreated,
     /// Android stopped the home's foreground service while the hub ran.
     HomeStopped,
+    /// The network the device uses changed (another network, or another
+    /// kind): `NetworkWatch.kt`.
+    Network { network: NetworkClass },
+}
+
+/// The kind of network the device uses for the internet, as Android says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkClass {
+    /// Wi-Fi or Ethernet: there may be a home network.
+    Local,
+    /// Mobile data, with no Wi-Fi or Ethernet network connected at all (a
+    /// home Wi-Fi without internet leaves mobile data in use: `Unknown`).
+    Mobile,
+    /// Anything else, or none.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(target_os = "android")]
@@ -100,7 +117,7 @@ mod android {
     use tauri::plugin::PluginHandle;
     use tauri::plugin::mobile::PluginInvokeError;
 
-    use super::PanelEvent;
+    use super::{NetworkClass, PanelEvent};
 
     /// `android/src/main/java/PanelPlugin.kt`.
     pub(super) const PACKAGE: &str = "com.usevesta.panel";
@@ -172,6 +189,18 @@ mod android {
                     handler,
                 },
             )
+        }
+
+        /// The kind of network the device uses now (later changes arrive
+        /// as [`PanelEvent::Network`]).
+        pub fn network_kind(&self) -> Result<NetworkClass, PluginInvokeError> {
+            #[derive(serde::Deserialize)]
+            struct Answer {
+                network: NetworkClass,
+            }
+            self.0
+                .run_mobile_plugin::<Answer>("networkKind", ())
+                .map(|answer| answer.network)
         }
 
         /// Loads `url` in the WebView of the activity on screen (a fresh

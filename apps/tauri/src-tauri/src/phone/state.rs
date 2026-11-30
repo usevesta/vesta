@@ -38,6 +38,9 @@ pub struct PhoneState {
     pub camera: Camera,
     /// A development build that also takes the link from its terminal.
     pub dev_join: bool,
+    /// The connection to the home on screen goes through one of its
+    /// relays right now ("the long way").
+    pub long_way: bool,
 }
 
 /// How the page reads the code on the wall panel with the camera
@@ -110,6 +113,34 @@ pub struct PhoneHome {
     /// Guests: when their time ends (RFC 3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_until: Option<String>,
+    /// Whether this phone can reach the home away from home, as the home
+    /// last told it.
+    pub reach: Reach,
+}
+
+/// Whether a home can be reached away from home, as it last told this
+/// phone (`away-from-home.md`, section 5, "What the person sees").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// The home told its relays: from anywhere with internet.
+    Anywhere,
+    /// An admin switched "Use it away from home" off: at home only.
+    SwitchedOff,
+    /// The home never told (an older home, or nothing heard since this
+    /// phone joined): at home only, as far as this phone knows.
+    HomeOnly,
+}
+
+impl Reach {
+    fn of(relays: Option<&vesta_link::away::RelayList>) -> Self {
+        match relays {
+            Some(relays) if !relays.is_empty() => Self::Anywhere,
+            Some(_) => Self::SwitchedOff,
+            None => Self::HomeOnly,
+        }
+    }
 }
 
 /// The link's [`LinkState`], as the page needs it.
@@ -237,11 +268,13 @@ impl Handles {
 }
 
 /// The page's view of the homes and the link (without the version).
+#[allow(clippy::too_many_arguments)]
 pub fn view(
     handles: &Handles,
     homes: &[HomeEntry],
     showing: Option<&EndpointId>,
     link: LinkState,
+    long_way: bool,
     join: &JoinStatus,
     camera: Camera,
     dev_join: bool,
@@ -256,6 +289,7 @@ pub fn view(
                 PhoneRole::Guest => entry.home.expires_at.map(|at| at.to_string()),
                 _ => None,
             },
+            reach: Reach::of(entry.home.relays.as_ref()),
         })
         .collect();
     let showing = showing.map(|hub| handles.of(hub));
@@ -267,6 +301,7 @@ pub fn view(
         join: join.clone(),
         camera,
         dev_join,
+        long_way: long_way && link == LinkState::Connected,
     }
 }
 
@@ -406,6 +441,17 @@ mod tests {
         assert!(handles.find(&twice, &a).is_none());
     }
 
+    /// What the phone says when it cannot reach a home follows what the
+    /// home last told it: its relays, none (switched off), or nothing yet.
+    #[test]
+    fn reach_follows_what_the_home_last_told() {
+        let relays = vesta_link::away::RelayList::parse(["https://relay.example"]).unwrap();
+        assert_eq!(Reach::of(Some(&relays)), Reach::Anywhere);
+        let none = vesta_link::away::RelayList::default();
+        assert_eq!(Reach::of(Some(&none)), Reach::SwitchedOff);
+        assert_eq!(Reach::of(None), Reach::HomeOnly);
+    }
+
     #[test]
     fn view_of_the_homes_and_the_link() {
         let handles = Handles::default();
@@ -419,6 +465,7 @@ mod tests {
             &homes,
             Some(&homes[1].home.hub),
             LinkState::Unreachable { attempts: 3 },
+            false,
             &JoinStatus::Idle,
             Camera::App,
             false,
@@ -446,6 +493,7 @@ mod tests {
             &[],
             None,
             LinkState::NoHome,
+            false,
             &JoinStatus::Joining,
             Camera::None,
             true,
@@ -495,6 +543,7 @@ mod tests {
         CameraAccess::export(&cfg)?;
         Scan::export(&cfg)?;
         HomeLink::export(&cfg)?;
+        Reach::export(&cfg)?;
         JoinStatus::export(&cfg)?;
         JoinOutcome::export(&cfg)?;
         super::super::confirm::ConfirmOutcome::export(&cfg)?;
@@ -522,6 +571,7 @@ mod tests {
                 "JoinStatus",
                 "PhoneHome",
                 "PhoneState",
+                "Reach",
                 "Scan"
             ]
         );

@@ -15,13 +15,14 @@
 //! - The app's own scanner for the code on the wall panel, through the
 //!   phone plugin ([`code_reader`]; `scan.rs` decides when it reads).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tauri::{AppHandle, Manager, Runtime, async_runtime};
-use tauri_plugin_vesta_panel::{Panel as NativePanel, PanelEvent};
+use tauri_plugin_vesta_panel::{NetworkClass, Panel as NativePanel, PanelEvent};
 use tauri_plugin_vesta_phone::{
     CameraPermission, Phone as NativePhone, Scanned, SystemReader as NativeSystemReader,
 };
+use vesta_link::proxy::NetworkKind;
 
 use super::PhoneShell;
 use super::scan::{CodeReader, Read, SystemReader};
@@ -41,13 +42,33 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
             tracing::warn!(%error, "the screen may stay on while the app is open");
         }
         let handle = app.clone();
-        let watched = native.watch(move |event| {
-            if event == PanelEvent::Recreated {
-                sign_in_rebuilt(&handle);
+        // Whether a change was told already: the answer to the question
+        // below may be older, and must not undo it.
+        let changed = Arc::new(Mutex::new(false));
+        let told = changed.clone();
+        let watched = native.watch(move |event| match event {
+            PanelEvent::Recreated => sign_in_rebuilt(&handle),
+            PanelEvent::Network { network } => {
+                let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+                *told = true;
+                tell_network(&handle, network);
             }
+            _ => {}
         });
         if let Err(error) = watched {
             tracing::warn!(%error, "a rebuilt window will not sign in again by itself");
+        }
+        // The network in use now; changes come as events.
+        match native.network_kind() {
+            Ok(network) => {
+                let changed = changed.lock().unwrap_or_else(PoisonError::into_inner);
+                if !*changed {
+                    tell_network(app, network);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the kind of network is not known: home network first")
+            }
         }
     }
     let Some(native) = app.try_state::<NativePhone<R>>() else {
@@ -60,6 +81,21 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     }
     // The link the app was started with, if any.
     take_link(app);
+}
+
+/// Tells the phone's proxy which kind of network the phone is on: on mobile
+/// data it reaches its home through the home's relays at once and sends
+/// nothing to home-network addresses.
+fn tell_network<R: Runtime>(app: &AppHandle<R>, network: NetworkClass) {
+    let Some(shell) = app.try_state::<PhoneShell>() else {
+        return;
+    };
+    let kind = match network {
+        NetworkClass::Local => NetworkKind::Local,
+        NetworkClass::Mobile => NetworkKind::Mobile,
+        NetworkClass::Unknown => NetworkKind::Unknown,
+    };
+    shell.phone().proxy().set_network(kind);
 }
 
 /// What the phone calls itself, for the home it joins.
