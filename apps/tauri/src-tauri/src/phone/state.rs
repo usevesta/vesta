@@ -329,6 +329,7 @@ mod tests {
             },
             name: None,
             added_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            tie: None,
         }
     }
 
@@ -547,6 +548,8 @@ mod tests {
         JoinStatus::export(&cfg)?;
         JoinOutcome::export(&cfg)?;
         super::super::confirm::ConfirmOutcome::export(&cfg)?;
+        super::super::confirm::TieState::export(&cfg)?;
+        super::super::confirm::TieOutcome::export(&cfg)?;
 
         let mut modules = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -572,7 +575,9 @@ mod tests {
                 "PhoneHome",
                 "PhoneState",
                 "Reach",
-                "Scan"
+                "Scan",
+                "TieOutcome",
+                "TieState"
             ]
         );
         let mut index = String::from(

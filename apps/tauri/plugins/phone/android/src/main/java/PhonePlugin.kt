@@ -7,6 +7,9 @@
 //   `link` event only says that one is waiting, never what it is.
 // - Sealing the per-home keys with the Android Keystore (KeySeal.kt), and
 //   the no-backup folder Rust keeps them and the list of homes in.
+// - The face or fingerprint check before a sensitive command, tied to what
+//   was set up when the phone joined each home (ConfirmTie.kt): `tieStatus`,
+//   `tie`, `check`, `forgetTie`, `keepTies`. One prompt at a time.
 // - A Wi-Fi multicast lock while VESTA is on screen, so the phone can find
 //   its home by name when the home's address changed.
 // - Reading the code on the wall panel with the app's own scanner
@@ -32,6 +35,10 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -40,6 +47,8 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
 
 @InvokeArg
 class SealArgs {
@@ -51,6 +60,42 @@ class SealArgs {
 class OpenArgs {
     /** What `seal` answered, base64. */
     lateinit var sealed: String
+}
+
+@InvokeArg
+class TieStatusArgs {
+    /** The home's key, as Rust keeps it; none: not tied yet. */
+    var alias: String? = null
+    /** What `tie` answered, base64. */
+    var sealed: String? = null
+}
+
+@InvokeArg
+class TieArgs {
+    /** The home's key (public), for the new key's name. */
+    lateinit var home: String
+    /** The sentence the prompt shows, and its cancel button. */
+    lateinit var prompt: String
+    lateinit var cancel: String
+}
+
+@InvokeArg
+class CheckArgs {
+    lateinit var alias: String
+    lateinit var sealed: String
+    lateinit var prompt: String
+    lateinit var cancel: String
+}
+
+@InvokeArg
+class ForgetTieArgs {
+    lateinit var alias: String
+}
+
+@InvokeArg
+class KeepTiesArgs {
+    /** The keys the homes keep; every other key of this kind goes. */
+    var aliases: List<String> = emptyList()
 }
 
 @InvokeArg
@@ -71,6 +116,9 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     private val context = activity.applicationContext
 
     private val scanner = CodeScanner(activity)
+
+    /** A face or fingerprint prompt is open: one at a time. */
+    private val prompting = AtomicBoolean(false)
 
     /** Asking Play services waits: never on the main thread. */
     private val asking = Executors.newSingleThreadExecutor()
@@ -183,6 +231,212 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (error: Exception) {
             Log.w(TAG, "could not open a key: ${error.javaClass.simpleName}")
             invoke.reject("failed")
+        }
+    }
+
+    /** `{"status": "tied" | "changed" | "notTied"}`, before any prompt (ConfirmTie.kt). */
+    @Command
+    fun tieStatus(invoke: Invoke) {
+        val args = invoke.parseArgs(TieStatusArgs::class.java)
+        val status = try {
+            val sealed = args.sealed?.let { Base64.decode(it, Base64.NO_WRAP) }
+            ConfirmTie.status(args.alias, sealed)
+        } catch (error: IllegalArgumentException) {
+            "changed"
+        } catch (error: Exception) {
+            Log.w(TAG, "cannot read a home's tie: ${error.javaClass.simpleName}")
+            "unknown"
+        }
+        invoke.resolve(JSObject().put("status", status))
+    }
+
+    /**
+     * A new key for `home`, under a name no key has, unlocked by the prompt
+     * to seal fresh bytes: `{"alias": …, "sealed": base64}`. Rejects with
+     * the prompt's error, or why no check can be made; the new key is gone
+     * then.
+     */
+    @Command
+    fun tie(invoke: Invoke) {
+        val args = invoke.parseArgs(TieArgs::class.java)
+        ConfirmTie.whyNot(context)?.let {
+            invoke.reject(it)
+            return
+        }
+        val alias: String
+        val cipher = try {
+            alias = ConfirmTie.newAlias(args.home)
+            ConfirmTie.cipherToSeal(alias)
+        } catch (error: Exception) {
+            Log.w(TAG, "cannot make a home's key: ${error.javaClass.simpleName}")
+            invoke.reject("biometryNotAvailable")
+            return
+        }
+        val forget: () -> Unit = {
+            try {
+                ConfirmTie.forget(alias)
+            } catch (error: Exception) {
+                Log.w(TAG, "cannot forget an unused key: ${error.javaClass.simpleName}")
+            }
+        }
+        ask(invoke, args.prompt, args.cancel, cipher, forget) { unlocked ->
+            val sealed = ConfirmTie.seal(unlocked)
+            invoke.resolve(
+                JSObject()
+                    .put("alias", alias)
+                    .put("sealed", Base64.encodeToString(sealed, Base64.NO_WRAP)),
+            )
+        }
+    }
+
+    /**
+     * The check before a sensitive command: resolves once the prompt
+     * unlocked the home's key and it opened the tie's bytes. Rejects with
+     * `changed` when it never will (no prompt is shown then), or with the
+     * prompt's error.
+     */
+    @Command
+    fun check(invoke: Invoke) {
+        val args = invoke.parseArgs(CheckArgs::class.java)
+        ConfirmTie.whyNot(context)?.let {
+            invoke.reject(it)
+            return
+        }
+        val sealed: ByteArray
+        val cipher = try {
+            sealed = Base64.decode(args.sealed, Base64.NO_WRAP)
+            ConfirmTie.cipherToOpen(args.alias, sealed)
+        } catch (error: ConfirmTie.Changed) {
+            invoke.reject("changed")
+            return
+        } catch (error: IllegalArgumentException) {
+            invoke.reject("changed")
+            return
+        } catch (error: Exception) {
+            Log.w(TAG, "cannot use a home's key: ${error.javaClass.simpleName}")
+            invoke.reject("unknown")
+            return
+        }
+        ask(invoke, args.prompt, args.cancel, cipher, {}) { unlocked ->
+            try {
+                ConfirmTie.open(unlocked, sealed)
+                invoke.resolve()
+            } catch (error: ConfirmTie.Changed) {
+                invoke.reject("changed")
+            }
+        }
+    }
+
+    /** Forgets a home's key: the home was removed, or a new tie replaced it. */
+    @Command
+    fun forgetTie(invoke: Invoke) {
+        val args = invoke.parseArgs(ForgetTieArgs::class.java)
+        try {
+            ConfirmTie.forget(args.alias)
+            invoke.resolve()
+        } catch (error: Exception) {
+            Log.w(TAG, "cannot forget a home's key: ${error.javaClass.simpleName}")
+            invoke.reject("failed")
+        }
+    }
+
+    /** Forgets every key of this kind but those the homes keep (ConfirmTie.sweep). */
+    @Command
+    fun keepTies(invoke: Invoke) {
+        val args = invoke.parseArgs(KeepTiesArgs::class.java)
+        if (prompting.get()) {
+            // A tie may be under way: its key is not kept by any home yet.
+            invoke.resolve(JSObject().put("forgotten", 0))
+            return
+        }
+        try {
+            invoke.resolve(JSObject().put("forgotten", ConfirmTie.sweep(args.aliases.toSet())))
+        } catch (error: Exception) {
+            Log.w(TAG, "cannot sweep the homes' keys: ${error.javaClass.simpleName}")
+            invoke.reject("failed")
+        }
+    }
+
+    /**
+     * The system's face or fingerprint prompt (strong only, no screen-lock
+     * code), unlocking `cipher` for one use; `then` runs with it on success,
+     * `failed` on anything else. Answers `invoke` exactly once. One prompt
+     * at a time, and none while the app is not on screen (androidx would
+     * drop it without a word).
+     */
+    private fun ask(
+        invoke: Invoke,
+        prompt: String,
+        cancel: String,
+        cipher: Cipher,
+        failed: () -> Unit,
+        then: (Cipher) -> Unit,
+    ) {
+        val host = activity as? FragmentActivity
+        if (host == null) {
+            failed()
+            invoke.reject("biometryNotAvailable")
+            return
+        }
+        if (host.isFinishing || host.supportFragmentManager.isStateSaved) {
+            failed()
+            invoke.reject("systemCancel")
+            return
+        }
+        if (prompting.getAndSet(true)) {
+            failed()
+            invoke.reject("systemCancel")
+            return
+        }
+        val answered = AtomicBoolean(false)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if (answered.getAndSet(true)) return
+                prompting.set(false)
+                // The cipher this prompt was asked to unlock, and no other.
+                val unlocked = result.cryptoObject?.cipher
+                if (unlocked == null || unlocked !== cipher) {
+                    failed()
+                    invoke.reject("unknown")
+                    return
+                }
+                try {
+                    then(unlocked)
+                } catch (error: Exception) {
+                    Log.w(TAG, "the check went wrong after the prompt: ${error.javaClass.simpleName}")
+                    failed()
+                    invoke.reject("unknown")
+                }
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (answered.getAndSet(true)) return
+                prompting.set(false)
+                failed()
+                invoke.reject(ConfirmTie.errorName(errorCode))
+            }
+
+            // One face or finger not recognised: the prompt stays open and
+            // says so itself.
+        }
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("VESTA")
+            .setDescription(prompt)
+            .setNegativeButtonText(cancel)
+            .setAllowedAuthenticators(BIOMETRIC_STRONG)
+            // A face recognised still needs a tap.
+            .setConfirmationRequired(true)
+            .build()
+        try {
+            BiometricPrompt(host, ContextCompat.getMainExecutor(context), callback)
+                .authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        } catch (error: Exception) {
+            if (!answered.getAndSet(true)) {
+                prompting.set(false)
+                Log.w(TAG, "cannot show the prompt: ${error.javaClass.simpleName}")
+                failed()
+                invoke.reject("biometryNotAvailable")
+            }
         }
     }
 

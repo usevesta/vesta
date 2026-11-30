@@ -4,4 +4,4 @@ import type { CommandResult } from "../CommandResult";
 /**
  * What became of a command the page asked the phone to confirm and send.
  */
-export type ConfirmOutcome = { "outcome": "sent", result: CommandResult, } | { "outcome": "unavailable" } | { "outcome": "cancelled" } | { "outcome": "not_set_up" } | { "outcome": "no_screen_lock" } | { "outcome": "locked_out" } | { "outcome": "not_recognised" } | { "outcome": "cannot_check" } | { "outcome": "not_sent" } | { "outcome": "home_too_old" } | { "outcome": "unanswered" };
+export type ConfirmOutcome = { "outcome": "sent", result: CommandResult, } | { "outcome": "unavailable" } | { "outcome": "cancelled" } | { "outcome": "not_set_up" } | { "outcome": "no_screen_lock" } | { "outcome": "locked_out" } | { "outcome": "not_recognised" } | { "outcome": "cannot_check" } | { "outcome": "not_tied" } | { "outcome": "changed" } | { "outcome": "not_allowed" } | { "outcome": "not_sent" } | { "outcome": "home_too_old" } | { "outcome": "unanswered" };

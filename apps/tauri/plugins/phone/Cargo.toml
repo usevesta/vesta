@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-vesta-phone"
-description = "Native side of the VESTA app on a phone: the link from the system camera, per-home keys sealed by the OS keystore, finding the home on the Wi-Fi, the app's own code scanner (Android today)"
+description = "Native side of the VESTA app on a phone: the link from the system camera, per-home keys sealed by the OS keystore, the face or fingerprint check tied to each home, finding the home on the Wi-Fi, the app's own code scanner (Android today)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

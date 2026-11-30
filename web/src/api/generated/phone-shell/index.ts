@@ -11,3 +11,5 @@ export type * from "./PhoneHome";
 export type * from "./PhoneState";
 export type * from "./Reach";
 export type * from "./Scan";
+export type * from "./TieOutcome";
+export type * from "./TieState";

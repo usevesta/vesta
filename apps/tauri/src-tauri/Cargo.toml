@@ -29,6 +29,9 @@ tauri-build.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
+# The phone reads each home's tie for its check before a door (`phone/confirm.rs`),
+# kept as JSON in its list of homes (already in the workspace).
+serde_json.workspace = true
 tauri.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
@@ -76,12 +79,6 @@ base64.workspace = true
 # code. It hands the page what it read, which the page passes to Rust at
 # once (`phone_join`).
 tauri-plugin-barcode-scanner.workspace = true
-# Tauri's own biometric prompt (registered only without `hub`): the
-# system's fingerprint or face check, or the phone's screen lock, before a
-# sensitive command leaves the phone (`phone/confirm.rs`). It is the
-# system's own dialog (Android: androidx.biometric's BiometricPrompt; iOS:
-# LocalAuthentication); writing that ourselves would be the same code.
-tauri-plugin-biometric.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # The idle timer (Swift).

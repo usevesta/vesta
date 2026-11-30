@@ -5,8 +5,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- The system's face or fingerprint prompt before a sensitive command
-         (Tauri's biometric plugin, called from Rust: phone/confirm.rs).
-         Granted at install; no question is asked. -->
+         (ConfirmTie.kt, called from Rust: phone/confirm.rs). Granted at
+         install; no question is asked. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- A camera is never required: a wall tablet (the same app with the
