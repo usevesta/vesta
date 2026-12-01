@@ -909,6 +909,19 @@ pub(crate) struct CloudState {
     /// Changes accepted but not shown yet, and when they show.
     pending: Mutex<Vec<Pending>>,
     pub wrap: Mutex<Wrap>,
+    /// The clock `lag_ms` is measured by: tokio's unless a test gives the
+    /// hours check's ([`crate::hours_check::TestClock`]), so the lag and
+    /// the tool's reads run on the same time.
+    pub clock: Mutex<Option<&'static crate::hours_check::TestClock>>,
+}
+
+impl CloudState {
+    fn now(&self) -> tokio::time::Instant {
+        match *self.clock.lock().unwrap() {
+            Some(clock) => clock.now(),
+            None => tokio::time::Instant::now(),
+        }
+    }
 }
 
 pub(crate) struct CloudMock {
@@ -1059,7 +1072,7 @@ async fn cloud_handler(
                     .pending
                     .lock()
                     .unwrap()
-                    .push((tokio::time::Instant::now() + lag, changes));
+                    .push((state.now() + lag, changes));
             }
             (limits, "Command executed successfully").into_response()
         }
@@ -1095,7 +1108,7 @@ async fn cloud_handler(
 
 /// Shows the accepted writes whose time has come.
 fn apply_due(state: &CloudState) {
-    let now = tokio::time::Instant::now();
+    let now = state.now();
     let mut pending = state.pending.lock().unwrap();
     let mut reported = state.reported.lock().unwrap();
     pending.retain(|(at, changes)| {
