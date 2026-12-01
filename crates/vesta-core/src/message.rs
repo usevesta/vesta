@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::Timestamp;
 use crate::capability::CapabilityState;
 use crate::command::{CommandRequest, CommandResult};
 use crate::device::Device;
@@ -62,6 +63,16 @@ pub struct StateChange {
 pub struct AvailabilityChange {
     pub device_id: DeviceId,
     pub online: bool,
+    /// When the device was last heard, by its driver's own account (RFC
+    /// 3339): for a device that speaks only now and then, heard through
+    /// another one (a battery sensor). The Hub keeps it as the device's
+    /// `last_seen` instead of the time its messages arrive, and sends it
+    /// again whenever it changes, also while the device is not responding
+    /// ("Not responding · last heard 13 h ago"). Absent: the Hub's own
+    /// clock, as for every other device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_seen: Option<Timestamp>,
 }
 
 /// The dashboard was saved (from this or another screen or phone):

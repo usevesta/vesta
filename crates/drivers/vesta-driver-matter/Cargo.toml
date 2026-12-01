@@ -1,0 +1,51 @@
+[package]
+name = "vesta-driver-matter"
+description = "VESTA driver for Matter devices: the Hub as a Matter controller with a fabric of its own, on rs-matter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Adding a device without checking it is genuine, for tests with virtual
+# devices only. Device attestation is step 2 of `matter.md`'s plan; until
+# then no build a household uses can add a Matter device.
+test-support = []
+
+[dependencies]
+# The Matter stack, pure Rust (`matter.md`, section 3). Pinned: its API is
+# not stable yet, and it is updated on purpose.
+rs-matter = { version = "=0.5.1", default-features = false, features = ["os", "rustcrypto", "log"] }
+# rs-matter's in-place initialisation, onto the heap (`Box::init`).
+pinned-init = { version = "0.0.10", default-features = false, features = ["std"] }
+# rs-matter's own executor-neutral plumbing: its sockets, timers and the
+# channel between the Hub's side (tokio) and the controller's thread.
+async-channel = "2"
+async-io = "2"
+embassy-time = { version = "0.5", features = ["std"] }
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-128"] }
+futures-lite = "2"
+futures-util = { workspace = true, features = ["std"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
+async-trait.workspace = true
+zeroize = "1"
+base64.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+vesta-core.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "virtual_light"
+required-features = ["test-support"]
+
+[lints]
+workspace = true

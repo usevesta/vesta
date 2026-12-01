@@ -144,10 +144,13 @@ non-persistent RPC channels; VESTA uses one, and the device's own app and web pa
 
 ## What it sends: a closed list
 
-`rpc::Request` is every request VESTA sends; a test asserts the list and that none of it writes
-settings, reboots, updates, calibrates or resets counters. HTTPS changes how they travel, not
-what they are: the same requests, over HTTPS to devices with `https`. A redirect is never
-followed: it only tells that the device asks for HTTPS (`src/http.rs`).
+`rpc::Request` is every request VESTA sends; a test asserts the list and that none of it
+reboots, updates, calibrates or resets counters. Only the four requests that pair a Bluetooth
+sensor change a device's own settings, and only the panel's pairing (`src/blu/pairing.rs`) builds
+them (the compiler enforces it, and a test reads every other source file of the crate). HTTPS
+changes how they travel, not what they are: the same requests, over HTTPS to devices with
+`https`. A redirect is never followed: it only tells that the device asks for HTTPS
+(`src/http.rs`).
 
 | Request | When |
 |---|---|
@@ -159,11 +162,17 @@ followed: it only tells that the device asks for HTTPS (`src/http.rs`).
 | `Light.Set { id, on?, brightness?, transition_duration? }`, `Light.Toggle { id }` | on, off, toggle, brightness |
 | `Cover.Open { id }`, `Cover.Close { id }`, `Cover.Stop { id }` | open, close, stop |
 | `Cover.GoToPosition { id, pos }` | a position, only on a calibrated cover |
+| `BTHome.StartDeviceDiscovery { duration }` | pairing: a device of the home looks for sensors nearby for 30 s, when the household asks to add one ("Connect an app" → "Shelly BLU") |
+| `BTHome.AddDevice { config: { addr } }` | pairing: the sensor the household chose, with the device that hears it best |
+| `BTHomeDevice.GetKnownObjects { id }` | pairing: which values the sensor has sent (reads only) |
+| `BTHome.AddSensor { config: { addr, obj_id, idx } }` | pairing: each value VESTA shows (open or closed, movement, temperature, humidity) |
+| `BTHome.DeleteDevice { id }` | pairing: undoes VESTA's own pairing that stopped before the sensor could report anything; never any other sensor |
 
 Never sent: `*.SetConfig` (so no power limits, no auto-off, no input modes), `Cover.Calibrate`,
 `*.ResetCounters`, `Shelly.SetAuth`, `Shelly.Reboot`, `Shelly.Update`, `Shelly.FactoryReset`,
-scripts, schedules, webhooks, and nothing of `BTHome.*`, `BTHomeDevice.*`, `BTHomeSensor.*`,
-`BTHomeControl.*` or `BLE.*` (no sensor is added, removed, renamed or given a key by VESTA). The device's protections (overpower, overtemperature, the cover's
+scripts, schedules, webhooks, nothing else of `BTHome.*`, `BTHomeDevice.*` or `BTHomeSensor.*`
+(no sensor is renamed, given a key, or removed unless VESTA's own pairing of it stopped halfway),
+and nothing of `BTHomeControl.*` or `BLE.*`. The device's protections (overpower, overtemperature, the cover's
 obstruction and safety-switch handling) keep working as they do without VESTA (AGENTS.md rule 7),
 and so do its buttons, wall switches and app.
 
@@ -451,6 +460,10 @@ A sensor that only speaks when something happens cannot be asked how it is. VEST
   `unencrypted_data`) does not count; with no other device hearing it, the sensor is not
   responding and the Hub's log says why, in plain words.
 - **Battery**: the device's `battery` for the sensor (percent), low at 20 % or less.
+- **Last heard**: each time a sensor is heard anew, and when it stops responding, its driver
+  tells the Hub when it was last heard (`EventSink::availability_heard`): the time a device heard
+  it, on that device's clock corrected to the hub's, not the time the Hub read the device. So
+  "Last heard 3 h ago" is right even just after the Hub starts, and stays on "Not responding".
 
 ### Two devices, one sensor
 
@@ -484,44 +497,68 @@ set, not displayed in `GetConfig` response". So:
 - A sensor that must be encrypted is encrypted in Shelly's app, and its key given to the device
   there.
 
-### Adding a new sensor to a device from the panel (designed, not built)
+### Pairing a new sensor from the panel
 
-**It can be done without Shelly's app, over the device's local API**, for an unencrypted sensor:
+**Decided by the owner on 2026-12-01 (decision 3): yes, for unencrypted sensors.** "Connect an
+app" → **"Shelly BLU"** (`blu::BluPairing`, `src/blu/pairing.rs`) pairs a new sensor with a Shelly
+device of the home, over the device's local API: no Shelly app, no account.
 
-1. `BTHome.StartDeviceDiscovery { duration }` starts an active scan; the device sends a
-   `device_discovered` event for each sensor it hears (`addr`, `local_name` such as `SBBT-002C`,
-   `rssi`, `encrypted`, `shelly_mfdata.model_id`), then `discovery_done`. Events come only over
-   the WebSocket ("notifications cannot be received over HTTP").
-2. `BTHome.AddDevice { config: { addr, name, key? } }` adds the sensor (`bthomedevice:<id>`).
-3. `BTHomeDevice.GetKnownObjects { id }` lists the values it has sent (`obj_id`, `idx`,
-   `component` or `null`); a `new_objects` event says when more appear.
-4. `BTHome.AddSensor { config: { addr, obj_id, idx, name } }` for each value VESTA shows (window,
-   motion, temperature, humidity; the battery comes with the sensor).
+1. **Looking.** Every Shelly device of the home that can listen (Pro, Gen3, Gen4; a Plus is never
+   asked) is asked who it is (without its password: a device answers that without one), which
+   sensors it already has (`Shelly.GetComponents`), and then to look for sensors nearby for 30 s:
+   `BTHome.StartDeviceDiscovery`, sent on a push channel of its own, because the
+   `device_discovered` events come only that way ("notifications cannot be received over HTTP").
+   That is one more of the device's six channels, for about 35 s. A device that asked for HTTPS
+   when it was added is looked and paired through over HTTPS and `wss://`, to its pinned key
+   only, like everything else VESTA sends it. The person presses the sensor's
+   button meanwhile (a door sensor: opens and closes the door). **Never asked**: a device set up
+   to be watched only (`read_only`) or read now and then (`"push": false`), one saved without its
+   own id, and one that answers with another id.
+2. **The list.** Each sensor heard, once, through the device that hears it best (`rssi`), the
+   strongest first (the one being pressed is usually nearest, a neighbour's last):
+   - **ready**: a known model (door/window, motion, H&T), unencrypted; or one already paired with
+     any device of the home that looked, but not in the home yet (it is then carried on with that
+     device, never paired with a second one);
+   - **already here**: its address is in the home (shown with the home's name for it);
+   - **not supported yet**, each with a sentence (`FoundThing.note`, English and Spanish) saying
+     why and what to do: **locked with a code** ("It is locked with a code. Pair it once with the
+     Shelly app, then find it here with “Shelly”."); a **button** ("VESTA cannot show its presses
+     yet"); a kind VESTA does not know.
+3. **Pairing what was chosen.** First, who answers at the device's address, again: minutes may
+   have passed, and nothing is written unless it is still the device chosen; every answer while
+   pairing must carry that device's id. Then `BTHome.AddDevice` on that device (the id it reports
+   for the new sensor must be a new one, 200–299); then which values the sensor
+   has sent (`BTHomeDevice.GetKnownObjects`, asked again for up to 10 s while it has said nothing,
+   else the values its model is documented to send); then `BTHome.AddSensor` for each value VESTA
+   shows. Its entry is the same as when it is found with "Shelly" (`{ "blu": … }`), and the
+   device's own driver hears it from then on (its settings changed: it reads which sensor is
+   which again within 2 s, and at once the first time).
 
-What the household would do, in plain words: *"Add a sensor" → "Press the sensor's button for
-a moment so it sends a signal" (a door sensor: open and close the door) → the list of sensors
-heard nearby, the strongest first → choose one, name it, choose its room → done.* What it needs
-before it can be built:
+**Never a sensor nobody can see.** A pairing that stops halfway is undone when nothing of it
+reports yet: `BTHome.DeleteDevice`, only for a sensor this pairing added, and only after the
+device confirms that component is the chosen sensor's (it reads which sensor is which first). If
+that fails too (the device stopped answering), the sensor stays paired and **pairing it again
+carries it on**: it is listed as ready, nothing is added twice, only its missing values are. A
+sensor already paired with a device (in the Shelly app, or by a pairing that stopped) is never
+removed. Each pairing runs as a task of its own, so one that has started always ends, undo
+included, even if the Hub stops waiting (it waits 90 s); the add starts no new pairing after 60 s,
+and the ones left are added by doing it again.
 
-- **The closed list grows by four writing requests** (`BTHome.StartDeviceDiscovery`,
-  `BTHome.AddDevice`, `BTHome.AddSensor`, and `BTHome.DeleteDevice` to undo a half-done add), the
-  first requests VESTA would ever send that change a Shelly device's settings: [decision
-  3](#decisions-for-the-owner).
-- The account flow listens to the device's WebSocket for the discovery events (today it only uses
-  HTTP), with the device's password when it has one.
-- **An encrypted sensor still needs Shelly's app**, to set its passkey and read its key; VESTA
-  would then have to ask the household for a 32-digit hex key, the one secret it never handles
-  today. Recommended: VESTA adds only unencrypted sensors and says so.
-- Only devices of the home that hear Bluetooth (Pro, Gen3, Gen4) are offered for it.
+**Only the pairing can send these.** The four requests carry a token (`blu::pairing::Pairs`) only
+that module can make, so the compiler keeps the rest of the crate (the device's own driver, the
+search) from ever sending them; a test also reads every other source file to catch one named by
+mistake.
 
-It is not built: it is the larger half (a new WebSocket flow, partial failures, a policy change),
-it cannot be checked without a device, and the reading half is useful on its own (sensors paired
-in Shelly's app, today's way). **Until it is, pairing a BLU sensor with a device takes Shelly's
-app or the device's own web page, once per sensor** — a real cost for "no app, no account": the
-Shelly app can pair over Bluetooth from the phone without a Shelly cloud account (unverified,
-below), but it is one more app for the installer.
+**Encrypted sensors are never paired here.** The device needs the sensor's key, which only
+Shelly's app can read from the sensor; VESTA never asks for it, keeps it or logs it. Such a
+sensor is paired once with the Shelly app, then found with "Shelly" like any other.
+
+What the panel's flow will need on the new design (each state, its sentences in English and
+Spanish): [`capabilities.md`](../../../docs/architecture/capabilities.md#pairing-a-new-sensor-on-screen-to-build).
 
 ### Decisions for the owner
+
+**Decided by the owner on 2026-12-01, as recommended** (all six).
 
 1. **How long a sensor may stay silent** before it shows as not responding (table above):
    twice its documented longest silence plus ten minutes, so 12 h 10 min for a door/window sensor
@@ -537,7 +574,8 @@ below), but it is one more app for the installer.
    device that came along, when the screens are built.*
 3. **Writing to a device to pair sensors from the panel** (above): four new requests in the
    closed list that change a device's settings. *Recommended: yes, for unencrypted sensors only,
-   in its own pull request, with a reviewer.*
+   in its own pull request, with a reviewer.* Built: [pairing a new sensor from the
+   panel](#pairing-a-new-sensor-from-the-panel).
 4. **Low battery at 20 %**, the threshold already used for robot vacuums. Coin cells drop fast at
    the end; Shelly does not document a threshold. *Recommended: as built.*
 5. **Button presses, light level and tilt**: not shown until `vesta-core` has a capability for
@@ -547,7 +585,7 @@ below), but it is one more app for the installer.
    Responding and not responding are right regardless (the driver dates every reading); the
    words "Last heard 3 h ago" need a small `vesta-core` addition so a driver can say when its
    device was last heard ([`capabilities.md`](../../../docs/architecture/capabilities.md#sensors-on-screen-to-build)).
-   *Recommended: add it with the sensor's tile.*
+   *Recommended: add it with the sensor's tile.* Decided: yes; it is the next pull request.
 
 ## Sources
 
@@ -676,6 +714,26 @@ with 2.0.0):
     Hub's 5 s.
 23. **`wss://` with digest**: that the WebSocket's `auth` object works the same over TLS.
 
+Pairing from the panel (built from the documentation's BTHome pages and examples only):
+
+24. **The discovery's events reach the channel that asked**: `BTHome.StartDeviceDiscovery` sent
+    on a WebSocket, its `device_discovered` and `discovery_done` events as `NotifyEvent` frames on
+    that WebSocket, and a protected device signing that channel in like any other.
+25. **`encrypted` in `device_discovered`** tells a locked sensor apart (a sensor that does not
+    say is treated as locked), and `shelly_mfdata.model_id` carries the BLU table's ids.
+26. **`BTHomeDevice.GetKnownObjects` right after `BTHome.AddDevice`**: whether the values the
+    sensor sent during the look are already known, or only after its next packet (VESTA asks again
+    for 10 s, then adds the values its model is documented to send).
+27. **`BTHome.AddSensor` for a value not known yet** is accepted, and the value appears when the
+    sensor next sends it.
+28. **`BTHome.DeleteDevice`** also removes the device's `bthomesensor` components, or leaves them
+    (VESTA only deletes a device none of whose values it has added).
+29. **A sensor heard by a device it is not paired with**: that `device_discovered` lists sensors
+    already paired with another device of the home (VESTA then carries on with the one it is
+    paired with).
+30. **Looking does not disturb the device**: its own relay and the sensors it already hears keep
+    working during the 30 s active scan.
+
 ## Tests
 
 All against pretend devices on loopback (`src/mock.rs`): they answer `POST /rpc` and the WebSocket
@@ -724,7 +782,8 @@ back, and change state by themselves.
 - `tests/password_never_logged.rs` (feature `mock`): the whole log, captured, never holds the
   password (over plain HTTP and over HTTPS, found by the search and running), nor a sensor's
   encryption key, even from a device that shows it; the key never reaches the sensor's entry; a
-  changed key and a device asking for HTTPS without a key are said in the log in the words above.
+  changed key and a device asking for HTTPS without a key are said in the log in the words above;
+  and pairing a sensor through a protected device logs neither.
 - `tests/mdns.rs`: real multicast DNS (on a port of its own) in one process with a long-lived
   daemon standing in for the home's own announcement: searches find the device (and leave out a
   Gen1 one), two at once each run their own daemon, and the home's announcement outlives them.
@@ -740,7 +799,20 @@ back, and change state by themselves.
 - `crates/vesta-drivers/tests/shelly_blu_hub.rs`: a real Hub, a pretend device that hears a door
   and a motion sensor found, the door added (its device comes along), heard closed, then seen
   opening over the WebSocket; its entry saved without a key; nothing a client received says how
-  it is reached.
+  it is reached. And pairing through the Hub's session API: a device already in the home looks,
+  the locked door is listed with its sentence, the new H&T is paired, added, and its temperature
+  seen over the WebSocket.
+- `src/blu/pairing.rs`, `src/rpc.rs`: the documentation's `device_discovered` and
+  `discovery_done` examples, `added` and `GetKnownObjects` answers, which devices can listen, the
+  four pairing requests' frames, and that no file but the pairing builds them.
+- `src/tests.rs`, pairing: through a protected device (the H&T paired with its two values, the
+  locked door never, only the closed list sent, then heard by the device's own driver); a pairing
+  undone when its values cannot be added, left paired when it cannot even be undone, and carried
+  on the next time without a second add; a sensor that has not spoken yet getting its documented
+  values; nothing in the home that can listen (a Plus plug is never asked to look); a device
+  watched only, read now and then, or saved without its id never asked; another device at the
+  address never written to; a sensor carried on with the device it is paired with; pairing
+  through a device that asked for HTTPS (nothing plain).
 
 ## Trying it without hardware
 
@@ -756,7 +828,12 @@ factory with firmware 2.0.0 or later (HTTPS with a key of its own on a second po
 redirected there), which the panel's search pins.
 
 **Sensors without buying anything**: `--kind gateway` is a 1PM Mini Gen3 that hears a door/window
-sensor ("Front door") and a motion sensor ("Hallway motion"). With a hub running a home folder
-(`cargo run -p vesta-hubd -- --home <DIR> --ui web/dist`), Settings → "Connect an app" →
-**Shelly** lists the device and both sensors; add them, then type in the example's terminal:
-`door` (opens, then closes, the door), `motion`, `still`, `quit`.
+sensor ("Front door") and a motion sensor ("Hallway motion"), and has two more nearby that are not
+paired yet: an H&T, and a door sensor locked with a code.
+
+1. With a hub running a home folder (`cargo run -p vesta-hubd -- --home <DIR> --ui web/dist`),
+   Settings → "Connect an app" → **Shelly** lists the device and its two sensors; add them, then
+   type in the example's terminal `door` (opens, then closes, the door), `motion` or `still`.
+2. Then "Connect an app" → **Shelly BLU** looks for new sensors through that device: the H&T can
+   be paired (type `ht` to make it speak once it is), the locked door says why it cannot. `quit`
+   stops the example.

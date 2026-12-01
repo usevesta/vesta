@@ -187,13 +187,13 @@ fn every_capabilities_md_json_example_round_trips() {
     assert_eq!(seen.command_result, 1, "{seen:?}");
     assert_eq!(seen.event, 1, "{seen:?}");
     assert_eq!(seen.state, 2, "{seen:?}");
-    assert_eq!(seen.availability, 1, "{seen:?}");
+    assert_eq!(seen.availability, 2, "{seen:?}");
     assert_eq!(seen.dashboard_changed, 1, "{seen:?}");
     assert_eq!(seen.device_config, 1, "{seen:?}");
     assert_eq!(seen.rooms, 1, "{seen:?}");
     assert_eq!(
         blocks.len(),
-        16,
+        17,
         "new JSON example in capabilities.md: classify it here"
     );
 }

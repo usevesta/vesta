@@ -47,12 +47,15 @@ fn files() -> Option<Vec<String>> {
         return None;
     }
     let list = String::from_utf8(out.stdout).ok()?;
-    Some(
-        list.split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
+    let mut files: Vec<String> = list
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // During a merge, a file with conflicts is listed once per stage.
+    files.sort();
+    files.dedup();
+    Some(files)
 }
 
 /// Each file's path and bytes, skipping what cannot be read (a tracked file
