@@ -1,7 +1,9 @@
 /**
  * The doorbell on a phone with VESTA on screen, against a real `vesta-hubd
- * --dev`: its simulated doorbell rings by itself 180 s after the hub
- * starts (`demo-config.json`, `ring_every_sec`), and the phone's notice
+ * --dev`: its simulated doorbell rings by itself, every 10 s on the hub this
+ * test starts (`VESTA_SIM_RING_EVERY_SEC`; the demo's own `ring_every_sec`
+ * in `demo-config.json` is 180 s, which a hub already running at
+ * `VESTA_HUB_URL` keeps), and the phone's notice
  * (`src/phone/doorbell.ts`, the logic behind the sheet) takes it from the
  * same WebSocket messages a phone's page gets through the link (here
  * straight from the hub); its button's action opens the door linked to the
@@ -32,7 +34,12 @@ import {
   type PageVisibility,
 } from '@/phone/doorbell'
 
-/** The simulated doorbell's first ring comes 180 s after the hub started. */
+/** The simulated doorbell rings this often on the hub this test starts. */
+const RING_EVERY_SEC = 10
+/**
+ * The first ring comes `RING_EVERY_SEC` after the hub started (180 s on a hub
+ * already running at `VESTA_HUB_URL`); the wait ends as soon as it does.
+ */
 const RING_WAIT_MS = 200_000
 const NO_WAKE_SIGNALS = { subscribe: () => () => undefined }
 /** No page here: always on screen. */
@@ -69,7 +76,7 @@ function overlay(): DoorbellOverlay {
 }
 
 beforeAll(async () => {
-  hub = await startHub()
+  hub = await startHub({ env: { VESTA_SIM_RING_EVERY_SEC: String(RING_EVERY_SEC) } })
   dashboard = await fetchDashboard({ baseUrl: hub.baseUrl })
   home = decodeHomeInfo(await (await hub.fetch(`${hub.baseUrl}/api/v1/home`)).json())
   store = createDeviceStore()
