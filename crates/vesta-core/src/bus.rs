@@ -105,6 +105,7 @@ mod tests {
         BusEvent::Availability(AvailabilityChange {
             device_id: DeviceId::new("hall_relay").unwrap(),
             online,
+            last_seen: None,
         })
     }
 

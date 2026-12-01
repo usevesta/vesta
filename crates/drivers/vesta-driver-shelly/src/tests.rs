@@ -1383,6 +1383,45 @@ async fn finds_sensors_heard_by_devices() {
     let _ = BUTTON;
 }
 
+#[tokio::test]
+async fn a_sensor_says_when_it_was_last_heard() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    // Heard a minute ago, by the device's stamp: not when the Hub read it.
+    let BusEvent::Availability(first) = door
+        .until(|event| matches!(event, BusEvent::Availability(_)))
+        .await
+    else {
+        unreachable!();
+    };
+    assert!(first.online);
+    let heard = first.last_seen.expect("when it was heard").as_second();
+    #[allow(clippy::cast_possible_truncation)]
+    let ago = crate::blu::unix_now() as i64 - heard;
+    assert!((55..=70).contains(&ago), "heard {ago} s ago");
+    // Heard anew: the Hub is told.
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.until(|event| {
+        matches!(event, BusEvent::Availability(change)
+            if change.online && change.last_seen.is_some_and(|at| at.as_second() > heard))
+    })
+    .await;
+    // Not responding: when it was last heard is still told.
+    mock.set_away(true);
+    gateway.online(false).await;
+    door.until(|event| {
+        matches!(event, BusEvent::Availability(change)
+            if !change.online && change.last_seen.is_some_and(|at| at.as_second() > heard))
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Devices that ask for HTTPS (factory firmware 2.0.0 and later)
 // ---------------------------------------------------------------------------
@@ -1887,4 +1926,36 @@ async fn an_entry_without_a_key_is_not_followed_to_something_else() {
     }
     assert!(impostor.calls().is_empty(), "{:?}", impostor.calls());
     assert!(real.calls().is_empty(), "{:?}", real.calls());
+}
+
+#[tokio::test]
+async fn a_sensor_is_heard_through_a_device_that_asked_for_https() {
+    let mock = MockShelly::start(MockDevice::gateway().factory_2())
+        .await
+        .unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        pinned_config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    gateway.online(true).await;
+    let BusEvent::Availability(first) = door
+        .until(|event| matches!(event, BusEvent::Availability(_)))
+        .await
+    else {
+        unreachable!();
+    };
+    assert!(first.online && first.last_seen.is_some());
+    door.state("main", contact(false)).await;
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.state("main", contact(true)).await;
+    // Which sensor is which was read over HTTPS too; nothing went plain.
+    assert!(
+        mock.calls()
+            .iter()
+            .any(|call| call.channel == "https" && call.method == "Shelly.GetComponents")
+    );
+    assert_eq!(plain_calls(&mock), 0, "{:?}", mock.calls());
 }
