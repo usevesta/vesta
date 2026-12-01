@@ -34,6 +34,8 @@ fn main() {
         "phone_invitation_open",
         "phone_invitation_join",
         "phone_invitation_dismiss",
+        "phone_radio_lend",
+        "phone_radio_stop",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .unwrap_or_else(|error| panic!("tauri-build failed: {error:#}"));

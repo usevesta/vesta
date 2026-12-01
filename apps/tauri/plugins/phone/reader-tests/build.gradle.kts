@@ -31,10 +31,11 @@ configure<KotlinJvmProjectExtension> {
         jvmTarget.set(JvmTarget.JVM_17)
         allWarningsAsErrors.set(true)
     }
-    // Only the reader itself: the rest of the plugin is Android.
+    // Only the reader itself and the radio's rules: the rest of the plugin
+    // is Android.
     sourceSets.getByName("main").kotlin.apply {
         setSrcDirs(listOf("../android/src/main/java"))
-        include("QrReader.kt")
+        include("QrReader.kt", "RadioRules.kt")
     }
 }
 

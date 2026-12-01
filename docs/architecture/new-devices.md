@@ -1,6 +1,6 @@
 # Adding something new: a device out of its box
 
-Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) step 3 (the borrowed radio over the link, #91: [as built](#the-borrowed-radio-as-built-step-3)) and steps 4a and 4b (Shelly's flow up to joining the Wi-Fi, #92, then saved first and protected; not offered yet: [as built](#shellys-flow-as-built-step-4a)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
+Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) step 3 (the borrowed radio over the link, #91: [as built](#the-borrowed-radio-as-built-step-3)) and steps 4a and 4b (Shelly's flow up to joining the Wi-Fi, #92, then saved first and protected; not offered yet: [as built](#shellys-flow-as-built-step-4a)) are built, and so is step 5 for Android (the phone's radio, compiled and tested without a phone, never run on one yet: [as built](#the-phones-radio-as-built-step-5-android)); nothing a household can use exists before the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
 
 ## Why this needs a design
 - **Today the panel adds Shelly devices that are already on the home's Wi-Fi** ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md), "Adding devices from the panel"): it listens for them on the home network, asks a password only when one is set, and lists what it found. A device out of its box is not on the Wi-Fi. Getting it there is done today with Shelly's app or the device's own page, and that is the missing step.
@@ -498,7 +498,7 @@ The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It li
   - the lending ends with the session.
 
 **Not yet:**
-- the app's side (`radio_lend`, `radio_stop`, the Bluetooth plugin: step 5);
+- the app's side (`radio_lend`, `radio_stop`, the Bluetooth plugin): built for Android in [step 5](#the-phones-radio-as-built-step-5-android), iOS later;
 - a flow that uses the radio (Shelly's: step 4);
 - the wall tablet's own Bluetooth (later).
 
@@ -573,6 +573,48 @@ It is **not offered**: no provider list has it. It hands over the entry the way 
   - offering the provider.
 
   They come with the phone's radio (step 5) and the screens. Today's panel would list it as an app to connect and could not start it.
+
+### The phone's radio as built (step 5, Android)
+**Compiled, not run on a phone.** The Kotlin compiles into the app's debug APK, the Rust lints for Android, and the tests below pass; nothing has touched a real phone's Bluetooth, and nothing can be felt on the emulator. The [Unverified](#unverified-without-real-hardware) list says what a phone must show (items 21 to 23).
+
+**The page's two commands** (`apps/tauri/src-tauri/src/phone/radio.rs`), granted on Android only:
+- `phone_radio_lend(home, session, ask)`:
+  - Android's own question first with `ask`, when Bluetooth may not be used yet;
+  - then the link's `radio::lend` with this phone's key for that home;
+  - the answer is plain (`RadioLend`, exported to the page): lent, ask, refused, off, unavailable, not at home, not taken, busy, unreachable, or stopped (the app left the screen while the home was taking it).
+- `phone_radio_stop`: stops lending, and answers once the device is let go.
+
+One lending at a time: a new one stops the last first. It also stops when the flow ends (the home hangs up) and when the app leaves the screen. Not on Android: "unavailable".
+
+**The Bluetooth itself** (the phone plugin: `Radio.kt`, its rules in `RadioRules.kt`), called from Rust only, never from the page:
+- **Permissions without location.**
+  - Android 12 and later: `BLUETOOTH_SCAN` with `neverForLocation`, and `BLUETOOTH_CONNECT`.
+  - Android 11 and older: `BLUETOOTH`, `BLUETOOTH_ADMIN` and `ACCESS_FINE_LOCATION`, each capped at API 30, as Android's "Bluetooth permissions" page says. Those phones cannot scan without it.
+  - Bluetooth is not required: a phone without it installs and works the same.
+
+  The merged manifest of the built APK was read to confirm all of this.
+- **Never pairs.**
+  - A device the phone is already bonded with is refused.
+  - An operation that fails for want of authentication, authorization or encryption (GATT 5, 8 and 15, and 137, Android's own code for a failed authentication, which its documentation does not list) is refused and the device let go.
+  - A bond starting with the device, however it started, lets the device go. It is checked before and after every operation, and by Android's bond broadcast. The receiver is exported, because "Broadcasts overview" says a not-exported one never hears Bluetooth's. Only the system sends that broadcast, and a forged one could only make the phone let go.
+- **The link's limits again, on its own side:**
+  - one device at a time;
+  - at most 512 bytes an operation;
+  - scans of at most 30 s, filtered by the flow's ids and services on Android's side too;
+  - 10 s for each step, after which the device is let go, so a late answer cannot answer the next operation.
+- **Only while on screen.** When Android pauses the app (another app, the phone locked), any scan ends, the device is let go, and Rust stops lending. An operation that arrives while the app is off the screen is refused.
+- **Never logged:** only operation kinds, sizes and counts. Android's handle for a device (its address) stays on the phone; the link gives the home ids of its own.
+
+**Tests:**
+- `RadioRules` on the JVM (`reader-tests`, CI's Kotlin job): standard UUIDs told from vendor ones, the pairing statuses, bond states, the scan filter, sizes and times.
+- The plugin's answers read as the Kotlin side writes them.
+- The app on a real home on loopback: lent to the flow it names, stopped by the page and heard by the home, stopped while the home was taking it, a new one letting the last go, and a home that does not take it.
+- The permission lists: the radio's commands on Android only.
+
+**Not yet:**
+- notifications (`subscribe`): refused on Android for now, because no flow uses them (Shelly's framing reads);
+- iOS: CoreBluetooth in the plugin's Swift, the same rules, and `NSBluetoothAlwaysUsageDescription` in `Info.ios.plist`. Until then the commands answer "unavailable" there, as on a computer;
+- the screens that call the commands (step 6).
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
@@ -757,6 +799,15 @@ A first real device must confirm (step 0 asks most of it), and the driver's READ
     - neither is whether a pause is needed between the length and the request.
 
     The driver's README, unverified 31 to 36, has these, with how the probe answers each.
+21. **Android's pairing prompt.** A device that answers "insufficient authentication" may make Android's own Bluetooth start pairing, and show its prompt, before the app hears anything. The plugin lets go as soon as a bond starts and never accepts one. Only a real phone shows whether the prompt flashes up, and whether letting go leaves no bond behind.
+22. **The phone's radio on a real phone, end to end:**
+    - Android 12 and later ask nothing about location;
+    - older ones ask for location, and need it switched on;
+    - a scan filtered by a manufacturer id with empty data hears every device of that id (Android's documentation does not say);
+    - the MTU each phone gets;
+    - writes with response within the 10 s each step allows;
+    - a scan ending, and the device let go, when the phone is locked or the person switches apps.
+23. **How often Android lets an app start a scan.** It is known to quietly return nothing to an app that starts scans too often; this is not in Android's documentation. The Shelly flow scans twice per device, seconds apart. Someone tapping "try again" quickly might see "nothing near".
 
 ## Sources: what was verified and where
 Read on 2026-12-01. Nothing was sent to any Shelly device or service; documentation was read on the web.
@@ -770,7 +821,7 @@ Read on 2026-12-01. Nothing was sent to any Shelly device or service; documentat
   - General → **Authentication** (what is protected and what is not: MQTT, UART, outbound WebSocket, `Shelly.GetDeviceInfo`; `ha1`; nonces and brute-force protection in 2.0.0), **RPC Channels**, **mDNS**, **Setting up HTTPS** ("Devices that were updated to firmware 2.0.0+ … serve only plain HTTP by default"; port 80 "will redirect all requests to HTTPS when enhanced_security is enabled"; a mismatched certificate and key fall back to plain HTTP; removing a user's certificate restores the factory one), **Firmware Update Policy** (the Gen2 devices frozen at 1.7.x), and the **changelog** (1.7.5 on 2026-03-12 "Introduce Secure provisioning"; 2.0.0 on 2026-07-13, its "Security" list; 2.2.0 and 2.2.1 on the renamed ids);
   - the BLU devices' "Common features" page (`docs-ble/common`): manufacturer data "in scan response" with Allterco's id `0x0BA9`, its blocks (flags, MAC, model) and flag bits. It documents Shelly's battery sensors; that Gen2+ devices use the same blocks is confirmed by the Sys page only for the flags block.
 - **Shelly Knowledge Base**, "Communicating with Shelly Devices via Bluetooth Low Energy (BLE) Using RPC" (`kb.shelly.cloud`): the GATT service and characteristics' UUIDs, the 4-byte big-endian length on TX control, the chunked reads, the frames.
-- **Android developers:** "Bluetooth permissions" (`BLUETOOTH_SCAN`, `neverForLocation` and the filtered beacons, `BLUETOOTH_CONNECT`, location on Android 11 and lower, the Companion Device Manager); "Wi-Fi permissions" (`NEARBY_WIFI_DEVICES`; scans still need location); `WifiInfo` (the SSID needs the same permissions as scan results); `WifiConfiguration.preSharedKey` ("just a `*`"); `WifiManager.getConfiguredNetworks` (empty for apps, Device Owner exempt); "Wi-Fi Network Request API" (`WifiNetworkSpecifier`: a dialog, no internet).
+- **Android developers:** "Bluetooth permissions" (`BLUETOOTH_SCAN`, `neverForLocation` and the filtered beacons, `BLUETOOTH_CONNECT`, location on Android 11 and lower, `maxSdkVersion` 30 for the old ones, the Companion Device Manager); "Broadcasts overview" (a `RECEIVER_NOT_EXPORTED` receiver gets "some system broadcasts … but not broadcasts from the highly privileged apps", Bluetooth named among them); `BluetoothGatt` (`GATT_INSUFFICIENT_AUTHENTICATION` 5, `_AUTHORIZATION` 8, `_ENCRYPTION` 15; `BLUETOOTH_CONNECT` for its operations); "Wi-Fi permissions" (`NEARBY_WIFI_DEVICES`; scans still need location); `WifiInfo` (the SSID needs the same permissions as scan results); `WifiConfiguration.preSharedKey` ("just a `*`"); `WifiManager.getConfiguredNetworks` (empty for apps, Device Owner exempt); "Wi-Fi Network Request API" (`WifiNetworkSpecifier`: a dialog, no internet).
 - **Apple developer documentation:** `NEHotspotNetwork.fetchCurrent` (the entitlement, and location access, a hotspot configuration, a VPN or DNS settings); `NSBluetoothAlwaysUsageDescription`; `CBPeer.identifier` (a UUID the system assigns); `NEHotspotConfigurationManager` (the person's approval).
 - **This repository:** the Shelly driver (`src/http.rs`, `src/account.rs`, its README), `crates/vesta-core/src/account.rs`, `crates/vesta-hub/src/auth.rs`, `web/src/accounts/` (`AccountFlow.tsx`, `logic.ts`), the app's Android manifest and plugins (`apps/tauri/plugins/panel`, `apps/tauri/plugins/phone`: no Bluetooth today), `accounts.md`, `pairing.md`, `invitations.md`, `capabilities.md`, `local-session.md`, `away-from-home.md`.
 

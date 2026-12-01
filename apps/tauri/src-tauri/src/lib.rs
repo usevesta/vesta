@@ -151,6 +151,8 @@ fn try_run() -> anyhow::Result<()> {
         phone::phone_invitation_open,
         phone::phone_invitation_join,
         phone::phone_invitation_dismiss,
+        phone::radio::phone_radio_lend,
+        phone::radio::phone_radio_stop,
     ]);
     let app = builder
         .setup(|app| setup(app).map_err(Into::into))

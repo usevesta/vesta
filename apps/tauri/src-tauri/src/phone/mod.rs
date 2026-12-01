@@ -43,6 +43,7 @@ mod ios;
 mod keys;
 #[cfg(mobile)]
 mod network;
+pub mod radio;
 mod scan;
 pub mod state;
 mod ui;
@@ -67,7 +68,7 @@ use scan::CodeReader;
 use state::{Arrival, Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 17] = [
+pub const COMMANDS: [&str; 19] = [
     "phone_state",
     "phone_join",
     "phone_show",
@@ -85,7 +86,13 @@ pub const COMMANDS: [&str; 17] = [
     "phone_invitation_open",
     "phone_invitation_join",
     "phone_invitation_dismiss",
+    "phone_radio_lend",
+    "phone_radio_stop",
 ];
+
+/// Lending the phone's Bluetooth to its home (`radio.rs`): granted only
+/// where it exists (Android).
+const RADIO: [&str; 2] = ["phone_radio_lend", "phone_radio_stop"];
 
 /// The app's own scanner's commands (`scan.rs`): granted only where it
 /// exists (Android).
@@ -125,13 +132,18 @@ pub fn permissions() -> Vec<String> {
     } else {
         &[]
     };
-    permissions_with(cfg!(target_os = "android"), system)
+    permissions_with(
+        cfg!(target_os = "android"),
+        system,
+        cfg!(target_os = "android"),
+    )
 }
 
-fn permissions_with(own_scanner: bool, system_scanner: &[&str]) -> Vec<String> {
+fn permissions_with(own_scanner: bool, system_scanner: &[&str], radio: bool) -> Vec<String> {
     COMMANDS
         .iter()
         .filter(|command| own_scanner || !OWN_SCANNER.contains(command))
+        .filter(|command| radio || !RADIO.contains(command))
         .map(|command| format!("allow-{}", command.replace('_', "-")))
         .chain(
             system_scanner
@@ -189,6 +201,8 @@ pub struct Phone {
     scans: scan::Scans,
     /// Invitations this phone was handed (`invite.rs`).
     invitations: invite::Invitations,
+    /// Its Bluetooth, lent to a home (`radio.rs`).
+    radio: radio::Lendings,
 }
 
 impl Phone {
@@ -221,6 +235,7 @@ impl Phone {
             view: watch::channel(initial).0,
             scans: scan::Scans::default(),
             invitations: invite::Invitations::default(),
+            radio: radio::Lendings::default(),
         });
         phone.refresh();
         phone

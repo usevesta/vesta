@@ -146,6 +146,45 @@ pub enum SystemReader {
     Ready,
 }
 
+/// Whether the app may use Bluetooth (in the words of the camera's
+/// permission: Tauri's) and whether it is on.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct RadioReady {
+    pub state: CameraPermission,
+    pub on: bool,
+}
+
+/// One advertisement heard; `device` is Android's handle for it, which
+/// stays on the phone (no `Debug`: never in a log).
+#[derive(Clone, Deserialize)]
+pub struct RadioHeard {
+    pub device: String,
+    /// Manufacturer id and its data, base64.
+    pub manufacturer: Vec<(u16, String)>,
+    pub services: Vec<String>,
+    pub rssi: i16,
+}
+
+/// A service of the device connected, with its characteristics.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RadioService {
+    pub uuid: String,
+    pub characteristics: Vec<String>,
+}
+
+/// The device connected: its services, and how much one operation carries.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RadioConnected {
+    pub services: Vec<RadioService>,
+    /// The largest write and read, in bytes.
+    pub mtu: usize,
+}
+
+/// Why a radio operation did nothing: the Kotlin side's code (`gone`,
+/// `out_of_reach`, `timeout`, `refused`, `bluetooth_off`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioCallError(pub String);
+
 #[cfg(target_os = "android")]
 pub use android::Phone;
 
@@ -159,13 +198,18 @@ mod android {
     use tauri::plugin::PluginHandle;
     use tauri::plugin::mobile::PluginInvokeError;
 
-    use super::{CameraPermission, NewTie, NotConfirmed, Scanned, SealError, SystemReader};
+    use super::{
+        CameraPermission, NewTie, NotConfirmed, RadioCallError, RadioConnected, RadioHeard,
+        RadioReady, Scanned, SealError, SystemReader,
+    };
 
     /// `android/src/main/java/PhonePlugin.kt`.
     pub(super) const PACKAGE: &str = "org.usevesta.phone";
     pub(super) const CLASS: &str = "PhonePlugin";
     /// `PhonePlugin.LINK_EVENT`.
     const LINK_EVENT: &str = "link";
+    /// `PhonePlugin.RADIO_EVENT`.
+    const RADIO_EVENT: &str = "radio-stopped";
 
     /// The phone's native side on Android, managed as app state by
     /// [`super::init`]. Each call waits for the Kotlin side: call it off
@@ -473,12 +517,159 @@ mod android {
                 .map(|answer| answer.key)
                 .map_err(seal_error)
         }
+
+        /// Whether the app may use Bluetooth, and whether it is on; with
+        /// `ask`, Android's own question first when it is not allowed yet.
+        pub fn radio_permission(&self, ask: bool) -> Result<RadioReady, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin("radioPermission", RadioPermissionArgs { ask })
+        }
+
+        /// Calls `on_stop` (on Android's main thread: keep it short) when
+        /// the radio was let go because the app left the screen.
+        pub fn watch_radio(
+            &self,
+            on_stop: impl Fn() + Send + Sync + 'static,
+        ) -> Result<(), PluginInvokeError> {
+            let handler = Channel::new(move |_body: InvokeResponseBody| {
+                on_stop();
+                Ok(())
+            });
+            self.0.run_mobile_plugin(
+                "registerListener",
+                RegisterListener {
+                    event: RADIO_EVENT,
+                    handler,
+                },
+            )
+        }
+
+        /// The advertisements heard carrying one of `ids` or `services`.
+        pub fn radio_scan(
+            &self,
+            ids: &[u16],
+            services: &[String],
+            listen_ms: u64,
+        ) -> Result<Vec<RadioHeard>, RadioCallError> {
+            self.0
+                .run_mobile_plugin::<HeardList>(
+                    "radioScan",
+                    RadioScanArgs {
+                        manufacturer_ids: ids,
+                        services,
+                        listen_ms,
+                    },
+                )
+                .map(|answer| answer.heard)
+                .map_err(radio_error)
+        }
+
+        /// Connects to `device` without pairing; its services and MTU.
+        pub fn radio_connect(&self, device: &str) -> Result<RadioConnected, RadioCallError> {
+            self.0
+                .run_mobile_plugin("radioConnect", RadioConnectArgs { device })
+                .map_err(radio_error)
+        }
+
+        /// Writes `bytes` (base64) to a characteristic, with its answer.
+        pub fn radio_write(
+            &self,
+            service: &str,
+            characteristic: &str,
+            bytes: &str,
+        ) -> Result<(), RadioCallError> {
+            self.0
+                .run_mobile_plugin::<Empty>(
+                    "radioWrite",
+                    RadioOpArgs {
+                        service,
+                        characteristic,
+                        bytes: Some(bytes),
+                    },
+                )
+                .map(|_| ())
+                .map_err(radio_error)
+        }
+
+        /// Reads a characteristic (base64).
+        pub fn radio_read(
+            &self,
+            service: &str,
+            characteristic: &str,
+        ) -> Result<String, RadioCallError> {
+            self.0
+                .run_mobile_plugin::<ReadAnswer>(
+                    "radioRead",
+                    RadioOpArgs {
+                        service,
+                        characteristic,
+                        bytes: None,
+                    },
+                )
+                .map(|answer| answer.bytes)
+                .map_err(radio_error)
+        }
+
+        /// Lets the device go, and ends a scan.
+        pub fn radio_close(&self) {
+            let _ = self.0.run_mobile_plugin::<Empty>("radioClose", ());
+        }
+    }
+
+    /// An answer with nothing in it.
+    #[derive(Deserialize)]
+    struct Empty {}
+
+    #[derive(Serialize)]
+    struct RadioPermissionArgs {
+        ask: bool,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RadioScanArgs<'a> {
+        manufacturer_ids: &'a [u16],
+        services: &'a [String],
+        listen_ms: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct HeardList {
+        heard: Vec<RadioHeard>,
+    }
+
+    #[derive(Serialize)]
+    struct RadioConnectArgs<'a> {
+        device: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct RadioOpArgs<'a> {
+        service: &'a str,
+        characteristic: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes: Option<&'a str>,
+    }
+
+    #[derive(Deserialize)]
+    struct ReadAnswer {
+        bytes: String,
+    }
+
+    fn radio_error(error: PluginInvokeError) -> RadioCallError {
+        match error {
+            PluginInvokeError::InvokeRejected(response) => {
+                RadioCallError(response.message.unwrap_or_default())
+            }
+            _ => RadioCallError("gone".to_owned()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraPermission, Scanned, SealError, SystemReader};
+    use super::{CameraPermission, RadioConnected, RadioHeard, RadioReady};
+    use super::{Scanned, SealError, SystemReader};
 
     /// What `PhonePlugin.kt` rejects with.
     #[test]
@@ -537,5 +728,29 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_str::<SystemReader>(json).unwrap(), state);
         }
+    }
+
+    /// What `PhonePlugin.kt`'s radio commands answer, as its JSArray and
+    /// JSObject write it.
+    #[test]
+    fn the_radio_answers_read_as_the_kotlin_side_writes_them() {
+        let ready: RadioReady =
+            serde_json::from_str(r#"{"state":"prompt-with-rationale","on":true}"#).unwrap();
+        assert_eq!(ready.state, CameraPermission::PromptWithRationale);
+        assert!(ready.on);
+        let heard: Vec<RadioHeard> = serde_json::from_str(
+            r#"[{"device":"00:00:5E:00:53:01","manufacturer":[[2985,"AQID"]],
+                "services":["5f6d4f53-5f52-5043-5f53-56435f49445f"],"rssi":-61}]"#,
+        )
+        .unwrap();
+        assert_eq!(heard[0].manufacturer, [(0x0BA9, "AQID".to_owned())]);
+        assert_eq!(heard[0].rssi, -61);
+        let connected: RadioConnected = serde_json::from_str(
+            r#"{"services":[{"uuid":"5f6d4f53-5f52-5043-5f53-56435f49445f",
+                "characteristics":["5f6d4f53-5f52-5043-5f64-6174615f5f5f"]}],"mtu":244}"#,
+        )
+        .unwrap();
+        assert_eq!(connected.services[0].characteristics.len(), 1);
+        assert_eq!(connected.mtu, 244);
     }
 }

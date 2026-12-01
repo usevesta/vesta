@@ -9,6 +9,31 @@
          install; no question is asked. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
+    <!-- Lending this phone's Bluetooth to its home for "Something new"
+         (Radio.kt): looking for and connecting to a new device next to the
+         person, while that flow is on screen. Never used to find where the
+         phone is (`neverForLocation`). Android 11 and older can only look
+         for things nearby with location, so it is asked there only. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="31" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+    <!-- Bluetooth is never required: a phone without it joins and uses its
+         home all the same. -->
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+
     <!-- A camera is never required: a wall tablet (the same app with the
          home inside) has no use for one, and a phone without one still
          joins from a link. Tauri's barcode-scanner plugin requires one

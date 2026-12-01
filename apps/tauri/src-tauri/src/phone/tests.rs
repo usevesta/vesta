@@ -15,6 +15,10 @@ use vesta_link::proxy::{PhoneProxy, ProxyOptions, Retry, UiFiles};
 use vesta_link::{EndpointId, SecretKey};
 use vesta_link::{LinkHost, LinkOptions};
 
+use vesta_core::account::{RadioError, RadioFilter};
+use vesta_link::radio::{Heard, Radio, RadioLink};
+
+use super::radio::RadioLend;
 use super::scan::{CodeReader, Read, SystemReader};
 use super::state::{Camera, CameraAccess, HomeLink, JoinOutcome, JoinStatus, PhoneState, Scan};
 use super::{Phone, PhoneError, Settings};
@@ -327,20 +331,22 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     ];
     // A computer: no camera at all.
     let computer: Vec<&str> = common.iter().chain(&invitations).copied().collect();
-    assert_eq!(super::permissions_with(false, &[]), computer);
+    assert_eq!(super::permissions_with(false, &[], false), computer);
     // Android: the app's own scanner, and of the system's only a scan and
     // its cancel (the camera permission is the app's).
-    let android = super::permissions_with(true, &super::ANDROID_SYSTEM_SCANNER);
+    // Android: lending its Bluetooth to the home, too (`radio.rs`).
+    let android = super::permissions_with(true, &super::ANDROID_SYSTEM_SCANNER, true);
     let expected: Vec<&str> = common
         .iter()
         .chain(&own_scanner)
         .chain(&invitations)
         .copied()
+        .chain(["allow-phone-radio-lend", "allow-phone-radio-stop"])
         .chain(["barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"])
         .collect();
     assert_eq!(android, expected);
     // iOS: the system's scanner only, as before.
-    let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
+    let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER, false);
     assert_eq!(&ios[..9], common);
     assert_eq!(&ios[9..13], invitations);
     assert_eq!(ios.len(), 18);
@@ -360,7 +366,7 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     } else if cfg!(target_os = "ios") {
         ios
     } else {
-        super::permissions_with(false, &[])
+        super::permissions_with(false, &[], false)
     };
     assert_eq!(here, expected_here);
 }
@@ -676,4 +682,126 @@ async fn a_scan_ends_when_cancelled_even_before_the_camera_is_up() {
     let broken = FakeReader::new(SystemReader::Absent, Some(Read::Failed));
     assert_eq!(phone.scan(broken, false).await, Scan::Failed);
     assert_eq!(phone.state().join, JoinStatus::Idle, "nothing was joined");
+}
+
+/// A phone's Bluetooth that hears nothing and reaches nothing.
+struct QuietBluetooth;
+
+#[vesta_core::async_trait]
+impl Radio for QuietBluetooth {
+    async fn scan(
+        &self,
+        _filter: &RadioFilter,
+        _listen: Duration,
+    ) -> Result<Vec<Heard>, RadioError> {
+        Ok(Vec::new())
+    }
+
+    async fn connect(&self, _device: &str) -> Result<Box<dyn RadioLink>, RadioError> {
+        Err(RadioError::OutOfReach)
+    }
+}
+
+/// Plays the Hub: the next radio a phone lends.
+async fn next(
+    radios: &mut tokio::sync::mpsc::Receiver<vesta_core::pairing::LentRadio>,
+) -> vesta_core::pairing::LentRadio {
+    tokio::time::timeout(Duration::from_secs(5), radios.recv())
+        .await
+        .expect("a radio is lent")
+        .expect("the link is up")
+}
+
+/// Lends the quiet Bluetooth to the flow `session` of `home`, in the
+/// background.
+fn lend(
+    phone: &Arc<Phone>,
+    home: &str,
+    session: &str,
+) -> tokio::task::JoinHandle<Result<RadioLend, PhoneError>> {
+    let phone = Arc::clone(phone);
+    let home = home.to_owned();
+    let session = session.to_owned();
+    tokio::spawn(async move {
+        phone
+            .lend_radio(&home, &session, Arc::new(QuietBluetooth))
+            .await
+    })
+}
+
+#[tokio::test]
+async fn lending_the_bluetooth_to_the_home_and_taking_it_back() {
+    let home = TestHome::start("Casa").await;
+    let mut radios = home.host.take_radios().unwrap();
+    let dir = temp_dir("phone");
+    let phone = phone(&dir).await;
+    let id = joined_home(&phone.join(home.code(PhoneRole::Admin).await).await);
+    let filter = || RadioFilter {
+        manufacturer_ids: vec![0x0BA9],
+        services: Vec::new(),
+    };
+
+    assert_eq!(
+        lend(&phone, "0000000000000000", "session-0").await.unwrap(),
+        Err(PhoneError::NotFound)
+    );
+
+    // Lent to the flow it names, until the page stops it.
+    let lending = lend(&phone, &id, "session-1");
+    let lent = next(&mut radios).await;
+    assert_eq!(lent.session(), "session-1");
+    let (radio, lease) = lent.accept(filter()).unwrap();
+    assert_eq!(lending.await.unwrap(), Ok(RadioLend::Lent));
+    assert!(phone.radio.running());
+    assert_eq!(radio.scan(Duration::from_millis(10)).await, Ok(Vec::new()));
+    phone.radio.stop().await;
+    assert!(!phone.radio.running());
+    tokio::time::timeout(Duration::from_secs(5), lease.ended())
+        .await
+        .expect("the home hears it");
+    assert_eq!(
+        radio.scan(Duration::from_millis(10)).await,
+        Err(RadioError::Gone)
+    );
+
+    // Stopped (the app left the screen) while the home was taking it: let
+    // go as soon as it arrives.
+    let lending = lend(&phone, &id, "session-2");
+    let lent = next(&mut radios).await;
+    drop(phone.radio.stop_now());
+    let (radio, lease) = lent.accept(filter()).unwrap();
+    assert_eq!(lending.await.unwrap(), Ok(RadioLend::Stopped));
+    assert!(!phone.radio.running());
+    tokio::time::timeout(Duration::from_secs(5), lease.ended())
+        .await
+        .expect("the home hears it");
+    assert_eq!(
+        radio.scan(Duration::from_millis(10)).await,
+        Err(RadioError::Gone)
+    );
+
+    // A new one lets the last go first.
+    let lending = lend(&phone, &id, "session-3");
+    let (first, first_lease) = next(&mut radios).await.accept(filter()).unwrap();
+    assert_eq!(lending.await.unwrap(), Ok(RadioLend::Lent));
+    let lending = lend(&phone, &id, "session-4");
+    let (_second, _second_lease) = next(&mut radios).await.accept(filter()).unwrap();
+    assert_eq!(lending.await.unwrap(), Ok(RadioLend::Lent));
+    tokio::time::timeout(Duration::from_secs(5), first_lease.ended())
+        .await
+        .expect("the first is over");
+    assert_eq!(
+        first.scan(Duration::from_millis(10)).await,
+        Err(RadioError::Gone)
+    );
+    phone.radio.stop().await;
+
+    // A home that does not take it says so, and nothing runs.
+    let lending = lend(&phone, &id, "session-5");
+    drop(next(&mut radios).await);
+    assert_eq!(lending.await.unwrap(), Ok(RadioLend::NotTaken));
+    assert!(!phone.radio.running());
+
+    home.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
 }
