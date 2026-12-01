@@ -16,6 +16,7 @@ use vesta_link::homes::Homes;
 use vesta_link::proxy::{PhoneProxy, ProxyOptions, Retry, UiFiles};
 use vesta_link::{Clock, Invite, Inviter, LetInOutcome, LinkHost, LinkOptions, MadeInvitation};
 
+use super::log_search::shows_number;
 use super::state::{
     Arrival, Camera, HomeLink, InvitationStep, JoinOutcome, JoinStatus, PhoneState,
 };
@@ -371,9 +372,12 @@ async fn joined_after_the_number_and_then_the_home_as_usual() {
     for secret in vesta_link::testing::secret_forms(&made.link) {
         assert!(!logged.contains(&secret), "the secret was logged");
     }
+    // As read out ("481 273") and as typed ("481273"), standing as a value
+    // of its own: the same six digits inside a time or an id elsewhere in
+    // the log are not the number (`log_search`).
     let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-    assert!(!logged.contains(&number), "the number was logged");
-    assert!(!logged.contains(&digits), "the number was logged");
+    assert!(!shows_number(&logged, &number), "the number was logged");
+    assert!(!shows_number(&logged, &digits), "the number was logged");
 }
 
 /// Every other ending, in the page's words, each forgetting the
