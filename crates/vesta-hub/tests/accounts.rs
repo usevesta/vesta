@@ -799,6 +799,7 @@ impl AccountProvider for SlowApp {
             id: "slow_app".to_owned(),
             name: "Slow app".to_owned(),
             summary: LocalizedText::new("Test", "Prueba"),
+            way: None,
         }
     }
 
@@ -950,6 +951,7 @@ impl AccountProvider for AskingApp {
             id: "asking_app".to_owned(),
             name: "Asking app".to_owned(),
             summary: LocalizedText::new("Test", "Prueba"),
+            way: None,
         }
     }
 

@@ -57,6 +57,14 @@ nothing). `add` then answers with that `ask` instead of `done`. Once it is answe
 when it offers that, the Hub asks the flow again and hands the choice over. Nothing is added
 before that; cancelling or leaving it idle adds nothing.
 
+## Something new
+The same seam adds a device out of its box ([`new-devices.md`](new-devices.md); built so far: the contract and a made-up provider, "Demo device", in `vesta-hubd --dev`):
+- **`way`** on each provider says how it adds things: `account` (absent), `on_network` (Shelly's search, V2C), `new_nearby`, and for Matter later `code` and `shared`. `new_nearby`, `code` and `shared` are started only on the home network (`403 not_at_home` from away); one `new_nearby` at a time per home (`409 one_at_a_time`; the same caller starting again replaces its own).
+- **`new_step`** on the session: a step only something new has (`nearby`, `pick`, `wait`, `wifi`, `stopped`), while `step` is one today's panel already shows (`working` with the same title; `failed` when it stopped). A `pick` is answered with `POST …/answer` (the option's id), a `wait` goes on by itself or with `POST …/skip`, a `wifi` with `POST …/wifi`.
+- **The Wi-Fi is the Hub's**: the password a phone typed is kept in memory only, for that phone, for an hour after its last use, and reused only with `confirmed` (the phone's own face or fingerprint check); never in an answer or a log (`WifiPassword` is redacted and zeroed).
+- **`new_things`** on the session, once it is done: the ids of what it added, for their names and rooms.
+- **The seam** adds `pick`, `wifi`, `attach_radio`/`radio_gone` (a radio lent by a phone, step 3), `saved` (work the Hub runs in a task of its own once the devices are saved, whatever happens to the session) and `cancel` (told before a flow that handed nothing over is dropped), all with defaults, and `AccountProvider::radio_filter`.
+
 ## The flow
 
 ```
@@ -87,6 +95,7 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `POST /api/v1/account-sessions/{id}/answer` | `{ "value": "…" }` | `AccountSession`: the next step, or the same `ask` with `error` if refused · `404 gone` |
 | `POST /api/v1/account-sessions/{id}/skip` | — | `AccountSession`: the next step, without an answer to an `ask` that offers it (`input.skip`; `AccountFlow::skip`) · `422 nothing_to_skip` · `404 gone` |
 | `POST /api/v1/account-sessions/{id}/add` | `{ "things": ["…"] }` | `AccountSession`: `done { added }` or `failed { reason }`, or an `ask` about what was chosen · `404 gone` |
+| `POST /api/v1/account-sessions/{id}/wifi` | `WifiAnswer` | Something new only: the home's Wi-Fi for the device ([above](#something-new)) · `403 not_at_home`, `not_confirmed` · `422 not_asked`, `nothing_kept`, `invalid_request` |
 | `DELETE /api/v1/account-sessions/{id}` | — | `204`, also for an id that names nothing |
 
 | Refusal | When |
@@ -100,6 +109,8 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `422 unknown_thing` | `add` with an id the last `review` did not offer as `ready`. |
 | `422 nothing_to_skip` | `skip` while the step offers no way to go on without an answer. |
 | `503 unavailable` | The Hub could not make a session id or run the request. |
+| `403 not_at_home` | Something new (`new_nearby`, `code`, `shared`), or its Wi-Fi, asked by a phone from away. |
+| `409 one_at_a_time` | Another caller is already adding something new. |
 
 After any refusal the sign-in is as it was. A refused *answer* is not a refusal of the request:
 it comes back as `200` with the `ask` step and its `error`.

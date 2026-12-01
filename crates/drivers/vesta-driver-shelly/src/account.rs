@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::task::{JoinHandle, JoinSet};
-use vesta_core::account::FlowStep;
+use vesta_core::account::{AddWay, FlowStep};
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
     AccountProviderInfo, DeviceConfig, DeviceId, EndpointType, FoundStatus, FoundThing,
@@ -116,6 +116,7 @@ impl AccountProvider for ShellyDevices {
                 "Shelly switches, plugs, dimmers, blinds, energy meters and door, motion and temperature sensors in your home",
                 "Interruptores, enchufes, reguladores, persianas, medidores de energía y sensores de puerta, movimiento y temperatura Shelly de tu casa",
             ),
+            way: Some(AddWay::OnNetwork),
         }
     }
 

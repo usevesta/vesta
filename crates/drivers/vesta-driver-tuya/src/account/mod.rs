@@ -177,6 +177,7 @@ impl AccountProvider for TuyaAccount {
                 "Plugs, switches and robot vacuums you use with the Smart Life or Tuya Smart app",
                 "Enchufes, interruptores y robots aspiradores que usas con la app Smart Life o Tuya Smart",
             ),
+            way: None,
         }
     }
 

@@ -16,16 +16,29 @@
 //!
 //! The internet is used only while the person is signing in. Nothing here
 //! is needed to keep controlling the home afterwards.
+//!
+//! The same seam adds **something new**: a device out of its box, not on
+//! the home's network yet (`docs/architecture/new-devices.md`). A provider
+//! says how it adds things ([`AddWay`]); a new device's flow uses a few
+//! more steps ([`FlowStep::Nearby`], [`FlowStep::Pick`], [`FlowStep::Wait`],
+//! [`FlowStep::Wifi`], [`FlowStep::Stopped`]), talks to the device through a
+//! radio the Hub lends it ([`NearbyRadio`]), receives the home's Wi-Fi as
+//! [`WifiCredentials`] (the Hub owns that step), and may leave work that
+//! must finish once its devices are saved ([`AccountFlow::saved`]).
 
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use zeroize::Zeroizing;
 
 use crate::config::DeviceConfig;
 use crate::device::EndpointType;
+use crate::id::DeviceId;
 use crate::pairing::QrMatrix;
 
 /// Sign-ins in progress at once; starting more drops the oldest.
@@ -53,6 +66,34 @@ impl LocalizedText {
     }
 }
 
+/// How a provider adds things, which also says where the panel offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AddWay {
+    /// Signing in to an app the household uses ("From another app").
+    #[default]
+    Account,
+    /// Finding things already on the home network ("Something already on
+    /// your Wi-Fi").
+    OnNetwork,
+    /// A device out of its box, set up through a radio near it ("Something
+    /// new"). One at a time per home, at home only.
+    NewNearby,
+    /// A device with a code on it or its box (Matter, later). At home only.
+    Code,
+    /// A device another app shares, with a number that app shows (Matter,
+    /// later). At home only.
+    Shared,
+}
+
+impl AddWay {
+    /// The flow takes the home's Wi-Fi or talks to a device near the person:
+    /// only from the home network, never from away.
+    pub const fn at_home_only(self) -> bool {
+        matches!(self, Self::NewNearby | Self::Code | Self::Shared)
+    }
+}
+
 /// An app the household can bring things in from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AccountProviderInfo {
@@ -63,6 +104,16 @@ pub struct AccountProviderInfo {
     /// One line: what comes with it ("Lights, plugs and blinds you use
     /// with this app").
     pub summary: LocalizedText,
+    /// How it adds things. Absent: [`AddWay::Account`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub way: Option<AddWay>,
+}
+
+impl AccountProviderInfo {
+    pub fn way(&self) -> AddWay {
+        self.way.unwrap_or_default()
+    }
 }
 
 /// `GET /api/v1/accounts`.
@@ -195,6 +246,63 @@ pub enum AccountStep {
     },
 }
 
+/// A step only something new has (`docs/architecture/new-devices.md`),
+/// carried in [`AccountSession::new_step`] beside a `step` today's panel
+/// already shows (`working` with the same title, or `failed` when it
+/// stopped). Its own type until the interface's redesign shows them; then
+/// they can join [`AccountStep`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum NewStep {
+    /// Something new: do this next to it. A screen with a radio to lend
+    /// lends it and moves on; one without says to use a phone.
+    Nearby {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+    },
+    /// Something new: which one is it? One choice, closest first, answered
+    /// with its id (`POST …/answer`).
+    Pick {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+        options: Vec<FoundThing>,
+    },
+    /// Something new: the flow watches for something the person does (a
+    /// switch flipped a number of times). The panel keeps asking.
+    Wait {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+        /// Show "Now" this long after this answer arrived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        now_after_ms: Option<u32>,
+        /// A way to do without it ("I can't do that"), with this label
+        /// (`POST …/skip`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        skip: Option<LocalizedText>,
+    },
+    /// Something new: which Wi-Fi the device should use, and its password
+    /// (`POST …/wifi`). Owned by the Hub, the same for every brand.
+    Wifi {
+        networks: Vec<SeenNetwork>,
+        /// This phone typed the password of this network earlier, and may
+        /// use it again (`remembered`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remembered: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<WifiProblem>,
+    },
+    /// Something new stopped. `help` is what to do (the provider's words:
+    /// how to reset this model, say).
+    Stopped {
+        reason: AddProblem,
+        help: Vec<LocalizedText>,
+    },
+}
+
 /// `POST /api/v1/accounts/{provider}/sessions`,
 /// `GET /api/v1/account-sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -203,6 +311,17 @@ pub struct AccountSession {
     pub id: String,
     pub provider: AccountProviderInfo,
     pub step: AccountStep,
+    /// Once it is done: the ids the things it added have in the home, so
+    /// the panel can ask their names and rooms. Absent before, or when
+    /// nothing was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub new_things: Option<Vec<String>>,
+    /// The step of something new to show instead of `step`, when the flow
+    /// is at one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub new_step: Option<NewStep>,
 }
 
 /// `POST /api/v1/account-sessions/{id}/answer`: what the person typed.
@@ -221,6 +340,170 @@ impl fmt::Debug for AccountAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 pub struct AccountChoice {
     pub things: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Something new: the steps a device out of its box adds
+// ---------------------------------------------------------------------------
+
+/// How well a device hears a network, from where it is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Weak,
+    Fair,
+    Good,
+}
+
+/// What a network asks of whoever joins it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSecurity {
+    /// No password: anyone nearby can use it.
+    Open,
+    /// A password (WPA, WPA2, WPA3).
+    Protected,
+    /// A user name as well (enterprise): a device cannot use it.
+    NeedsUser,
+    /// An old kind (WEP): a device should not use it.
+    Old,
+    /// Something the device reported that is not listed here: offered with
+    /// a password field, and the device's own join decides.
+    Unknown,
+}
+
+impl WifiSecurity {
+    /// A device can be given this network.
+    pub const fn usable(self) -> bool {
+        !matches!(self, Self::NeedsUser | Self::Old)
+    }
+}
+
+/// A network the device itself hears (its own scan), never one the phone
+/// or the Hub is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SeenNetwork {
+    /// Its name; absent for a hidden network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    pub signal: Signal,
+    pub security: WifiSecurity,
+}
+
+/// Why the last Wi-Fi answer did not work. The step stays, to try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiProblem {
+    /// It could not join (most often the password).
+    CouldNotJoin,
+    /// It could not join, and it hears that network faintly.
+    TooFar,
+    /// A network it cannot use (needs a user name, or WEP).
+    CannotUse,
+    /// That network needs a password and none was given.
+    PasswordNeeded,
+}
+
+/// Why a flow for something new stopped, in terms a person can act on;
+/// what to do next comes as the provider's own help. A closed list of its
+/// own beside [`AccountFailure`]: the panel's words for these are written
+/// (`new-devices.md`, section 5) and come with the interface's redesign,
+/// when the two lists can become one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AddProblem {
+    /// Nothing new near the phone.
+    NothingNear,
+    /// The device stopped waiting to be set up (its window closed).
+    StoppedWaiting,
+    /// It is already set up (another home, another app, a password on it).
+    AlreadySetUp,
+    /// Someone changed it: it is not as it left the factory.
+    Changed,
+    /// Someone else put a password on it while it was being set up.
+    PasswordTaken,
+    /// It is a kind of thing this home cannot show yet; nothing was changed.
+    NotSupported,
+    /// The connection with it was lost (too far, or it went quiet).
+    OutOfReach,
+    /// Two things nearby claim to be it: nothing was sent to either.
+    TwoClaim,
+    /// The person's check did not match (three tries).
+    NoMatch,
+    /// It joined the Wi-Fi, but the home cannot find it there.
+    NotFoundOnNetwork,
+    /// It could not join the Wi-Fi after three tries.
+    WifiFailed,
+    /// There is no radio to reach it (no phone lent one).
+    NoRadio,
+}
+
+/// `POST /api/v1/account-sessions/{id}/wifi`: the network for the device,
+/// and its password, or the one this phone typed for it earlier.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WifiAnswer {
+    /// The network's name, as the device listed it or as typed (hidden).
+    pub network: String,
+    /// Exactly as typed (spaces too); absent for an open network, or with
+    /// `remembered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub password: Option<String>,
+    /// Use the password this phone typed for `network` earlier.
+    #[serde(default)]
+    pub remembered: bool,
+    /// The phone's own face or fingerprint check passed just now (needed
+    /// from a phone with `remembered`).
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+impl fmt::Debug for WifiAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WifiAnswer")
+            .field("network", &self.network)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("remembered", &self.remembered)
+            .field("confirmed", &self.confirmed)
+            .finish()
+    }
+}
+
+/// Longest network name (an SSID is at most 32 bytes).
+pub const MAX_WIFI_NAME_BYTES: usize = 32;
+/// Longest Wi-Fi password taken.
+pub const MAX_WIFI_PASSWORD_CHARS: usize = 64;
+
+/// The home's Wi-Fi password, held by the Hub for a moment: never
+/// serialized, printed as `<redacted>`, wiped from memory when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WifiPassword(Zeroizing<String>);
+
+impl WifiPassword {
+    /// Exactly as typed.
+    pub fn new(password: String) -> Self {
+        Self(Zeroizing::new(password))
+    }
+
+    /// For the one request that gives it to the device.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WifiPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// The network a device is given: its name and, unless it is open, its
+/// password. A flow drops it once it has been sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiCredentials {
+    pub network: String,
+    pub password: Option<WifiPassword>,
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +537,36 @@ pub enum FlowStep {
     Failed {
         reason: AccountFailure,
     },
+    /// See [`NewStep::Nearby`]: the flow needs a radio near the device
+    /// and has none yet.
+    Nearby {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+    },
+    /// See [`NewStep::Pick`].
+    Pick {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+        options: Vec<FoundThing>,
+    },
+    /// See [`NewStep::Wait`].
+    Wait {
+        title: LocalizedText,
+        help: Vec<LocalizedText>,
+        now_after: Option<Duration>,
+        skip: Option<LocalizedText>,
+    },
+    /// The flow needs the home's Wi-Fi: the networks the device hears. The
+    /// Hub asks for it and calls [`AccountFlow::wifi`].
+    Wifi {
+        networks: Vec<SeenNetwork>,
+        error: Option<WifiProblem>,
+    },
+    /// See [`NewStep::Stopped`].
+    Stopped {
+        reason: AddProblem,
+        help: Vec<LocalizedText>,
+    },
 }
 
 impl fmt::Debug for FlowStep {
@@ -265,6 +578,11 @@ impl fmt::Debug for FlowStep {
             Self::Working { .. } => "FlowStep::Working",
             Self::Review { .. } => "FlowStep::Review",
             Self::Failed { .. } => "FlowStep::Failed",
+            Self::Nearby { .. } => "FlowStep::Nearby",
+            Self::Pick { .. } => "FlowStep::Pick",
+            Self::Wait { .. } => "FlowStep::Wait",
+            Self::Wifi { .. } => "FlowStep::Wifi",
+            Self::Stopped { .. } => "FlowStep::Stopped",
         })
     }
 }
@@ -274,6 +592,15 @@ impl fmt::Debug for FlowStep {
 #[async_trait]
 pub trait AccountProvider: Send + Sync + 'static {
     fn info(&self) -> AccountProviderInfo;
+
+    /// What its devices look like over the air, for a provider that adds
+    /// something new through a borrowed radio ([`AddWay::NewNearby`]).
+    /// Given to the device lending its radio, never to the page; that
+    /// device applies rules of its own on top (vendor ids only, nothing
+    /// standard, no pairing).
+    fn radio_filter(&self) -> Option<RadioFilter> {
+        None
+    }
 
     /// Starts a sign-in. `existing` is the home's current devices, so the
     /// flow can mark what is already added and pick ids that are free.
@@ -317,4 +644,135 @@ pub trait AccountFlow: Send + 'static {
     /// the device entries to add to the home, with ids that are not in
     /// `existing`. They carry device secrets.
     async fn finish(&mut self, chosen: &[String]) -> Result<Vec<DeviceConfig>, AccountFailure>;
+
+    /// A person chose a thing in [`FlowStep::Pick`]: refused like an
+    /// answer when it is not one of the options. The default takes it as
+    /// an [`answer`](Self::answer).
+    async fn pick(&mut self, id: &str) -> Result<(), AccountFailure> {
+        self.answer(id).await
+    }
+
+    /// The home's Wi-Fi for the device, after [`FlowStep::Wifi`]. Refused
+    /// by a flow that never asks for it (the default). Drop it once sent.
+    async fn wifi(&mut self, _credentials: WifiCredentials) -> Result<(), AccountFailure> {
+        Err(AccountFailure::Other)
+    }
+
+    /// A radio near the device, lent for this flow (by a phone, later the
+    /// panel's own). Until then a flow that needs one shows
+    /// [`FlowStep::Nearby`].
+    fn attach_radio(&mut self, _radio: Arc<dyn NearbyRadio>) {}
+
+    /// The radio lent is gone (the person left the flow, the phone left).
+    fn radio_gone(&mut self) {}
+
+    /// The entries [`finish`](Self::finish) handed over are saved, under
+    /// these ids. Returns work that must finish whatever happens to the
+    /// session afterwards (a new device given its password, say); the Hub
+    /// runs it in a task of its own. The default leaves none.
+    async fn saved(&mut self, _added: &[AddedDevice]) -> Option<Box<dyn AfterSaving>> {
+        None
+    }
+
+    /// The person left, or the session expired or made room for another,
+    /// before it was handed over: undo what can be undone on the device
+    /// (Matter's commissioning, later). Called before the flow is dropped,
+    /// within a few seconds; the default does nothing.
+    async fn cancel(&mut self) {}
+}
+
+/// A device a flow handed over, as it is now in the home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedDevice {
+    /// The id the flow gave it.
+    pub asked: DeviceId,
+    /// The id it has in the home (another when that one was taken).
+    pub id: DeviceId,
+}
+
+/// Work a flow leaves once its devices are saved; see
+/// [`AccountFlow::saved`]. It runs to its end, or until the Hub stops.
+#[async_trait]
+pub trait AfterSaving: Send + 'static {
+    async fn run(self: Box<Self>);
+}
+
+// ---------------------------------------------------------------------------
+// The borrowed radio: brand-free Bluetooth LE operations a flow speaks its
+// devices' protocol over
+// ---------------------------------------------------------------------------
+
+/// A 128-bit Bluetooth UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GattUuid(pub u128);
+
+/// What a provider's devices look like over the air: the vendor
+/// manufacturer ids in their advertisements and the vendor GATT services
+/// they offer. The device lending its radio narrows to it, and refuses
+/// anything standard whatever the filter says.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RadioFilter {
+    pub manufacturer_ids: Vec<u16>,
+    pub services: Vec<GattUuid>,
+}
+
+/// One advertisement heard, valid within the flow that heard it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advert {
+    /// Opaque, within this flow; never a phone's own identifier for it.
+    pub id: String,
+    /// Its manufacturer data, by manufacturer id (advertisement and scan
+    /// response).
+    pub manufacturer_data: Vec<(u16, Vec<u8>)>,
+    pub services: Vec<GattUuid>,
+    /// Received signal strength, in dBm.
+    pub rssi: i16,
+}
+
+/// Why a radio operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RadioError {
+    #[error("no radio is lent any more")]
+    Gone,
+    #[error("the device is out of reach")]
+    OutOfReach,
+    #[error("the radio did not do it in time")]
+    Timeout,
+    #[error("the radio refused it (outside what it lends)")]
+    Refused,
+}
+
+/// A radio lent to a flow (a phone's, over the link).
+#[async_trait]
+pub trait NearbyRadio: Send + Sync {
+    /// Advertisements matching the provider's filter, heard for `listen`.
+    async fn scan(&self, listen: Duration) -> Result<Vec<Advert>, RadioError>;
+    async fn connect(&self, advert: &str) -> Result<Box<dyn GattLink>, RadioError>;
+}
+
+/// One connection to a device through a lent radio.
+#[async_trait]
+pub trait GattLink: Send {
+    /// The largest write and read the radio negotiated, so a flow sizes
+    /// its chunks.
+    fn mtu(&self) -> usize;
+    async fn write(
+        &mut self,
+        service: GattUuid,
+        characteristic: GattUuid,
+        bytes: &[u8],
+    ) -> Result<(), RadioError>;
+    async fn read(
+        &mut self,
+        service: GattUuid,
+        characteristic: GattUuid,
+    ) -> Result<Vec<u8>, RadioError>;
+    /// What the device notifies or indicates on a characteristic (Matter's
+    /// commissioning over Bluetooth needs it), until the link closes.
+    async fn subscribe(
+        &mut self,
+        service: GattUuid,
+        characteristic: GattUuid,
+    ) -> Result<tokio::sync::mpsc::Receiver<Vec<u8>>, RadioError>;
+    async fn close(self: Box<Self>);
 }
