@@ -50,7 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.code == 'true'
         with:
-          save-if: true # measuring: this pull request's first run saves once
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Runs each test in a process of its own, every crate's at once: the
       # slowest tests mostly wait, and `cargo test` waited for each crate's.
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
@@ -195,7 +195,7 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         with:
           shared-key: e2e
-          save-if: true # measuring: this pull request's first run saves once
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: steps.scope.outputs.code == 'true'
         with:
