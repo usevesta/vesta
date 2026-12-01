@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useCallback, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { PhoneHome, PhoneState } from '@/api/generated/phone-shell'
@@ -83,6 +83,9 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
   const scanning = usePhoneStore((s) => s.scanning)
 
   useEffect(() => startPhone(phone, initial), [phone, initial])
+  const vibrate = useCallback(() => {
+    void phone.vibrate()
+  }, [phone])
 
   const screen = screenOf(state ?? initial, adding)
   const role = screen.kind === 'home' ? screen.home.role : null
@@ -112,6 +115,7 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
       return (
         <LiveApp
           wallPanel={false}
+          onDoorbell={vibrate}
           homeName={name}
           headerExtra={<HomeMenu home={screen.home} />}
           connection={

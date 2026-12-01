@@ -16,6 +16,9 @@
          away from home: NetworkWatch.kt. Granted at install. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- The phone's vibration as the doorbell's notice shows with VESTA open
+         (Vibration.kt). Granted at install. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Android's own "let it always run in the background?" dialog. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 

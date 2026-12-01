@@ -89,6 +89,12 @@ export interface PhonePlatform {
    * showing `prompt`.
    */
   tie: (home: string, pin: string | null, prompt: string, cancel: string) => Promise<TieOutcome>
+  /**
+   * A short vibration, as the doorbell's notice shows with VESTA open: the
+   * phone's own, following its settings. Nothing where it has none (a
+   * computer), and never an error.
+   */
+  vibrate: () => Promise<void>
   cameras: Cameras
 }
 
@@ -372,6 +378,9 @@ export function shellPhone(invoke: Invoke): PhonePlatform {
       } catch {
         return { outcome: 'failed' }
       }
+    },
+    vibrate: async () => {
+      await ok('phone_vibrate')
     },
     cameras: { system, app: appCamera(invoke, system) },
   }

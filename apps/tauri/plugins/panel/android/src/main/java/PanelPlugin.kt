@@ -244,6 +244,16 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Two short vibrations as the doorbell's notice shows on a phone with
+     * VESTA on screen ([Vibration]), following the phone's settings.
+     */
+    @Command
+    fun vibrate(invoke: Invoke) {
+        Vibration.doorbell(context)
+        invoke.resolve()
+    }
+
     /** The hub has stopped. */
     @Command
     fun stopHome(invoke: Invoke) {

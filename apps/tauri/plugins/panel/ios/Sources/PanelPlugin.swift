@@ -17,7 +17,18 @@
 // (`phone/confirm.rs`). Apple's headers: "If biometric database was
 // modified (fingers, faces were removed or added), `stateHash` data will
 // change." Tauri's biometric plugin cannot read it.
+//
+// The phone's vibration as the doorbell's notice shows with VESTA open
+// (`web/src/live/phone-doorbell.ts`): `vibrate`, two brief vibrations.
+// Apple: `kSystemSoundID_Vibrate` with `AudioServicesPlayAlertSound`
+// invokes "a brief vibration"; a device without one does nothing. No
+// sound: "System-supplied alert sounds and system-supplied user-interface
+// sound effects are not available to your iOS application." When the app
+// records sound some day (the doorbell's two-way audio), mind Apple's note
+// on that call: the device "does not vibrate if your app's audio session
+// is configured with the playAndRecord or record audio session category".
 
+import AudioToolbox
 import LocalAuthentication
 import Tauri
 import UIKit
@@ -46,6 +57,16 @@ class PanelPlugin: Plugin {
     let args = try invoke.parseArgs(KeepScreenOnArgs.self)
     DispatchQueue.main.async {
       UIApplication.shared.isIdleTimerDisabled = args.on
+    }
+    invoke.resolve()
+  }
+
+  /// Two brief vibrations, a moment apart: a "ding-dong". Answers at once.
+  @objc public func vibrate(_ invoke: Invoke) throws {
+    AudioServicesPlayAlertSoundWithCompletion(kSystemSoundID_Vibrate) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        AudioServicesPlayAlertSound(kSystemSoundID_Vibrate)
+      }
     }
     invoke.resolve()
   }

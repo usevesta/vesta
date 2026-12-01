@@ -579,6 +579,8 @@ export const en = {
   },
   doorbell: {
     title: 'Someone is at the door',
+    // On a phone with VESTA open, a notice in place of the wall panel's overlay.
+    phoneTitle: 'Someone is at the door',
     open: 'Open the door',
     dismiss: 'Close',
     autoClose: 'Closes by itself in {{seconds}} s',
