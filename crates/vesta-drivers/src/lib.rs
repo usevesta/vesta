@@ -54,6 +54,7 @@ pub mod v2c {
 /// |---|---|---|
 /// | Smart Life / Tuya Smart | `tuya` | there is a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when it runs, or else when it was built ([`tuya_registration`]) |
 /// | Shelly (found on the home network, no sign-in) | `shelly` | always (`vesta_driver_shelly::ShellyDevices`) |
+/// | Shelly BLU (a new Bluetooth sensor paired with a Shelly device of the home, no sign-in) | `shelly` | always (`vesta_driver_shelly::blu::BluPairing`) |
 /// | V2C (a car charger found on the home network, no sign-in) | `v2c` | always (`vesta_driver_v2c::V2cChargers`) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
@@ -63,6 +64,13 @@ pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     providers.push(own_devices_only(
         vesta_driver_shelly::DRIVER,
         Arc::new(vesta_driver_shelly::ShellyDevices::on_the_home_network()),
+    ));
+    // Pairing a new Bluetooth sensor with a Shelly device of the home: only
+    // through the home's own Shelly devices.
+    #[cfg(feature = "shelly")]
+    providers.push(own_devices_only(
+        vesta_driver_shelly::DRIVER,
+        Arc::new(vesta_driver_shelly::blu::BluPairing::new()),
     ));
     // Nothing to register with either: the charger is found on the home
     // network (it does not announce itself, so its own network is asked).
@@ -565,6 +573,10 @@ mod tests {
             offered.contains(&"shelly_devices".to_owned()),
             "{offered:?}"
         );
+        assert!(
+            offered.contains(&"shelly_blu_sensors".to_owned()),
+            "{offered:?}"
+        );
     }
 
     /// Finding a charger needs no registration either. Only its name and
@@ -648,9 +660,11 @@ mod tests {
         assert_eq!(offered, tuya_registration().is_some());
         if !offered {
             // Only what needs no registration is left (finding Shelly
-            // devices and V2C chargers on the home network).
+            // devices and V2C chargers on the home network, pairing a
+            // Bluetooth sensor with a Shelly device of the home).
             assert!(account_providers().iter().all(|provider| {
-                ["shelly_devices", "v2c_chargers"].contains(&provider.info().id.as_str())
+                ["shelly_devices", "shelly_blu_sensors", "v2c_chargers"]
+                    .contains(&provider.info().id.as_str())
             }));
         }
     }

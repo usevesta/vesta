@@ -45,7 +45,7 @@ The panel renders five kinds of step and has no screen written for any one app:
 | `ask` | A title, numbered instructions and one input (`code`, `text` or `secret`, with a label and a length limit); `error` if the last answer was refused; when the answer is optional, a second button with the provider's label (`input.skip`, "Go on without it") | The person types, the panel posts the answer; or goes on without it (`skip`) |
 | `scan` | A code to scan with the app (drawn by the Hub as a QR matrix), instructions, optionally when it expires | The panel keeps asking for the session (about every 1.5 s) until the step changes |
 | `working` | A title ("Looking for your things") | The panel keeps asking |
-| `review` | What the app knows, each with a name, a kind (for the icon) and a status: `ready`, `already_added`, `unsupported`, `not_found` | The person chooses among the `ready` ones |
+| `review` | What the app knows, each with a name, a kind (for the icon), a status (`ready`, `already_added`, `unsupported`, `not_found`) and, when the person can do something about it, a `note`: one sentence from the app (`LocalizedText`), such as why a thing cannot be added here and what to do instead | The person chooses among the `ready` ones |
 | `done { added }` / `failed { reason }` | How it ended. `reason` is a closed list (`expired`, `wrong_answer`, `declined`, `offline`, `try_later`, `nothing_found`, `gone`, `save_failed`, `other`); details stay in the Hub's log | — |
 
 Which steps come, and in which order, is up to the provider. A flow has no `done`: only the Hub

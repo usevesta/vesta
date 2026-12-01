@@ -119,6 +119,12 @@ pub struct FoundThing {
     /// What it is, for the icon.
     pub kind: EndpointType,
     pub status: FoundStatus,
+    /// One sentence about it, when the person can do something about it
+    /// (e.g. why it cannot be added here, and what to do instead). Plain
+    /// words, never an address or a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<LocalizedText>,
 }
 
 /// Why a sign-in stopped, in terms a person can act on. Details stay in

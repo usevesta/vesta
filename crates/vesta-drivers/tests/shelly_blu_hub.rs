@@ -30,7 +30,7 @@ use vesta_core::{
 };
 use vesta_driver_shelly::ShellyDevices;
 use vesta_driver_shelly::discovery::{Finder, Heard};
-use vesta_driver_shelly::mock::{DOOR, MockDevice, MockShelly};
+use vesta_driver_shelly::mock::{DOOR, LOCKED_DOOR, MockDevice, MockShelly, NEW_HT};
 use vesta_drivers::Registry;
 use vesta_hub::{ApiAuth, Hub, HubOptions, JsonConfigStore, bind_loopback};
 
@@ -275,4 +275,131 @@ async fn a_door_sensor_is_found_added_and_seen_opening() {
     for hidden in [DOOR, "\"blu\"", "\"driver\"", "\"config\""] {
         assert!(!seen.contains(hidden), "{hidden} reached a client");
     }
+}
+
+/// A new sensor paired from the panel through a Shelly device already in
+/// the home ("Connect an app" → "Shelly BLU"), then heard like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_sensor_is_paired_from_the_panel_and_heard() {
+    let gateway = MockShelly::start(MockDevice::gateway_with_new_sensors())
+        .await
+        .unwrap();
+    let home = json!({
+        "schema_version": 1, "home_name": "Test Home",
+        "devices": [{
+            "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
+            "config": { "host": gateway.host(), "device_id": gateway.id(),
+                        "components": [{ "type": "switch", "id": 0, "power": true }] }
+        }]
+    })
+    .to_string();
+    let dir = TempDir::new();
+    let path = dir.0.join("config.json");
+    fs::write(&path, &home).unwrap();
+    let pairing = vesta_driver_shelly::blu::BluPairing::new().with_waits(
+        Duration::from_secs(1),
+        1,
+        Duration::from_millis(500),
+    );
+    let hub = Hub::start(
+        &HubConfig::from_json(&home).unwrap(),
+        Dashboard::from_json(DASHBOARD).unwrap(),
+        &Registry::builtin(),
+        HubOptions {
+            auth: ApiAuth::Disabled,
+            ..HubOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_config_store(JsonConfigStore::new(&path))
+    .with_accounts(vec![Arc::new(pairing)]);
+    let panel = Panel {
+        router: hub.router(),
+        seen: std::sync::Mutex::new(String::new()),
+    };
+    let listener = bind_loopback(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(hub.serve(listener, std::future::pending()));
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws"))
+        .await
+        .unwrap();
+    until(&mut ws, |m| {
+        matches!(m, ServerMessage::Availability(change) if change.device_id == "hall_switch" && change.online)
+    })
+    .await;
+
+    let session = panel
+        .session(
+            Method::POST,
+            "/api/v1/accounts/shelly_blu_sensors/sessions",
+            None,
+        )
+        .await;
+    let id = session.id;
+    let mut step = session.step;
+    let found = loop {
+        match step {
+            AccountStep::Working { .. } => {
+                sleep(Duration::from_millis(50)).await;
+                step = panel
+                    .session(Method::GET, &format!("/api/v1/account-sessions/{id}"), None)
+                    .await
+                    .step;
+            }
+            AccountStep::Review { found } => break found,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let listed: Vec<(&str, FoundStatus, bool)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.status, thing.note.is_some()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Shelly BLU DoorWindow", FoundStatus::Unsupported, true),
+            ("Shelly BLU HT", FoundStatus::Ready, false),
+        ]
+    );
+
+    let done = panel
+        .session(
+            Method::POST,
+            &format!("/api/v1/account-sessions/{id}/add"),
+            Some(json!({ "things": [found[1].id] })),
+        )
+        .await;
+    assert_eq!(done.step, AccountStep::Done { added: 1 });
+    let ServerMessage::Snapshot(snapshot) =
+        until(&mut ws, |m| matches!(m, ServerMessage::Snapshot(_))).await
+    else {
+        unreachable!();
+    };
+    assert!(snapshot.devices.iter().any(|d| d.id == "shelly_blu_ht"));
+
+    // It speaks: the device that hears it passes it on, as for any other
+    // (as soon as the device has read which sensor is which again).
+    let mut tries = 0;
+    loop {
+        gateway.hear(NEW_HT, &[(0x45, json!(21.5)), (0x2E, json!(40))]);
+        let heard = timeout(
+            Duration::from_millis(700),
+            until(&mut ws, |m| {
+                matches!(m, ServerMessage::State(change)
+                    if change.target.to_string() == "shelly_blu_ht/main"
+                        && change.state == CapabilityState::Temperature(vesta_core::TemperatureState { celsius: 21.5 }))
+            }),
+        )
+        .await;
+        if heard.is_ok() {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 20, "the new sensor was never heard");
+    }
+    assert!(gateway.has_blu(NEW_HT));
+    assert!(!gateway.has_blu(LOCKED_DOOR));
 }

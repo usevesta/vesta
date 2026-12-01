@@ -15,10 +15,10 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use vesta_core::account::FlowStep;
 use vesta_core::{
-    AccountProvider, AvailabilityChange, BusEvent, Command, DeviceDriver, DeviceId, EndpointId,
-    EventSink, OnOffCommand, async_trait,
+    AccountProvider, AvailabilityChange, BusEvent, Command, DeviceConfig, DeviceDriver, DeviceId,
+    EndpointId, EventSink, OnOffCommand, async_trait,
 };
-use vesta_driver_shelly::blu::{BluAddr, BluConfig, BluDriver, Hearing, Part};
+use vesta_driver_shelly::blu::{BluAddr, BluConfig, BluDriver, BluPairing, Hearing, Part};
 use vesta_driver_shelly::discovery::{Finder, Heard};
 use vesta_driver_shelly::mock::{DOOR, MockDevice, MockShelly};
 use vesta_driver_shelly::{Component, Password, ShellyConfig, ShellyDevices, ShellyDriver};
@@ -215,6 +215,36 @@ async fn the_password_is_never_logged() {
         "the device's own entry keeps its password"
     );
 
+    // Pairing a new sensor through a protected device (looking for it on
+    // a push channel of its own, then adding it over HTTP).
+    let nearby = MockShelly::start(MockDevice::gateway_with_new_sensors().with_password(SECRET))
+        .await
+        .unwrap();
+    let home: DeviceConfig = serde_json::from_value(serde_json::json!({
+        "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
+        "config": { "host": nearby.host(), "device_id": nearby.id(), "password": SECRET,
+                    "components": [{ "type": "switch", "id": 0, "power": true }] }
+    }))
+    .unwrap();
+    let pairing =
+        BluPairing::new().with_waits(Duration::from_millis(500), 1, Duration::from_millis(300));
+    let mut flow = pairing.begin(vec![home]).await.unwrap();
+    let mut step = flow.step().await;
+    while matches!(step, FlowStep::Working { .. }) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        step = flow.step().await;
+    }
+    let FlowStep::Review { found } = step else {
+        panic!("expected the list, got {step:?}");
+    };
+    let ht = found
+        .iter()
+        .find(|thing| thing.name == "Shelly BLU HT")
+        .expect("the new sensor is offered");
+    let paired = flow.finish(std::slice::from_ref(&ht.id)).await.unwrap();
+    tracing::info!(?paired, ?found, "the sensor was paired");
+    assert!(!serde_json::to_string(&paired).unwrap().contains(SECRET));
+
     let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     for expected in [
         "the Shelly device answers",
@@ -224,6 +254,9 @@ async fn the_password_is_never_logged() {
         "the Bluetooth sensor is heard",
         "the door is heard",
         "the sensor was added",
+        "a Shelly device looked for sensors nearby",
+        "a Bluetooth sensor was paired with a Shelly device",
+        "the sensor was paired",
     ] {
         assert!(
             log.contains(expected),

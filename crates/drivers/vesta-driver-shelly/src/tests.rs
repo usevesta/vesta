@@ -1382,3 +1382,225 @@ async fn finds_sensors_heard_by_devices() {
     }
     let _ = BUTTON;
 }
+
+// ---------------------------------------------------------------------------
+// Pairing a new Bluetooth sensor from the panel
+// ---------------------------------------------------------------------------
+
+/// The home's entry for the pretend gateway, with its password if any.
+fn gateway_entry(mock: &MockShelly, password: Option<&str>) -> DeviceConfig {
+    let mut config = json!({
+        "host": mock.host(), "device_id": mock.id(),
+        "components": [{ "type": "switch", "id": 0, "power": true }]
+    });
+    if let Some(password) = password {
+        config["password"] = password.into();
+    }
+    serde_json::from_value(json!({
+        "id": "hall_switch", "name": "Hall switch", "driver": "shelly", "config": config
+    }))
+    .unwrap()
+}
+
+async fn review(flow: &mut dyn AccountFlow) -> Vec<vesta_core::FoundThing> {
+    match settled(flow).await {
+        FlowStep::Review { found } => found,
+        other => panic!("expected the list, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pairs_a_new_sensor_with_a_device_of_the_home() {
+    let mock =
+        MockShelly::start(MockDevice::gateway_with_new_sensors().with_password("s3cret pass"))
+            .await
+            .unwrap();
+    let pairing = crate::blu::pairing::quick();
+    assert_eq!(pairing.info().id, "shelly_blu_sensors");
+    let mut flow = pairing
+        .begin(vec![gateway_entry(&mock, Some("s3cret pass"))])
+        .await
+        .unwrap();
+    assert!(matches!(flow.step().await, FlowStep::Working { .. }));
+    let found = review(flow.as_mut()).await;
+    let shown: Vec<(&str, FoundStatus, bool)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.status, thing.note.is_some()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            // Locked with a code: not paired here, with words to act on.
+            ("Shelly BLU DoorWindow", FoundStatus::Unsupported, true),
+            ("Shelly BLU HT", FoundStatus::Ready, false),
+        ]
+    );
+    let note = found[0].note.as_ref().unwrap();
+    assert!(
+        note.en.contains("Shelly app") && note.es.contains("app Shelly"),
+        "{note:?}"
+    );
+
+    let entries = flow.finish(&[found[1].id.clone()]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let ht = &entries[0];
+    assert_eq!(ht.id, "shelly_blu_ht");
+    assert_eq!(ht.name, "Shelly BLU HT");
+    assert_eq!(
+        ht.config,
+        json!({ "blu": { "addr": crate::mock::NEW_HT, "model": 3,
+                         "parts": ["temperature", "humidity", "battery"] } })
+    );
+    // Paired with the device, with the two values VESTA shows.
+    assert!(mock.has_blu(crate::mock::NEW_HT));
+    assert_eq!(mock.blu_values(crate::mock::NEW_HT), [0x2E, 0x45]);
+    // Never the locked one.
+    assert!(!mock.has_blu(crate::mock::LOCKED_DOOR));
+    let methods = mock.methods();
+    for method in &methods {
+        assert!(rpc::Request::METHODS.contains(&method.as_str()), "{method}");
+    }
+    // Counted once signed in (a first try is answered with the challenge).
+    let accepted: Vec<String> = mock
+        .calls()
+        .into_iter()
+        .filter(|call| call.authenticated)
+        .map(|call| call.method)
+        .collect();
+    let count = |name: &str| accepted.iter().filter(|m| *m == name).count();
+    assert_eq!(count("BTHome.StartDeviceDiscovery"), 1);
+    assert_eq!(count("BTHome.AddDevice"), 1);
+    assert_eq!(count("BTHome.AddSensor"), 2);
+    assert_eq!(count("BTHome.DeleteDevice"), 0);
+    // Nothing was done without the password: every pairing request that
+    // was not signed in was refused with the challenge.
+    assert!(mock.refused_passwords() == 0);
+
+    // From then on the device's own driver hears it.
+    let hearing = Hearing::new();
+    let mut config = config_for(&mock, PLUG.to_vec());
+    config.password = Some(Password::new("s3cret pass"));
+    let mut gateway = start_hearing(config, nothing_heard(), Arc::clone(&hearing));
+    gateway.online(true).await;
+    let blu = crate::blu::BluEntry::from_value(&ht.config).unwrap().blu;
+    let mut sensor = running(Arc::new(
+        BluDriver::new(blu, Arc::clone(&hearing))
+            .unwrap()
+            .with_silence(LONG),
+    ));
+    mock.hear(
+        crate::mock::NEW_HT,
+        &[(0x45, json!(21.5)), (0x2E, json!(40))],
+    );
+    sensor.online(true).await;
+    sensor
+        .state(
+            "main",
+            vesta_core::TemperatureState { celsius: 21.5 }.into(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn a_pairing_that_stops_halfway_is_undone_or_carried_on() {
+    let mock = MockShelly::start(MockDevice::gateway_with_new_sensors())
+        .await
+        .unwrap();
+    let home = || vec![gateway_entry(&mock, None)];
+    let pairing = crate::blu::pairing::quick();
+    let ht = |found: &[vesta_core::FoundThing]| {
+        found
+            .iter()
+            .find(|thing| thing.name == "Shelly BLU HT")
+            .unwrap()
+            .id
+            .clone()
+    };
+
+    // Its values cannot be added: the pairing is undone.
+    mock.fail("BTHome.AddSensor", true);
+    let mut flow = pairing.begin(home()).await.unwrap();
+    let found = review(flow.as_mut()).await;
+    assert_eq!(flow.finish(&[ht(&found)]).await, Err(AccountFailure::Other));
+    assert!(!mock.has_blu(crate::mock::NEW_HT), "nothing left behind");
+    assert!(mock.methods().contains(&"BTHome.DeleteDevice".to_owned()));
+
+    // Nor can it be undone (the device stops answering those): it stays
+    // paired, reporting nothing…
+    mock.fail("BTHome.DeleteDevice", true);
+    let mut flow = pairing.begin(home()).await.unwrap();
+    let found = review(flow.as_mut()).await;
+    assert_eq!(flow.finish(&[ht(&found)]).await, Err(AccountFailure::Other));
+    assert!(mock.has_blu(crate::mock::NEW_HT));
+    assert!(mock.blu_values(crate::mock::NEW_HT).is_empty());
+
+    // …and pairing it again carries it on: no second add, only its values.
+    mock.fail("BTHome.AddSensor", false);
+    mock.fail("BTHome.DeleteDevice", false);
+    let adds = mock
+        .methods()
+        .iter()
+        .filter(|m| *m == "BTHome.AddDevice")
+        .count();
+    let mut flow = pairing.begin(home()).await.unwrap();
+    let found = review(flow.as_mut()).await;
+    let entries = flow.finish(&[ht(&found)]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(mock.blu_values(crate::mock::NEW_HT), [0x2E, 0x45]);
+    assert_eq!(
+        mock.methods()
+            .iter()
+            .filter(|m| *m == "BTHome.AddDevice")
+            .count(),
+        adds
+    );
+}
+
+#[tokio::test]
+async fn a_sensor_that_has_not_spoken_yet_gets_its_documented_values() {
+    let mock = MockShelly::start(MockDevice::gateway_with_new_sensors().quiet(crate::mock::NEW_HT))
+        .await
+        .unwrap();
+    let mut flow = crate::blu::pairing::quick()
+        .begin(vec![gateway_entry(&mock, None)])
+        .await
+        .unwrap();
+    let found = review(flow.as_mut()).await;
+    let entries = flow.finish(&[found[1].id.clone()]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(mock.blu_values(crate::mock::NEW_HT), [0x2E, 0x45]);
+    assert!(
+        mock.methods()
+            .iter()
+            .filter(|m| *m == "BTHomeDevice.GetKnownObjects")
+            .count()
+            > 1,
+        "asked again while it said nothing"
+    );
+}
+
+#[tokio::test]
+async fn nothing_in_the_home_can_listen() {
+    let pairing = crate::blu::pairing::quick();
+    // No Shelly device at all.
+    let mut flow = pairing.begin(Vec::new()).await.unwrap();
+    assert_eq!(
+        flow.step().await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    );
+    // A Plus plug cannot listen: never asked to look.
+    let plug = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut flow = pairing
+        .begin(vec![gateway_entry(&plug, None)])
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    );
+    assert_eq!(plug.methods(), ["Shelly.GetDeviceInfo"]);
+}

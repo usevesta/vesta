@@ -22,6 +22,14 @@
 //! (`*.SetConfig`), no safety setting (power limits, calibration,
 //! protections), no `Shelly.Reboot`, `Shelly.Update`, `Shelly.FactoryReset`
 //! or `Shelly.SetAuth` (AGENTS.md rule 7). A test asserts the list.
+//!
+//! Four requests change a device's own settings, all to pair a Bluetooth
+//! sensor with it when the household asks from the panel
+//! ([`Request::pairs`], sent only by `blu::pairing`, a test checks it):
+//! `BTHome.StartDeviceDiscovery`, `BTHome.AddDevice`, `BTHome.AddSensor`,
+//! and `BTHome.DeleteDevice` to undo an add of its own that stopped
+//! halfway. Sources: "Dynamic Components → BTHome" and its `BTHomeDevice`
+//! page (<https://shelly-api-docs.shelly.cloud/gen2/DynamicComponents/BTHome/>).
 
 use serde_json::{Map, Value, json};
 use vesta_core::DriverError;
@@ -63,12 +71,41 @@ pub(crate) enum Request {
     CoverStop { id: u8 },
     /// `Cover.GoToPosition { id, pos }`: only on a calibrated cover.
     CoverGoToPosition { id: u8, pos: u8 },
+    /// `BTHome.StartDeviceDiscovery { duration }`: the device looks for
+    /// Bluetooth sensors nearby for `duration_s` seconds and tells each one
+    /// it hears (`device_discovered`) on the push channel. Only when the
+    /// household asks to add a new sensor.
+    BluDiscover { duration_s: u8 },
+    /// `BTHome.AddDevice { config: { addr } }`: pairs the sensor `addr`
+    /// with the device (a new `bthomedevice` component). Only for a sensor
+    /// the household chose.
+    BluAddDevice { addr: [u8; 6] },
+    /// `BTHomeDevice.GetKnownObjects { id }`: which values a paired sensor
+    /// has sent so far (reads only).
+    BluKnownObjects { id: u16 },
+    /// `BTHome.AddSensor { config: { addr, obj_id, idx } }`: one value of a
+    /// paired sensor that VESTA shows (open or closed, movement,
+    /// temperature, humidity), so the device reports it.
+    BluAddSensor { addr: [u8; 6], obj_id: u8, idx: u8 },
+    /// `BTHome.DeleteDevice { id }`: undoes a pairing of VESTA's own that
+    /// stopped before the sensor could report anything, so no sensor is
+    /// left that nobody can see. Never for a sensor VESTA did not add in
+    /// the same pairing.
+    BluDeleteDevice { id: u16 },
+}
+
+/// `aa:bb:cc:dd:ee:ff`.
+fn addr_text(addr: [u8; 6]) -> String {
+    addr.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 impl Request {
     /// The method names of the closed list, in order.
     #[cfg(test)]
-    pub(crate) const METHODS: [&'static str; 12] = [
+    pub(crate) const METHODS: [&'static str; 17] = [
         "Shelly.GetDeviceInfo",
         "Shelly.GetStatus",
         "Shelly.GetConfig",
@@ -81,6 +118,11 @@ impl Request {
         "Cover.Close",
         "Cover.Stop",
         "Cover.GoToPosition",
+        "BTHome.StartDeviceDiscovery",
+        "BTHome.AddDevice",
+        "BTHomeDevice.GetKnownObjects",
+        "BTHome.AddSensor",
+        "BTHome.DeleteDevice",
     ];
 
     pub(crate) const fn method(&self) -> &'static str {
@@ -97,7 +139,25 @@ impl Request {
             Self::CoverClose { .. } => "Cover.Close",
             Self::CoverStop { .. } => "Cover.Stop",
             Self::CoverGoToPosition { .. } => "Cover.GoToPosition",
+            Self::BluDiscover { .. } => "BTHome.StartDeviceDiscovery",
+            Self::BluAddDevice { .. } => "BTHome.AddDevice",
+            Self::BluKnownObjects { .. } => "BTHomeDevice.GetKnownObjects",
+            Self::BluAddSensor { .. } => "BTHome.AddSensor",
+            Self::BluDeleteDevice { .. } => "BTHome.DeleteDevice",
         }
+    }
+
+    /// Whether it is one of the four that change a device's own settings
+    /// to pair a Bluetooth sensor (sent only when the household asks).
+    #[cfg(test)]
+    pub(crate) const fn pairs(&self) -> bool {
+        matches!(
+            self,
+            Self::BluDiscover { .. }
+                | Self::BluAddDevice { .. }
+                | Self::BluAddSensor { .. }
+                | Self::BluDeleteDevice { .. }
+        )
     }
 
     /// Whether it changes something on the device (an everyday command).
@@ -105,7 +165,11 @@ impl Request {
     pub(crate) const fn is_command(&self) -> bool {
         !matches!(
             self,
-            Self::GetDeviceInfo | Self::GetStatus | Self::GetConfig | Self::GetComponents { .. }
+            Self::GetDeviceInfo
+                | Self::GetStatus
+                | Self::GetConfig
+                | Self::GetComponents { .. }
+                | Self::BluKnownObjects { .. }
         )
     }
 
@@ -143,6 +207,14 @@ impl Request {
                 Some(Value::Object(params))
             }
             Self::CoverGoToPosition { id, pos } => Some(json!({ "id": id, "pos": pos })),
+            Self::BluDiscover { duration_s } => Some(json!({ "duration": duration_s })),
+            Self::BluAddDevice { addr } => Some(json!({ "config": { "addr": addr_text(addr) } })),
+            Self::BluKnownObjects { id } | Self::BluDeleteDevice { id } => {
+                Some(json!({ "id": id }))
+            }
+            Self::BluAddSensor { addr, obj_id, idx } => Some(json!({
+                "config": { "addr": addr_text(addr), "obj_id": obj_id, "idx": idx }
+            })),
         }
     }
 
@@ -264,6 +336,17 @@ mod tests {
             Request::CoverClose { id: 0 },
             Request::CoverStop { id: 0 },
             Request::CoverGoToPosition { id: 0, pos: 50 },
+            Request::BluDiscover { duration_s: 30 },
+            Request::BluAddDevice {
+                addr: [0, 0, 0x5e, 0, 0x53, 1],
+            },
+            Request::BluKnownObjects { id: 200 },
+            Request::BluAddSensor {
+                addr: [0, 0, 0x5e, 0, 0x53, 1],
+                obj_id: 45,
+                idx: 0,
+            },
+            Request::BluDeleteDevice { id: 200 },
         ]
     }
 
@@ -304,8 +387,98 @@ mod tests {
                 "Cover.Open",
                 "Cover.Close",
                 "Cover.Stop",
-                "Cover.GoToPosition"
+                "Cover.GoToPosition",
+                "BTHome.StartDeviceDiscovery",
+                "BTHome.AddDevice",
+                "BTHome.AddSensor",
+                "BTHome.DeleteDevice"
             ]
+        );
+        // The only ones that change a device's own settings: pairing a
+        // Bluetooth sensor.
+        let pairing: Vec<&str> = every_request()
+            .iter()
+            .filter(|request| request.pairs())
+            .map(Request::method)
+            .collect();
+        assert_eq!(
+            pairing,
+            [
+                "BTHome.StartDeviceDiscovery",
+                "BTHome.AddDevice",
+                "BTHome.AddSensor",
+                "BTHome.DeleteDevice"
+            ]
+        );
+    }
+
+    /// Only the panel's pairing (`blu/pairing.rs`) builds a request that
+    /// pairs: no other file of the crate names one.
+    #[test]
+    fn only_the_pairing_flow_pairs() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.clone()];
+        let mut checked = 0;
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    files.push(entry.unwrap().path());
+                }
+                continue;
+            }
+            let name = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !name.ends_with(".rs") || name == "rpc.rs" || name == "blu/pairing.rs" {
+                continue;
+            }
+            checked += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for variant in [
+                "BluDiscover",
+                "BluAddDevice",
+                "BluAddSensor",
+                "BluDeleteDevice",
+            ] {
+                assert!(
+                    !text.contains(&format!("Request::{variant}")),
+                    "{name} builds {variant}"
+                );
+            }
+        }
+        assert!(checked >= 10, "the sources were read");
+    }
+
+    /// The frames of the documentation's BTHome examples.
+    #[test]
+    fn pairing_frames_like_the_documented_ones() {
+        let addr = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x2a];
+        assert_eq!(
+            Request::BluDiscover { duration_s: 25 }.params(),
+            Some(json!({ "duration": 25 }))
+        );
+        assert_eq!(
+            Request::BluAddDevice { addr }.params(),
+            Some(json!({ "config": { "addr": "00:00:5e:00:53:2a" } }))
+        );
+        assert_eq!(
+            Request::BluAddSensor {
+                addr,
+                obj_id: 2,
+                idx: 3
+            }
+            .params(),
+            Some(json!({ "config": { "addr": "00:00:5e:00:53:2a", "obj_id": 2, "idx": 3 } }))
+        );
+        assert_eq!(
+            Request::BluDeleteDevice { id: 200 }.params(),
+            Some(json!({ "id": 200 }))
+        );
+        assert_eq!(
+            Request::BluKnownObjects { id: 200 }.params(),
+            Some(json!({ "id": 200 }))
         );
     }
 

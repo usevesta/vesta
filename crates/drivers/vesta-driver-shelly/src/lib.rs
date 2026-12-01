@@ -485,6 +485,7 @@ impl ShellyDriver {
                     watch.ears.set_map(map, &watch.status);
                 }
                 Err(failure) => {
+                    watch.ears.failed();
                     tracing::debug!(%failure, "could not read which Bluetooth sensors the Shelly device hears");
                 }
             }
@@ -599,7 +600,7 @@ impl ShellyDriver {
                             }
                         }
                     }
-                    Ok(Incoming::Other) => {}
+                    Ok(Incoming::Other | Incoming::Events { .. } | Incoming::Answered { .. }) => {}
                     Err(failure) => {
                         tracing::info!(%failure, "the Shelly device's push channel ended");
                         break;

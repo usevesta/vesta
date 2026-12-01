@@ -11,8 +11,10 @@
 //! it and nothing else on the home network hears of it. Kinds: `plug`,
 //! `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`, `pmmini`, `sensor`,
 //! and `gateway`: a relay that hears two Bluetooth sensors, a door and a
-//! motion sensor. Type `door`, `motion` or `still` and Enter (and `quit`)
-//! to make them speak. Stop it with Ctrl-C.
+//! motion sensor, with two more nearby that are not paired yet (an H&T, and
+//! a door sensor locked with a code) for "Connect an app" → "Shelly BLU".
+//! Type `door`, `motion`, `still` or `ht` (the new H&T, once paired) and
+//! Enter (and `quit`) to make them speak. Stop it with Ctrl-C.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use vesta_driver_shelly::mock::{DOOR, MOTION, MockDevice, MockShelly};
+use vesta_driver_shelly::mock::{DOOR, MOTION, MockDevice, MockShelly, NEW_HT};
 
 fn usage() -> ! {
     eprintln!(
@@ -62,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proem" => MockDevice::pro_em(),
         "pmmini" => MockDevice::pm_mini(),
         "sensor" => MockDevice::sensor(),
-        "gateway" => MockDevice::gateway(),
+        "gateway" => MockDevice::gateway_with_new_sensors(),
         _ => usage(),
     };
     if let Some(name) = &name {
@@ -104,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if kind == "gateway" {
         println!(
-            "it hears a door ({DOOR}) and a motion sensor ({MOTION}): type `door` (open/close), `motion`, `still` or `quit`"
+            "it hears a door ({DOOR}) and a motion sensor ({MOTION}), and has an H&T ({NEW_HT}) nearby to pair: type `door` (open/close), `motion`, `still`, `ht` or `quit`"
         );
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         let mut open = false;
@@ -124,8 +126,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mock.hear(MOTION, &[(33, json!(false))]);
                         println!("no motion");
                     }
+                    Some("ht") => {
+                        mock.hear(NEW_HT, &[(0x45, json!(21.5)), (0x2E, json!(45))]);
+                        println!("21.5 °C, 45 %");
+                    }
                     Some("quit") | None => break,
-                    Some(_) => println!("door, motion, still or quit"),
+                    Some(_) => println!("door, motion, still, ht or quit"),
                 },
                 _ = tokio::signal::ctrl_c() => break,
             }
