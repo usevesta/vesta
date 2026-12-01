@@ -235,8 +235,13 @@ impl Phone {
                 .iter_mut()
                 .find(|held| held.id == id)
                 .ok_or(PhoneError::NotFound)?;
-            let can = matches!(held.step, InvitationStep::Arrived)
-                || (matches!(held.step, InvitationStep::Unreachable) && held.offer.is_none());
+            // Again after the home could not be reached, before or after
+            // "Join": looking uses nothing up, and a key kept at "Join" is
+            // the same key.
+            let can = matches!(
+                held.step,
+                InvitationStep::Arrived | InvitationStep::Unreachable
+            );
             let Some(invitation) = held.invitation.clone().filter(|_| can) else {
                 return Err(PhoneError::Failed);
             };
