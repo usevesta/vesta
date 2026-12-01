@@ -21,7 +21,8 @@ import android.util.Log
  * - The phone's app: on mobile data it tries its home through its relays at
  *   once and sends nothing to home-network addresses (`set_network`).
  * - The wall tablet: the home's link looks at its paths again
- *   (`network_change`).
+ *   (`network_change`), told by the home's service ([HomeService]), which
+ *   runs whenever the home does, with or without the panel.
  */
 class NetworkWatch(context: Context, private val tell: (String) -> Unit) {
     companion object {
@@ -133,6 +134,18 @@ class NetworkWatch(context: Context, private val tell: (String) -> Unit) {
             manager.registerDefaultNetworkCallback(inUse)
         } catch (error: RuntimeException) {
             Log.w(TAG, "cannot follow the network in use", error)
+        }
+    }
+
+    /** No more telling (the home's service, once the home has stopped). */
+    fun stop() {
+        val manager = manager ?: return
+        for (callback in listOf(local, inUse)) {
+            try {
+                manager.unregisterNetworkCallback(callback)
+            } catch (error: IllegalArgumentException) {
+                // Never registered (start could not).
+            }
         }
     }
 }

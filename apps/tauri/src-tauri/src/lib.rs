@@ -3,17 +3,14 @@
 //! - With `--features hub` (wall tablet, desktop panel) it runs the Hub
 //!   in-process and shows the wall panel served by it (see [`hub`]). On
 //!   Android the Hub outlives the panel's window and keeps running with the
-//!   screen off (see `android_home`).
+//!   screen off (see `android_home`), and its foreground service starts it
+//!   without the panel too (see `android_service`).
 //! - Without it, it is the phone's app (a thin client of the homes this
 //!   device was added to): `vesta-link`'s local proxy serves the same UI
 //!   and reaches the home over the encrypted link (see [`phone`]).
 //!
 //! Platform specifics stay behind `cfg` gates and the [`kiosk::KioskHost`]
 //! trait (AGENTS.md rule 4).
-
-// The mobile entry point that Tauri generates exports `#[unsafe(no_mangle)]`
-// symbols for the Android/iOS launchers.
-#![cfg_attr(mobile, allow(unsafe_code))]
 
 #[cfg(all(feature = "hub", target_os = "ios"))]
 compile_error!(
@@ -23,6 +20,16 @@ compile_error!(
 
 #[cfg(all(feature = "hub", target_os = "android"))]
 mod android_home;
+#[cfg(all(feature = "hub", target_os = "android"))]
+mod android_service;
+// Where Android and iOS enter this library: the symbols their launchers look
+// up are `#[unsafe(no_mangle)]`, and the home's service hands Android's
+// context to `ndk-context` there, so this one module is allowed `unsafe` code
+// (the only one in the workspace), and nothing in it but argument conversion
+// and that hand-over.
+#[cfg(mobile)]
+#[allow(unsafe_code)]
+mod entry;
 #[cfg(feature = "hub")]
 mod hub;
 mod kiosk;
@@ -50,9 +57,24 @@ mod phone;
 use tauri::{App, Manager, RunEvent};
 use tracing_subscriber::EnvFilter;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// The app: the desktop binary's `main`, and on Android and iOS what Tauri
+/// runs when the first activity (or the scene) starts (`entry`).
 pub fn run() {
-    tracing_subscriber::fmt()
+    init_logging();
+    if let Err(error) = try_run() {
+        tracing::error!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+/// The log, to stderr, once per process: on the wall tablet the home's
+/// service may have started the home before the panel (`android_service`).
+/// On Android stderr goes to logcat (`RustStdoutStderr`): Tauri sends it
+/// there when the first activity starts, and the panel plugin's service
+/// before that (`NativeLog.kt`).
+fn init_logging() {
+    // Already set by whoever came first: theirs stays.
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -61,11 +83,16 @@ pub fn run() {
         // as text.
         .with_ansi(cfg!(desktop))
         .with_writer(std::io::stderr)
-        .init();
-    if let Err(error) = try_run() {
-        tracing::error!("{error:#}");
-        std::process::exit(1);
-    }
+        .try_init();
+}
+
+/// What Tauri generated for this app at build time: its configuration,
+/// the bundled UI (`web/dist`) and the permissions. Expanded once, here:
+/// each expansion embeds the UI again. The app is built from it, and the
+/// in-process Hub serves its UI from it ([`hub`]), also when the home's
+/// service started the Hub before the app.
+pub(crate) fn context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 fn try_run() -> anyhow::Result<()> {
@@ -122,7 +149,7 @@ fn try_run() -> anyhow::Result<()> {
     ]);
     let app = builder
         .setup(|app| setup(app).map_err(Into::into))
-        .build(tauri::generate_context!())?;
+        .build(context())?;
     app.run(|_app, event| match event {
         // Android destroyed the panel's last window (the task swiped away
         // from Recents): the home keeps running, and the window opens again
@@ -130,16 +157,13 @@ fn try_run() -> anyhow::Result<()> {
         #[cfg(all(feature = "hub", target_os = "android"))]
         RunEvent::ExitRequested {
             code: None, api, ..
-        } if android_home::keep_process(_app) => {
+        } if android_home::keep_process() => {
             tracing::info!("the panel's window is gone; the home keeps running");
             api.prevent_exit();
         }
-        RunEvent::Exit =>
-        {
+        RunEvent::Exit => {
             #[cfg(feature = "hub")]
-            if let Some(hub) = _app.try_state::<hub::InProcessHub>() {
-                hub.stop();
-            }
+            hub::stop();
         }
         _ => {}
     });
@@ -156,16 +180,9 @@ fn setup(app: &mut App) -> anyhow::Result<()> {
 
     #[cfg(feature = "hub")]
     let panel = {
-        #[cfg(target_os = "android")]
-        let on_stopped = {
-            let handle = handle.clone();
-            move || android_home::stopped(&handle)
-        };
-        #[cfg(not(target_os = "android"))]
-        let on_stopped = || {};
-        let hub = hub::start(&handle, on_stopped)?;
-        let panel = hub.panel()?;
-        app.manage(hub);
+        // Started now, or already running: on the wall tablet the home's
+        // service may have started it before anyone opened the panel.
+        let panel = hub::for_panel(&handle)?.panel()?;
         #[cfg(all(desktop, unix))]
         hub::exit_on_signals(&handle);
         panel

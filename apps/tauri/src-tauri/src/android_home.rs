@@ -8,8 +8,9 @@
 //!   plugin's foreground service (`HomeService.kt`): the process keeps
 //!   running, and keeps its network, with the screen off, in Doze and in
 //!   the background, behind the quiet notice "Your home is running on this
-//!   screen". [`stopped`] takes the notice away when the hub stops, so it
-//!   never says the home runs when it does not.
+//!   screen". The service finds the hub the panel started (one per process,
+//!   `crate::hub::home`) and takes the notice away when it stops, so it
+//!   never says the home runs when it does not (`crate::android_service`).
 //! - [`keep_process`] keeps the process when Android destroyed the window
 //!   (the task swiped away from Recents) while the hub runs; when an
 //!   activity comes back ([`PanelEvent::Shown`]) the window opens again,
@@ -22,14 +23,11 @@
 //!   the window stays but its WebView reloads the spent one-time sign-in
 //!   link; [`PanelEvent::Recreated`] signs it in again with a fresh one.
 //! - If Android stops the service ([`PanelEvent::HomeStopped`]) the hub
-//!   stops and the app closes.
+//!   stops (the service stops it too) and the app closes.
 //!
-//! What this cannot do: start the hub without the panel. If the process
-//! really dies (a crash, or Android or the tablet's maker killing it), or
-//! the tablet restarts, the home comes back when the panel opens: by
-//! itself only where VESTA is the tablet's Home screen ("Open VESTA when
-//! this tablet starts", `HomeScreen.kt`), otherwise when someone opens it.
-//! The service, restarted by Android without the hub, says so instead.
+//! The service also starts the hub without the panel: when the tablet has
+//! started, and when Android starts it again after the process died
+//! (`crate::android_service`). The panel opened later attaches to that hub.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,8 +36,7 @@ use anyhow::{Context, bail};
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_vesta_panel::{Panel, PanelEvent};
 
-use crate::hub::InProcessHub;
-use crate::panel;
+use crate::{hub, panel};
 
 /// One window reopening at a time (activities resume in bursts).
 static REOPENING: AtomicBool = AtomicBool::new(false);
@@ -61,20 +58,10 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// The hub has stopped: the notice goes.
-pub fn stopped<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(native) = app.try_state::<Panel<R>>()
-        && let Err(error) = native.stop_home()
-    {
-        tracing::warn!(%error, "could not take the home's notice away");
-    }
-}
-
 /// `RunEvent::ExitRequested` without an exit code: Android destroyed the
 /// panel's last window. Keep the process (and the home) while the hub runs.
-pub fn keep_process<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.try_state::<InProcessHub>()
-        .is_some_and(|hub| hub.is_running())
+pub fn keep_process() -> bool {
+    hub::running().is_some()
 }
 
 /// Runs on Android's main thread, which opening a window needs free.
@@ -100,16 +87,16 @@ fn on_event<R: Runtime>(app: &AppHandle<R>, event: PanelEvent) {
             let app = app.clone();
             Box::new(move || home_stopped(&app))
         }
-        // Another network: the home's link looks at its paths again.
-        PanelEvent::Network { .. } => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(hub) = app.try_state::<InProcessHub>() {
-                    hub.network_change().await;
-                }
-            });
-            return;
-        }
+        // iOS's only: never sent on Android.
+        PanelEvent::NetworkPath { .. } => return,
+        // Another network, while no service keeps the home running (it
+        // tells the hub itself then: `NativeHome.networkChanged`): the
+        // home's link looks at its paths again.
+        PanelEvent::Network { .. } => Box::new(|| {
+            if let Some(hub) = hub::running() {
+                tauri::async_runtime::block_on(hub.network_change());
+            }
+        }),
     };
     if let Err(error) = std::thread::Builder::new()
         .name("vesta-panel".to_owned())
@@ -140,12 +127,9 @@ fn reopen<R: Runtime>(app: &AppHandle<R>) {
         if panel::is_open(app) {
             return Ok(false);
         }
-        let hub = app
-            .try_state::<InProcessHub>()
-            .context("no hub in this app")?;
-        if !hub.is_running() {
+        let Some(hub) = hub::running() else {
             bail!("the hub is not running");
-        }
+        };
         panel::reopen(app, hub.panel()?)?;
         anyhow::Ok(true)
     })();
@@ -162,9 +146,7 @@ fn reopen<R: Runtime>(app: &AppHandle<R>) {
 /// itself still points at the old one until the WebView layer catches up).
 fn sign_in_again<R: Runtime>(app: &AppHandle<R>) {
     let signed_in = (|| {
-        let hub = app
-            .try_state::<InProcessHub>()
-            .context("no hub in this app")?;
+        let hub = hub::running().context("the hub is not running")?;
         let native = app
             .try_state::<Panel<R>>()
             .context("the panel plugin is not registered")?;
@@ -181,12 +163,11 @@ fn sign_in_again<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Android stopped the service while the hub ran: stop the hub (the notice
-/// is gone) and close the app, so opening it starts the home again.
+/// Android stopped the service while the hub ran: the service stops the
+/// hub (the notice is gone); wait for that and close the app, so opening it
+/// starts the home again.
 fn home_stopped<R: Runtime>(app: &AppHandle<R>) {
-    tracing::warn!("Android stopped the home's service: stopping the home");
-    if let Some(hub) = app.try_state::<InProcessHub>() {
-        hub.stop();
-    }
+    tracing::warn!("Android stopped the home's service: closing the panel");
+    hub::stop();
     app.exit(0);
 }

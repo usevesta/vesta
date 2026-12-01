@@ -489,6 +489,10 @@ The run must show, and write down:
     - at home, "Confirm it's me": the settings PIN first (a wrong one counts, as on the panel), then the prompt; the admins' panel says the PIN was typed on that phone; the door opens again after the prompt;
     - on Android, removing one fingerprint of several changes nothing; removing them all does;
     - joining a new home: its first screen asks "One more step"; "Not now" leaves it for later.
+18. **The head start** (1 s; item 4c of section 9), from the iPhone's `attempt` lines:
+    - at home, the home network connects well within it, and plan B does not start;
+    - on mobile data, plan B at once and nothing to the home network;
+    - on a Wi-Fi that is not the home's, plan B starts when it ends (or as soon as the home's addresses refuse), and the panel is live soon after.
 
 ## 9. The implementation plan
 Each is one pull request with its tests, in this order.
@@ -526,7 +530,7 @@ Each is one pull request with its tests, in this order.
    - **Tests:** CI tests 1, 12 to 15.
    - **Needs the owner:** decision 1 (taken).
    - **Built** (`crates/vesta-link`, `proxy/upstream.rs`, `client.rs`; `pairing.md`, "Implementation status"). Where it differs:
-     - **The kind of network** comes from the app through `PhoneProxy::set_network` (`NetworkKind`: on the home's kind of network, on mobile data, or not known). Until the apps call it (the fourth pull request, from Android's callbacks), it is "not known" and counts as a network that may be the home's: the home network first, plan B after the head start.
+     - **The kind of network** comes from the app through `PhoneProxy::set_network` (`NetworkKind`: on the home's kind of network, on mobile data, or not known). Until the apps call it (the fourth pull request, from Android's callbacks; item 4c on iOS, from its path monitor), it is "not known" and counts as a network that may be the home's: the home network first, plan B after the head start.
      - **Saving paths:** the home tells its home-network addresses in `LinkInfo` instead (section 5, "Where the home answered").
      - **"The long way"** is `LinkStatus::long_way`, next to `LinkState`, so every place that reads the state is unchanged.
      - **The plan-B endpoint** is also closed when the home says it has no relays any more, when the phone is removed, and between the rare tries once plan B has found nothing for an hour (any connection, network change or request on screen starts the hour again). A test caught the first: switched off while a phone was away, the phone's endpoint stayed on the relay.
@@ -579,7 +583,7 @@ Each is one pull request with its tests, in this order.
        - The panel plugin follows `ConnectivityManager`'s default network (`NetworkWatch.kt`, `ACCESS_NETWORK_STATE`), and every Wi-Fi or Ethernet network. It says "mobile data" only while none of those is connected: a home whose internet is down leaves the phone on its Wi-Fi with mobile data in use, and there the home network is still tried first. Whether Android then sends to the home network (it sends through the network in use unless told otherwise) is for the real test.
        - The phone's app tells its proxy the kind of network.
        - The tablet's home has both its endpoints look at their paths again (`LinkHost::network_change`).
-       - iOS does not report it yet: there the phone tries its home network first everywhere, as before.
+       - iOS reports it since item 4c, from its path monitor, by the same rules.
      - **Left as they are** (the code review's smaller points):
        - The first use from away is marked before anyone hears it: an admin whose panel is not connected at that moment does not hear it later.
        - An admin's own phone hears about its own first use from away.
@@ -598,9 +602,45 @@ Each is one pull request with its tests, in this order.
    - **Tests:** the hub's route (who, from where, the PIN, the admins' alert); the app's decisions before any prompt (guest, not tied, unreadable is changed, the tie's form); iOS's comparison; the link's storage of the tie; the page's flow and words. The native code is compiled in the Android and iOS builds, not run.
    - **Needs the owner:** item 17 of the real test.
 
+4c. **The kind of network on iOS** (asked for after the real test was prepared): iOS had no counterpart of `NetworkWatch.kt`, so an iPhone on mobile data still knocked at the home's private addresses (it never looks the home up by name: Bonjour is not wired on iOS), and the head start could not be measured.
+   - **The system's path monitor** (`NWPathMonitor`, the Network framework) in the panel plugin's Swift (`PanelPlugin.swift`), with one more each kept to Wi-Fi and to Ethernet.
+     - The extra two tell whether such a network is joined at all, used or not: a Wi-Fi with no internet while iOS carries the traffic over mobile data. That is what Android's second callback does.
+     - `watchNetwork` starts them, once, on a queue of their own. It answers the path once the system first said it, at most half a second later; before its first update, a monitor's path is an empty, unusable one.
+     - A change is sent as a `panel` event only when something that decides the kind changed, or which Wi-Fi or Ethernet is in use (its interface and gateways, compared in Swift and never sent). A signal of mobile data coming and going while on Wi-Fi is no change.
+     - Nothing waits for the main thread.
+   - **Before the proxy starts:** Rust registers its listener first (Tauri's list of listeners must not change while events are sent), then starts the monitors, and gives the answer to the proxy to start with (`ProxyOptions::network`, `phone/ios.rs`).
+     - The phone's first try at its home already knows the network, so on mobile data it sends nothing to the home's own addresses, not even at start.
+     - A change while the proxy is starting is told once it is there.
+     - Android now does the same at start (`android::network_now`); before, its first try ran as "not known".
+   - **Only facts leave Swift:** whether the path is usable, which kinds of interface it uses and has (Wi-Fi, Ethernet, mobile data, another), and whether it costs. Rust turns them into Android's three kinds by the same rules (`NetworkPath::class`), and tells the proxy as Android does (`phone/network.rs`):
+     - **local** when the path uses Wi-Fi or Ethernet;
+     - **mobile** only when it uses mobile data with no Wi-Fi or Ethernet there at all;
+     - **not known** otherwise. "Not known" behaves exactly like local: the home network first, plan B after the head start.
+   - **What that means:**
+     - **A VPN:** iOS shows its tunnel as another kind of interface.
+       - If iOS also reports the Wi-Fi or the mobile data under it, the kind is theirs; if not, it is not known, which behaves like local.
+       - Which of the two iOS does was not seen here: there is no VPN in the simulator.
+       - A VPN into the home's own network, used over mobile data, still reaches the home the long way when the kind is mobile: the phone does not try the home's addresses there. Android does the same.
+     - **A personal hotspot the iPhone joined:** Wi-Fi, so local (a costly one).
+       - The home network is tried first, and on someone else's hotspot plan B follows after the head start.
+       - A home whose network is a hotspot has its home network there.
+       - **The iPhone's own hotspot,** shared with others: its own path is still mobile data, so mobile, unless iOS lists the hotspot's own interfaces as Wi-Fi or Ethernet, which makes it not known (the safe side). Not checked: no hotspot in the simulator.
+     - **A Wi-Fi with no internet:** while that Wi-Fi is joined, never mobile data.
+       - It is not known if iOS carries the traffic over mobile data meanwhile, and local if it keeps the Wi-Fi.
+       - Either way the home network is tried first: a home whose internet is down is still there.
+       - It rests on the Wi-Fi monitor calling such a Wi-Fi usable. That is expected, since it has a route to the home network, but not checked on a phone: the real test's step 12b unplugs the home's internet to see it.
+   - **The measurement log writes each attempt** to reach the home (`attempt`): which way, when, why plan B started (its head start over, the home network failed, or mobile data), a lookup by name, a round cut short by mobile data, and which connected. That is what settles the head start in the real test.
+   - **Tests:**
+     - the mapping as a pure function, over every case above;
+     - the event's JSON;
+     - **in the simulator** ("VESTA test", iOS 27.2):
+       - the app starts with the monitor, without waiting for the main thread;
+       - the monitor answers, and the Mac's network comes out "local" (the log's "the network in use" line);
+       - the simulator has no mobile data, and the Mac's network was not changed. Mobile data, the head start and a Wi-Fi without internet are for the real test (steps 5, 12b and 14); a VPN and the iPhone's own hotspot only if the owner has one to try (step 6).
+
 5. **The real test** above, with its numbers written into this document, and the fixes it calls for.
    - **Prepared:** the steps in order for the owner alone, at home ([`away-from-home-real-test.md`](away-from-home-real-test.md)), and the measurement log they read (`measure.rs`: `VESTA_MEASURE=1`, debug builds only; on a phone, set when it is built; kinds of address only, and a relay's name only when it is n0's). It reads iroh's network report, which iroh 1.5 offers only behind its `unstable-net-report` feature (no dependency of its own; its shape may change in a minor version, which would then fail to compile in `measure.rs` alone).
-   - **Not in that run:** the head start (iOS does not tell the app about the network yet, so it cannot be told apart from the time to notice the Wi-Fi went), a guest's second iPhone, and the Android devices.
+   - **Not in that run:** a guest's second iPhone, and the Android devices. The head start is in it since item 4c (its steps 3, at home, and 14, on a Wi-Fi that is not the home's).
    - **Tests:** by hand.
    - **Needs the owner:** decision 5, before a release.
 
