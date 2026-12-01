@@ -53,7 +53,8 @@ and the battery exemption was not given.
 | Tablet restarts | nothing starts | nothing starts, unless VESTA is the Home screen | the service starts the home **3 s** after Android has started (`BOOT_COMPLETED`), with nothing opened; a phone reaches it; the panel opened later attaches to it |
 | Tablet restarts, VESTA as the Home screen | — | the panel and the home come back | the panel starts first (before `BOOT_COMPLETED`); its service and then the boot's start find that home running: one hub |
 | `kill -9`, VESTA as the Home screen and no other Home screen running | — | the panel and the home come back | Android starts one process for the Home screen and restarts the service in it at once: the service started the home and the panel asked 12 ms later and used it (one hub, one port) |
-| "Stop" in Android's "Active apps" | — | everything stops | the whole process ends (`fully stop ... by user request`), home and notice with it; it starts again at the next restart, or when VESTA is opened |
+| The app updated (`adb install -r`), nothing opened | home gone until someone opens the app | as before | Android sends the new version `MY_PACKAGE_REPLACED` and the service starts the home **0.7 s** after the install finished (the old version's process ended with the update), with nothing opened; the foreground start is allowed (`PACKAGE_REPLACED`) |
+| "Stop" in Android's "Active apps" | — | everything stops | the whole process ends (`fully stop ... by user request`), home and notice with it; it starts again at the next restart (on purpose, [below](#stop-in-active-apps)), after an update, or when VESTA is opened |
 | `am force-stop` | everything stops | everything stops, unless VESTA is the Home screen | everything stops until VESTA is opened, VESTA is the Home screen, or the tablet restarts (on this Android 15 image `BOOT_COMPLETED` still came after a force-stop, and the home started) |
 | The home cannot start (a damaged `dashboard.json`), Android restarting the service | — | — | the log says why; the notice says "Your home stopped on this screen. Tap to start it again." and never that it runs; the service stops. With the file fixed, tapping it opened the panel, which started the home in that same process |
 
@@ -73,7 +74,8 @@ and the battery exemption was not given.
   runs; when the home stops, the service stops and the notice goes. If the home cannot start,
   the notice says so instead ("Your home stopped on this screen. Tap to start it again."). Android
   13+ also lists VESTA under "Active apps" in quick settings, where the person can stop it (that
-  ends the app's process, home included, until VESTA is opened again or the tablet restarts).
+  ends the app's process, home included, until VESTA is opened again or the tablet restarts:
+  [below](#stop-in-active-apps)).
 - **Locks while it runs**: a partial wake lock (the hub answers the panel and phones and asks
   devices for their state all night; the tablet is on mains power), Wi-Fi's multicast lock
   (devices announce themselves by broadcast or multicast, which Wi-Fi drops with the screen off
@@ -233,15 +235,17 @@ and declares four native methods; `apps/tauri/src-tauri/src/entry.rs` exports th
   success the running notice, the locks, the network watch and a thread waiting in
   `waitUntilStopped`; on failure the "stopped" notice and the service stops. When Android stops
   the service while the home runs, it calls `NativeHome.stop` (and the panel, if open, closes).
-- **When the tablet has started**: `HomeStarter` receives `BOOT_COMPLETED` and starts the service
-  (starting a `connectedDevice` foreground service from it is allowed, Android 15 included). It
-  is off in the manifest, since the phone's build shares the panel plugin and has no home, and
-  the service turns it on (`setComponentEnabledSetting`, written at once on Android 13+) the
-  first time a home has run, so a tablet starts the home once it is one. Android sends
-  `BOOT_COMPLETED` once the person's storage is unlocked: at once on a tablet without a screen
-  lock (a wall panel), after the first unlock otherwise (the home's folder is encrypted until
-  then). Not after an app update: nothing starts the home then until VESTA is opened (Android's
-  `MY_PACKAGE_REPLACED` would; not part of this change).
+- **When the tablet has started, and after an update**: `HomeStarter` receives `BOOT_COMPLETED`
+  and `MY_PACKAGE_REPLACED` and starts the service (starting a `connectedDevice` foreground
+  service from either is allowed, Android 15 included). It is off in the manifest, since the
+  phone's build shares the panel plugin and has no home, and the service turns it on
+  (`setComponentEnabledSetting`, written at once on Android 13+, kept across restarts and
+  updates) the first time a home has run, so a tablet starts the home once it is one. It is not
+  exported: only Android sends either broadcast (`MY_PACKAGE_REPLACED` only to the app that was
+  updated), and no other app can start it. Android sends `BOOT_COMPLETED` once the person's
+  storage is unlocked: at once on a tablet without a screen lock (a wall panel), after the first
+  unlock otherwise (the home's folder is encrypted until then). An update ends the old version's
+  process, home included; `MY_PACKAGE_REPLACED` goes to the new version once it is installed.
 - **Its log**: Rust logs to stderr, which an Android app sends nowhere until Tauri redirects it to
   logcat when the first activity starts. Before that, `NativeLog.kt` does the same with
   `android.system.Os` (`pipe`, `dup2`), only if stderr still goes to `/dev/null`; when Tauri
@@ -282,6 +286,15 @@ fails then instead (`apps/tauri/src-tauri/tests/patched_ndk_context.rs`: one `nd
 the lock file, the copy's version, no registry source, no unused patch; and the copy's source
 still keeps the first context and asserts nothing, should it ever be refreshed from upstream).
 A test calling the copy would need `unsafe` code in a test, so it reads the source instead.
+
+### "Stop" in Active apps
+
+"Stop" next to VESTA in Android's "Active apps" ends the app's whole process, home included. The
+home then stays off until VESTA is opened, the app is updated, or the tablet restarts: it is **not
+remembered across a restart, on purpose for now**. A wall appliance must not stay off because
+someone tapped "Stop" once, so the next restart brings the home back like any other. The owner
+can change that default: keeping a stopped home off would mean remembering the stop (which Android
+does not tell the app about: the process just ends) and a way to turn the home on again.
 
 ## What only Device Owner can do
 
