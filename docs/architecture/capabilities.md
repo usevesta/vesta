@@ -283,6 +283,13 @@ Notes:
   `error` (stuck or needs attention). Unknown device states are not mapped to any status (the
   state stays unknown). `cleaned_area_m2` and `cleaning_duration_s` describe the current or last
   cleaning. Its charge is a `battery` capability on the same endpoint; `low` is at 20 % or less.
+- Battery sensors (a `sensor` endpoint with `contact`, `occupancy`, `temperature`, `humidity`
+  and `battery`) speak only now and then, and when something happens. Their driver reports the
+  device `online` only while it heard the sensor recently enough for its kind (e.g. within 12 h
+  for a door sensor documented to speak at least every 6 h): a door nobody has heard from for
+  longer is shown as unavailable, never as closed. `battery.low` is at 20 % or less, as above.
+  A motion sensor's `occupancy` going from `false` to `true` also sends `occupancy.detected`
+  (with the time the sensor was heard). See the Shelly driver's README, "Battery sensors".
 
 ## Units & Conventions
 - Percent: integers `0–100`. Color temperature: Kelvin (not mireds). Hue: degrees `0–360`. Power: W. Energy: Wh. Temperature: °C. Durations: ms. Current: A.
@@ -345,6 +352,71 @@ A scene is a saved list of commands with a name ("Good night"). Activating it se
 
 ## Availability
 - Each device reports `online: bool` and `last_seen`. Offline devices keep their last state but widgets render as unavailable.
+
+## Sensors on screen (to build)
+
+No screen shows a `sensor` endpoint yet, and the interface is being redesigned. What its tile
+and its line in the list of things will need, so building them on the new design is short:
+
+**Calls.** Nothing new: the snapshot (`devices[].online`, `last_seen`, each capability's `state`),
+`state`, `availability` and `event` messages, renaming and rooms through `PATCH
+/api/v1/devices/{id}`, removing through `DELETE` (as for any thing). A sensor takes no
+commands. `occupancy.detected` is an event a dashboard can wake the screen on.
+
+**The tile** (wall-first: large, high contrast; semantic colours only):
+
+| Capability | Main line (en) | (es) | Notes |
+|---|---|---|---|
+| `contact` | "Open" / "Closed" | «Abierta» / «Cerrada» | The thing's name says what (a door, a window: both feminine in Spanish). Open stands out (accent), closed is calm. Icons `door-open` / `door-closed`. |
+| `occupancy` | "Movement" / "No movement" | «Movimiento» / «Sin movimiento» | Movement stands out while it lasts. |
+| `temperature` (+ `humidity`) | "21.5 °C" (· "45 %") | «21,5 °C» (· «45 %») | One decimal, the language's decimal mark. |
+| `humidity` alone | "45 % humidity" | «45 % de humedad» | |
+| no state yet | "—" | «—» | Online but this value not heard yet. |
+
+Below it, as needed:
+
+| When | en | es |
+|---|---|---|
+| `battery.low` | "Battery low" (details: "Battery low: {{percent}}%", the existing string) | «Batería baja» (detalles: «Batería baja: {{percent}} %») |
+| not `online` | "Not responding" (the existing string) and the next line | «No responde» y la línea siguiente |
+| last heard, 1 h or more ago, or not responding | "Last heard just now" / "Last heard {{value}} min ago" / "Last heard {{value}} h ago" / "Last heard yesterday" / "Last heard {{value}} days ago" / "Last heard on {{date}}" | «Última señal hace un momento» / «Última señal hace {{value}} min» / «Última señal hace {{value}} h» / «Última señal ayer» / «Última señal hace {{value}} días» / «Última señal el {{date}}» |
+| not responding, in its details | "Check its battery, and that it is not too far away." | «Comprueba su batería y que no esté demasiado lejos.» |
+
+**Its line in the list of things** (Settings → "Things in your home"): the name, the room, and one
+summary: "Closed · Battery 95%" / «Cerrada · Batería 95 %»; "Movement · Battery low: 15%" /
+«Movimiento · Batería baja: 15 %»; "21.5 °C · 45 %" / «21,5 °C · 45 %»; not responding: "Not
+responding · Last heard 13 h ago" / «No responde · Última señal hace 13 h». Its kind (`sensor`)
+gives its icon.
+
+**"Last heard" needs one addition first.** `last_seen` is set by the Hub when a driver publishes,
+so right after the Hub starts it says "just now" for a sensor last heard hours ago (being shown
+as responding or not is right regardless: the driver dates each reading). A backwards-compatible
+addition fixes it: a driver may give the time its device was last heard (e.g. an optional
+`last_seen` on `availability`, or `EventSink::heard_at`), which the Hub stores instead of its own
+clock. Until then the tile should leave "last heard" out.
+
+## Not modelled yet: button presses, light and tilt
+
+Battery sensors report a few things no capability holds. Nothing is invented in passing; each
+is a decision:
+
+- **Button presses** (a BLU button, and the button on a door, motion or temperature sensor).
+  BTHome reports press, double, triple, long press (and long double, long triple) per button;
+  a device that hears it passes them on as events with the button's index. Matter models a
+  button as a *Switch* cluster with momentary-switch events. A VESTA shape that fits today's
+  event messages (no payload): **one endpoint per button**, a new endpoint type `button`, a new
+  capability `button` with features `{ double: bool, triple: bool, long: bool }`, no state, and
+  events `button.pressed`, `button.double_pressed`, `button.triple_pressed`,
+  `button.long_pressed`. What it is for needs deciding too: running a scene on a press needs
+  rules, which VESTA does not have yet. (A device of that brand can also switch its own relay
+  from a button by itself, without VESTA: the safe way for a light.)
+- **Light** (lux, `illuminance`, from door and motion sensors; or only "dark / twilight /
+  bright", `light level`). Matter: *IlluminanceMeasurement*. A capability `illuminance` with
+  state `{ lux?: number, level?: dark | twilight | bright }`, shown as a small line ("Bright" /
+  «Luminoso»), and useful later for "only at night" rules.
+- **Tilt** (a door/window sensor's angle from closed, so a window tilted open differs from one
+  wide open). Matter: none (a closure's position). An optional `tilt_deg` in `contact`'s state,
+  shown as "Tilted" / «Inclinada» when above a few degrees.
 
 ## WebSocket Messages (sketch)
 - Server → client: `snapshot` (`devices`: all devices), `state` (`target`, `capability`, `state`), `event`, `availability` (`device_id`, `online`), `command_result` (`request_id`, `ok`, `error` when not ok), `dashboard_changed` (`revision`).

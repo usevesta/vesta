@@ -13,16 +13,22 @@
 //!    this again adds them.
 //! 3. **Review**: every device found, as `ready`, `already_added` (its id is
 //!    in the home) or `unsupported` (none of its parts is one this driver
-//!    shows: sensors on batteries, colour lights, inputs only, …).
+//!    shows: sensors on batteries, colour lights, inputs only, …). Next to
+//!    them, every **Bluetooth sensor** (Shelly BLU) the devices found hear,
+//!    once even when two of them hear it ([`crate::blu`]); a sensor that
+//!    only has a battery to report (a button) is `unsupported`.
 //! 4. The chosen ones become ordinary `config.json` entries for the `shelly`
 //!    driver, with the parts the device reported, the names it has and, if
-//!    set, its password.
+//!    set, its password. A sensor's entry holds its address and what it
+//!    reports, never a key. A sensor is heard through a Shelly device of
+//!    the home: when none that hears it is in the home yet, the first one
+//!    that can be added comes along with it.
 //!
 //! Nothing here uses the internet. What is typed (the password) goes only
 //! to the devices found and into their entries; the flow forgets it when
 //! it ends.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +41,7 @@ use vesta_core::{
     LocalizedText, MAX_DEVICE_NAME_CHARS, RoomId, async_trait, clean_name,
 };
 
+use crate::blu::{self, BluAddr, BluConfig, BluEntry, GatewayMap, Part};
 use crate::config::{Address, Component, MAX_PASSWORD_CHARS, Password, ShellyConfig};
 use crate::discovery::{self, DeviceInfo, Finder, Heard, Mdns};
 use crate::http::Http;
@@ -106,8 +113,8 @@ impl AccountProvider for ShellyDevices {
             id: PROVIDER_ID.to_owned(),
             name: "Shelly".to_owned(),
             summary: text(
-                "Shelly switches, plugs, dimmers, blinds and energy meters in your home",
-                "Interruptores, enchufes, reguladores, persianas y medidores de energía Shelly de tu casa",
+                "Shelly switches, plugs, dimmers, blinds, energy meters and door, motion and temperature sensors in your home",
+                "Interruptores, enchufes, reguladores, persianas, medidores de energía y sensores de puerta, movimiento y temperatura Shelly de tu casa",
             ),
         }
     }
@@ -138,6 +145,8 @@ struct Home {
     /// Shelly device id → what the home calls it and its parts.
     shelly: HashMap<String, Known>,
     hosts: HashMap<String, Known>,
+    /// Bluetooth sensors already in the home, by address → their name.
+    blu: HashMap<BluAddr, String>,
 }
 
 /// A Shelly device already in the home.
@@ -145,6 +154,8 @@ struct Home {
 struct Known {
     name: String,
     components: Vec<Component>,
+    /// Its password, to ask it which Bluetooth sensors it hears.
+    password: Option<Password>,
 }
 
 impl Home {
@@ -155,12 +166,19 @@ impl Home {
             if device.driver != crate::DRIVER {
                 continue;
             }
+            if blu::is_entry(&device.config) {
+                if let Ok(entry) = BluEntry::from_value(&device.config) {
+                    home.blu.insert(entry.blu.addr, device.name.clone());
+                }
+                continue;
+            }
             let Ok(config) = ShellyConfig::from_value(&device.config) else {
                 continue;
             };
             let known = Known {
                 name: device.name.clone(),
                 components: config.components,
+                password: config.password,
             };
             match config.device_id {
                 Some(id) => {
@@ -182,6 +200,57 @@ impl Home {
     }
 }
 
+/// A Bluetooth sensor a device hears.
+#[derive(Debug, Clone)]
+struct BluFound {
+    addr: BluAddr,
+    /// Its name in the Shelly app.
+    name: Option<String>,
+    model: Option<u16>,
+    model_name: Option<String>,
+    parts: Vec<Part>,
+}
+
+impl BluFound {
+    /// The sensors in a device's `map`, with what they report.
+    fn all(map: &GatewayMap, status: &Map<String, Value>) -> Vec<Self> {
+        let parts = map.parts(status);
+        let mut found: Vec<Self> = Vec::new();
+        for device in map.devices.values() {
+            if found.iter().any(|known| known.addr == device.addr) {
+                continue;
+            }
+            found.push(Self {
+                addr: device.addr.clone(),
+                name: device.name.clone(),
+                model: device.model,
+                model_name: device.model_name.clone(),
+                parts: parts.get(&device.addr).cloned().unwrap_or_default(),
+            });
+        }
+        found
+    }
+
+    /// The same sensor heard by another device: what either knows.
+    fn merge(&mut self, other: &Self) {
+        if self.name.is_none() {
+            self.name.clone_from(&other.name);
+        }
+        if self.model.is_none() {
+            self.model = other.model;
+        }
+        if self.model_name.is_none() {
+            self.model_name.clone_from(&other.model_name);
+        }
+        for part in &other.parts {
+            if !self.parts.contains(part) {
+                self.parts.push(*part);
+            }
+        }
+        self.parts.sort();
+    }
+}
+
 /// A device found, and what it said.
 #[derive(Debug, Clone)]
 enum Probed {
@@ -192,11 +261,16 @@ enum Probed {
         status: Map<String, Value>,
         settings: Map<String, Value>,
         password: Option<Password>,
+        blu: Vec<BluFound>,
     },
     /// It has a password.
     Locked { address: Address, info: DeviceInfo },
     /// Already in the home.
-    Here { info: DeviceInfo, known: Known },
+    Here {
+        info: DeviceInfo,
+        known: Known,
+        blu: Vec<BluFound>,
+    },
 }
 
 impl Probed {
@@ -232,6 +306,9 @@ enum Stage {
 struct Found {
     thing: FoundThing,
     config: Option<DeviceConfig>,
+    /// A sensor's: the device it is heard through, added with it (none
+    /// when one that hears it is already in the home).
+    needs: Option<String>,
 }
 
 struct Flow {
@@ -247,12 +324,31 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
+/// What a device's read gives: its status, its settings, the Bluetooth
+/// sensors it hears.
+type Read = (Map<String, Value>, Map<String, Value>, Vec<BluFound>);
+
+/// The Bluetooth sensors a device with this `status` hears (none when it
+/// does not say).
+async fn sensors(http: &Http, address: &Address, status: &Map<String, Value>) -> Vec<BluFound> {
+    if !blu::has_blu(status) {
+        return Vec::new();
+    }
+    match blu::read_map(http, address).await {
+        Ok(map) => BluFound::all(&map, status),
+        Err(failure) => {
+            tracing::debug!(%failure, "a Shelly device did not say which Bluetooth sensors it hears");
+            Vec::new()
+        }
+    }
+}
+
 /// Reads a device's status and settings, with `password` if given.
 async fn read(
     address: &Address,
     password: Option<Password>,
     request: Duration,
-) -> Result<(Map<String, Value>, Map<String, Value>), Failure> {
+) -> Result<Read, Failure> {
     let http = Http::new(request, password, crate::source_name())
         .map_err(|e| Failure::Protocol(e.to_string()))?;
     let status = object(http.call(address, Request::GetStatus).await?.result);
@@ -264,7 +360,26 @@ async fn read(
             Map::new()
         }
     };
-    Ok((status, settings))
+    let blu = sensors(&http, address, &status).await;
+    Ok((status, settings, blu))
+}
+
+/// The Bluetooth sensors a device already in the home hears.
+async fn heard_by(
+    address: &Address,
+    password: Option<Password>,
+    request: Duration,
+) -> Vec<BluFound> {
+    let Ok(http) = Http::new(request, password, crate::source_name()) else {
+        return Vec::new();
+    };
+    match http.call(address, Request::GetStatus).await {
+        Ok(answer) => sensors(&http, address, &object(answer.result)).await,
+        Err(failure) => {
+            tracing::debug!(%failure, "a Shelly device of the home did not answer");
+            Vec::new()
+        }
+    }
 }
 
 /// Asks one device who it is and, if it lets VESTA, what it has.
@@ -282,18 +397,21 @@ async fn probe(heard: Heard, timing: Timing, home: Home) -> Option<Probed> {
         return None;
     }
     if let Some(known) = home.has(&info, &address) {
+        let blu = heard_by(&address, known.password.clone(), timing.request).await;
         return Some(Probed::Here {
             known: known.clone(),
             info,
+            blu,
         });
     }
     match read(&address, None, timing.request).await {
-        Ok((status, settings)) => Some(Probed::Open {
+        Ok((status, settings, blu)) => Some(Probed::Open {
             address,
             info,
             status,
             settings,
             password: None,
+            blu,
         }),
         Err(Failure::NeedsPassword) => Some(Probed::Locked { address, info }),
         Err(failure) => {
@@ -422,6 +540,49 @@ fn entry(
     serde_json::from_value(device).ok()
 }
 
+/// A sensor's name: the one given in the Shelly app, else its model's.
+fn sensor_name(found: &BluFound) -> String {
+    found
+        .name
+        .as_deref()
+        .and_then(|name| clean_name(name, MAX_DEVICE_NAME_CHARS))
+        .or_else(|| {
+            found
+                .model
+                .and_then(blu::model)
+                .map(|model| model.name.to_owned())
+        })
+        .or_else(|| {
+            found
+                .model_name
+                .as_deref()
+                .and_then(|name| clean_name(&format!("Shelly BLU {name}"), MAX_DEVICE_NAME_CHARS))
+        })
+        .unwrap_or_else(|| "Shelly BLU".to_owned())
+}
+
+/// The `config.json` entry of a Bluetooth sensor: its address and what it
+/// reports (never a key: the device that hears it keeps that).
+fn sensor_entry(id: &DeviceId, name: &str, found: &BluFound) -> Option<DeviceConfig> {
+    let entry = BluEntry {
+        blu: BluConfig {
+            addr: found.addr.clone(),
+            model: found.model,
+            parts: found.parts.clone(),
+            max_silence_s: None,
+        },
+    };
+    entry.blu.validate().ok()?;
+    let config = serde_json::to_value(&entry).ok()?;
+    serde_json::from_value(json!({
+        "id": id.as_str(),
+        "name": name,
+        "driver": crate::DRIVER,
+        "config": config,
+    }))
+    .ok()
+}
+
 /// A free device id from `name` (`living_room_plug`, then `_2`, …).
 fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
     let room = vesta_core::room::id_for_name(name, |id: &RoomId| taken.contains(id.as_str()))?;
@@ -429,10 +590,11 @@ fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
 }
 
 impl Flow {
-    /// The list, sorted by name, with an entry for each device that can be
-    /// added.
+    /// The list, sorted by name, with an entry for each device and sensor
+    /// that can be added.
+    #[allow(clippy::too_many_lines)]
     fn review(&self, probed: Vec<Probed>) -> Vec<Found> {
-        /// What an entry is written from.
+        /// What a device's entry is written from.
         struct Addable {
             address: Address,
             info: DeviceInfo,
@@ -440,22 +602,58 @@ impl Flow {
             settings: Map<String, Value>,
             password: Option<Password>,
         }
-        /// A device of the list before it has its ids.
+        enum Entry {
+            Device(Addable),
+            Sensor(BluFound),
+        }
+        /// A thing of the list before it has its ids.
         struct Listed {
             name: String,
             kind: EndpointType,
             status: FoundStatus,
-            addable: Option<Addable>,
+            entry: Option<Entry>,
+            /// A sensor's device to add with it (its place in `listed`).
+            needs: Option<usize>,
+        }
+        /// A sensor, and the devices of the list that hear it (their place,
+        /// and whether they are in the home already).
+        struct Heard {
+            sensor: BluFound,
+            by: Vec<(usize, bool)>,
         }
         let mut listed: Vec<Listed> = Vec::with_capacity(probed.len());
+        let mut heard: BTreeMap<BluAddr, Heard> = BTreeMap::new();
+        let mut hear = |sensors: Vec<BluFound>, at: usize, here: bool| {
+            for sensor in sensors {
+                match heard.get_mut(&sensor.addr) {
+                    Some(known) => {
+                        known.sensor.merge(&sensor);
+                        known.by.push((at, here));
+                    }
+                    None => {
+                        heard.insert(
+                            sensor.addr.clone(),
+                            Heard {
+                                sensor,
+                                by: vec![(at, here)],
+                            },
+                        );
+                    }
+                }
+            }
+        };
         for probed in probed {
             match probed {
-                Probed::Here { info, known } => listed.push(Listed {
-                    kind: kind_of(&known.components, &info),
-                    name: known.name,
-                    status: FoundStatus::AlreadyAdded,
-                    addable: None,
-                }),
+                Probed::Here { info, known, blu } => {
+                    hear(blu, listed.len(), true);
+                    listed.push(Listed {
+                        kind: kind_of(&known.components, &info),
+                        name: known.name,
+                        status: FoundStatus::AlreadyAdded,
+                        entry: None,
+                        needs: None,
+                    });
+                }
                 // Not opened by the password typed: left out this time.
                 Probed::Locked { .. } => {}
                 Probed::Open {
@@ -464,48 +662,100 @@ impl Flow {
                     status,
                     settings,
                     password,
+                    blu,
                 } => {
                     let name = device_name(&info, &settings);
                     let components = model::components_of(&status);
-                    listed.push(if components.is_empty() {
-                        Listed {
+                    if components.is_empty() {
+                        listed.push(Listed {
                             name,
                             kind: model::other_kind(&status),
                             status: FoundStatus::Unsupported,
-                            addable: None,
-                        }
+                            entry: None,
+                            needs: None,
+                        });
                     } else {
-                        Listed {
+                        hear(blu, listed.len(), false);
+                        listed.push(Listed {
                             name,
                             kind: kind_of(&components, &info),
                             status: FoundStatus::Ready,
-                            addable: Some(Addable {
+                            entry: Some(Entry::Device(Addable {
                                 address,
                                 info,
                                 components,
                                 settings,
                                 password,
-                            }),
-                        }
-                    });
+                            })),
+                            needs: None,
+                        });
+                    }
                 }
             }
         }
-        listed.sort_by_key(|listed| listed.name.to_lowercase());
+        for (addr, Heard { sensor, by }) in heard {
+            let name = sensor_name(&sensor);
+            let thing = if let Some(known) = self.home.blu.get(&addr) {
+                Listed {
+                    name: known.clone(),
+                    kind: EndpointType::Sensor,
+                    status: FoundStatus::AlreadyAdded,
+                    entry: None,
+                    needs: None,
+                }
+            } else if !sensor.parts.iter().any(|part| part.senses()) {
+                // A button, or nothing VESTA shows: not offered.
+                Listed {
+                    name,
+                    kind: EndpointType::Sensor,
+                    status: FoundStatus::Unsupported,
+                    entry: None,
+                    needs: None,
+                }
+            } else {
+                let here = by.iter().any(|(_, here)| *here);
+                Listed {
+                    name,
+                    kind: EndpointType::Sensor,
+                    status: FoundStatus::Ready,
+                    entry: Some(Entry::Sensor(sensor)),
+                    needs: if here {
+                        None
+                    } else {
+                        by.first().map(|(at, _)| *at)
+                    },
+                }
+            };
+            listed.push(thing);
+        }
+        let mut order: Vec<usize> = (0..listed.len()).collect();
+        order.sort_by_key(|at| listed[*at].name.to_lowercase());
+        // Each thing's id, by its place in `listed`.
+        let mut ids: Vec<String> = vec![String::new(); listed.len()];
+        for (index, at) in order.iter().enumerate() {
+            ids[*at] = format!("thing_{}", index + 1);
+        }
         let mut taken = self.home.ids.clone();
-        let mut found = Vec::with_capacity(listed.len());
-        for (index, listed) in listed.into_iter().enumerate() {
-            let config = listed.addable.and_then(|addable| {
+        let mut slots: Vec<Option<Listed>> = listed.into_iter().map(Some).collect();
+        let mut found = Vec::with_capacity(slots.len());
+        for at in order {
+            let Some(listed) = slots[at].take() else {
+                continue;
+            };
+            let config = listed.entry.and_then(|entry| {
                 let id = free_id(&listed.name, &taken)?;
-                entry(
-                    &id,
-                    &listed.name,
-                    &addable.address,
-                    &addable.info,
-                    addable.components,
-                    &addable.settings,
-                    addable.password,
-                )
+                match entry {
+                    Entry::Device(addable) => self::entry(
+                        &id,
+                        &listed.name,
+                        &addable.address,
+                        &addable.info,
+                        addable.components,
+                        &addable.settings,
+                        addable.password,
+                    ),
+                    Entry::Sensor(sensor) => sensor_entry(&id, &listed.name, &sensor),
+                }
             });
             if let Some(config) = &config {
                 taken.insert(config.id.to_string());
@@ -517,11 +767,12 @@ impl Flow {
             };
             found.push(Found {
                 thing: FoundThing {
-                    id: format!("thing_{}", index + 1),
+                    id: ids[at].clone(),
                     name: listed.name,
                     kind: listed.kind,
                     status,
                 },
+                needs: listed.needs.map(|needed| ids[needed].clone()),
                 config,
             });
         }
@@ -629,7 +880,7 @@ impl AccountFlow for Flow {
                 continue;
             };
             match result {
-                Ok((status, settings)) => {
+                Ok((status, settings, blu)) => {
                     if let Some(Probed::Locked { address, info }) = found.get(index).cloned() {
                         found[index] = Probed::Open {
                             address,
@@ -637,6 +888,7 @@ impl AccountFlow for Flow {
                             status,
                             settings,
                             password: Some(password.clone()),
+                            blu,
                         };
                         opened += 1;
                     }
@@ -660,9 +912,18 @@ impl AccountFlow for Flow {
         let Stage::Review(found) = &mut self.stage else {
             return Err(AccountFailure::Gone);
         };
+        // A sensor brings the device it is heard through, when none that
+        // hears it is in the home yet.
+        let mut wanted: BTreeSet<&str> = chosen.iter().map(String::as_str).collect();
+        let needed: Vec<String> = found
+            .iter()
+            .filter(|found| wanted.contains(found.thing.id.as_str()) && found.config.is_some())
+            .filter_map(|found| found.needs.clone())
+            .collect();
+        wanted.extend(needed.iter().map(String::as_str));
         let configs = found
             .iter_mut()
-            .filter(|found| chosen.contains(&found.thing.id))
+            .filter(|found| wanted.contains(found.thing.id.as_str()))
             .filter_map(|found| found.config.take())
             .collect();
         // Handed over once; the passwords of what was not chosen go now.

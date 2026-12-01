@@ -38,7 +38,9 @@ vesta-core.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio", "ws"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+# `io-std`, `io-util`: the `mock_shelly` example reads what to make its
+# pretend sensors say from the terminal.
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 # Captures the driver's log in a test, to prove the password is never in it.
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 

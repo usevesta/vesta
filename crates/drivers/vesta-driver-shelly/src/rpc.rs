@@ -10,6 +10,7 @@
 //!   `POST /rpc` with the whole frame as the body; the WebSocket at
 //!   `ws://<device>/rpc`.
 //! - The pages of the `Shelly`, `Switch`, `Light` and `Cover` components
+//!   (`Shelly.GetComponents` for the Bluetooth sensors a device hears)
 //!   (<https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/Shelly>, `…/Switch`,
 //!   `…/Light`, `…/Cover`) for each method and its parameters.
 //!
@@ -35,6 +36,11 @@ pub(crate) enum Request {
     GetStatus,
     /// The names of the device and its parts, read once when it is found.
     GetConfig,
+    /// Its dynamic components with their settings, from `offset`: which
+    /// Bluetooth sensor each `bthomedevice` and `bthomesensor` component
+    /// is (`Shelly.GetComponents { dynamic_only, include: ["config"] }`).
+    /// Read when the device is found and when its settings change.
+    GetComponents { offset: u16 },
     /// `Switch.Set { id, on }`.
     SwitchSet { id: u8, on: bool },
     /// `Switch.Toggle { id }`.
@@ -62,10 +68,11 @@ pub(crate) enum Request {
 impl Request {
     /// The method names of the closed list, in order.
     #[cfg(test)]
-    pub(crate) const METHODS: [&'static str; 11] = [
+    pub(crate) const METHODS: [&'static str; 12] = [
         "Shelly.GetDeviceInfo",
         "Shelly.GetStatus",
         "Shelly.GetConfig",
+        "Shelly.GetComponents",
         "Switch.Set",
         "Switch.Toggle",
         "Light.Set",
@@ -81,6 +88,7 @@ impl Request {
             Self::GetDeviceInfo => "Shelly.GetDeviceInfo",
             Self::GetStatus => "Shelly.GetStatus",
             Self::GetConfig => "Shelly.GetConfig",
+            Self::GetComponents { .. } => "Shelly.GetComponents",
             Self::SwitchSet { .. } => "Switch.Set",
             Self::SwitchToggle { .. } => "Switch.Toggle",
             Self::LightSet { .. } => "Light.Set",
@@ -97,13 +105,18 @@ impl Request {
     pub(crate) const fn is_command(&self) -> bool {
         !matches!(
             self,
-            Self::GetDeviceInfo | Self::GetStatus | Self::GetConfig
+            Self::GetDeviceInfo | Self::GetStatus | Self::GetConfig | Self::GetComponents { .. }
         )
     }
 
     pub(crate) fn params(&self) -> Option<Value> {
         match *self {
             Self::GetDeviceInfo | Self::GetStatus | Self::GetConfig => None,
+            Self::GetComponents { offset } => Some(json!({
+                "offset": offset,
+                "include": ["config"],
+                "dynamic_only": true,
+            })),
             Self::SwitchSet { id, on } => Some(json!({ "id": id, "on": on })),
             Self::SwitchToggle { id }
             | Self::LightToggle { id }
@@ -237,6 +250,7 @@ mod tests {
             Request::GetDeviceInfo,
             Request::GetStatus,
             Request::GetConfig,
+            Request::GetComponents { offset: 0 },
             Request::SwitchSet { id: 0, on: true },
             Request::SwitchToggle { id: 0 },
             Request::LightSet {
@@ -329,6 +343,12 @@ mod tests {
         let status = Value::Object(Request::GetStatus.frame(1, "vesta"));
         assert_eq!(status.get("params"), None);
         assert_eq!(status["method"], "Shelly.GetStatus");
+        // "Shelly.GetComponents": paging, dynamic components only, their
+        // settings.
+        assert_eq!(
+            Request::GetComponents { offset: 4 }.params(),
+            Some(json!({ "offset": 4, "include": ["config"], "dynamic_only": true }))
+        );
     }
 
     #[test]

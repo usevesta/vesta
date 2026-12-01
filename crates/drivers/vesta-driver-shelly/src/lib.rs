@@ -31,6 +31,12 @@
 //! finds them on the home network, asks for a password only when one is
 //! set, and writes the device entries.
 //!
+//! **Bluetooth sensors** ([`blu`]): a device of the current generations
+//! (Pro, Gen3, Gen4) passes on what the Shelly BLU sensors paired with it
+//! say. Its driver tells a [`blu::Hearing`] shared by every Shelly entry of
+//! the home ([`factory`]), and each sensor is a thing of its own
+//! ([`blu::BluDriver`]): `{ "blu": { "addr": …, "parts": [...] } }`.
+//!
 //! Everything here follows Shelly's published Gen2+ API documentation
 //! (<https://shelly-api-docs.shelly.cloud/gen2/>); each module names the
 //! pages it follows. It has been tested against mocked devices only:
@@ -44,6 +50,7 @@
 //! ```
 
 pub mod account;
+pub mod blu;
 mod config;
 mod digest;
 pub mod discovery;
@@ -70,6 +77,7 @@ use vesta_core::{
 };
 
 pub use crate::account::ShellyDevices;
+use crate::blu::{BluDriver, Hearing};
 use crate::config::Address;
 pub use crate::config::{
     Component, DEFAULT_POLL_INTERVAL_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_COMPONENTS,
@@ -83,6 +91,30 @@ use crate::rpc::{Failure, Request};
 
 /// The `driver` key of Shelly devices in `config.json`.
 pub const DRIVER: &str = "shelly";
+
+/// A driver factory for every Shelly entry of one home: a Shelly device, or
+/// a BLU sensor one of them hears (`{ "blu": … }`). The sensors hear
+/// through the devices built by the same factory, so a hub registers one.
+pub fn factory()
+-> impl Fn(&Value, &DriverContext) -> Result<Arc<dyn DeviceDriver>, DriverError> + Send + Sync + 'static
+{
+    let hearing = Hearing::new();
+    move |config, context| {
+        if blu::is_entry(config) {
+            Ok(Arc::new(BluDriver::from_config(
+                config,
+                context,
+                Arc::clone(&hearing),
+            )?) as Arc<dyn DeviceDriver>)
+        } else {
+            Ok(Arc::new(ShellyDriver::from_config_hearing(
+                config,
+                context,
+                Arc::clone(&hearing),
+            )?) as Arc<dyn DeviceDriver>)
+        }
+    }
+}
 
 /// How the driver paces itself. Tests shorten everything.
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +175,8 @@ struct Watch {
     failures: u32,
     failing_since: Option<Instant>,
     last_scan: Option<Instant>,
+    /// What the device hears from Bluetooth sensors.
+    ears: blu::Ears,
 }
 
 /// One Shelly device.
@@ -162,6 +196,17 @@ pub struct ShellyDriver {
     ours: AtomicBool,
     refresh_tx: mpsc::Sender<Refresh>,
     refresh_rx: tokio::sync::Mutex<mpsc::Receiver<Refresh>>,
+    /// Where it tells what it hears from Bluetooth sensors, as `token`.
+    hearing: Arc<Hearing>,
+    token: u64,
+}
+
+impl Drop for ShellyDriver {
+    /// Removed from the home (or restarted): what it heard no longer
+    /// counts.
+    fn drop(&mut self) {
+        self.hearing.forget(self.token);
+    }
 }
 
 impl std::fmt::Debug for ShellyDriver {
@@ -194,21 +239,36 @@ impl ShellyDriver {
     /// Builds a driver from the device's driver config JSON.
     pub fn from_config(
         value: &serde_json::Value,
-        _context: &DriverContext,
+        context: &DriverContext,
     ) -> Result<Self, DriverError> {
-        Self::new(ShellyConfig::from_value(value)?)
+        Self::from_config_hearing(value, context, Hearing::new())
+    }
+
+    /// The same, telling `hearing` what it hears from Bluetooth sensors.
+    pub fn from_config_hearing(
+        value: &serde_json::Value,
+        _context: &DriverContext,
+        hearing: Arc<Hearing>,
+    ) -> Result<Self, DriverError> {
+        Self::with_hearing(ShellyConfig::from_value(value)?, hearing)
     }
 
     pub fn new(config: ShellyConfig) -> Result<Self, DriverError> {
+        Self::with_hearing(config, Hearing::new())
+    }
+
+    /// A device that tells `hearing` what it hears from Bluetooth sensors.
+    pub fn with_hearing(config: ShellyConfig, hearing: Arc<Hearing>) -> Result<Self, DriverError> {
         config.validate()?;
         let timing = Timing::new(&config);
-        Self::build(config, timing, Arc::new(Mdns::new()))
+        Self::build(config, timing, Arc::new(Mdns::new()), hearing)
     }
 
     fn build(
         config: ShellyConfig,
         timing: Timing,
         finder: Arc<dyn Finder>,
+        hearing: Arc<Hearing>,
     ) -> Result<Self, DriverError> {
         let address = config.address()?;
         let src = source_name();
@@ -225,6 +285,8 @@ impl ShellyDriver {
             address: RwLock::new(address),
             refresh_tx,
             refresh_rx: tokio::sync::Mutex::new(refresh_rx),
+            token: hearing.token(),
+            hearing,
         })
     }
 
@@ -383,7 +445,41 @@ impl ShellyDriver {
             tracing::info!("the Shelly device answers");
             sink.availability(true).await?;
         }
+        watch.ears.clock(&watch.status, blu::unix_now());
+        self.hear(watch).await;
         self.publish(sink, watch).await
+    }
+
+    /// Tells the home's [`Hearing`] what the device hears from Bluetooth
+    /// sensors, reading which sensor each component is first when that is
+    /// not known yet (or the device's settings changed).
+    async fn hear(&self, watch: &mut Watch) {
+        if !blu::has_blu(&watch.status) {
+            if watch.ears.told {
+                watch.ears.told = false;
+                self.hearing.forget(self.token);
+            }
+            return;
+        }
+        let now = Instant::now();
+        if watch.ears.needs_map(&watch.status, now) {
+            watch.ears.tried(now);
+            match blu::read_map(&self.http, &self.address()).await {
+                Ok(map) => {
+                    tracing::debug!(
+                        sensors = map.devices.len(),
+                        "read which Bluetooth sensors the Shelly device hears"
+                    );
+                    watch.ears.set_map(map, &watch.status);
+                }
+                Err(failure) => {
+                    tracing::debug!(%failure, "could not read which Bluetooth sensors the Shelly device hears");
+                }
+            }
+        }
+        let heard = watch.ears.hear(&watch.status, blu::unix_now());
+        self.hearing.tell(self.token, heard);
+        watch.ears.told = true;
     }
 
     /// A reading failed. After a few in a row the device shows as not
@@ -400,6 +496,9 @@ impl ShellyDriver {
             watch.online = false;
             watch.published.clear();
             self.ours.store(false, Ordering::SeqCst);
+            // Nothing it heard counts while it does not answer.
+            self.hearing.forget(self.token);
+            watch.ears.told = false;
             tracing::warn!(%failure, "the Shelly device stopped answering");
             sink.availability(false).await?;
         } else {
@@ -459,6 +558,9 @@ impl ShellyDriver {
                             break;
                         }
                         model::overlay(&mut watch.status, &patch);
+                        if blu::touches(&patch) {
+                            self.hear(watch).await;
+                        }
                         self.publish(sink, watch).await?;
                     }
                     Ok(Incoming::Full { src, status, answers }) => {

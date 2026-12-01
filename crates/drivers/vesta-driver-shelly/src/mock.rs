@@ -10,12 +10,20 @@
 //! answering and come back, and can change state by itself (someone
 //! pressed its button).
 //!
+//! A pretend gateway ([`MockDevice::gateway`]) also hears two Shelly BLU
+//! sensors, a door/window sensor ([`DOOR`]) and a motion sensor
+//! ([`MOTION`]), as `bthomedevice`/`bthomesensor` components (shaped like
+//! the documentation's examples), lists them with `Shelly.GetComponents`
+//! (a few per page), and keeps a clock (`sys.unixtime`);
+//! [`MockShelly::hear`] makes a sensor speak.
+//!
 //! Nothing here talks to real hardware.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -53,6 +61,23 @@ const EM1: &str = include_str!("../fixtures/em1-status.json");
 const EM1DATA: &str = include_str!("../fixtures/em1data-status.json");
 const PM1: &str = include_str!("../fixtures/pm1-status.json");
 const PRO4PM: &str = include_str!("../fixtures/pro4pm-status.json");
+const BTHOMEDEVICE: &str = include_str!("../fixtures/bthomedevice-status.json");
+
+/// The pretend gateway's door/window sensor (a placeholder address).
+pub const DOOR: &str = "00:00:5e:00:53:01";
+/// The pretend gateway's motion sensor.
+pub const MOTION: &str = "00:00:5e:00:53:02";
+/// A button a gateway may also hear ([`MockDevice::with_button`]).
+pub const BUTTON: &str = "00:00:5e:00:53:03";
+/// How many components a page of `Shelly.GetComponents` holds.
+const PAGE: usize = 4;
+
+/// The real clock, in Unix seconds.
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_secs_f64())
+}
 
 /// What a pretend device is.
 #[derive(Debug, Clone)]
@@ -65,6 +90,12 @@ pub struct MockDevice {
     password: Option<String>,
     /// Power a relay's load draws while on, in W.
     load_w: f64,
+    generation: u8,
+    /// Dynamic components (ids from 200): `key` → `{ config, attrs }`.
+    dynamic: Map<String, Value>,
+    /// Its clock against the real one, in seconds; `None`: it does not
+    /// know the time (`sys.unixtime` is `null`).
+    clock: Option<f64>,
 }
 
 impl MockDevice {
@@ -86,7 +117,122 @@ impl MockDevice {
             config,
             password: None,
             load_w: 42.5,
+            generation: 2,
+            dynamic: Map::new(),
+            clock: Some(0.0),
         }
+    }
+
+    /// A Shelly 1PM Mini Gen3 (Gen3 devices list "BTHome components") with
+    /// its metered relay, off, that hears a door/window sensor
+    /// ([`DOOR`], "Front door", closed) and a motion sensor ([`MOTION`],
+    /// "Hallway motion", no motion), both last heard a minute ago.
+    pub fn gateway() -> Self {
+        let mut device = Self::plug();
+        device.id = "shelly1pmminig3-000000000001".to_owned();
+        device.app = "Mini1PMG3".to_owned();
+        device.model = "S3SW-001P8EU".to_owned();
+        device.generation = 3;
+        device.status.insert(
+            "sys".to_owned(),
+            json!({ "mac": "000000000001", "uptime": 100, "unixtime": null, "cfg_rev": 7 }),
+        );
+        device
+            .config
+            .insert("sys".to_owned(), json!({ "device": { "name": null } }));
+        let heard = (unix_now() - 60.0).round();
+        device
+            .with_blu(200, DOOR, Some("Front door"), (2, "SBDW-002C"), 95, heard)
+            .with_blu_value(200, DOOR, 45, json!(false), heard)
+            .with_blu_value(201, DOOR, 63, json!(0.0), heard)
+            .with_blu(
+                201,
+                MOTION,
+                Some("Hallway motion"),
+                (5, "SBMO-003Z"),
+                88,
+                heard,
+            )
+            .with_blu_value(202, MOTION, 33, json!(false), heard)
+            .with_blu_value(203, MOTION, 5, json!(120.0), heard)
+    }
+
+    /// Also hears a Shelly BLU Button1 ([`BUTTON`]): only presses and its
+    /// battery, nothing VESTA shows.
+    #[must_use]
+    pub fn with_button(self) -> Self {
+        let heard = (unix_now() - 60.0).round();
+        self.with_blu(202, BUTTON, None, (1, "SBBT-002C"), 100, heard)
+    }
+
+    /// A sensor (`bthomedevice:<id>`), shaped like the documentation's
+    /// `BTHomeDevice.GetStatus` example.
+    fn with_blu(
+        mut self,
+        id: u16,
+        addr: &str,
+        name: Option<&str>,
+        (model_id, model_name): (u16, &str),
+        battery: u8,
+        heard: f64,
+    ) -> Self {
+        let key = format!("bthomedevice:{id}");
+        let mut status = object(BTHOMEDEVICE);
+        status.insert("id".to_owned(), id.into());
+        status.insert("battery".to_owned(), battery.into());
+        status.insert("packet_id".to_owned(), 1.into());
+        status.insert("last_updated_ts".to_owned(), heard.into());
+        self.status.insert(key.clone(), Value::Object(status));
+        let config = json!({ "id": id, "addr": addr, "name": name, "meta": null });
+        self.config.insert(key.clone(), config.clone());
+        self.dynamic.insert(
+            key,
+            json!({ "config": config, "attrs": { "model_id": model_id, "model_idname": model_name } }),
+        );
+        self
+    }
+
+    /// One value of a sensor (`bthomesensor:<id>`, object `obj_id`).
+    fn with_blu_value(
+        mut self,
+        id: u16,
+        addr: &str,
+        obj_id: u64,
+        value: Value,
+        heard: f64,
+    ) -> Self {
+        let key = format!("bthomesensor:{id}");
+        self.status.insert(
+            key.clone(),
+            json!({ "id": id, "value": value, "last_updated_ts": heard }),
+        );
+        let config = json!({ "id": id, "addr": addr, "name": null, "obj_id": obj_id, "idx": 0, "meta": null });
+        self.config.insert(key.clone(), config.clone());
+        self.dynamic.insert(key, json!({ "config": config }));
+        self
+    }
+
+    /// Shows the encryption key of sensor `addr` in `Shelly.GetComponents`
+    /// (the documentation says a device never displays it: this one does,
+    /// to prove VESTA never keeps or logs it anyway).
+    #[must_use]
+    pub fn with_shown_key(mut self, addr: &str, key: &str) -> Self {
+        for component in self.dynamic.values_mut() {
+            if let Some(config) = component.get_mut("config")
+                && config.get("addr").and_then(Value::as_str) == Some(addr)
+                && config.get("obj_id").is_none()
+            {
+                config["key"] = key.into();
+            }
+        }
+        for part in self
+            .status
+            .iter_mut()
+            .filter(|(k, _)| k.starts_with("bthomedevice:"))
+        {
+            part.1["key"] = true.into();
+        }
+        self
     }
 
     /// A plug that measures power (a Plus Plug S), off.
@@ -233,6 +379,14 @@ impl MockDevice {
         if let Some(Value::Object(part)) = self.config.get_mut(key) {
             part.insert("name".to_owned(), name.into());
         }
+        self
+    }
+
+    /// Its clock `offset` seconds ahead of the real one; `None`: it does not
+    /// know the time.
+    #[must_use]
+    pub fn with_clock(mut self, offset: Option<f64>) -> Self {
+        self.clock = offset;
         self
     }
 
@@ -459,6 +613,84 @@ impl MockShelly {
         inner.expired.extend(expired);
     }
 
+    /// The device's clock now (Unix seconds), as it stamps what it hears.
+    pub fn clock(&self) -> f64 {
+        (unix_now() + self.shared.lock().device.clock.unwrap_or(0.0)).round()
+    }
+
+    /// Sensor `addr` speaks: each `(obj_id, value)` is a value it sends
+    /// (`1`, its battery, goes to the sensor itself), stamped now, and the
+    /// clients that listen are told.
+    pub fn hear(&self, addr: &str, values: &[(u64, Value)]) {
+        let now = self.clock();
+        let mut patch = Map::new();
+        {
+            let inner = self.shared.lock();
+            let device = &inner.device;
+            for (key, component) in &device.dynamic {
+                let config = &component["config"];
+                if config.get("addr").and_then(Value::as_str) != Some(addr) {
+                    continue;
+                }
+                if key.starts_with("bthomedevice:") {
+                    let packet = device.status[key]["packet_id"].as_u64().unwrap_or(0) + 1;
+                    let mut fields = json!({ "last_updated_ts": now, "packet_id": packet });
+                    if let Some((_, battery)) = values.iter().find(|(obj, _)| *obj == 1) {
+                        fields["battery"] = battery.clone();
+                    }
+                    patch.insert(key.clone(), fields);
+                } else if let Some((_, value)) = values
+                    .iter()
+                    .find(|(obj, _)| Some(*obj) == config.get("obj_id").and_then(Value::as_u64))
+                {
+                    patch.insert(
+                        key.clone(),
+                        json!({ "value": value, "last_updated_ts": now }),
+                    );
+                }
+            }
+        }
+        let mut inner = self.shared.lock();
+        crate::model::overlay(&mut inner.device.status, &patch);
+        drop(inner);
+        let _ = self.shared.notify.send(patch);
+    }
+
+    /// Sensor `addr` was last heard `seconds` ago (nobody is told: only a
+    /// fresh reading sees it).
+    pub fn heard_ago(&self, addr: &str, seconds: f64) {
+        let at = self.clock() - seconds;
+        let keys: Vec<String> = {
+            let inner = self.shared.lock();
+            inner
+                .device
+                .dynamic
+                .iter()
+                .filter(|(_, c)| c["config"].get("addr").and_then(Value::as_str) == Some(addr))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for key in keys {
+            self.change_quietly(&key, json!({ "last_updated_ts": at }));
+        }
+    }
+
+    /// The device reports errors for sensor `addr` (such as
+    /// `decrypt_failed`), and tells the clients that listen.
+    pub fn blu_errors(&self, addr: &str, errors: &[&str]) {
+        let key = {
+            let inner = self.shared.lock();
+            inner.device.dynamic.iter().find_map(|(key, c)| {
+                (key.starts_with("bthomedevice:")
+                    && c["config"].get("addr").and_then(Value::as_str) == Some(addr))
+                .then(|| key.clone())
+            })
+        };
+        if let Some(key) = key {
+            self.change(&key, json!({ "errors": errors }));
+        }
+    }
+
     /// A moving cover reaches where it was going.
     pub fn finish_moving(&self, key: &str) {
         let part = self.part(key);
@@ -562,7 +794,52 @@ fn check(
 }
 
 fn status_frame(device: &MockDevice) -> Value {
-    Value::Object(device.status.clone())
+    let mut status = device.status.clone();
+    if let Some(Value::Object(sys)) = status.get_mut("sys")
+        && sys.contains_key("unixtime")
+    {
+        let unixtime = device
+            .clock
+            .map_or(Value::Null, |offset| (unix_now() + offset).round().into());
+        sys.insert("unixtime".to_owned(), unixtime);
+    }
+    Value::Object(status)
+}
+
+/// `Shelly.GetComponents`: the dynamic components (only those are asked
+/// for), a page of them from `offset`, with their settings if asked.
+fn components_page(device: &MockDevice, params: &Value) -> Value {
+    let offset = params
+        .get("offset")
+        .and_then(Value::as_u64)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .unwrap_or(0);
+    let with_config = params
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|include| include.iter().any(|i| i == "config"));
+    let page: Vec<Value> = device
+        .dynamic
+        .iter()
+        .skip(offset)
+        .take(PAGE)
+        .map(|(key, component)| {
+            let mut entry = json!({ "key": key });
+            if with_config {
+                entry["config"] = component["config"].clone();
+            }
+            if let Some(attrs) = component.get("attrs") {
+                entry["attrs"] = attrs.clone();
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "components": page,
+        "cfg_rev": device.status.get("sys").and_then(|sys| sys.get("cfg_rev")).cloned().unwrap_or(Value::Null),
+        "offset": offset,
+        "total": device.dynamic.len(),
+    })
 }
 
 /// Runs one request on the device. `Err((code, message))` like the
@@ -583,7 +860,7 @@ fn run(
             "id": device.id,
             "mac": "000000000001",
             "model": device.model,
-            "gen": 2,
+            "gen": device.generation,
             "fw_id": "20241011-114455/1.4.4-g6d2a586",
             "ver": "1.4.4",
             "app": device.app,
@@ -592,6 +869,7 @@ fn run(
         }),
         "Shelly.GetStatus" => status_frame(device),
         "Shelly.GetConfig" => Value::Object(device.config.clone()),
+        "Shelly.GetComponents" => components_page(device, params),
         "Switch.Set" | "Switch.Toggle" => {
             let key = key_of("switch");
             let part = device.status.get(&key).ok_or_else(bad_id)?;
