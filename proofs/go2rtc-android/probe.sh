@@ -10,7 +10,7 @@ set -u
 cd "$(dirname "$0")"
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 PORT=${PORT:-5584}
-PKG=${PKG:-com.usevesta.app}
+PKG=${PKG:-org.usevesta.app}
 sh_() { "$ANDROID_HOME/platform-tools/adb" -s "emulator-$PORT" shell "$@" 2>&1 | tr -d '\r'; }
 {
   echo "== who the probe is: $(sh_ id)"

@@ -1,16 +1,12 @@
-== without
-32544        Stored  32544        lib/arm64-v8a/libimage_processing_util_jni.so
-4896         Stored  4896         lib/arm64-v8a/libsurface_util_jni.so
-514687720    Stored  514687720    lib/arm64-v8a/libvesta_app_lib.so
 == in-apk
 19267744     Stored  19267744     lib/arm64-v8a/libgo2rtc.so
 32544        Stored  32544        lib/arm64-v8a/libimage_processing_util_jni.so
 4896         Stored  4896         lib/arm64-v8a/libsurface_util_jni.so
-514687720    Stored  514687720    lib/arm64-v8a/libvesta_app_lib.so
+522670008    Stored  522670008    lib/arm64-v8a/libvesta_app_lib.so
 == extracted
 19267744     Defl:N  8053178      lib/arm64-v8a/libgo2rtc.so
 32544        Defl:N  16243        lib/arm64-v8a/libimage_processing_util_jni.so
 4896         Defl:N  1882         lib/arm64-v8a/libsurface_util_jni.so
-514687720    Defl:N  145028252    lib/arm64-v8a/libvesta_app_lib.so
-== release libvesta_app_lib.so (aarch64-linux-android, --features hub, cargo --release): 44982808 bytes, 28258096 stripped, 11098659 gzip -9
+522670008    Defl:N  147056396    lib/arm64-v8a/libvesta_app_lib.so
+== release libvesta_app_lib.so (aarch64-linux-android, --features hub, cargo --release; measured before main was merged in): 44982808 bytes, 28258096 stripped, 11098659 gzip -9
 == libgo2rtc.so: 19267744 bytes, 7300110 gzip -9, 8053178 deflated by AGP

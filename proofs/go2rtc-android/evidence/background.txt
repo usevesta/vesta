@@ -1,8 +1,8 @@
-== before: go2rtc 4121, the app 4020, at 19:01:52
+== before: go2rtc 3532, the app 3405, at 19:42:18
 Now forced in to deep idle mode
 == Doze: IDLE; screen: mWakefulness=Dozing
 == the app's state: curProcState=2
-== after 4 min: go2rtc 4121, the app 4020, at 19:05:53
+== after 4 min: go2rtc 3532, the app 3405, at 19:46:18
 == Doze: IDLE
 Light state: OVERRIDE, deep state: IDLE
 mForceModeManagerQuickDozeRequest: false

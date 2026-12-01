@@ -1,17 +1,17 @@
 == service
-   at 19:06:31: the app 4020, go2rtc 4121, sleeps 0
+   at 19:46:19: the app 3405, go2rtc 3532, sleeps 0
 Success
-   at 19:06:35: the app 4623, go2rtc 4697, sleeps 0
-   on screen: topResumedActivity=ActivityRecord{f2be6fd u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity t14}
-   the home's service: ServiceRecord{cb7a2a6 u0 com.usevesta.app/com.usevesta.panel.HomeService c:com.usevesta.app}
+   at 19:46:24: the app 4504, go2rtc 4550, sleeps 0
+   on screen: topResumedActivity=ActivityRecord{ca6a507 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity t14}
+   the home's service: ServiceRecord{be4e182 u0 org.usevesta.app/org.usevesta.panel.HomeService c:org.usevesta.app}
 == kill
-   at 19:06:41: the app 4623, go2rtc 4697, sleeps 0
-   at 19:07:06: the app 4623, go2rtc 4736, sleeps 0
+   at 19:46:24: the app 4504, go2rtc 4550, sleeps 0
+   at 19:46:49: the app 4504, go2rtc 4607, sleeps 0
 == phantoms
-   at 19:07:11: the app 4623, go2rtc 4736, sleeps 0
-   at 19:07:51: the app 4623, go2rtc 4736, sleeps 40
+   at 19:46:50: the app 4504, go2rtc 4607, sleeps 0
+   at 19:47:30: the app 4504, go2rtc 4607, sleeps 40
    Android's log about phantom processes:
-12-01 19:06:34.306 I/ActivityManager(  568): Process PhantomProcessRecord {3624aa2 4121:4020:libgo2rtc.so/u0a207} died
+12-01 19:46:23.613 I/ActivityManager(  575): Process PhantomProcessRecord {cd276e8 3532:3405:libgo2rtc.so/u0a208} died
 == stop
-   at 19:11:46: the app 4623, go2rtc 5115, sleeps 0
-   at 19:11:51: the app , go2rtc , sleeps 0
+   at 19:53:12: the app 4504, go2rtc 4909, sleeps 0
+   at 19:53:17: the app , go2rtc , sleeps 0

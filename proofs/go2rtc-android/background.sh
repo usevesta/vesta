@@ -6,7 +6,7 @@ set -u
 cd "$(dirname "$0")"
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 PORT=${PORT:-5584}
-PKG=${PKG:-com.usevesta.app}
+PKG=${PKG:-org.usevesta.app}
 MINUTES=${1:-4}
 a() { "$ANDROID_HOME/platform-tools/adb" -s "emulator-$PORT" "$@" 2>&1 | tr -d '\r'; }
 {

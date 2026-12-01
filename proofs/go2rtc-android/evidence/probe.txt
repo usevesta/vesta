@@ -1,47 +1,67 @@
 == who the probe is: uid=2000(shell) gid=2000(shell) groups=2000(shell),1004(input),1007(log),1011(adb),1015(sdcard_rw),1028(sdcard_r),1078(ext_data_rw),1079(ext_obb_rw),3001(net_bt_admin),3002(net_bt),3003(inet),3006(net_bw_stats),3009(readproc),3011(uhid),3012(readtracefs) context=u:r:shell:s0
-== processes: the app 4623, go2rtc 4736
+== processes: the app 3405, go2rtc 3532
  PID PPID USER LABEL RSS NAME 
- 4623 371 u0_a207 u:r:untrusted_app:s0:c207,c256,c512,c768 302216 com.usevesta.app
- 4736 4623 u0_a207 u:r:untrusted_app:s0:c207,c256,c512,c768 21840 libgo2rtc.so
+ 3405 380 u0_a208 u:r:untrusted_app:s0:c208,c256,c512,c768 303512 org.usevesta.app
+ 3532 3405 u0_a208 u:r:untrusted_app:s0:c208,c256,c512,c768 21116 libgo2rtc.so
 == every TCP and UDP listener on the tablet (address:port, user id)
 tcp 00000000000000000000000000000000:15B3 uid 2000
-tcp 0100007F:8FB1 uid 10207
-tcp 1002000A:216B uid 10207
+tcp 0100007F:893B uid 10208
+tcp 1002000A:216B uid 10208
 udp 00000000:14E9 uid 1020
-udp 00000000:14E9 uid 10207
-udp 00000000:9853 uid 10207
-udp 00000000:DC5C uid 1020
+udp 00000000:14E9 uid 10208
+udp 00000000:E2BB uid 1020
+udp 00000000:E908 uid 10208
 udp 00000000000000000000000000000000:146C uid 10144
 udp 00000000000000000000000000000000:14E9 uid 1020
-udp 00000000000000000000000000000000:14E9 uid 10207
-udp 00000000000000000000000000000000:9853 uid 10207
-udp 00000000000000000000000000000000:CB2E uid 1000
-udp 00000000000000000000000000000000:D568 uid 1020
+udp 00000000000000000000000000000000:14E9 uid 10208
+udp 00000000000000000000000000000000:8988 uid 1020
+udp 00000000000000000000000000000000:CB66 uid 1000
+udp 00000000000000000000000000000000:DAD6 uid 10208
+udp 0F02000A:D6AE uid 10143
+udp 0F02000A:ED2D uid 10143
 udp 1002000A:0044 uid 1073
-udp 1002000A:216B uid 10207
-udp 1002000A:85C9 uid 10143
-udp 1002000A:882F uid 10145
-   (hex address:port; 0100007F = 127.0.0.1; the app's uid: 10207)
+udp 1002000A:216B uid 10208
+udp 1002000A:80EC uid 10143
+udp 1002000A:844E uid 10143
+udp 1002000A:84FD uid 10144
+udp 1002000A:8632 uid 10144
+udp 1002000A:90FF uid 10143
+udp 1002000A:91DC uid 10144
+udp 1002000A:9A5C uid 10144
+udp 1002000A:A13E uid 10143
+udp 1002000A:AB0C uid 10143
+udp 1002000A:AFA6 uid 10144
+udp 1002000A:B97D uid 10143
+udp 1002000A:BA42 uid 10144
+udp 1002000A:C035 uid 10143
+udp 1002000A:C224 uid 10144
+udp 1002000A:CCDA uid 10145
+udp 1002000A:D5D4 uid 10143
+udp 1002000A:DA97 uid 10144
+udp 1002000A:E0F8 uid 10144
+udp 1002000A:E36C uid 10144
+   (hex address:port; 0100007F = 127.0.0.1; the app's uid: 10208)
 == loopback ports go2rtc would use by default: 1984 (API), 8554 (RTSP), 8443 (SRTP), 8555 (WebRTC)
    127.0.0.1:1984 -> refused
    127.0.0.1:8554 -> refused
    127.0.0.1:8443 -> refused
    127.0.0.1:8555 -> refused
 == the app's private folders
-ls: /data/user/0/com.usevesta.app/: Permission denied
-ls: /data/user/0/com.usevesta.app/no_backup/go2rtc/: Permission denied
+ls: /data/user/0/org.usevesta.app/: Permission denied
+ls: /data/user/0/org.usevesta.app/no_backup/go2rtc/: Permission denied
 == go2rtc's Unix socket, connected to directly
 nc: connect: Permission denied
 == go2rtc's memory and environment, read directly
-cat: /proc/4736/environ: Permission denied
+cat: /proc/3532/environ: Permission denied
 
-VmRSS:	   21684 kB
+VmRSS:	   21244 kB
 Threads:	10
 == the WebRTC port on the tablet's own address (media only, not HTTP)
- <- its answer to an HTTP request at 10.0.2.16:8555
+nc: connect: Connection refused
+ <- its answer to an HTTP request at 10.0.2.15:8555
 == as the app's own user (run-as: debuggable builds only)
 total 24
-drwx------ 2 u0_a207 u0_a207 4096 2026-12-01 19:07 .
-drwx------ 3 u0_a207 u0_a207 4096 2026-12-01 19:00 ..
-srwx------ 1 u0_a207 u0_a207    0 2026-12-01 19:06 g.sock
--rw------- 1 u0_a207 u0_a207  788 2026-12-01 19:06 go2rtc.json
+drwx------ 2 u0_a208 u0_a208 4096 2026-12-01 19:41 .
+drwx------ 3 u0_a208 u0_a208 4096 2026-12-01 19:41 ..
+srwx------ 1 u0_a208 u0_a208    0 2026-12-01 19:41 g.sock
+-rw------- 1 u0_a208 u0_a208  788 2026-12-01 19:41 go2rtc.json

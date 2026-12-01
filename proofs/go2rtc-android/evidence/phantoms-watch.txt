@@ -1,19 +1,29 @@
-19:09:13 known phantoms 0, sleeps alive 40, go2rtc 4736
-19:09:33 known phantoms 0, sleeps alive 40, go2rtc 4736
-19:09:53 known phantoms 0, sleeps alive 40, go2rtc 4736
-19:10:13 known phantoms 32, sleeps alive 32, go2rtc 5115
-12-01 19:10:06.539 I/ActivityManager(  568): Killing PhantomProcessRecord {7981647 4763:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.539 I/ActivityManager(  568): Killing PhantomProcessRecord {4754e74 4764:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.540 I/ActivityManager(  568): Killing PhantomProcessRecord {591ef9d 4765:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.541 I/ActivityManager(  568): Killing PhantomProcessRecord {6930c12 4766:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.541 I/ActivityManager(  568): Killing PhantomProcessRecord {235cfe3 4767:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.542 I/ActivityManager(  568): Killing PhantomProcessRecord {2d2dde0 4768:4623:sleep/u0a207}: Trimming phantom processes
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {b07ce61 4761:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {33a9d86 4762:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {3181dc8 4736:4623:libgo2rtc.so/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {4754e74 4764:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {6930c12 4766:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {591ef9d 4765:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {7981647 4763:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {235cfe3 4767:4623:sleep/u0a207} died
-12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {2d2dde0 4768:4623:sleep/u0a207} died
+19:47:30 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:47:50 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:48:10 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:48:30 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:48:50 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:49:10 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:49:31 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:49:51 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:50:11 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:50:31 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:50:51 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:51:11 known phantoms 0, sleeps alive 40, go2rtc 4607
+19:51:31 known phantoms 32, sleeps alive 32, go2rtc 
+19:52:01 30 s later: sleeps alive 32, go2rtc 4909
+12-01 19:51:28.718 I/ActivityManager(  575): Killing PhantomProcessRecord {158457c 4636:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718 I/ActivityManager(  575): Killing PhantomProcessRecord {1a98e05 4637:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718 I/ActivityManager(  575): Killing PhantomProcessRecord {b552e5a 4638:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.719 I/ActivityManager(  575): Killing PhantomProcessRecord {b00588b 4639:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.719 I/ActivityManager(  575): Killing PhantomProcessRecord {a23d68 4640:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.720 I/ActivityManager(  575): Killing PhantomProcessRecord {a3a0581 4641:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {c5ab4e 4634:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {1a98e05 4637:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {158457c 4636:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {aafe46f 4635:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {b00588b 4639:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {b552e5a 4638:4504:sleep/u0a208} died
+12-01 19:51:28.720 I/ActivityManager(  575): Process PhantomProcessRecord {a23d68 4640:4504:sleep/u0a208} died
+12-01 19:51:28.722 I/ActivityManager(  575): Process PhantomProcessRecord {e12d649 4607:4504:libgo2rtc.so/u0a208} died
+12-01 19:51:28.722 I/ActivityManager(  575): Process PhantomProcessRecord {a3a0581 4641:4504:sleep/u0a208} died

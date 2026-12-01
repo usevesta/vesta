@@ -14,7 +14,7 @@ set -u
 cd "$(dirname "$0")"
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 PORT=${PORT:-5584}
-PKG=${PKG:-com.usevesta.app}
+PKG=${PKG:-org.usevesta.app}
 APK=${APK:-run/vesta-extracted.apk}
 STEP=${1:?service | kill | phantoms | stop}
 a() { "$ANDROID_HOME/platform-tools/adb" -s "emulator-$PORT" "$@" 2>&1 | tr -d '\r'; }

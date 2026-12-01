@@ -1,0 +1,1 @@
+go2rtc pid 4909 (still 4909): 78 ticks of 1/100 s in 60 s on 4 cores
