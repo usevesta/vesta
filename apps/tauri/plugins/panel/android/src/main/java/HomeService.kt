@@ -21,7 +21,7 @@
 // home cannot start, it says so ("Your home stopped on this screen"), never
 // that it runs.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -49,9 +49,9 @@ class HomeService : Service() {
          * service stops, also in a process it restarted.
          */
         private const val STOPPED_NOTIFICATION = 2
-        private const val ACTION_START = "com.usevesta.panel.action.START_HOME"
+        private const val ACTION_START = "org.usevesta.panel.action.START_HOME"
         /** The panel asked: its home runs in this process already. */
-        private const val EXTRA_FROM_PANEL = "com.usevesta.panel.extra.FROM_PANEL"
+        private const val EXTRA_FROM_PANEL = "org.usevesta.panel.extra.FROM_PANEL"
         private const val LOCK_TAG = "vesta:home"
 
         /**

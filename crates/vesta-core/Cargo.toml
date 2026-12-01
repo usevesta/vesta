@@ -15,6 +15,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 ts-rs.workspace = true
+# A Wi-Fi password the Hub holds for a moment is wiped from memory when it
+# is dropped (`account::WifiPassword`). Already in the build through rustls.
+zeroize = "1.9"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

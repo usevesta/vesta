@@ -85,11 +85,12 @@ pub(crate) fn in_use() -> Option<RelayMap> {
 
 /// The forms an invitation's secret would take if it were written down
 /// (base64 as links write it, standard base64, hex), for tests that look
-/// for it in files and logs. Empty for a link that does not read.
+/// for it in files and logs. Panics on a link that does not read, so that
+/// such a test never passes by looking for nothing.
 pub fn secret_forms(link: &str) -> Vec<String> {
     use base64::Engine as _;
     let Ok(payload) = crate::payload::InvitationPayload::from_link(link) else {
-        return Vec::new();
+        panic!("not an invitation that reads: its secret cannot be looked for");
     };
     let secret = payload.secret.expose();
     vec![

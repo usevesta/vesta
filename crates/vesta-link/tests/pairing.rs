@@ -156,7 +156,7 @@ async fn a_phone_joins_by_scanning_the_code() {
         .open_window(grant(PhoneRole::Member))
         .await
         .unwrap();
-    assert!(ticket.link.starts_with("https://pair.usevesta.com/p#"));
+    assert!(ticket.link.starts_with("https://pair.usevesta.org/p#"));
     assert!(!format!("{ticket:?}").contains(&ticket.link));
     let payload = PairingPayload::from_link(&ticket.link).unwrap();
     assert_eq!(payload.hub, home.host.id());
@@ -231,8 +231,7 @@ async fn a_wrong_code_is_refused_and_does_not_block_the_right_one() {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     for _ in 0..3 {
         let err = client::pair(&forged, "Stranger", &phone())
             .await
@@ -334,8 +333,7 @@ async fn without_an_open_window_nobody_joins() {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&forged, "Stranger", &phone())
         .await
         .unwrap_err();
@@ -861,8 +859,7 @@ async fn pairing_is_only_tried_at_home_network_addresses() {
             "[2001:db8::5]:4433".parse().unwrap(),
         ],
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&outside, "Far away", &phone())
         .await
         .unwrap_err();
@@ -970,8 +967,7 @@ fn forged_link(home: &Home) -> String {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap()
+    .to_link()
 }
 
 #[tokio::test]
@@ -1248,8 +1244,7 @@ async fn an_older_home_without_a_lookup_secret_is_refused_clearly() {
         secret: PairingSecret::generate().unwrap(),
         addrs: vec![addr],
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&link, "Hall phone", &phone())
         .await
         .unwrap_err();

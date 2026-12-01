@@ -44,7 +44,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
-use vesta_core::account::FlowStep;
+use vesta_core::account::{AddWay, FlowStep};
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
     AccountProviderInfo, DeviceConfig, EndpointType, FoundStatus, FoundThing, LocalizedText,
@@ -214,6 +214,7 @@ impl AccountProvider for V2cChargers {
                 "Your V2C car charger, and the power your home uses that it measures",
                 "Tu cargador de coche V2C, y el consumo de tu casa que mide",
             ),
+            way: Some(AddWay::OnNetwork),
         }
     }
 
@@ -517,6 +518,7 @@ fn review(mut home: Home, answered: Vec<(Address, Reading)>) -> Stage {
                     name,
                     kind: EndpointType::EvCharger,
                     status,
+                    note: None,
                 },
                 config,
             })

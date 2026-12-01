@@ -502,6 +502,12 @@ async fn every_way_an_invitation_ends() {
     newer.replace_range(at..at + 2, "Aw");
     assert_eq!(phone.phone.arrive(&newer), Arrival::Outdated);
     assert_eq!(phone.phone.arrive("hello"), Arrival::NotVesta);
+    // An invitation on a host that is not the pairing domain is not VESTA's.
+    let elsewhere = made
+        .link
+        .replacen(vesta_link::PAIRING_DOMAIN, "pair.example.org", 1);
+    assert_ne!(elsewhere, made.link);
+    assert_eq!(phone.phone.arrive(&elsewhere), Arrival::NotVesta);
     let code = home
         .host
         .open_window(vesta_core::pairing::PairingGrant {

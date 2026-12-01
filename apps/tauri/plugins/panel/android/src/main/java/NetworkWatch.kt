@@ -1,4 +1,4 @@
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.content.Context
 import android.net.ConnectivityManager

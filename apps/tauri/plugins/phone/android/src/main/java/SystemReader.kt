@@ -10,7 +10,7 @@
 // plugin. Delete it (and its `compileOnly` line) together with that plugin
 // when the app's own scanner becomes the only one.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.content.Context
 import android.content.pm.PackageManager

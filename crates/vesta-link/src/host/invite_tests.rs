@@ -300,7 +300,7 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
     let homes = Homes::open(&phone_dir, FileKeyStore::new(phone_dir.join("keys"))).unwrap();
 
     let made = home.invite(PhoneRole::Member).await;
-    assert!(made.link.starts_with("https://pair.usevesta.com/p#"));
+    assert!(made.link.starts_with("https://pair.usevesta.org/p#"));
     assert!(!format!("{made:?}").contains(&made.link));
     let listed = home.host.invitations();
     assert_eq!(listed.len(), 1);
@@ -1454,8 +1454,7 @@ impl FakeDoor {
             ends_at: crate::payload::to_minute(Timestamp::now() + SignedDuration::from_hours(24)),
             relays: RelayList::new([relay.clone()]).unwrap(),
         }
-        .to_link("pair.usevesta.com")
-        .unwrap()
+        .to_link()
     }
 
     fn show(&self, offer: Offer) {
@@ -2131,7 +2130,7 @@ async fn the_hub_sees_an_invitation_through_the_link() {
     )
     .await
     .unwrap();
-    assert!(made.link.starts_with("https://pair.usevesta.com/p#"));
+    assert!(made.link.starts_with("https://pair.usevesta.org/p#"));
     assert_eq!(made.invitation.by, Inviter::Panel);
     let listed = PhoneLink::invitations(&home.host).await.invitations;
     assert_eq!(listed, std::slice::from_ref(&made.invitation));

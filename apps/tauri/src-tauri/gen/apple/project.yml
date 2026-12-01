@@ -14,7 +14,7 @@
 # back; then regenerate the project with `pnpm tauri ios init`.
 name: vesta-app
 options:
-  bundleIdPrefix: com.usevesta.app
+  bundleIdPrefix: org.usevesta.app
   deploymentTarget:
     iOS: 16.4
 fileGroups: [../../src]
@@ -25,7 +25,7 @@ settingGroups:
   app:
     base:
       PRODUCT_NAME: VESTA
-      PRODUCT_BUNDLE_IDENTIFIER: com.usevesta.app
+      PRODUCT_BUNDLE_IDENTIFIER: org.usevesta.app
 targetTemplates:
   app:
     type: application

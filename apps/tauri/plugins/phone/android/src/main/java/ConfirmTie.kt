@@ -24,7 +24,7 @@
 //
 // Sealed form: version (1 byte) ‖ GCM nonce (12 bytes) ‖ ciphertext and tag.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.app.KeyguardManager
 import android.content.Context

@@ -4,7 +4,7 @@
 //!
 //! **Android** (`android/`, an Android library merged into the app):
 //! - The link in the code on the wall panel when Android opens the app with
-//!   it (the phone's camera app, `https://pair.usevesta.com/p#…`), through
+//!   it (the phone's camera app, `https://pair.usevesta.org/p#…`), through
 //!   an activity alias enabled from installation. The wall tablet (the
 //!   same app with the home inside) declares it too but never registers
 //!   this plugin, so there such a link only opens the panel. The link waits
@@ -162,7 +162,7 @@ mod android {
     use super::{CameraPermission, NewTie, NotConfirmed, Scanned, SealError, SystemReader};
 
     /// `android/src/main/java/PhonePlugin.kt`.
-    pub(super) const PACKAGE: &str = "com.usevesta.phone";
+    pub(super) const PACKAGE: &str = "org.usevesta.phone";
     pub(super) const CLASS: &str = "PhonePlugin";
     /// `PhonePlugin.LINK_EVENT`.
     const LINK_EVENT: &str = "link";

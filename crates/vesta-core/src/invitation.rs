@@ -276,7 +276,7 @@ mod tests {
                 ends_at: Timestamp::UNIX_EPOCH,
                 state: InvitationState::Open,
             },
-            link: "https://pair.usevesta.com/p#SECRET".to_owned(),
+            link: "https://pair.usevesta.org/p#SECRET".to_owned(),
         };
         let text = format!("{make:?} {let_in:?} {made:?}");
         for secret in ["4321", "481273", "SECRET"] {

@@ -6,7 +6,7 @@
 // computer against codes made hard to read the way a screen at arm's length
 // is (`../reader-tests`). CodeScanner.kt feeds it the camera's frames.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.Binarizer

@@ -27,12 +27,14 @@
 
 use std::net::SocketAddr;
 use std::num::NonZeroU8;
+use std::pin::pin;
 use std::time::SystemTime;
 
 use rs_matter::cert::MAX_CERT_TLV_AND_ASN1_LEN;
 use rs_matter::cert::r#gen::VALID_FOREVER;
 use rs_matter::crypto::{CanonPkcSecretKeyRef, Crypto, Rng as _};
 use rs_matter::dm::clusters::decl::basic_information::BasicInformationClient as _;
+use rs_matter::dm::clusters::decl::descriptor::DescriptorClient as _;
 use rs_matter::dm::clusters::decl::general_commissioning::{
     CommissioningErrorEnum, GeneralCommissioningClient as _,
 };
@@ -45,17 +47,22 @@ use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::tlv::{FromTLV, OctetStr, TLVElement};
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::Address;
+use rs_matter::utils::futures::{Either, select};
+use rs_matter::utils::timers::{Duration as MatterDuration, Timer};
 
-use crate::attest::{self, Evidence, Policy, Roots, Verdict};
+use crate::attest::{self, Evidence, Failure, Genuine, Policy, Roots, Verdict};
 use crate::controller::{ControllerError, Ctx};
-use crate::fabric::PANELS_CAT;
 
 /// How long the device keeps its fail-safe armed: the whole commissioning
 /// must finish within it, or the device rolls back.
 const FAIL_SAFE_SECS: u16 = 90;
-/// The whole of adding a device, the household's answer included: past it
-/// VESTA gives up, and the device rolls back at its fail-safe.
-pub(crate) const COMMISSION_TIMEOUT_SECS: u64 = 120;
+/// Each half of the first phase (the checks; installing the credentials),
+/// and PASE: past it VESTA gives up and disarms the fail-safe. The
+/// household's answer has its own minute, between the two halves.
+const STEP_SECS: u64 = 30;
+/// Device types that are never added unverified (D3): a door lock, and
+/// Matter 1.5's closures (garage doors, gates).
+const SENSITIVE_DEVICE_TYPES: [u32; 3] = [0x000A, 0x0230, 0x0231];
 // The patched PASE (PBKDF iteration count bounded) is the one built:
 // `vendor/rs-matter-sc/README.md`.
 const _: () = rs_matter::sc::pase::VESTA_PATCHED;
@@ -85,11 +92,14 @@ pub enum Unverified {
 #[derive(Debug)]
 pub struct Question {
     pub verdict: Verdict,
+    /// The device types it says its endpoints are (none is a lock or a
+    /// closure: those are refused without asking).
+    pub device_types: Vec<u32>,
     pub answer: tokio::sync::oneshot::Sender<bool>,
 }
 
 impl Unverified {
-    async fn go_on(&self, verdict: &Verdict) -> bool {
+    async fn go_on(&self, verdict: &Verdict, device_types: &[u32]) -> bool {
         match self {
             Self::Refuse => false,
             Self::Ask(questions) => {
@@ -97,6 +107,7 @@ impl Unverified {
                 if questions
                     .send(Question {
                         verdict: verdict.clone(),
+                        device_types: device_types.to_vec(),
                         answer,
                     })
                     .is_err()
@@ -146,6 +157,13 @@ pub enum NotAdded {
     /// answer (the panel: "check the number").
     #[error("no session with the device: {0}")]
     NoSession(ControllerError),
+    /// The Hub's clock is clearly wrong: nothing can be checked, and the
+    /// household is told to fix the time, never offered "add anyway".
+    #[error("the Hub's clock is wrong")]
+    WrongClock,
+    /// Not verified and says it is a lock or a closure: never added (D3).
+    #[error("a lock or opener that could not be verified")]
+    SensitiveUnverified,
     #[error(transparent)]
     Controller(#[from] ControllerError),
 }
@@ -167,26 +185,139 @@ pub(crate) async fn commission<C: Crypto>(
     unverified: &Unverified,
 ) -> Result<Added, NotAdded> {
     // 1. PASE.
-    let pase = Exchange::establish_pase(ctx.matter, ctx.crypto, Address::Udp(address), passcode)
-        .await
-        .map_err(|error| NotAdded::NoSession(error.into()))?;
-    let result = commission_over(ctx, pase, address, roots, policy, unverified).await;
-    if result.is_err() {
-        // Whatever happened, the device is rolled back and the session ends.
-        let _ = disarm(ctx, pase).await;
-        expire(ctx, pase);
-    }
-    result
+    let pase = within(Exchange::establish_pase(
+        ctx.matter,
+        ctx.crypto,
+        Address::Udp(address),
+        passcode,
+    ))
+    .await
+    .map_err(|error| match error {
+        NotAdded::Controller(error) => NotAdded::NoSession(error),
+        other => other,
+    })?;
+    // 2 to 6, each half within its time. Whatever goes wrong, timing out
+    // included, the device is rolled back and the session ends.
+    let installed = match first_phase(ctx, pase, address, roots, policy, unverified).await {
+        Ok(installed) => installed,
+        Err(error) => {
+            let _ = within(disarm(ctx, pase)).await;
+            expire(ctx, pase);
+            return Err(error);
+        }
+    };
+    // 7. On the home network, over CASE. Never cancelled: the device may
+    // keep the home's fabric as soon as it gets `CommissioningComplete`.
+    // rs-matter ends the PASE session; if this fails, the device rolls back
+    // when its fail-safe runs out.
+    ctx.addresses
+        .borrow_mut()
+        .insert(installed.added.node_id, address);
+    let (icac_key, rcac, icac) = intermediate(ctx);
+    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut nocs = NocGenerator::create(
+        CanonPkcSecretKeyRef::new(&icac_key),
+        &rcac,
+        &icac,
+        &mut noc_buf,
+    )?;
+    let mut scratch = [0u8; rs_matter::cert::MAX_CERT_TLV_LEN];
+    let mut commissioner =
+        Commissioner::new(ctx.matter, ctx.crypto, ctx.fab_idx, &mut nocs, &mut scratch);
+    commissioner
+        .complete_via_case(
+            &CommissionResult {
+                fabric_index: installed.fabric_index,
+                device_node_id: installed.added.node_id,
+                pase_session_id: pase,
+            },
+            &(),
+        )
+        .await?;
+    Ok(installed.added)
 }
 
-async fn commission_over<C: Crypto>(
+/// What the first phase leaves on the device.
+struct Installed {
+    added: Added,
+    fabric_index: NonZeroU8,
+}
+
+/// `work` within [`STEP_SECS`], or a timeout.
+async fn within<T, E: Into<NotAdded>>(
+    work: impl core::future::Future<Output = Result<T, E>>,
+) -> Result<T, NotAdded> {
+    match select(
+        pin!(work),
+        pin!(Timer::after(MatterDuration::from_secs(STEP_SECS))),
+    )
+    .await
+    {
+        Either::First(result) => result.map_err(Into::into),
+        Either::Second(()) => Err(NotAdded::Controller(ControllerError::Timeout)),
+    }
+}
+
+/// The home's intermediate: its key (wiped when dropped) and the
+/// certificates.
+fn intermediate<C: Crypto>(ctx: &Ctx<'_, C>) -> (zeroize::Zeroizing<[u8; 32]>, Vec<u8>, Vec<u8>) {
+    let fabric = ctx.fabric.borrow();
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(fabric.icac_key.bytes());
+    (key, fabric.rcac.clone(), fabric.icac.clone())
+}
+
+/// Steps 2 to 6: the checks (within their time), the household's answer if
+/// asked (within its minute), then the credentials (within their time).
+async fn first_phase<C: Crypto>(
     ctx: &Ctx<'_, C>,
     pase: u32,
     address: SocketAddr,
     roots: &Roots,
     policy: Policy,
     unverified: &Unverified,
-) -> Result<Added, NotAdded> {
+) -> Result<Installed, NotAdded> {
+    let checked = within(check(ctx, pase, roots, policy)).await?;
+    let genuine = match &checked.verdict {
+        Verdict::Verified(genuine) => Some(genuine.clone()),
+        Verdict::Failed(Failure::Clock) => return Err(NotAdded::WrongClock),
+        other => {
+            tracing::warn!(verdict = ?other, "a Matter device was not verified");
+            let device_types = within(device_types(ctx, pase)).await?;
+            if device_types
+                .iter()
+                .any(|t| SENSITIVE_DEVICE_TYPES.contains(t))
+            {
+                return Err(NotAdded::SensitiveUnverified);
+            }
+            if !unverified.go_on(other, &device_types).await {
+                return Err(NotAdded::NotVerified(checked.verdict));
+            }
+            // The answer took some of the fail-safe: armed again in full.
+            within(arm(ctx, pase, FAIL_SAFE_SECS)).await?;
+            None
+        }
+    };
+    within(put(ctx, pase, address, &checked, genuine)).await
+}
+
+/// What steps 2 to 4 learnt.
+struct Checked {
+    verdict: Verdict,
+    challenge: Vec<u8>,
+    vendor_id: u16,
+    product_id: u16,
+    product_name: Option<String>,
+}
+
+/// Steps 2 to 4: who it says it is, the fail-safe, and the attestation
+/// check. Nothing is installed.
+async fn check<C: Crypto>(
+    ctx: &Ctx<'_, C>,
+    pase: u32,
+    roots: &Roots,
+    policy: Policy,
+) -> Result<Checked, NotAdded> {
     let on_pase = || Exchange::initiate_for_session(ctx.matter.transport(), ctx.crypto, pase);
 
     // 2. Who it says it is.
@@ -249,19 +380,55 @@ async fn commission_over<C: Crypto>(
         },
         policy,
     );
-    let genuine = match &verdict {
-        Verdict::Verified(genuine) => Some(genuine.clone()),
-        other => {
-            tracing::warn!(verdict = ?other, "a Matter device was not verified");
-            if !unverified.go_on(other).await {
-                return Err(NotAdded::NotVerified(verdict));
-            }
-            // The answer took some of the fail-safe: armed again in full.
-            arm(ctx, pase, FAIL_SAFE_SECS).await?;
-            None
-        }
-    };
+    Ok(Checked {
+        verdict,
+        challenge,
+        vendor_id,
+        product_id,
+        product_name,
+    })
+}
 
+/// The device types every endpoint of the device says it is, over PASE.
+async fn device_types<C: Crypto>(ctx: &Ctx<'_, C>, pase: u32) -> Result<Vec<u32>, NotAdded> {
+    let on_pase = || Exchange::initiate_for_session(ctx.matter.transport(), ctx.crypto, pase);
+    let mut endpoints: Vec<u16> = on_pase()?
+        .descriptor()
+        .parts_list_read_with(0, |list| {
+            list.map(|list| list.iter().filter_map(Result::ok).collect::<Vec<u16>>())
+        })
+        .await??;
+    endpoints.insert(0, 0);
+    let mut types = Vec::new();
+    for endpoint in endpoints {
+        let listed: Vec<u32> = on_pase()?
+            .descriptor()
+            .device_type_list_read_with(endpoint, |list| {
+                list.map(|list| {
+                    list.iter()
+                        .filter_map(Result::ok)
+                        .filter_map(|t| t.device_type().ok())
+                        .collect::<Vec<u32>>()
+                })
+            })
+            .await??;
+        types.extend(listed);
+    }
+    types.sort_unstable();
+    types.dedup();
+    Ok(types)
+}
+
+/// Steps 5 and 6: its operational key, checked, then the home's root and
+/// its certificate, the panels as its administrator.
+async fn put<C: Crypto>(
+    ctx: &Ctx<'_, C>,
+    pase: u32,
+    address: SocketAddr,
+    checked: &Checked,
+    genuine: Option<Genuine>,
+) -> Result<Installed, NotAdded> {
+    let on_pase = || Exchange::initiate_for_session(ctx.matter.transport(), ctx.crypto, pase);
     // 5. Its operational key: the CSR, checked, then its certificate.
     let mut csr_nonce = [0u8; 32];
     ctx.crypto.rand()?.fill_bytes(&mut csr_nonce);
@@ -287,7 +454,7 @@ async fn commission_over<C: Crypto>(
     };
     handle.complete().await?;
     if let Some(genuine) = &genuine {
-        attest::verify_nocsr(genuine, &nocsr, &nocsr_signature, &challenge)
+        attest::verify_nocsr(genuine, &nocsr, &nocsr_signature, &checked.challenge)
             .map_err(|failure| NotAdded::NotVerified(Verdict::Failed(failure)))?;
     }
     let root = TLVElement::new(&nocsr).structure().map_err(tlv_error)?;
@@ -305,15 +472,10 @@ async fn commission_over<C: Crypto>(
             .next_node_id(&mut fabric)
             .map_err(ControllerError::from)?
     };
-    let (icac_key, rcac, icac, ipk, vendor) = {
+    let (icac_key, rcac, icac) = intermediate(ctx);
+    let (ipk, vendor, admin_cat) = {
         let fabric = ctx.fabric.borrow();
-        (
-            zeroize::Zeroizing::new(*fabric.icac_key.bytes()),
-            fabric.rcac.clone(),
-            fabric.icac.clone(),
-            fabric.ipk_bytes(),
-            fabric.vendor_id,
-        )
+        (fabric.ipk_bytes(), fabric.vendor_id, fabric.admin_cat)
     };
     let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
     let mut nocs = NocGenerator::create(
@@ -340,7 +502,8 @@ async fn commission_over<C: Crypto>(
                 .noc_value(OctetStr::new(&noc))?
                 .icac_value(Some(OctetStr::new(&icac)))?
                 .ipk_value(OctetStr::new(&ipk[..]))?
-                .case_admin_subject(CAT_SUBJECT_PREFIX | u64::from(PANELS_CAT))?
+                // The fabric's own tag, the one the Hub's certificate carries.
+                .case_admin_subject(CAT_SUBJECT_PREFIX | u64::from(admin_cat))?
                 .admin_vendor_id(vendor)?
                 .end()
         })
@@ -361,30 +524,17 @@ async fn commission_over<C: Crypto>(
         .and_then(NonZeroU8::new)
         .ok_or_else(|| ControllerError::Refused("AddNOC without a fabric index".to_owned()))?;
 
-    // 7. On the home network, over CASE.
-    ctx.addresses.borrow_mut().insert(node_id, address);
-    let mut scratch = [0u8; rs_matter::cert::MAX_CERT_TLV_LEN];
-    let mut commissioner =
-        Commissioner::new(ctx.matter, ctx.crypto, ctx.fab_idx, &mut nocs, &mut scratch);
-    commissioner
-        .complete_via_case(
-            &CommissionResult {
-                fabric_index,
-                device_node_id: node_id,
-                pase_session_id: pase,
-            },
-            &(),
-        )
-        .await?;
-
-    Ok(Added {
-        node_id,
-        fabric_index: fabric_index.get(),
-        address,
-        verified: genuine.is_some(),
-        vendor_id,
-        product_id,
-        product_name,
+    Ok(Installed {
+        added: Added {
+            node_id,
+            fabric_index: fabric_index.get(),
+            address,
+            verified: genuine.is_some(),
+            vendor_id: checked.vendor_id,
+            product_id: checked.product_id,
+            product_name: checked.product_name.clone(),
+        },
+        fabric_index,
     })
 }
 
@@ -443,9 +593,13 @@ async fn disarm<C: Crypto>(ctx: &Ctx<'_, C>, pase: u32) -> Result<(), NotAdded> 
     arm(ctx, pase, 0).await
 }
 
+/// Ends the PASE session the way rs-matter does: marked expired, so the
+/// last acknowledgement still goes out.
 fn expire<C: Crypto>(ctx: &Ctx<'_, C>, pase: u32) {
     ctx.matter.with_state(|state| {
-        state.sessions.remove_where(|session| session.id() == pase);
+        if let Some(session) = state.sessions.iter_mut().find(|s| s.id() == pase) {
+            session.expire();
+        }
     });
 }
 

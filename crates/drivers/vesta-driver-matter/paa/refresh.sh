@@ -14,5 +14,8 @@ for f in $(ls "$tmp"/chip/credentials/production/paa-root-certs/*.pem | sort); d
   [ -n "$(tail -c1 "$f")" ] && echo
 done > production-roots.pem
 echo "roots: $(grep -c 'BEGIN CERTIFICATE' production-roots.pem)"
+# Each root's name, so the pull request shows which ones came and went.
+openssl crl2pkcs7 -nocrl -certfile production-roots.pem |
+  openssl pkcs7 -print_certs -noout | grep '^subject=' | sort
 echo "commit: $(git -C "$tmp/chip" log -1 --format='%H %cs')"
 echo "Update SOURCE.md with these."

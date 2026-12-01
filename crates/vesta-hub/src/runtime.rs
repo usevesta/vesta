@@ -191,6 +191,12 @@ impl Runtime {
         *self.store.write().unwrap_or_else(PoisonError::into_inner) = store;
     }
 
+    /// The link to the home's phones, if it has one: who is still an admin,
+    /// for a sign-in that only one phone may hold.
+    pub(crate) fn phone_link(&self) -> Option<&Arc<dyn PhoneLink>> {
+        self.phone_link.as_ref()
+    }
+
     /// The home's devices as configured, for a sign-in that needs to know
     /// what is already there. Holds device secrets: Hub-side only.
     pub(crate) fn device_configs(&self) -> Vec<DeviceConfig> {
@@ -209,8 +215,20 @@ impl Runtime {
     ///
     /// Not cancel safe between saving and going live: callers run it in a
     /// task of its own.
-    pub(crate) async fn add_devices(&self, mut new: Vec<DeviceConfig>) -> Result<usize, AddError> {
+    #[cfg(test)]
+    pub(crate) async fn add_devices(&self, new: Vec<DeviceConfig>) -> Result<usize, AddError> {
+        self.add_devices_named(new).await.map(|added| added.len())
+    }
+
+    /// [`Runtime::add_devices`], answering which devices were added: the id
+    /// each was handed with, and the one it has in the home (another when
+    /// that one was taken).
+    pub(crate) async fn add_devices_named(
+        &self,
+        mut new: Vec<DeviceConfig>,
+    ) -> Result<Vec<(DeviceId, DeviceId)>, AddError> {
         let _changing = self.changing.lock().await;
+        let asked: Vec<DeviceId>;
         {
             let configs = self.configs.read().unwrap_or_else(PoisonError::into_inner);
             // An entry identical to one already here (same driver, same
@@ -226,6 +244,7 @@ impl Runtime {
                 }
             }
             new = fresh;
+            asked = new.iter().map(|device| device.id.clone()).collect();
             for index in 0..new.len() {
                 let (earlier, rest) = new.split_at_mut(index);
                 let device = &mut rest[0];
@@ -239,8 +258,12 @@ impl Runtime {
             }
         }
         if new.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
+        let named: Vec<(DeviceId, DeviceId)> = asked
+            .into_iter()
+            .zip(new.iter().map(|device| device.id.clone()))
+            .collect();
         let mut built = Vec::with_capacity(new.len());
         for config in &new {
             // Like a device configured from the start: its own durable state.
@@ -283,7 +306,7 @@ impl Runtime {
             handles.insert(device.id, handle);
         }
         tracing::info!(devices = added, "devices added");
-        Ok(added)
+        Ok(named)
     }
 
     /// Changes what the household sees of one device: its name, its room,
@@ -1623,9 +1646,13 @@ fn splice_devices(text: &str, entries: &[String]) -> Option<String> {
     Some(spliced)
 }
 
-/// [`assemble`] from the driver itself: a device that could not prove who
-/// made it ([`DeviceDriver::unverified`]) never shows an endpoint as a kind
-/// that guards access, whatever its config says (`matter.md`, D3).
+/// [`assemble`] from the driver itself. A device that could not prove who
+/// made it ([`DeviceDriver::unverified`], `matter.md`, D3) never shows an
+/// endpoint as a kind that guards access, whatever its config says, and
+/// never offers what would open a door: no lock and no trigger on any
+/// endpoint, no cover on one that the driver or the config calls a door,
+/// gate, garage door or lock. Commands are checked against what is shown,
+/// so the Hub refuses them before they reach the driver.
 fn assemble_from(config: &DeviceConfig, driver: &dyn DeviceDriver) -> vesta_core::Device {
     let descriptor = driver.describe();
     let reported: Vec<(vesta_core::EndpointId, vesta_core::EndpointType)> = descriptor
@@ -1636,21 +1663,26 @@ fn assemble_from(config: &DeviceConfig, driver: &dyn DeviceDriver) -> vesta_core
     let mut device = assemble(config, descriptor);
     if driver.unverified() {
         for endpoint in &mut device.endpoints {
-            if !endpoint.endpoint_type.guards_access() {
-                continue;
-            }
-            let fallback = reported
+            endpoint.capabilities.lock = None;
+            endpoint.capabilities.trigger = None;
+            let reported_kind = reported
                 .iter()
                 .find(|(id, _)| id == &endpoint.id)
-                .map(|(_, kind)| *kind)
-                .filter(|kind| !kind.guards_access())
-                .unwrap_or(vesta_core::EndpointType::Switch);
+                .map(|(_, kind)| *kind);
+            if !endpoint.endpoint_type.guards_access()
+                && !reported_kind.is_some_and(|kind| kind.guards_access())
+            {
+                continue;
+            }
             tracing::warn!(
                 device = %config.id,
                 endpoint = %endpoint.id,
                 "a device that could not prove who made it is never a door, gate or lock"
             );
-            endpoint.endpoint_type = fallback;
+            endpoint.capabilities.cover = None;
+            endpoint.endpoint_type = reported_kind
+                .filter(|kind| !kind.guards_access())
+                .unwrap_or(vesta_core::EndpointType::Switch);
         }
     }
     device
@@ -1761,11 +1793,24 @@ mod tests {
     #[vesta_core::async_trait]
     impl DeviceDriver for Unproven {
         fn describe(&self) -> DeviceDescriptor {
+            let mut relay = endpoint("relay", EndpointType::Switch);
+            relay.capabilities.on_off = Some(vesta_core::OnOffCapability::default());
+            relay.capabilities.cover = Some(vesta_core::CoverCapability {
+                features: vesta_core::CoverFeatures {
+                    kind: vesta_core::CoverKind::Garage,
+                    position: false,
+                    stop: true,
+                },
+                state: None,
+            });
+            let mut strike = endpoint("strike", EndpointType::Lock);
+            strike.capabilities.lock = Some(vesta_core::LockCapability {
+                features: vesta_core::LockFeatures { unlatch: true },
+                state: None,
+            });
+            strike.capabilities.trigger = Some(vesta_core::TriggerCapability {});
             DeviceDescriptor {
-                endpoints: vec![
-                    endpoint("relay", EndpointType::Switch),
-                    endpoint("strike", EndpointType::Lock),
-                ],
+                endpoints: vec![relay, strike],
             }
         }
 
@@ -1802,6 +1847,16 @@ mod tests {
         // The installer's door is refused (back to what the driver says),
         // and so is a lock the driver itself reports.
         assert_eq!(kinds, [EndpointType::Switch, EndpointType::Switch]);
+        // Nothing that opens a door is left, so the Hub refuses those
+        // commands; the plain switch still switches.
+        let (relay, strike) = (&device.endpoints[0], &device.endpoints[1]);
+        assert!(relay.capabilities.on_off.is_some());
+        assert!(relay.capabilities.cover.is_none());
+        assert!(strike.capabilities.lock.is_none() && strike.capabilities.trigger.is_none());
+        let unlock = vesta_core::Command::Lock(vesta_core::LockCommand::Unlock);
+        let open = vesta_core::Command::Cover(vesta_core::CoverCommand::Open);
+        assert!(!strike.capabilities.supports(&unlock));
+        assert!(!relay.capabilities.supports(&open));
     }
 
     #[test]
