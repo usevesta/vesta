@@ -16,15 +16,20 @@
 //!    characteristic the home subscribed to changes.
 //!
 //! **What the phone lends, whatever the home asks** ([`phone`], enforced in
-//! this crate so every app inherits it): advertisements carrying a vendor
-//! manufacturer id or a vendor 128-bit service of the flow's filter, and
-//! only those parts of them; a filter naming a standard service ends the
-//! lending; one device at a time, never one offering a standard service
-//! beyond the generic ones (a keyboard, say); only the characteristics of
-//! the filter's services; operations of at most [`MAX_OP_BYTES`]; no
-//! pairing or bonding (there is no operation for it); at most
-//! [`LendLimits::ops`] operations and [`LendLimits::lasts`]; only on a
-//! direct path on the home network; and only until the app stops it.
+//! this crate so every app inherits it):
+//! - advertisements carrying a manufacturer id or a vendor service of the
+//!   flow's filter, and only those parts of them; a filter naming a
+//!   standard profile, or the company of a platform people carry
+//!   ([`PERSONAL_PLATFORMS`]), ends the lending;
+//! - one device at a time, never one that advertises or offers a standard
+//!   profile beyond the generic ones (a keyboard, say): one that advertises
+//!   it is not even connected to;
+//! - only the characteristics of the filter's services, each subscribed to
+//!   once; operations of at most [`MAX_OP_BYTES`];
+//! - no pairing or bonding (there is no operation for it);
+//! - at most [`LendLimits::ops`] operations and [`LendLimits::lasts`],
+//!   which an app can only narrow; only on a direct path on the home
+//!   network; and only until the app stops it, whatever the home does.
 //!
 //! Bytes travel as base64 and are never logged on either side: they may
 //! carry the home's Wi-Fi password. Only kinds, sizes and outcomes are.
@@ -58,10 +63,26 @@ pub const MAX_ADVERTS: usize = 64;
 pub const MAX_FILTER_ENTRIES: usize = 8;
 /// The most one scan listens, whatever the home asks.
 pub const MAX_SCAN: Duration = Duration::from_secs(30);
-/// Standard services a device may offer besides its vendor's own: Generic
-/// Access, Generic Attribute and Device Information. A device offering any
-/// other (a keyboard's HID, `0x1812`, say) is never connected to.
+/// Standard profiles a device may offer besides its vendor's own services:
+/// Generic Access, Generic Attribute and Device Information. A device that
+/// advertises or offers any other (a keyboard's HID, `0x1812`, say) is
+/// never connected to.
 pub const GENERIC_SERVICES: [u32; 3] = [0x1800, 0x1801, 0x180A];
+/// The services the Bluetooth SIG specifies as profiles
+/// (`0x1800`–`0x18FF`: HID, heart rate, audio, ...), as opposed to the
+/// 16-bit ones it gives member companies and standards bodies
+/// (`0xFC00`–`0xFFFF`, Matter's `0xFFF6` among them) and vendors' own
+/// 128-bit ones (Bluetooth SIG, Assigned Numbers, "16-bit UUIDs").
+const PROFILES: std::ops::RangeInclusive<u32> = 0x1800..=0x18FF;
+/// The 16-bit services the SIG gives member companies and standards
+/// bodies: a filter may name them, as a vendor's own.
+const MEMBER_SERVICES: std::ops::RangeInclusive<u32> = 0xFC00..=0xFFFF;
+/// Company ids of the platforms people carry (phones, computers, watches,
+/// earbuds): Microsoft, Apple, Samsung, Google (Bluetooth SIG, Assigned
+/// Numbers, "Company Identifiers"). Their advertisements are people's own
+/// devices, never something to set up: a filter naming one ends the
+/// lending, whatever the home says. A floor, not a list of vendors.
+pub const PERSONAL_PLATFORMS: [u16; 4] = [0x0006, 0x004C, 0x0075, 0x00E0];
 /// Manufacturer data kept per manufacturer id (an advertisement and its
 /// scan response hold at most 31 bytes each).
 pub const MAX_MANUFACTURER_DATA: usize = 64;
@@ -281,16 +302,20 @@ impl From<&RadioFilter> for WireFilter {
 
 impl WireFilter {
     /// The filter, if the phone lends anything for it: at least one entry,
-    /// at most [`MAX_FILTER_ENTRIES`] of each, and only vendor services. A
-    /// filter naming a standard service asks for more than the phone ever
-    /// lends: the lending ends.
+    /// at most [`MAX_FILTER_ENTRIES`] of each, only vendors' services, and
+    /// no platform people carry. A filter asking for more than the phone
+    /// ever lends ends the lending.
     pub(crate) fn lendable(&self) -> Option<RadioFilter> {
         let services: Vec<GattUuid> = self.services.iter().map(|uuid| uuid.0).collect();
         let empty = self.manufacturer_ids.is_empty() && services.is_empty();
         if empty
             || self.manufacturer_ids.len() > MAX_FILTER_ENTRIES
             || services.len() > MAX_FILTER_ENTRIES
-            || services.iter().any(|uuid| uuid.is_standard())
+            || !services.iter().copied().all(filter_may_name)
+            || self
+                .manufacturer_ids
+                .iter()
+                .any(|id| PERSONAL_PLATFORMS.contains(id))
         {
             return None;
         }
@@ -299,6 +324,20 @@ impl WireFilter {
             services,
         })
     }
+}
+
+/// A standard profile other than the generic ones: a device that
+/// advertises or offers one is never connected to.
+pub(crate) fn profile_beyond_generic(uuid: GattUuid) -> bool {
+    uuid.number()
+        .is_some_and(|number| PROFILES.contains(&number) && !GENERIC_SERVICES.contains(&number))
+}
+
+/// A service a filter may name: a vendor's own 128-bit one, or a 16-bit one
+/// the SIG gave a member company or a standards body.
+fn filter_may_name(uuid: GattUuid) -> bool {
+    uuid.number()
+        .is_none_or(|number| MEMBER_SERVICES.contains(&number))
 }
 
 #[cfg(test)]
@@ -327,6 +366,39 @@ mod tests {
             "a keyboard"
         );
         assert!(filter(vec![1; 9], vec![]).lendable().is_none());
+        // Matter's commissioning service is a standards body's: allowed.
+        assert!(
+            filter(vec![], vec![GattUuid::assigned(0xFFF6)])
+                .lendable()
+                .is_some()
+        );
+        // A generic profile is no vendor's either.
+        assert!(
+            filter(vec![], vec![GattUuid::assigned(0x180A)])
+                .lendable()
+                .is_none()
+        );
+        // People's own phones, computers and earbuds: never.
+        for platform in PERSONAL_PLATFORMS {
+            assert!(filter(vec![0x0ba9, platform], vec![]).lendable().is_none());
+        }
+    }
+
+    #[test]
+    fn profiles_beyond_the_generic_are_told_apart() {
+        assert!(profile_beyond_generic(GattUuid::assigned(0x1812)), "HID");
+        assert!(
+            profile_beyond_generic(GattUuid::assigned(0x180F)),
+            "battery"
+        );
+        for generic in [0x1800, 0x1801, 0x180A] {
+            assert!(!profile_beyond_generic(GattUuid::assigned(generic)));
+        }
+        assert!(
+            !profile_beyond_generic(GattUuid::assigned(0xFFF6)),
+            "Matter"
+        );
+        assert!(!profile_beyond_generic(vendor()));
     }
 
     #[test]

@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use vesta_core::account::{GattUuid, RadioError, RadioFilter};
 
 use super::{
-    B64, GENERIC_SERVICES, LendLimits, MAX_ADVERTS, MAX_FRAME, MAX_MANUFACTURER_DATA, MAX_OP_BYTES,
-    Op, Reply, ToHome, ToPhone, WireAdvert, WireError, WireUuid,
+    B64, LendLimits, MAX_ADVERTS, MAX_FRAME, MAX_MANUFACTURER_DATA, MAX_OP_BYTES, MAX_SCAN, Op,
+    Reply, ToHome, ToPhone, WireAdvert, WireError, WireUuid, profile_beyond_generic,
 };
 use crate::client::{ClientOptions, Home, STEP_TIMEOUT, client_endpoint, close_code, hub_addr};
 use crate::payload::is_home_network;
@@ -28,9 +28,13 @@ const WELCOME_WAIT: Duration = Duration::from_secs(15);
 const REFUSAL_WAIT: Duration = Duration::from_millis(300);
 /// Devices remembered from scans, per lending.
 const MAX_SEEN: usize = 256;
-/// How long the phone waits for the home to hang up once it said its last
-/// word, so that word arrives (closing at once would drop it).
+/// Frames waiting to be written to the home.
+const OUTBOX: usize = 64;
+/// How long the phone waits for its last frames to reach the home and the
+/// home to hang up, so its last word arrives (closing at once drops it).
 const LINGER: Duration = Duration::from_millis(500);
+/// How long the platform's Bluetooth, and the endpoint, get to let go.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// One advertisement the phone's Bluetooth heard.
 #[derive(Clone, PartialEq, Eq)]
@@ -195,7 +199,8 @@ impl Drop for Lending {
 /// Lends this phone's `radio` to the flow of `session` of `home`, with the
 /// phone's key for that home. Only on the home network, on a direct path,
 /// only to a home that says the flow is this phone's, and only for what the
-/// phone's rules allow, within `limits`.
+/// phone's rules allow, within `limits` (which can only narrow the crate's:
+/// [`LendLimits::default`]).
 pub async fn lend(
     home: &Home,
     key: SecretKey,
@@ -204,6 +209,12 @@ pub async fn lend(
     radio: Arc<dyn Radio>,
     limits: LendLimits,
 ) -> Result<Lending, LendError> {
+    let most = LendLimits::default();
+    let limits = LendLimits {
+        ops: limits.ops.min(most.ops),
+        lasts: limits.lasts.min(most.lasts),
+        scan: limits.scan.min(MAX_SCAN),
+    };
     let addrs: Vec<SocketAddr> = home
         .addrs
         .iter()
@@ -216,7 +227,13 @@ pub async fn lend(
     let endpoint = client_endpoint(key, options)
         .await
         .map_err(|_| LendError::Unreachable)?;
-    match connect(&endpoint, home, &addrs, session).await {
+    let connected = tokio::time::timeout(
+        STEP_TIMEOUT + WELCOME_WAIT,
+        connect(&endpoint, home, &addrs, session),
+    )
+    .await
+    .unwrap_or(Err(LendError::Unreachable));
+    match connected {
         Ok((conn, send, recv, filter)) => {
             let (stop, stopped) = oneshot::channel();
             let lent = Lent::new(radio, filter, limits);
@@ -262,14 +279,19 @@ async fn connect(
         conn.close(VarInt::from_u32(close::DONE), b"");
         return Err(LendError::NotAtHome);
     }
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| LendError::Unreachable)?;
-    let hello = serde_json::to_vec(&ToHome::Hello {
-        session: session.to_owned(),
-    })
-    .map_err(|_| LendError::Unreachable)?;
-    if write_frame(&mut send, &hello).await.is_none() {
+    let opened = async {
+        let (mut send, recv) = conn.open_bi().await.ok()?;
+        let hello = serde_json::to_vec(&ToHome::Hello {
+            session: session.to_owned(),
+        })
+        .ok()?;
+        write_frame(&mut send, &hello).await?;
+        Some((send, recv))
+    };
+    let Some((send, mut recv)) = opened.await else {
+        conn.close(VarInt::from_u32(close::DONE), b"");
         return Err(LendError::Unreachable);
-    }
+    };
     let welcome = tokio::time::timeout(WELCOME_WAIT, read_frame(&mut recv, MAX_FRAME)).await;
     let Ok(Some(frame)) = welcome else {
         let code = conn.close_reason().and_then(|reason| close_code(&reason));
@@ -301,14 +323,23 @@ fn refusal(code: Option<u32>) -> LendError {
     }
 }
 
+/// A device heard in this lending.
+struct SeenDevice {
+    /// The platform's own handle: never leaves the phone.
+    handle: String,
+    /// The id the home knows it by.
+    id: String,
+    /// It advertised a standard profile beyond the generic ones (a
+    /// keyboard, say): never connected to.
+    profile: bool,
+}
+
 /// What one lending holds on the phone.
 struct Lent {
     radio: Arc<dyn Radio>,
     filter: RadioFilter,
     limits: LendLimits,
-    /// The platform's handle of each device heard, and the id the home
-    /// knows it by.
-    seen: Vec<(String, String)>,
+    seen: Vec<SeenDevice>,
     next_advert: u32,
     link: Option<Open>,
     next_link: u32,
@@ -319,6 +350,8 @@ struct Lent {
 struct Open {
     id: u32,
     link: Box<dyn RadioLink>,
+    /// The characteristics subscribed to, once each.
+    subscribed: Vec<(GattUuid, GattUuid)>,
     forwarding: Vec<JoinHandle<()>>,
 }
 
@@ -337,31 +370,33 @@ impl Lent {
     }
 
     /// The id the home knows `device` by, made the first time it is heard.
-    fn advert_id(&mut self, device: &str) -> String {
-        if let Some((_, id)) = self.seen.iter().find(|(handle, _)| handle == device) {
-            return id.clone();
+    fn advert_id(&mut self, device: &str, profile: bool) -> String {
+        if let Some(seen) = self.seen.iter_mut().find(|seen| seen.handle == device) {
+            seen.profile |= profile;
+            return seen.id.clone();
         }
         let id = self.next_advert.to_string();
         self.next_advert += 1;
         if self.seen.len() >= MAX_SEEN {
             self.seen.remove(0);
         }
-        self.seen.push((device.to_owned(), id.clone()));
+        self.seen.push(SeenDevice {
+            handle: device.to_owned(),
+            id: id.clone(),
+            profile,
+        });
         id
     }
 
     /// Runs one operation, within the rules.
-    async fn run(
-        &mut self,
-        op: Op,
-        send: &Arc<tokio::sync::Mutex<SendStream>>,
-    ) -> Result<Reply, RadioError> {
+    async fn run(&mut self, op: Op, outbox: &mpsc::Sender<Vec<u8>>) -> Result<Reply, RadioError> {
         match op {
             Op::Scan { listen_ms } => {
                 let listen = Duration::from_millis(u64::from(listen_ms)).min(self.limits.scan);
                 let heard = self.radio.scan(&self.filter, listen).await?;
                 let mut adverts = Vec::new();
                 for heard in heard {
+                    let profile = heard.services.iter().copied().any(profile_beyond_generic);
                     // Only what the filter names, whatever the radio passed.
                     let manufacturer_data: Vec<(u16, B64)> = heard
                         .manufacturer_data
@@ -382,7 +417,7 @@ impl Lent {
                         continue;
                     }
                     adverts.push(WireAdvert {
-                        id: self.advert_id(&heard.device),
+                        id: self.advert_id(&heard.device, profile),
                         manufacturer_data,
                         services,
                         rssi: heard.rssi,
@@ -397,23 +432,26 @@ impl Lent {
                     // One device at a time.
                     return Err(RadioError::Refused);
                 }
-                let device = self
+                let seen = self
                     .seen
                     .iter()
-                    .find(|(_, id)| *id == advert)
-                    .map(|(handle, _)| handle.clone())
+                    .find(|seen| seen.id == advert)
                     .ok_or(RadioError::Refused)?;
+                if seen.profile {
+                    // It said what it is before any connection: refused
+                    // without one.
+                    return Err(RadioError::Refused);
+                }
+                let device = seen.handle.clone();
                 let link = self.radio.connect(&device).await?;
                 // Never a device that offers something standard beyond
                 // the generic services (a keyboard, a headset).
-                let standard_beyond = link.services().iter().any(|service| {
-                    service
-                        .uuid
-                        .number()
-                        .is_some_and(|number| !GENERIC_SERVICES.contains(&number))
-                });
-                if standard_beyond {
-                    link.close().await;
+                if link
+                    .services()
+                    .iter()
+                    .any(|service| profile_beyond_generic(service.uuid))
+                {
+                    let _ = tokio::time::timeout(CLOSE_WAIT, link.close()).await;
                     return Err(RadioError::Refused);
                 }
                 let mtu = u16::try_from(link.mtu().min(MAX_OP_BYTES)).unwrap_or(0);
@@ -422,6 +460,7 @@ impl Lent {
                 self.link = Some(Open {
                     id,
                     link,
+                    subscribed: Vec::new(),
                     forwarding: Vec::new(),
                 });
                 Ok(Reply::Connected { link: id, mtu })
@@ -460,8 +499,13 @@ impl Lent {
                 characteristic,
             } => {
                 let open = self.open(link, service.0, characteristic.0)?;
+                let key = (service.0, characteristic.0);
+                if open.subscribed.contains(&key) {
+                    return Err(RadioError::Refused);
+                }
                 let mut notified = open.link.subscribe(service.0, characteristic.0).await?;
-                let send = Arc::clone(send);
+                open.subscribed.push(key);
+                let outbox = outbox.clone();
                 open.forwarding.push(tokio::spawn(async move {
                     while let Some(bytes) = notified.recv().await {
                         if bytes.len() > MAX_OP_BYTES {
@@ -474,8 +518,9 @@ impl Lent {
                         let Ok(body) = serde_json::to_vec(&notify) else {
                             continue;
                         };
-                        let mut send = send.lock().await;
-                        if write_frame(&mut send, &body).await.is_none() {
+                        // A home that does not keep up loses notifications;
+                        // nothing waits on it.
+                        if let Err(mpsc::error::TrySendError::Closed(_)) = outbox.try_send(body) {
                             return;
                         }
                     }
@@ -517,84 +562,107 @@ impl Lent {
         Ok(open)
     }
 
+    /// Lets the connected device go, whatever the platform does.
     async fn close_link(&mut self) {
         if let Some(open) = self.link.take() {
             for forwarding in open.forwarding {
                 forwarding.abort();
             }
-            open.link.close().await;
+            let _ = tokio::time::timeout(CLOSE_WAIT, open.link.close()).await;
         }
     }
 }
 
-/// Serves the home's operations until the lending ends.
+/// Serves the home's operations until the lending ends: the app stops it,
+/// its time is up, the home ends it or asks too much. Whatever the home
+/// does, stopping and the time limit end it: they are watched around
+/// everything, writing included.
 async fn serve(
     endpoint: Endpoint,
     conn: Connection,
     send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
     mut lent: Lent,
     mut stopped: oneshot::Receiver<()>,
 ) -> LendEnd {
-    let send = Arc::new(tokio::sync::Mutex::new(send));
+    let (outbox, queued) = mpsc::channel(OUTBOX);
+    let writer = tokio::spawn(write_out(send, queued));
     let deadline = Instant::now() + lent.limits.lasts;
     tracing::info!("this phone lends its radio to its home");
-    let end = loop {
-        let frame = tokio::select! {
+    let end = {
+        let work = work(&mut lent, recv, &outbox);
+        tokio::select! {
             biased;
-            _ = &mut stopped => break LendEnd::Stopped,
-            () = tokio::time::sleep_until(deadline) => break LendEnd::TimeUp,
-            frame = read_frame(&mut recv, MAX_FRAME) => frame,
-        };
-        let Some(frame) = frame else {
-            break LendEnd::HomeEnded;
+            _ = &mut stopped => LendEnd::Stopped,
+            () = tokio::time::sleep_until(deadline) => LendEnd::TimeUp,
+            end = work => end,
+        }
+    };
+    // Nothing more is asked of the radio from here.
+    lent.close_link().await;
+    drop(outbox);
+    // The last answers reach the home before the connection goes: the
+    // writer ends the stream once they are written, and the home hangs up.
+    let _ = tokio::time::timeout(LINGER, async {
+        let _ = writer.await;
+        conn.closed().await
+    })
+    .await;
+    let code = match end {
+        LendEnd::TooMany => close::OUTSIDE_RULES,
+        _ => close::DONE,
+    };
+    conn.close(VarInt::from_u32(code), b"");
+    let _ = tokio::time::timeout(CLOSE_WAIT, endpoint.close()).await;
+    tracing::info!(?end, "this phone stopped lending its radio");
+    end
+}
+
+/// The home's operations, one at a time, answered in order.
+async fn work(lent: &mut Lent, mut recv: RecvStream, outbox: &mpsc::Sender<Vec<u8>>) -> LendEnd {
+    loop {
+        let Some(frame) = read_frame(&mut recv, MAX_FRAME).await else {
+            return LendEnd::HomeEnded;
         };
         let Ok(ToPhone::Ask { id, op }) = serde_json::from_slice(&frame) else {
-            break LendEnd::HomeEnded;
+            return LendEnd::HomeEnded;
         };
         lent.ops = lent.ops.saturating_add(1);
         if lent.ops > lent.limits.ops {
-            let _ = answer(&send, id, Err(RadioError::Refused)).await;
-            break LendEnd::TooMany;
+            if let Some(body) = answer(id, Err(RadioError::Refused)) {
+                let _ = outbox.send(body).await;
+            }
+            return LendEnd::TooMany;
         }
         let kind = op.kind();
-        let outcome = tokio::select! {
-            biased;
-            _ = &mut stopped => break LendEnd::Stopped,
-            () = tokio::time::sleep_until(deadline) => break LendEnd::TimeUp,
-            outcome = lent.run(op, &send) => outcome,
-        };
+        let outcome = lent.run(op, outbox).await;
         tracing::debug!(
             op = kind,
             ok = outcome.is_ok(),
             "an operation of the lent radio"
         );
-        if answer(&send, id, outcome).await.is_none() {
-            break LendEnd::HomeEnded;
+        let Some(body) = answer(id, outcome) else {
+            return LendEnd::HomeEnded;
+        };
+        if outbox.send(body).await.is_err() {
+            return LendEnd::HomeEnded;
         }
-    };
-    lent.close_link().await;
-    let code = match end {
-        LendEnd::TooMany => close::OUTSIDE_RULES,
-        _ => close::DONE,
-    };
-    // The last answer reaches the home before the connection goes: the
-    // stream ends, and the home hangs up when it has read it.
-    let finished = send.lock().await.finish().is_ok();
-    if finished {
-        let _ = tokio::time::timeout(LINGER, conn.closed()).await;
     }
-    conn.close(VarInt::from_u32(code), b"");
-    endpoint.close().await;
-    tracing::info!(?end, "this phone stopped lending its radio");
-    end
 }
 
-async fn answer(
-    send: &Arc<tokio::sync::Mutex<SendStream>>,
-    id: u32,
-    outcome: Result<Reply, RadioError>,
-) -> Option<()> {
+/// Writes whole frames, in order, so nothing cancelled elsewhere ever cuts
+/// one in half; ends the stream when nothing more comes.
+async fn write_out(mut send: SendStream, mut queued: mpsc::Receiver<Vec<u8>>) {
+    while let Some(body) = queued.recv().await {
+        if write_frame(&mut send, &body).await.is_none() {
+            return;
+        }
+    }
+    let _ = send.finish();
+}
+
+/// An operation's answer, as a frame's body.
+fn answer(id: u32, outcome: Result<Reply, RadioError>) -> Option<Vec<u8>> {
     let message = match outcome {
         Ok(reply) => ToHome::Done { id, reply },
         Err(error) => ToHome::Failed {
@@ -602,10 +670,7 @@ async fn answer(
             error: WireError::from(error),
         },
     };
-    let body = serde_json::to_vec(&message).ok()?;
-    if body.len() > MAX_FRAME {
-        return None;
-    }
-    let mut send = send.lock().await;
-    write_frame(&mut send, &body).await
+    serde_json::to_vec(&message)
+        .ok()
+        .filter(|body| body.len() <= MAX_FRAME)
 }

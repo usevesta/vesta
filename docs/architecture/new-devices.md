@@ -108,10 +108,10 @@ What crosses between the home and the phone (built in [step 3](#10-the-implement
 - **Bound to one flow**: the phone names the flow's session; the home accepts the radio only from the phone that started it.
 - **The phone's own rules**, enforced whatever the home asks, because a compromised home, or a fake one a phone was tricked into joining, would ask anything:
   - it lends its radio only while the "Something new" flow of that home is on its screen, only on a direct connection that it itself sees on its current Wi-Fi (never through a relay), and stops when the person leaves the flow, locks the phone or switches apps; the screen says "Talking to {{model}}" while connected;
-  - it scans only for advertisements that carry a **vendor** manufacturer id or a **vendor** 128-bit service named by the flow's filter, never for a standard Bluetooth service alone, and refuses to connect to anything that offers a standard input device (HID, `0x1812`) or any other standard profile beyond the generic ones;
+  - it scans only for advertisements that carry a **vendor** manufacturer id or a **vendor** service named by the flow's filter, never for a standard Bluetooth profile, never for the platforms people carry (Apple's, Google's, Microsoft's, Samsung's company ids), and refuses to connect to anything that advertises or offers a standard input device (HID, `0x1812`) or any other standard profile beyond the generic ones;
   - it touches only the characteristics of the filter's services;
   - **it never pairs or bonds in the first version**, whatever the home asks;
-  - at most one connection, operations of at most 512 bytes, a few hundred operations and 15 minutes per flow.
+  - at most one connection, operations of at most 512 bytes, 2,000 operations and 15 minutes per flow (built: [step 3](#the-borrowed-radio-as-built-step-3)), and stopping or running out of time ends it whatever the home does.
 - **What the filter is for.** The provider declares its filter (Shelly: Allterco's manufacturer id, Shelly's RPC service), and the phone narrows to it. Against a driver's bug that is a real bound; against a compromised home it is not, since the home sends the filter. What bounds a compromised home is the list above: vendor devices only, nothing standard, no pairing, only while the person is in the flow at home.
 - **Never logged.** Payloads are not logged on either side, ever: they may carry the Wi-Fi password. Only operation kinds, sizes and outcomes are; this covers Rust, Kotlin and Swift, and a test reads the phone's log too ([section 8](#what-the-mock-needs)).
 - **Out of the WebView.** The radio connection is handled in Rust on the phone (the app's link layer, calling the Bluetooth plugin directly); the page only says "lend" and "stop". No byte of what the driver writes passes through JavaScript.
@@ -445,7 +445,7 @@ The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It li
 
 **The home's side.**
 - **Where it is offered.** Only the home's endpoint on the home network offers the protocol. The endpoint for away has only `vesta/api/1`, and its gate refuses the radio as well; a test tries it through the relay.
-- **The gate.** It asks for a paired phone with the admin role, and every path a direct one on the home network, as for pairing. A phone that fails gets `HOME_ONLY` or `NOT_ADMIN`, and both are checked again when the connection is served.
+- **The gate.** It asks for a paired phone with the admin role, and every path a direct one on the home network, as for pairing. A phone that fails gets `HOME_ONLY` or `NOT_ADMIN`. Being paired and an admin are checked again when the connection is served. From then on, the home network is watched by the rule every connection on that endpoint has: the connection is cut once none of its paths is on the home network.
 - **One lending per phone.** A new one replaces the old. It is cut off when the phone leaves the home network, and closed when the phone is removed.
 - **Binding it to a flow.**
   - The phone names the session in its `hello`, within 5 s.
@@ -462,14 +462,14 @@ The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It li
 | Rule | How |
 |---|---|
 | Only at home, on a direct path | Home-network addresses only; an endpoint without relays; every path checked once connected (`NotAtHome` otherwise) |
-| Vendor devices only | The filter must name 1 to 8 manufacturer ids or vendor services, none of them standard. A filter naming a standard service ends the lending (`OUTSIDE_RULES`) |
+| Vendor devices only | The filter must name 1 to 8 manufacturer ids or vendor services: a vendor's own 128-bit ones, or 16-bit ones the Bluetooth SIG gave a member company or a standards body (`0xFC00` to `0xFFFF`; Matter's `0xFFF6` among them), never a profile the SIG specifies (`0x1800` to `0x18FF`). It must never name the company of a platform people carry (Microsoft, Apple, Samsung, Google), whose advertisements are people's own phones, computers and earbuds; that is a floor, not a list of vendors. A filter asking for more ends the lending (`OUTSIDE_RULES`). Whose devices the phone listens for should be named on its screen (step 6) |
 | Only what the filter names | A scan's answer carries only the filter's manufacturer data and services: at most 64 advertisements, strongest first, under ids of the lending's own, never the phone's handle for a device |
 | Short scans | At most 30 s, whatever the home asks |
-| One device at a time, never a standard one | Only one heard in this lending. A device offering any standard service but Generic Access, Generic Attribute and Device Information (a keyboard's `0x1812`, say) is let go at once |
-| Only the filter's characteristics | Only those the device offers in the filter's services, at most 512 bytes each way |
+| One device at a time, never a standard one | Only one heard in this lending. A device that **advertises** a profile beyond Generic Access, Generic Attribute and Device Information (a keyboard's `0x1812`, say) is never connected to. One that offers one once connected is let go at once |
+| Only the filter's characteristics | Only those the device offers in the filter's services, at most 512 bytes each way, each subscribed to once |
 | No pairing | There is no operation for it. The `Radio` trait requires the platform's code never to pair or bond, and to refuse instead of letting the system ask |
-| Bounded | At most 2,000 operations and 15 minutes, then the lending ends (`TooMany`, `TimeUp`). Shelly's framing takes several operations per request, so the design's "a few hundred" was too few |
-| Only while the person is in the flow | The app stops it (`Lending::stop`, or dropping it) when the person leaves the flow, locks the phone or switches apps (step 5) |
+| Bounded | At most 2,000 operations and 15 minutes, then the lending ends (`TooMany`, `TimeUp`). An app can only narrow these, and scans are capped at 30 s. Shelly's framing takes several operations per request, so the design's "a few hundred" was too few |
+| Only while the person is in the flow | The app stops it (`Lending::stop`, or dropping it) when the person leaves the flow, locks the phone or switches apps (step 5). Stopping and the time limit are watched around everything, writing included: a home that stops reading cannot keep the phone lending or the device connected. Frames go through one writer, so nothing cancelled halfway cuts one |
 | Never logged | Bytes travel as base64 and appear in no `Debug`; only kinds, sizes and outcomes are logged. Tests read both sides' logs |
 
 **Tests.**
@@ -481,6 +481,8 @@ The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It li
   - a phone removed while lending.
 - The same file has a rogue home speaking the protocol by hand. It asks for:
   - a standard service in the filter;
+  - Apple's company id in the filter;
+  - everything while it reads none of the answers, then is stopped, or runs out of time;
   - a device never heard;
   - a standard service of the device;
   - 600 bytes;

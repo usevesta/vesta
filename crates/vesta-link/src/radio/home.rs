@@ -34,7 +34,9 @@ type Answer = oneshot::Sender<Result<Reply, RadioError>>;
 
 /// One lending's stream, shared by every operation the flow asks.
 struct Mux {
-    send: tokio::sync::Mutex<SendStream>,
+    /// Whole frames for the writer: an operation the flow gives up on
+    /// halfway never cuts one in half.
+    outbox: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<u32, Answer>>,
     subs: Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>,
     next: AtomicU32,
@@ -42,9 +44,9 @@ struct Mux {
 }
 
 impl Mux {
-    fn new(send: SendStream) -> Self {
+    fn new(outbox: mpsc::Sender<Vec<u8>>) -> Self {
         Self {
-            send: tokio::sync::Mutex::new(send),
+            outbox,
             pending: Mutex::new(HashMap::new()),
             subs: Mutex::new(HashMap::new()),
             next: AtomicU32::new(1),
@@ -71,31 +73,23 @@ impl Mux {
         }
         let kind = op.kind();
         let id = self.next();
+        let body = serde_json::to_vec(&ToPhone::Ask { id, op }).map_err(|_| RadioError::Refused)?;
+        if body.len() > MAX_FRAME {
+            return Err(RadioError::Refused);
+        }
         let (answer, answered) = oneshot::channel();
         self.pending().insert(id, answer);
-        let body = serde_json::to_vec(&ToPhone::Ask { id, op }).map_err(|_| RadioError::Refused);
-        let sent = match body {
-            Ok(body) => {
-                let mut send = self.send.lock().await;
-                write_frame_large(&mut send, &body).await
-            }
-            Err(error) => {
-                self.pending().remove(&id);
-                return Err(error);
-            }
+        // Queued and answered within `wait`, a phone that stops reading
+        // included.
+        let asked = async {
+            self.outbox.send(body).await.map_err(|_| RadioError::Gone)?;
+            answered.await.unwrap_or(Err(RadioError::Gone))
         };
-        if sent.is_none() {
-            self.pending().remove(&id);
-            return Err(RadioError::Gone);
-        }
-        let outcome = match tokio::time::timeout(wait, answered).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => Err(RadioError::Gone),
-            Err(_) => {
-                self.pending().remove(&id);
-                Err(RadioError::Timeout)
-            }
+        let outcome = match tokio::time::timeout(wait, asked).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(RadioError::Timeout),
         };
+        self.pending().remove(&id);
         tracing::debug!(
             op = kind,
             ok = outcome.is_ok(),
@@ -113,14 +107,17 @@ impl Mux {
     }
 }
 
-/// [`write_frame`] for frames up to [`MAX_FRAME`] (its length fits two
-/// bytes).
-async fn write_frame_large(send: &mut SendStream, body: &[u8]) -> Option<()> {
-    if body.len() > MAX_FRAME {
-        return None;
+/// Writes whole frames, in order, until the lending ends.
+async fn write_out(mut send: SendStream, mut queued: mpsc::Receiver<Vec<u8>>) {
+    while let Some(body) = queued.recv().await {
+        if write_frame(&mut send, &body).await.is_none() {
+            return;
+        }
     }
-    write_frame(send, body).await
 }
+
+/// Frames waiting for the writer.
+const OUTBOX: usize = 64;
 
 /// Routes what the phone sends to the operations waiting for it, until the
 /// stream ends or the phone sends something it should not.
@@ -223,15 +220,33 @@ impl NearbyRadio for HomeRadio {
             mux: Arc::clone(&self.mux),
             link,
             mtu: usize::from(mtu).min(MAX_OP_BYTES),
+            closed: false,
         }))
     }
 }
 
-/// One device connected through the phone.
+/// One device connected through the phone. Dropped without
+/// [`GattLink::close`], it is closed all the same, so the phone is free
+/// for the next device.
 struct HomeLink {
     mux: Arc<Mux>,
     link: u32,
     mtu: usize,
+    closed: bool,
+}
+
+impl Drop for HomeLink {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let (mux, link) = (Arc::clone(&self.mux), self.link);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = mux.ask(Op::Close { link }, OP_WAIT).await;
+            });
+        }
+    }
 }
 
 #[async_trait]
@@ -304,8 +319,9 @@ impl GattLink for HomeLink {
         }
     }
 
-    async fn close(self: Box<Self>) {
+    async fn close(mut self: Box<Self>) {
         let _ = self.mux.ask(Op::Close { link: self.link }, OP_WAIT).await;
+        self.closed = true;
     }
 }
 
@@ -333,37 +349,41 @@ pub(crate) async fn serve(conn: &Connection, phone_id: String, radios: &mpsc::Se
         conn.close(VarInt::from_u32(close::BAD_REQUEST), b"");
         return;
     };
-    let mux = Arc::new(Mux::new(send));
+    let (outbox, queued) = mpsc::channel(OUTBOX);
+    let mux = Arc::new(Mux::new(outbox));
     let radio = Arc::new(HomeRadio {
         mux: Arc::clone(&mux),
     });
     let (lent, mut lending) = LentRadio::new(phone_id, session, radio);
-    // Held until the welcome is written: nothing the flow asks goes first.
-    let mut send = mux.send.lock().await;
     if radios.try_send(lent).is_err() {
-        drop(send);
         conn.close(VarInt::from_u32(close::BUSY), b"");
         return;
     }
-    let decided = tokio::time::timeout(DECISION_WAIT, lending.accepted()).await;
-    let Ok(Some((filter, released))) = decided else {
-        drop(send);
+    // A connection that goes while the Hub decides (the phone came back on
+    // a new one, say) drops the lending at once: the Hub cannot bind it.
+    let decided = tokio::select! {
+        decided = tokio::time::timeout(DECISION_WAIT, lending.accepted()) => decided.ok().flatten(),
+        _ = conn.closed() => None,
+    };
+    let Some((filter, released)) = decided else {
+        drop(lending);
         conn.close(VarInt::from_u32(close::NOT_LENT), b"");
         return;
     };
-    let welcome = ToPhone::Welcome {
+    // The welcome first; what the flow asked meanwhile waits in the outbox.
+    let mut send = send;
+    let written = match serde_json::to_vec(&ToPhone::Welcome {
         filter: WireFilter::from(&filter),
+    }) {
+        Ok(body) if body.len() <= MAX_FRAME => write_frame(&mut send, &body).await,
+        _ => None,
     };
-    let written = match serde_json::to_vec(&welcome) {
-        Ok(body) => write_frame_large(&mut send, &body).await,
-        Err(_) => None,
-    };
-    drop(send);
     if written.is_none() {
         mux.shut();
         conn.close(VarInt::from_u32(close::DONE), b"");
         return;
     }
+    let writer = tokio::spawn(write_out(send, queued));
     tracing::info!("a phone lends its radio to a flow");
     tokio::select! {
         () = read_loop(Arc::clone(&mux), recv) => {}
@@ -374,5 +394,6 @@ pub(crate) async fn serve(conn: &Connection, phone_id: String, radios: &mpsc::Se
     mux.shut();
     lending.end();
     conn.close(VarInt::from_u32(close::DONE), b"");
+    writer.abort();
     tracing::info!("a phone stopped lending its radio");
 }

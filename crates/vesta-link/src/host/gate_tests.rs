@@ -552,16 +552,11 @@ async fn a_radio_is_never_lent_through_the_relay() {
     let admin = home.add(PhoneRole::Admin).await;
     let member = home.add(PhoneRole::Member).await;
 
+    // The endpoint for away does not offer the protocol at all (the TLS
+    // handshake fails on it); the gate's own rule is `may_lend`'s test.
     let away = relay_and_ip(admin.clone(), &relays).await;
     let got = dial(&away, home.through(&relay), ALPN_RADIO).await;
-    assert!(
-        matches!(
-            got,
-            Dialled::Failed(_) | Dialled::NoAnswer | Dialled::Refused(_)
-        ),
-        "{got:?}"
-    );
-    assert!(!matches!(got, Dialled::Open(_)));
+    assert!(matches!(got, Dialled::Failed(_)), "{got:?}");
 
     let here = at_home_endpoint(admin).await;
     let got = dial(&here, home.at_home(), ALPN_RADIO).await;

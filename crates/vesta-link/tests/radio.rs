@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use iroh::endpoint::{VarInt, presets};
+use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use support::{TestClock, temp_dir};
 use tokio::sync::mpsc;
@@ -102,7 +102,8 @@ impl PretendBluetooth {
                 Heard {
                     device: "AA:BB:CC:00:00:01".to_owned(),
                     manufacturer_data: vec![(VENDOR_ID, vec![1, 2, 3]), (OTHER_ID, vec![9, 9])],
-                    services: vec![vendor_service(), GattUuid::assigned(0x180F)],
+                    // Another company's service beside the vendor's: not told.
+                    services: vec![vendor_service(), GattUuid::assigned(0xFE95)],
                     rssi: -50,
                 },
                 vec![vendor.clone(), generic.clone()],
@@ -132,6 +133,28 @@ impl PretendBluetooth {
                     rssi: -30,
                 },
                 vec![],
+            ),
+            (
+                // Says it is the vendor's, and says it is a keyboard in
+                // its advertisement: never even connected to.
+                Heard {
+                    device: "AA:BB:CC:00:00:04".to_owned(),
+                    manufacturer_data: vec![(VENDOR_ID, vec![5])],
+                    services: vec![GattUuid::assigned(0x1812)],
+                    rssi: -60,
+                },
+                vec![vendor.clone()],
+            ),
+            (
+                // More manufacturer data than an advertisement holds: left
+                // out, and with it the device.
+                Heard {
+                    device: "AA:BB:CC:00:00:05".to_owned(),
+                    manufacturer_data: vec![(VENDOR_ID, vec![0; 70])],
+                    services: vec![],
+                    rssi: -20,
+                },
+                vec![vendor.clone()],
             ),
         ]
     }
@@ -294,7 +317,7 @@ async fn lend_and_take(
         })
     };
     let lent = house.next_radio(session).await;
-    let (radio, lease) = lent.accept(filter());
+    let (radio, lease) = lent.accept(filter()).unwrap();
     let lending = lending.await.unwrap().unwrap();
     (lending, radio, lease, seen)
 }
@@ -350,7 +373,11 @@ async fn a_lent_radio_carries_a_flow_within_the_phones_rules() {
 
     // Only what the filter names, under ids of the lending's own.
     let adverts = radio.scan(Duration::from_millis(100)).await.unwrap();
-    assert_eq!(adverts.len(), 2, "someone else's device is never told");
+    assert_eq!(
+        adverts.len(),
+        3,
+        "someone else's device, and one with too much data, are never told"
+    );
     for advert in &adverts {
         assert!(!advert.id.contains(':'), "never the phone's handle");
         assert!(
@@ -361,8 +388,14 @@ async fn a_lent_radio_carries_a_flow_within_the_phones_rules() {
         );
         assert!(advert.services.iter().all(|uuid| *uuid == vendor_service()));
     }
-    // Strongest first: the "keyboard" (-40), then the device (-50).
-    let (keyboard, device) = (&adverts[0], &adverts[1]);
+    // Strongest first: the "keyboard" (-40), the device (-50), the one
+    // that says it is a keyboard (-60).
+    let (keyboard, device, announced) = (&adverts[0], &adverts[1], &adverts[2]);
+    assert!(announced.services.is_empty(), "its profile is not told");
+    assert_eq!(
+        radio.connect(&announced.id).await.err(),
+        Some(RadioError::Refused)
+    );
     assert_eq!(device.manufacturer_data, vec![(VENDOR_ID, vec![1, 2, 3])]);
     assert_eq!(device.services, vec![vendor_service()]);
 
@@ -419,6 +452,17 @@ async fn a_lent_radio_carries_a_flow_within_the_phones_rules() {
         .unwrap()
         .unwrap();
     assert_eq!(got, b"it changed");
+    // Once per characteristic, and only within the filter.
+    assert_eq!(
+        link.subscribe(vendor_service(), notify_char()).await.err(),
+        Some(RadioError::Refused)
+    );
+    assert_eq!(
+        link.subscribe(GattUuid::assigned(0x1801), GattUuid::assigned(0x2A05))
+            .await
+            .err(),
+        Some(RadioError::Refused)
+    );
 
     link.close().await;
     {
@@ -431,6 +475,20 @@ async fn a_lent_radio_carries_a_flow_within_the_phones_rules() {
         );
         assert_eq!(seen.closed, 2, "the keyboard was let go at once");
     }
+
+    // A link the flow drops without closing is closed all the same: the
+    // phone is free for the next device.
+    drop(radio.connect(&device.id).await.unwrap());
+    let mut again = None;
+    for _ in 0..100 {
+        if let Ok(link) = radio.connect(&device.id).await {
+            again = Some(link);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    again.expect("connected again").close().await;
+    assert_eq!(seen.lock().unwrap().closed, 4);
 
     // The Hub lets it go: the phone hears it, and the radio is gone.
     drop(lease);
@@ -553,11 +611,27 @@ struct RogueHome {
 
 impl RogueHome {
     async fn start() -> Self {
+        Self::start_with(QuicTransportConfig::builder().build()).await
+    }
+
+    /// One that reads almost nothing of what the phone sends.
+    async fn deaf() -> Self {
+        Self::start_with(
+            QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(64))
+                .receive_window(VarInt::from_u32(256))
+                .build(),
+        )
+        .await
+    }
+
+    async fn start_with(transport: QuicTransportConfig) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::generate())
             .relay_mode(RelayMode::Disabled)
             .clear_address_lookup()
             .alpns(vec![ALPN_RADIO.to_vec()])
+            .transport_config(transport)
             .clear_ip_transports()
             .bind_addr(loopback())
             .unwrap()
@@ -665,6 +739,98 @@ async fn a_filter_naming_something_standard_ends_the_lending() {
 }
 
 #[tokio::test]
+async fn a_filter_naming_the_phones_people_carry_ends_the_lending() {
+    let _log = CapturedLog::start();
+    let rogue = RogueHome::start().await;
+    let (bluetooth, _) = PretendBluetooth::new();
+    let home = rogue.home();
+    let phone = tokio::spawn(async move {
+        vesta_link::radio::lend(
+            &home,
+            SecretKey::generate(),
+            &phone_options(),
+            "session",
+            bluetooth,
+            LendLimits::default(),
+        )
+        .await
+    });
+    // Apple's company id (76), beside the vendor's.
+    let (conn, _send, _recv) = rogue
+        .welcome(r#"{"t":"welcome","filter":{"manufacturer_ids":[2985,76],"services":[]}}"#)
+        .await;
+    assert_eq!(phone.await.unwrap().err(), Some(LendError::OutsideRules));
+    conn.close(VarInt::from_u32(0), b"");
+    rogue.endpoint.close().await;
+}
+
+/// What a rogue home keeps open so the phone cannot see it go.
+type Held = (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+);
+
+/// Lends to `rogue` and keeps asking for scans it never reads the answers
+/// of, until the phone can write no more.
+async fn wedged(rogue: &RogueHome, limits: LendLimits) -> (vesta_link::radio::Lending, Held) {
+    let (bluetooth, _) = PretendBluetooth::new();
+    let home = rogue.home();
+    let phone = tokio::spawn(async move {
+        vesta_link::radio::lend(
+            &home,
+            SecretKey::generate(),
+            &phone_options(),
+            "session",
+            bluetooth,
+            limits,
+        )
+        .await
+    });
+    let (conn, mut send, recv) = rogue.welcome(VENDOR_FILTER).await;
+    let lending = phone.await.unwrap().unwrap();
+    for id in 1..=200 {
+        write(
+            &mut send,
+            &format!(r#"{{"t":"ask","id":{id},"op":{{"op":"scan","listen_ms":1}}}}"#),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Kept open by the caller: the phone must end it by itself.
+    (lending, (conn, send, recv))
+}
+
+#[tokio::test]
+async fn a_home_that_stops_reading_cannot_keep_the_phone_lending() {
+    let _log = CapturedLog::start();
+    let rogue = RogueHome::deaf().await;
+    let (lending, _held) = wedged(&rogue, LendLimits::default()).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), lending.stop())
+            .await
+            .expect("stopping is never held up by the home"),
+        LendEnd::Stopped
+    );
+
+    let rogue = RogueHome::deaf().await;
+    let (mut lending, _held) = wedged(
+        &rogue,
+        LendLimits {
+            lasts: Duration::from_secs(1),
+            ..LendLimits::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), lending.ended())
+            .await
+            .expect("the time limit is never held up by the home"),
+        LendEnd::TimeUp
+    );
+}
+
+#[tokio::test]
 async fn whatever_the_home_asks_the_phone_keeps_to_its_rules() {
     let _log = CapturedLog::start();
     let rogue = RogueHome::start().await;
@@ -703,7 +869,7 @@ async fn whatever_the_home_asks_the_phone_keeps_to_its_rules() {
     )
     .await;
     let adverts = answer["reply"]["adverts"].as_array().unwrap().clone();
-    assert_eq!(adverts.len(), 2, "{answer}");
+    assert_eq!(adverts.len(), 3, "{answer}");
     assert_eq!(
         seen.lock().unwrap().listened,
         vec![vesta_link::radio::MAX_SCAN]

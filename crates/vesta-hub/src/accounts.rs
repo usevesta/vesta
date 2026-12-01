@@ -2853,23 +2853,27 @@ mod tests {
         let accounts = with_link(&mut tasks, &link);
         let lends = Lends::default();
         let (slot, gone) = (Arc::clone(&lends.radio), Arc::clone(&lends.gone));
-        accounts.set_demo_providers(vec![
-            Arc::new(lends),
-            Arc::new(vesta_drivers::DemoApp::new()),
-        ]);
+        accounts.set_demo_providers(vec![Arc::new(lends), Arc::new(NeverJoins::default())]);
+        // Something new of its own phone's, whose provider takes no radio.
+        let no_radio = accounts
+            .begin("never_joins", &phone("phone-1", false))
+            .await
+            .unwrap();
+        let (radio, mut lending) = lent("phone-1", &no_radio.id);
+        link.lend_radio(radio).unwrap();
+        assert!(answer_to(&mut lending).await.is_none(), "takes no radio");
+        // Starting again replaces it.
         let session = accounts
             .begin("lends", &phone("phone-1", false))
             .await
             .unwrap();
-        let other = accounts.begin("demo_app", &Identity::DEV).await.unwrap();
 
-        // Another admin's phone, a member's, a name that is no session, a
-        // session that takes no radio: all told no.
+        // Another admin's phone, a member's, a name that is no session: all
+        // told no.
         for (phone_id, id) in [
             ("phone-2", session.id.as_str()),
             ("phone-3", session.id.as_str()),
             ("phone-1", "not-a-session"),
-            ("phone-1", other.id.as_str()),
         ] {
             let (radio, mut lending) = lent(phone_id, id);
             link.lend_radio(radio).unwrap();
@@ -2918,17 +2922,33 @@ mod tests {
         let mut tasks = JoinSet::new();
         let link = MemoryLink::with_phones(vec![phone_of("phone-1", PhoneRole::Admin)]);
         let accounts = with_link(&mut tasks, &link);
-        accounts.set_demo_providers(vec![Arc::new(Lends::default())]);
+        let lends = Lends::default();
+        let slot = Arc::clone(&lends.radio);
+        accounts.set_demo_providers(vec![Arc::new(lends)]);
         let me = phone("phone-1", false);
         let session = accounts.begin("lends", &me).await.unwrap();
         let (radio, mut lending) = lent("phone-1", &session.id);
         link.lend_radio(radio).unwrap();
         let (_, released) = answer_to(&mut lending).await.unwrap();
+        let mut radio = None;
+        for _ in 0..100 {
+            radio = slot.lock().unwrap().clone();
+            if radio.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let radio = radio.expect("the flow has the radio");
         accounts.cancel(&session.id, &me);
         // The link closes the phone's connection when this resolves.
         tokio::time::timeout(Duration::from_secs(5), released)
             .await
             .expect("the lending is let go")
             .unwrap_err();
+        // Whatever still holds the radio: the session is gone, so is it.
+        assert_eq!(
+            radio.scan(Duration::from_secs(1)).await.err(),
+            Some(RadioError::Gone)
+        );
     }
 }

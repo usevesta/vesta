@@ -713,21 +713,24 @@ impl LentRadio {
 
     /// Yes: the phone narrows to `filter` (and its own rules) and the radio
     /// is usable. The lending lasts while the [`RadioLease`] is kept:
-    /// dropping it ends it, whatever else holds the radio.
+    /// dropping it ends it, whatever else holds the radio. `None` when the
+    /// phone is already gone (its connection went while the Hub decided).
     pub fn accept(
         self,
         filter: crate::account::RadioFilter,
-    ) -> (std::sync::Arc<dyn crate::account::NearbyRadio>, RadioLease) {
+    ) -> Option<(std::sync::Arc<dyn crate::account::NearbyRadio>, RadioLease)> {
+        if *self.ended.borrow() {
+            return None;
+        }
         let (hold, released) = oneshot::channel();
-        // A phone already gone: the lease ends at once (`ended`).
-        let _ = self.answer.send((filter, released));
-        (
+        self.answer.send((filter, released)).ok()?;
+        Some((
             self.radio,
             RadioLease {
                 _hold: hold,
                 ended: self.ended,
             },
-        )
+        ))
     }
 }
 
@@ -775,6 +778,11 @@ pub struct RadioLease {
 }
 
 impl RadioLease {
+    /// Whether the phone already stopped lending.
+    pub fn is_ended(&self) -> bool {
+        *self.ended.borrow()
+    }
+
     /// Resolves once the phone stopped lending (left the flow, locked,
     /// lost the home network), whoever waits for it.
     pub fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -835,6 +843,44 @@ impl AsyncWrite for PhoneStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoRadio;
+
+    #[async_trait]
+    impl crate::account::NearbyRadio for NoRadio {
+        async fn scan(
+            &self,
+            _listen: std::time::Duration,
+        ) -> Result<Vec<crate::account::Advert>, crate::account::RadioError> {
+            Ok(Vec::new())
+        }
+
+        async fn connect(
+            &self,
+            _advert: &str,
+        ) -> Result<Box<dyn crate::account::GattLink>, crate::account::RadioError> {
+            Err(crate::account::RadioError::OutOfReach)
+        }
+    }
+
+    #[test]
+    fn a_lending_already_gone_is_never_taken() {
+        let filter = crate::account::RadioFilter::default();
+        // The link gave up on it while the Hub decided.
+        let (lent, lending) = LentRadio::new("phone", "session", std::sync::Arc::new(NoRadio));
+        drop(lending);
+        assert!(lent.accept(filter.clone()).is_none());
+        // A live one is taken, and its lease says when the phone stops.
+        let (lent, lending) = LentRadio::new("phone", "session", std::sync::Arc::new(NoRadio));
+        assert!(
+            !format!("{lent:?}").contains("session"),
+            "never the session"
+        );
+        let (_, lease) = lent.accept(filter).unwrap();
+        assert!(!lease.is_ended());
+        lending.end();
+        assert!(lease.is_ended());
+    }
 
     #[test]
     fn debug_never_prints_a_code_or_a_pin() {

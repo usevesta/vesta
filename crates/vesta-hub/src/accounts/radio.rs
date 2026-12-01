@@ -61,11 +61,16 @@ async fn bind(accounts: Arc<Accounts>, lent: LentRadio) {
                 ))
             })
     };
+    // Nothing of the Hub's is held while the lending lasts but this flow.
+    drop(accounts);
     let Some((state, dropped, filter)) = found else {
         // Not this phone's flow, ended, or one that takes no radio.
         return;
     };
-    let (radio, lease) = lent.accept(filter);
+    let Some((radio, lease)) = lent.accept(filter) else {
+        // The phone went while the Hub decided.
+        return;
+    };
     let ended = lease.ended();
     let check = Arc::new(Check {
         phone_id,
@@ -83,6 +88,10 @@ async fn bind(accounts: Arc<Accounts>, lent: LentRadio) {
             // Ended meanwhile: the lease goes, and the phone is let go.
             return;
         };
+        if lease.is_ended() {
+            // Gone already: it never takes the place of a live one.
+            return;
+        }
         if slot.take().is_some() {
             flow.radio_gone();
         }
