@@ -6,7 +6,8 @@
 // the library's second entry point (NativeHome). Each time it starts, this
 // service asks for the home: the one running, or a new one. So the home
 // runs with nothing opened:
-// - when the tablet has started (HomeStarter, once the home has run here);
+// - when the tablet has started, and when a new version of the app is
+//   installed (HomeStarter, once the home has run here);
 // - when Android starts this service again in a new process after the old
 //   one died (a crash, Android or the tablet's maker killing it): it is
 //   sticky;

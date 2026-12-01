@@ -410,10 +410,11 @@ was measured):
 - **The notice**: while the home runs, a quiet notification says "Your home is running on this
   screen" (no sound). It is the sign that Android keeps the home going with the screen off and
   the app in the background. Android 13+ also lists VESTA under "Active apps" in quick
-  settings; stopping it there stops the home until VESTA is opened again or the tablet restarts.
-- **After a power cut or a crash**, the home comes back by itself, with nothing opened: once it
-  has run on the tablet, VESTA starts it when the tablet has started, and Android starts it again
-  after the app's process died. Phones reach it as before. If it cannot start, the notice says
+  settings; stopping it there stops the home until VESTA is opened again or the tablet restarts
+  (on purpose: the next restart brings it back; `docs/architecture/android-hub.md`).
+- **After a power cut, a crash or an update**, the home comes back by itself, with nothing
+  opened: once it has run on the tablet, VESTA starts it when the tablet has started and when a
+  new version is installed, and Android starts it again after the app's process died. Phones reach it as before. If it cannot start, the notice says
   "Your home stopped on this screen. Tap to start it again."
 - **The panel on screen after a power cut**: turn on **"Open VESTA when this tablet starts"**
   (Settings, This screen; off by default). VESTA becomes the tablet's Home screen through

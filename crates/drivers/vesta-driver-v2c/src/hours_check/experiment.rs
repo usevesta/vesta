@@ -28,7 +28,6 @@
 
 use std::time::Duration;
 
-use tokio::time::Instant;
 use vesta_core::{ChargingWindow, TimeOfDay};
 
 use super::watch::{Followed, follow_reads};
@@ -423,7 +422,7 @@ impl Session<'_> {
             words::window(&probe.window)
         ));
         let result = self.call(&probe.request()).await;
-        let since = Instant::now();
+        let since = self.timing.clock.now();
         let accepted = match result {
             Ok(reply) => {
                 self.out.say(format!(
@@ -623,7 +622,7 @@ impl Session<'_> {
             window: original,
         };
         let result = self.call(&request).await;
-        let since = Instant::now();
+        let since = self.timing.clock.now();
         let accepted = match result {
             Ok(reply) => {
                 self.out.say(format!(
@@ -823,7 +822,7 @@ impl Session<'_> {
             self.out.say(lasting);
             return Outcome::PutRightByHand;
         }
-        let since = Instant::now();
+        let since = self.timing.clock.now();
         match self.follow(since, wait, &|now| now == before).await {
             Followed::Reached {
                 after,

@@ -1212,46 +1212,75 @@ async fn someone_in_the_middle_gets_nobody_in() {
     home.stop().await;
 }
 
-/// Nothing logged ever holds an invitation's secret, its link, a door's
-/// key or a value of the exchange: every line at every level, on the
-/// test's thread (where the home, its doors and the phone all run),
-/// through a whole invitation.
-#[tokio::test]
-async fn the_logs_never_hold_an_invitations_secrets() {
+/// Every line logged on this thread from now on, at every level.
+///
+/// tracing caches, for the whole process, whether each line (each place in
+/// the code that logs) is wanted, decided on the thread that reaches it
+/// first. Tests run in parallel, so another test's thread often reaches a
+/// line first, and a test that only listens on its own thread lost those
+/// lines on every thread, its own included: this test now and then
+/// captured almost nothing ("the log was captured"). Two ways that
+/// happened, both avoided here:
+/// - a scoped subscriber (`set_default`): the other thread has none, and
+///   the line was cached as unwanted;
+/// - a filter that looks at the thread (`filter_fn`, which treats its
+///   answer as fixed per line and caches it).
+///
+/// So one subscriber for the whole test run, seen by every thread, whose
+/// filter is asked for each line as it is logged (`dynamic_filter_fn`) and
+/// keeps what the threads that asked for it log.
+fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+    use std::cell::RefCell;
     use std::io::Write;
-    use tracing_subscriber::fmt::MakeWriter;
+    use std::sync::Once;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
 
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-    impl Write for Captured {
+    thread_local! {
+        static CAPTURING: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+    }
+    struct ThisThread;
+    impl Write for ThisThread {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            CAPTURING.with(|capturing| {
+                if let Some(log) = &*capturing.borrow() {
+                    log.lock().unwrap().extend_from_slice(bytes);
+                }
+            });
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self {
-            self.clone()
-        }
-    }
 
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(captured.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let capture = tracing_subscriber::fmt::layer()
+            .with_writer(|| ThisThread)
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::dynamic_filter_fn(|_, _| {
+                CAPTURING.with(|capturing| capturing.borrow().is_some())
+            }));
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
+            .unwrap();
+    });
+    // Lines cached as unwanted before the subscriber was set ask again.
+    tracing::callsite::rebuild_interest_cache();
+    let log = Arc::default();
+    CAPTURING.with(|capturing| *capturing.borrow_mut() = Some(Arc::clone(&log)));
+    log
+}
+
+/// Nothing logged ever holds an invitation's secret, its link, a door's
+/// key or a value of the exchange: every line at every level, on the
+/// test's thread (where the home, its doors and the phone all run),
+/// through a whole invitation.
+#[tokio::test]
+async fn the_logs_never_hold_an_invitations_secrets() {
+    let captured = capture_logs();
 
     let (relays, _relay, _relay_guard) = iroh::test_utils::run_relay_server().await.unwrap();
-    // Other tests run on other threads with no subscriber: a log line one of
-    // them reached first, while this one was being set, can stay switched
-    // off for every thread. Asked again now, every line counts this one.
-    tracing::callsite::rebuild_interest_cache();
     let home = Home::start(&relays).await;
     let made = home.invite(PhoneRole::Member).await;
     let (key, claimed) = answer(&made.link, &relays).await;
@@ -1275,7 +1304,7 @@ async fn the_logs_never_hold_an_invitations_secrets() {
     home.stop().await;
 
     let payload = crate::payload::InvitationPayload::from_link(&made.link).unwrap();
-    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
     assert!(text.len() > 1000, "the log was captured");
     let b64 = |bytes: &[u8]| {
         use base64::Engine;

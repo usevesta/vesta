@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useCallback, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { PhoneHome, PhoneState } from '@/api/generated/phone-shell'
@@ -7,6 +7,7 @@ import { setViewerRole } from '@/app/viewer'
 import { Icon } from '@/components/Icon'
 import { useNow } from '@/lib/use-now'
 import type { PhonePlatform } from '@/platform/phone'
+import { DoorbellNotice } from '@/phone/DoorbellNotice'
 import { HomeMenu } from '@/phone/HomeMenu'
 import { homeName, sayLongWay, sayNotAnswering, screenOf, unreachableWords } from '@/phone/logic'
 import { startPhone, usePhoneStore, watchNotAnswering } from '@/phone/phone-store'
@@ -83,6 +84,9 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
   const scanning = usePhoneStore((s) => s.scanning)
 
   useEffect(() => startPhone(phone, initial), [phone, initial])
+  const vibrate = useCallback(() => {
+    void phone.vibrate()
+  }, [phone])
 
   const screen = screenOf(state ?? initial, adding)
   const role = screen.kind === 'home' ? screen.home.role : null
@@ -110,18 +114,22 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
     case 'home': {
       const name = homeName(screen.home, t('phone.yourHome'))
       return (
-        <LiveApp
-          wallPanel={false}
-          homeName={name}
-          headerExtra={<HomeMenu home={screen.home} />}
-          connection={
-            <>
-              <QuietNotice name={name} home={screen.home} />
-              <LongWayNotice name={name} />
-              <TieNotice home={screen.home} />
-            </>
-          }
-        />
+        <>
+          <LiveApp
+            wallPanel={false}
+            homeName={name}
+            headerExtra={<HomeMenu home={screen.home} />}
+            connection={
+              <>
+                <QuietNotice name={name} home={screen.home} />
+                <LongWayNotice name={name} />
+                <TieNotice home={screen.home} />
+              </>
+            }
+          />
+          {/* The doorbell with VESTA on screen, in place of the wall panel's overlay. */}
+          <DoorbellNotice onRing={vibrate} />
+        </>
       )
     }
   }

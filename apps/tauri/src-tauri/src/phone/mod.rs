@@ -66,7 +66,7 @@ use scan::CodeReader;
 use state::{Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 12] = [
+pub const COMMANDS: [&str; 13] = [
     "phone_state",
     "phone_join",
     "phone_show",
@@ -75,6 +75,7 @@ pub const COMMANDS: [&str; 12] = [
     "phone_confirm_command",
     "phone_tie_status",
     "phone_tie",
+    "phone_vibrate",
     "phone_camera",
     "phone_camera_settings",
     "phone_scan",
@@ -98,7 +99,7 @@ const ANDROID_SYSTEM_SCANNER: [&str; 2] =
 
 /// On iOS the system's scanner (Apple's) is the only one: its camera
 /// permission (ask, check, the app's settings after a "no") and one scan at
-/// a time. Not `vibrate`.
+/// a time. Not the scanner's `vibrate` (the phone's own is `phone_vibrate`).
 const IOS_SYSTEM_SCANNER: [&str; 5] = [
     "barcode-scanner:allow-check-permissions",
     "barcode-scanner:allow-request-permissions",
@@ -849,6 +850,31 @@ pub async fn phone_tie<R: Runtime>(
     let outcome = confirm::tie(&app, shell.phone.proxy(), &entry, home, pin, prompt, cancel).await;
     shell.phone.refresh();
     Ok(outcome)
+}
+
+/// `phone_vibrate`: two short vibrations as the doorbell's notice shows with
+/// VESTA on screen (`web/src/phone/doorbell.ts`), through the panel
+/// plugin: on Android the phone's settings for a notification's vibration
+/// apply (`Vibration.kt`), on iOS it is Apple's brief vibration
+/// (`PanelPlugin.swift`). Nothing on a computer. Never an error: it is only
+/// a nudge, and the notice shows either way.
+#[tauri::command]
+pub async fn phone_vibrate<R: Runtime>(app: AppHandle<R>) {
+    #[cfg(mobile)]
+    {
+        // The plugin call waits for the native side's answer: off the
+        // async workers.
+        let vibrated = tokio::task::spawn_blocking(move || {
+            app.try_state::<tauri_plugin_vesta_panel::Panel<R>>()
+                .map(|native| native.vibrate())
+        })
+        .await;
+        if let Ok(Some(Err(error))) = vibrated {
+            tracing::debug!(%error, "could not vibrate");
+        }
+    }
+    #[cfg(not(mobile))]
+    drop(app);
 }
 
 /// `phone_dismiss`: the page showed how the last join went.
