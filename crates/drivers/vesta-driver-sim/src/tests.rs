@@ -593,6 +593,25 @@ async fn doorbell_without_interval_stays_quiet() {
     sim.assert_quiet();
 }
 
+/// `VESTA_SIM_RING_EVERY_SEC` makes a doorbell that rings by itself ring
+/// sooner, never one that does not ring start to; a value that is not a
+/// whole number of seconds, at least 1, changes nothing.
+#[test]
+fn the_environment_only_changes_how_often_a_ringing_doorbell_rings() {
+    assert_eq!(ring_every_sec(Some(180), None), Some(180));
+    assert_eq!(ring_every_sec(Some(180), Some("10")), Some(10));
+    assert_eq!(ring_every_sec(Some(180), Some(" 10 ")), Some(10));
+    assert_eq!(ring_every_sec(None, Some("10")), None);
+    assert_eq!(ring_every_sec(None, None), None);
+    for ignored in ["0", "-5", "1.5", "ten", ""] {
+        assert_eq!(
+            ring_every_sec(Some(180), Some(ignored)),
+            Some(180),
+            "{ignored:?}"
+        );
+    }
+}
+
 #[test]
 fn ev_charger_describes_the_charger_and_the_homes_meters() {
     let endpoints = |config| driver(config).describe().endpoints;

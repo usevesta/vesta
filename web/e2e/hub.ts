@@ -27,6 +27,12 @@ export interface HubOptions {
   home?: string
   /** Offer the made-up "Demo app" (`--demo-app`). */
   demoApp?: boolean
+  /**
+   * More of the hub's environment, for this hub only (e.g. the simulated
+   * doorbell's `VESTA_SIM_RING_EVERY_SEC`). A hub already running at
+   * `VESTA_HUB_URL` keeps its own.
+   */
+  env?: Record<string, string>
 }
 
 /** What the hub prints for the panel to open: `…/api/v1/session?code=…`. */
@@ -101,6 +107,7 @@ export async function startHub(options: HubOptions = {}): Promise<RunningHub> {
   // Own process group, so stopping it also stops cargo's child.
   const child = spawn('cargo', ['run', '--quiet', '-p', 'vesta-hubd', '--', ...args], {
     cwd: REPO_ROOT,
+    env: { ...process.env, ...options.env },
     detached: true,
     stdio: ['ignore', 'ignore', 'pipe'],
   })
