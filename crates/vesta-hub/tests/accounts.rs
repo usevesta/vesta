@@ -820,6 +820,7 @@ impl AccountFlow for SlowFlow {
                 name: "Slow lamp".to_owned(),
                 kind: EndpointType::Light,
                 status: FoundStatus::Ready,
+                note: None,
             }],
         }
     }
@@ -986,6 +987,7 @@ impl AccountFlow for AskingFlow {
                 name: "Asked lamp".to_owned(),
                 kind: EndpointType::Light,
                 status: FoundStatus::Ready,
+                note: None,
             }],
         }
     }

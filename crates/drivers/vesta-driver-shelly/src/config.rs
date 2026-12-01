@@ -380,8 +380,7 @@ impl ShellyConfig {
     }
 
     /// How the device is reached: its address, over HTTPS to its key when
-    /// it has one.
-    #[cfg(test)]
+    /// it has one (the driver, and pairing a Bluetooth sensor through it).
     pub(crate) fn route(&self) -> Result<Route, DriverError> {
         Ok(Route {
             address: self.address()?,

@@ -688,7 +688,7 @@ fn sensor_entry(id: &DeviceId, name: &str, found: &BluFound) -> Option<DeviceCon
 }
 
 /// A free device id from `name` (`living_room_plug`, then `_2`, …).
-fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
+pub(crate) fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
     let room = vesta_core::room::id_for_name(name, |id: &RoomId| taken.contains(id.as_str()))?;
     DeviceId::new(room.as_str()).ok()
 }
@@ -875,6 +875,7 @@ impl Flow {
                     name: listed.name,
                     kind: listed.kind,
                     status,
+                    note: None,
                 },
                 needs: listed.needs.map(|needed| ids[needed].clone()),
                 config,
