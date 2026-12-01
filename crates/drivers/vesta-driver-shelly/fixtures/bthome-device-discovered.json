@@ -1,0 +1,16 @@
+{
+  "component": "bthome",
+  "event": "device_discovered",
+  "device": {
+    "addr": "00:00:5e:00:53:2a",
+    "local_name": "SBBT-002C",
+    "rssi": -59,
+    "encrypted": false,
+    "shelly_mfdata": {
+      "flags": 25,
+      "model_id": 1,
+      "mac": "00:00:5e:00:53:2a"
+    }
+  },
+  "ts": 1706593991.91
+}

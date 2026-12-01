@@ -111,7 +111,7 @@ struct ConfirmBiometryArgs: Decodable {
 class PanelPlugin: Plugin {
   /// The path monitor's queue: its answers, what it last sent, and the
   /// events sent from it. Never the main thread.
-  private let networkQueue = DispatchQueue(label: "com.usevesta.panel.network")
+  private let networkQueue = DispatchQueue(label: "org.usevesta.panel.network")
   /// The path in use, and the paths kept to Wi-Fi and to Ethernet.
   private var monitor: NWPathMonitor?
   private var wifiMonitor: NWPathMonitor?

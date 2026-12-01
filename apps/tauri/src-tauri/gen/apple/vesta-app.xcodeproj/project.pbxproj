@@ -25,8 +25,11 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		08E6F97823FFCD3253904C28 /* android_service.rs */ = {isa = PBXFileReference; path = android_service.rs; sourceTree = "<group>"; };
+		098293F5E4A3042B30656087 /* invite_tests.rs */ = {isa = PBXFileReference; path = invite_tests.rs; sourceTree = "<group>"; };
 		148B4F253D2DD732B29E8BB9 /* ui.rs */ = {isa = PBXFileReference; path = ui.rs; sourceTree = "<group>"; };
 		1666D37728C5E52AA26AEAB8 /* tests.rs */ = {isa = PBXFileReference; path = tests.rs; sourceTree = "<group>"; };
+		1B04E7EAB69634EA51D39CCE /* invite.rs */ = {isa = PBXFileReference; path = invite.rs; sourceTree = "<group>"; };
 		21052FB7387B8B7762EF2722 /* android.rs */ = {isa = PBXFileReference; path = android.rs; sourceTree = "<group>"; };
 		24566EA2F91CF3919037807A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2B8E97D97547316D66C018D7 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
@@ -38,6 +41,8 @@
 		397DBC73E80484F265B94E30 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
 		39DDCC049EF30F6F9B7291FD /* android.rs */ = {isa = PBXFileReference; path = android.rs; sourceTree = "<group>"; };
 		3AB6F291E1D0E0D2A018399D /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
+		485DE2EEBCDC3CF00A910154 /* ios.rs */ = {isa = PBXFileReference; path = ios.rs; sourceTree = "<group>"; };
+		4D212B020346CACAEEFD27D6 /* network.rs */ = {isa = PBXFileReference; path = network.rs; sourceTree = "<group>"; };
 		58DB0A20FA8C9AD41DBF803A /* mod.rs */ = {isa = PBXFileReference; path = mod.rs; sourceTree = "<group>"; };
 		5D6798E251F75C062A61B52C /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
 		5E617FDCA35607D21C10A292 /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
@@ -45,6 +50,7 @@
 		6EC20DFC5EAFE4A056407133 /* dev.rs */ = {isa = PBXFileReference; path = dev.rs; sourceTree = "<group>"; };
 		6F22D7C240DEF1481ABF4796 /* keys.rs */ = {isa = PBXFileReference; path = keys.rs; sourceTree = "<group>"; };
 		7702DBBDEBE7E4C2B582BAC3 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		799F3C9CD908E29419A15D9F /* entry.rs */ = {isa = PBXFileReference; path = entry.rs; sourceTree = "<group>"; };
 		7AABCF9C6E3CF09D19D01FDD /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		7C760B10793B6017EA5D4265 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		8640C3F609F76DCA06D6F596 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
@@ -52,14 +58,18 @@
 		8AF554773B2F653546851953 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
 		A295441F5E838C771AEA319A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AC82EA9990C10FF2276E7C0B /* panel.rs */ = {isa = PBXFileReference; path = panel.rs; sourceTree = "<group>"; };
+		AD6F0DB8F15ED362779241C1 /* confirm.rs */ = {isa = PBXFileReference; path = confirm.rs; sourceTree = "<group>"; };
 		B08A5CE4FE1B5BC24EB3D549 /* desktop.rs */ = {isa = PBXFileReference; path = desktop.rs; sourceTree = "<group>"; };
 		B130D80CBC57EB02999226A4 /* ios.rs */ = {isa = PBXFileReference; path = ios.rs; sourceTree = "<group>"; };
+		B1A4F3386D9562CABB8C4523 /* log_search.rs */ = {isa = PBXFileReference; path = log_search.rs; sourceTree = "<group>"; };
 		B2F2AC9BC72564D6C1851514 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		C4F5E93BF8A3440C81013A88 /* android_seal.rs */ = {isa = PBXFileReference; path = android_seal.rs; sourceTree = "<group>"; };
 		C7F9502DD1E45446DFFC07EA /* hub.rs */ = {isa = PBXFileReference; path = hub.rs; sourceTree = "<group>"; };
 		D45B550EAFD71962E5334432 /* vesta-app_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "vesta-app_iOS.entitlements"; sourceTree = "<group>"; };
 		E2A87BF4700C681AF10A5283 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		E60EB57678C7EB0B31FEB1FD /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
 		E7CBAD468811A9364A0ACA07 /* dev_ios.rs */ = {isa = PBXFileReference; path = dev_ios.rs; sourceTree = "<group>"; };
+		F11796EED66EFB9AE191009F /* scan.rs */ = {isa = PBXFileReference; path = scan.rs; sourceTree = "<group>"; };
 		FCC5B92DB0A66193AFEBBE97 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		FEF8D612124FACBA626C1424 /* mod.rs */ = {isa = PBXFileReference; path = mod.rs; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -85,6 +95,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		18575F71DC81F1570522603E /* hub */ = {
+			isa = PBXGroup;
+			children = (
+				C4F5E93BF8A3440C81013A88 /* android_seal.rs */,
+			);
+			path = hub;
+			sourceTree = "<group>";
+		};
 		254104E79F257DCA372FDEFC /* vesta-app_iOS */ = {
 			isa = PBXGroup;
 			children = (
@@ -114,10 +132,17 @@
 			isa = PBXGroup;
 			children = (
 				21052FB7387B8B7762EF2722 /* android.rs */,
+				AD6F0DB8F15ED362779241C1 /* confirm.rs */,
 				E7CBAD468811A9364A0ACA07 /* dev_ios.rs */,
 				6EC20DFC5EAFE4A056407133 /* dev.rs */,
+				098293F5E4A3042B30656087 /* invite_tests.rs */,
+				1B04E7EAB69634EA51D39CCE /* invite.rs */,
+				485DE2EEBCDC3CF00A910154 /* ios.rs */,
 				6F22D7C240DEF1481ABF4796 /* keys.rs */,
+				B1A4F3386D9562CABB8C4523 /* log_search.rs */,
 				FEF8D612124FACBA626C1424 /* mod.rs */,
+				4D212B020346CACAEEFD27D6 /* network.rs */,
+				F11796EED66EFB9AE191009F /* scan.rs */,
 				868BF60AD93386CF2871072A /* state.rs */,
 				1666D37728C5E52AA26AEAB8 /* tests.rs */,
 				148B4F253D2DD732B29E8BB9 /* ui.rs */,
@@ -206,10 +231,13 @@
 			isa = PBXGroup;
 			children = (
 				2E948D3C68D4B2D6EB1FD95B /* android_home.rs */,
+				08E6F97823FFCD3253904C28 /* android_service.rs */,
+				799F3C9CD908E29419A15D9F /* entry.rs */,
 				C7F9502DD1E45446DFFC07EA /* hub.rs */,
 				397DBC73E80484F265B94E30 /* lib.rs */,
 				E60EB57678C7EB0B31FEB1FD /* main.rs */,
 				AC82EA9990C10FF2276E7C0B /* panel.rs */,
+				18575F71DC81F1570522603E /* hub */,
 				EEF9520FF3282976CC8A9B04 /* kiosk */,
 				810F4251B12E1EFD69CEFD9E /* phone */,
 			);
@@ -356,8 +384,8 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = com.usevesta.app;
-				PRODUCT_NAME = "VESTA";
+				PRODUCT_BUNDLE_IDENTIFIER = org.usevesta.app;
+				PRODUCT_NAME = VESTA;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
@@ -387,8 +415,8 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = com.usevesta.app;
-				PRODUCT_NAME = "VESTA";
+				PRODUCT_BUNDLE_IDENTIFIER = org.usevesta.app;
+				PRODUCT_NAME = VESTA;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;

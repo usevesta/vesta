@@ -32,7 +32,7 @@
     -->
     <application android:networkSecurityConfig="@xml/vesta_network_security_config">
         <service
-            android:name="com.usevesta.panel.HomeService"
+            android:name="org.usevesta.panel.HomeService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
@@ -41,7 +41,7 @@
              phone's build shares this file and has no home to start.
              Android's own broadcast reaches it unexported. -->
         <receiver
-            android:name="com.usevesta.panel.HomeStarter"
+            android:name="org.usevesta.panel.HomeStarter"
             android:enabled="false"
             android:exported="false">
             <intent-filter>
@@ -56,10 +56,10 @@
              turns the setting on, so installing VESTA never changes the Home
              button by itself. -->
         <activity-alias
-            android:name="com.usevesta.panel.HomeScreen"
+            android:name="org.usevesta.panel.HomeScreen"
             android:enabled="false"
             android:exported="true"
-            android:targetActivity="com.usevesta.app.MainActivity">
+            android:targetActivity="org.usevesta.app.MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />

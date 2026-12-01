@@ -15,7 +15,12 @@
 //! ([`MOTION`]), as `bthomedevice`/`bthomesensor` components (shaped like
 //! the documentation's examples), lists them with `Shelly.GetComponents`
 //! (a few per page), and keeps a clock (`sys.unixtime`);
-//! [`MockShelly::hear`] makes a sensor speak.
+//! [`MockShelly::hear`] makes a sensor speak. Sensors nearby that are not
+//! paired yet ([`MockDevice::with_nearby`]) are told on the push channel
+//! when someone asks it to look (`BTHome.StartDeviceDiscovery`, events
+//! shaped like the documentation's), and can be paired with
+//! `BTHome.AddDevice` and `BTHome.AddSensor` (and removed with
+//! `BTHome.DeleteDevice`); [`MockShelly::fail`] makes one method fail.
 //!
 //! A device that left the factory with firmware 2.0.0 or later
 //! ([`MockDevice::factory_2`]) serves HTTPS with a certificate of its own
@@ -86,6 +91,24 @@ pub const DOOR: &str = "00:00:5e:00:53:01";
 pub const MOTION: &str = "00:00:5e:00:53:02";
 /// A button a gateway may also hear ([`MockDevice::with_button`]).
 pub const BUTTON: &str = "00:00:5e:00:53:03";
+/// A temperature and humidity sensor near the pretend gateway, not paired
+/// yet ([`MockDevice::with_nearby`]).
+pub const NEW_HT: &str = "00:00:5e:00:53:04";
+/// A door sensor near it, locked with a code (encrypted).
+pub const LOCKED_DOOR: &str = "00:00:5e:00:53:05";
+
+/// A sensor near the device, not paired with it.
+#[derive(Debug, Clone)]
+struct Nearby {
+    addr: String,
+    model_id: u16,
+    local_name: String,
+    rssi: i64,
+    encrypted: bool,
+    /// It has sent its values since it was paired (else
+    /// `GetKnownObjects` lists none yet).
+    spoke: bool,
+}
 /// How many components a page of `Shelly.GetComponents` holds.
 const PAGE: usize = 4;
 
@@ -134,6 +157,7 @@ pub struct MockDevice {
     /// Its clock against the real one, in seconds; `None`: it does not
     /// know the time (`sys.unixtime` is `null`).
     clock: Option<f64>,
+    nearby: Vec<Nearby>,
     /// It serves HTTPS (factory firmware 2.0.0 and later), and how it
     /// answers plain HTTP.
     https: Option<(Redirect, Redirected)>,
@@ -162,9 +186,65 @@ impl MockDevice {
             generation: 2,
             dynamic: Map::new(),
             clock: Some(0.0),
+            nearby: Vec::new(),
             https: None,
             firmware: "1.4.4",
         }
+    }
+
+    /// A Shelly BLU sensor nearby, not paired: `model_id` from the BLU
+    /// table (`0x0003` an H&T), its own short name (`SBHT-003C`), how
+    /// well it is heard, and whether it is locked with a code. It sends
+    /// its values as soon as it is paired; [`MockDevice::quiet`] makes it
+    /// wait.
+    #[must_use]
+    pub fn with_nearby(
+        mut self,
+        addr: &str,
+        model_id: u16,
+        local_name: &str,
+        rssi: i64,
+        encrypted: bool,
+    ) -> Self {
+        self.nearby.push(Nearby {
+            addr: addr.to_owned(),
+            model_id,
+            local_name: local_name.to_owned(),
+            rssi,
+            encrypted,
+            spoke: true,
+        });
+        self
+    }
+
+    /// Sensor `addr` (a model of the BLU table) is already paired with it,
+    /// with none of its values added: a pairing that stopped halfway.
+    #[must_use]
+    pub fn with_paired(self, addr: &str, model_id: u16) -> Self {
+        let id = (200..300)
+            .find(|id| !self.dynamic.contains_key(&format!("bthomedevice:{id}")))
+            .unwrap_or(299);
+        let heard = (unix_now() - 60.0).round();
+        self.with_blu(id, addr, None, (model_id, ""), 100, heard)
+    }
+
+    /// The nearby sensor `addr` has not said what it sends yet.
+    #[must_use]
+    pub fn quiet(mut self, addr: &str) -> Self {
+        for nearby in &mut self.nearby {
+            if nearby.addr == addr {
+                nearby.spoke = false;
+            }
+        }
+        self
+    }
+
+    /// The pretend gateway with two sensors nearby, not paired: an H&T
+    /// ([`NEW_HT`]) and a door sensor locked with a code ([`LOCKED_DOOR`]).
+    pub fn gateway_with_new_sensors() -> Self {
+        Self::gateway()
+            .with_nearby(NEW_HT, 0x0003, "SBHT-003C", -61, false)
+            .with_nearby(LOCKED_DOOR, 0x0002, "SBDW-002C", -70, true)
     }
 
     /// A Shelly 1PM Mini Gen3 (Gen3 devices list "BTHome components") with
@@ -493,6 +573,8 @@ struct Inner {
     away: bool,
     push: bool,
     refused_passwords: u32,
+    /// Methods that fail when called.
+    failing: Vec<String>,
 }
 
 struct Shared {
@@ -502,6 +584,8 @@ struct Shared {
     /// Plain-HTTP requests answered with a redirect.
     redirected: AtomicU64,
     notify: broadcast::Sender<Map<String, Value>>,
+    /// Events (`NotifyEvent`) for the clients that listen.
+    events: broadcast::Sender<Value>,
     /// Bumped when the device goes away: its WebSockets close.
     generation: watch::Sender<u64>,
     nonces: AtomicU64,
@@ -648,6 +732,7 @@ impl MockShelly {
         key: Option<(Arc<ServerConfig>, KeyPin)>,
     ) -> std::io::Result<Self> {
         let (notify, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(64);
         let (generation, _) = watch::channel(0);
         let secure_listener = if device.https.is_some() {
             let tcp = TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?;
@@ -679,8 +764,10 @@ impl MockShelly {
                 away: false,
                 push: true,
                 refused_passwords: 0,
+                failing: Vec::new(),
             }),
             notify,
+            events,
             generation,
             nonces: AtomicU64::new(1),
             open_channels: AtomicU64::new(0),
@@ -843,6 +930,37 @@ impl MockShelly {
         let mut inner = self.shared.lock();
         let expired: Vec<String> = inner.nonces.drain().map(|(nonce, _)| nonce).collect();
         inner.expired.extend(expired);
+    }
+
+    /// Method `method` fails from now on (`true`), or works again.
+    pub fn fail(&self, method: &str, failing: bool) {
+        let mut inner = self.shared.lock();
+        inner.failing.retain(|m| m != method);
+        if failing {
+            inner.failing.push(method.to_owned());
+        }
+    }
+
+    /// Whether the device has paired sensor `addr` (a `bthomedevice`).
+    pub fn has_blu(&self, addr: &str) -> bool {
+        blu_device_key(&self.shared.lock().device, addr).is_some()
+    }
+
+    /// The values sensor `addr` is reported with (`bthomesensor` objects).
+    pub fn blu_values(&self, addr: &str) -> Vec<u64> {
+        let inner = self.shared.lock();
+        let mut values: Vec<u64> = inner
+            .device
+            .dynamic
+            .iter()
+            .filter(|(key, c)| {
+                key.starts_with("bthomesensor:")
+                    && c["config"].get("addr").and_then(Value::as_str) == Some(addr)
+            })
+            .filter_map(|(_, c)| c["config"].get("obj_id").and_then(Value::as_u64))
+            .collect();
+        values.sort_unstable();
+        values
     }
 
     /// The device's clock now (Unix seconds), as it stamps what it hears.
@@ -1082,6 +1200,9 @@ fn run(
     method: &str,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
+    if inner.failing.iter().any(|m| m == method) {
+        return Err((-1, "Internal error".to_owned()));
+    }
     let id = params.get("id").and_then(Value::as_u64).unwrap_or(0);
     let key_of = |kind: &str| format!("{kind}:{id}");
     let bad_id = || (-105, format!("Bad id={id}"));
@@ -1171,6 +1292,126 @@ fn run(
             patch.insert(key, fields);
             Value::Null
         }
+        "BTHome.StartDeviceDiscovery" => {
+            // The documentation's `device_discovered` and `discovery_done`.
+            let ts = unix_now();
+            for nearby in &device.nearby {
+                let _ = shared.events.send(json!({
+                    "component": "bthome",
+                    "event": "device_discovered",
+                    "device": {
+                        "addr": nearby.addr,
+                        "local_name": nearby.local_name,
+                        "rssi": nearby.rssi,
+                        "encrypted": nearby.encrypted,
+                        "shelly_mfdata": { "flags": 25, "model_id": nearby.model_id, "mac": nearby.addr },
+                    },
+                    "ts": ts,
+                }));
+            }
+            let _ = shared.events.send(json!({
+                "component": "bthome",
+                "event": "discovery_done",
+                "device_count": device.nearby.len(),
+                "ts": ts,
+            }));
+            Value::Null
+        }
+        "BTHome.AddDevice" => {
+            let addr = params
+                .get("config")
+                .and_then(|c| c.get("addr"))
+                .and_then(Value::as_str)
+                .ok_or((-103, "Missing argument 'addr'".to_owned()))?
+                .to_owned();
+            if blu_device_key(device, &addr).is_some() {
+                return Err((-103, "Device already exists".to_owned()));
+            }
+            let id = free_dynamic_id(device, "bthomedevice");
+            let key = format!("bthomedevice:{id}");
+            let model_id = device
+                .nearby
+                .iter()
+                .find(|n| n.addr == addr)
+                .map_or(0, |n| n.model_id);
+            let mut status = object(BTHOMEDEVICE);
+            status.insert("id".to_owned(), id.into());
+            status.insert("last_updated_ts".to_owned(), unix_now().round().into());
+            let config = json!({ "id": id, "addr": addr, "name": null, "meta": null });
+            device.config.insert(key.clone(), config.clone());
+            device.dynamic.insert(
+                key.clone(),
+                json!({ "config": config, "attrs": { "model_id": model_id } }),
+            );
+            patch.insert(key.clone(), Value::Object(status));
+            patch.insert("sys".to_owned(), json!({ "cfg_rev": next_rev(device) }));
+            json!({ "added": key })
+        }
+        "BTHomeDevice.GetKnownObjects" => {
+            let key = key_of("bthomedevice");
+            let addr = device
+                .dynamic
+                .get(&key)
+                .and_then(|c| c["config"].get("addr"))
+                .and_then(Value::as_str)
+                .ok_or_else(bad_id)?
+                .to_owned();
+            let nearby = device.nearby.iter().find(|n| n.addr == addr);
+            let mut sent: Vec<u64> = vec![1];
+            if let Some(nearby) = nearby.filter(|n| n.spoke) {
+                let documented = crate::blu::model(nearby.model_id).map_or(&[][..], |m| m.objects);
+                sent.extend(documented.iter().map(|obj| u64::from(*obj)));
+            }
+            let objects: Vec<Value> = sent
+                .into_iter()
+                .map(|obj_id| {
+                    let component = device.dynamic.iter().find_map(|(k, c)| {
+                        (k.starts_with("bthomesensor:")
+                            && c["config"].get("addr").and_then(Value::as_str) == Some(&addr)
+                            && c["config"].get("obj_id").and_then(Value::as_u64) == Some(obj_id))
+                        .then(|| k.clone())
+                    });
+                    json!({ "obj_id": obj_id, "idx": 0, "component": component })
+                })
+                .collect();
+            json!({ "id": id, "objects": objects })
+        }
+        "BTHome.AddSensor" => {
+            let config = params.get("config").cloned().unwrap_or(Value::Null);
+            let addr = config
+                .get("addr")
+                .and_then(Value::as_str)
+                .ok_or((-103, "Missing argument 'addr'".to_owned()))?
+                .to_owned();
+            let obj_id = config
+                .get("obj_id")
+                .and_then(Value::as_u64)
+                .ok_or((-103, "Missing argument 'obj_id'".to_owned()))?;
+            let idx = config.get("idx").and_then(Value::as_u64).unwrap_or(0);
+            if blu_device_key(device, &addr).is_none() {
+                return Err((-103, "BTHomeDevice must be created first".to_owned()));
+            }
+            let id = free_dynamic_id(device, "bthomesensor");
+            let key = format!("bthomesensor:{id}");
+            let config = json!({ "id": id, "addr": addr, "name": null, "obj_id": obj_id, "idx": idx, "meta": null });
+            device.config.insert(key.clone(), config.clone());
+            device
+                .dynamic
+                .insert(key.clone(), json!({ "config": config }));
+            patch.insert(key.clone(), json!({ "id": id, "value": null }));
+            patch.insert("sys".to_owned(), json!({ "cfg_rev": next_rev(device) }));
+            json!({ "added": key })
+        }
+        "BTHome.DeleteDevice" => {
+            let key = key_of("bthomedevice");
+            if device.dynamic.remove(&key).is_none() {
+                return Err(bad_id());
+            }
+            device.config.remove(&key);
+            patch.insert(key, Value::Null);
+            patch.insert("sys".to_owned(), json!({ "cfg_rev": next_rev(device) }));
+            Value::Null
+        }
         other => return Err((-114, format!("Method {other} not found"))),
     };
     if !patch.is_empty() {
@@ -1178,6 +1419,33 @@ fn run(
         let _ = shared.notify.send(patch);
     }
     Ok(result)
+}
+
+/// The `bthomedevice` key of sensor `addr`, if paired.
+fn blu_device_key(device: &MockDevice, addr: &str) -> Option<String> {
+    device.dynamic.iter().find_map(|(key, c)| {
+        (key.starts_with("bthomedevice:")
+            && c["config"].get("addr").and_then(Value::as_str) == Some(addr))
+        .then(|| key.clone())
+    })
+}
+
+/// The first free id from 200 for a new `kind` component.
+fn free_dynamic_id(device: &MockDevice, kind: &str) -> u64 {
+    (200..300)
+        .find(|id| !device.dynamic.contains_key(&format!("{kind}:{id}")))
+        .unwrap_or(299)
+}
+
+/// The settings changed: the next revision.
+fn next_rev(device: &MockDevice) -> u64 {
+    device
+        .status
+        .get("sys")
+        .and_then(|sys| sys.get("cfg_rev"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1
 }
 
 fn answer(inner: &Inner, asked: &Asked, result: Result<Value, (i64, String)>) -> Value {
@@ -1360,6 +1628,7 @@ async fn channel(socket: WebSocket, shared: Arc<Shared>, secure: bool) {
     let _open = Open::new(&shared.open_channels);
     let (mut tx, mut rx) = socket.split();
     let mut notifications = shared.notify.subscribe();
+    let mut events = shared.events.subscribe();
     let mut generation = shared.generation.subscribe();
     // Notifications go to the `src` of the first request.
     let mut listener: Option<String> = None;
@@ -1408,6 +1677,16 @@ async fn channel(socket: WebSocket, shared: Arc<Shared>, secure: bool) {
                 patch.insert("ts".to_owned(), 1_631_186_545.04.into());
                 let src = shared.lock().device.id.clone();
                 let frame = json!({ "src": src, "dst": dst, "method": "NotifyStatus", "params": patch });
+                if tx.send(Message::Text(frame.to_string().into())).await.is_err() {
+                    return;
+                }
+            }
+            event = events.recv() => {
+                let Ok(event) = event else { continue };
+                let Some(dst) = listener.clone() else { continue };
+                let src = shared.lock().device.id.clone();
+                let frame = json!({ "src": src, "dst": dst, "method": "NotifyEvent",
+                                    "params": { "ts": unix_now(), "events": [event] } });
                 if tx.send(Message::Text(frame.to_string().into())).await.is_err() {
                     return;
                 }

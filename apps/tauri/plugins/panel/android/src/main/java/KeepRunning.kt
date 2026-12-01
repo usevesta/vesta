@@ -2,7 +2,7 @@
 // settings show it ("This screen"). The JSON matches `KeepRunning` in
 // `apps/tauri/src-tauri/src/kiosk/mod.rs` (snake_case values).
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.app.NotificationManager
 import android.content.Context

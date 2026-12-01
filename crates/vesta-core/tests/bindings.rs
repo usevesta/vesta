@@ -24,6 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ts_rs::{Config, TS};
+use vesta_core::account::WifiAnswer;
 use vesta_core::{
     AccountAnswer, AccountChoice, AccountProviders, AccountSession, CapabilityKind,
     CapabilityState, CaptureScene, CapturedScene, ClientMessage, Dashboard, Device, DeviceSettings,
@@ -76,6 +77,7 @@ fn export_into(into: &Path) -> Result<Generated, Box<dyn Error>> {
     AccountSession::export_all(&cfg)?;
     AccountAnswer::export_all(&cfg)?;
     AccountChoice::export_all(&cfg)?;
+    WifiAnswer::export_all(&cfg)?;
     PhoneUpdate::export_all(&cfg)?;
     PairingStatus::export_all(&cfg)?;
     OpenPairing::export_all(&cfg)?;

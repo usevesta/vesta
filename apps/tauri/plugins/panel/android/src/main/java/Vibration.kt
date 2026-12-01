@@ -14,7 +14,7 @@
 // VESTA is on screen. No sound: one through the page would play at the
 // media volume, on silent too.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.content.Context
 import android.media.AudioAttributes

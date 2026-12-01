@@ -12,7 +12,7 @@
 // arrives before its scan has started still cancels it. The text read goes
 // back to Rust only, in the answer to the scan, and is never logged.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.Manifest
 import android.app.Activity

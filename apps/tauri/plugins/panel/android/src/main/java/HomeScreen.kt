@@ -9,7 +9,7 @@
 // the tablet's Home button by itself. Turning it off disables the alias
 // again, and Android goes back to the tablet's own Home screen.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.app.role.RoleManager
 import android.content.ComponentName
@@ -21,7 +21,7 @@ import android.provider.Settings
 
 internal object HomeScreen {
     /** `<activity-alias>` in AndroidManifest.xml. */
-    private const val ALIAS = "com.usevesta.panel.HomeScreen"
+    private const val ALIAS = "org.usevesta.panel.HomeScreen"
 
     private fun alias(context: Context) = ComponentName(context.packageName, ALIAS)
 

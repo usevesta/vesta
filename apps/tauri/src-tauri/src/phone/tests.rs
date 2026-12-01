@@ -155,8 +155,17 @@ async fn joining_with_the_code_and_every_way_it_can_fail() {
     phone.dismiss();
     assert_eq!(phone.state().join, JoinStatus::Idle);
 
-    // The code on screen: "Casa is ready".
+    // The code on screen, on a host that is not the pairing domain: not
+    // VESTA's, refused before anything is read from it or sent (the same
+    // code joins below).
     let code = home.code(PhoneRole::Member).await;
+    let elsewhere = code.replacen(vesta_link::PAIRING_DOMAIN, "pair.example.org", 1);
+    assert_ne!(elsewhere, code);
+    assert_eq!(phone.join(elsewhere).await, JoinOutcome::NotVesta);
+    phone.dismiss();
+    assert!(home.host.phones().await.is_empty());
+
+    // The code on screen: "Casa is ready".
     let outcome = phone.join(code.clone()).await;
     assert!(matches!(&outcome, JoinOutcome::Joined { name, .. } if name == "Casa"));
     let id = joined_home(&outcome);

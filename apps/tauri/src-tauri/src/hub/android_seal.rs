@@ -42,7 +42,7 @@ use tauri_plugin_vesta_panel::Panel;
 use vesta_link::seal::{KeySealer, KeyStoreError};
 
 /// `KeySeal.kt` in the phone plugin's library, which every build ships.
-const KEY_SEAL_CLASS: &str = "com/usevesta/phone/KeySeal";
+const KEY_SEAL_CLASS: &str = "org/usevesta/phone/KeySeal";
 /// `ByteArray -> ByteArray`.
 const BYTES_TO_BYTES: &str = "([B)[B";
 

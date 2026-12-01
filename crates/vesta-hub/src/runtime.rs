@@ -191,6 +191,12 @@ impl Runtime {
         *self.store.write().unwrap_or_else(PoisonError::into_inner) = store;
     }
 
+    /// The link to the home's phones, if it has one: who is still an admin,
+    /// for a sign-in that only one phone may hold.
+    pub(crate) fn phone_link(&self) -> Option<&Arc<dyn PhoneLink>> {
+        self.phone_link.as_ref()
+    }
+
     /// The home's devices as configured, for a sign-in that needs to know
     /// what is already there. Holds device secrets: Hub-side only.
     pub(crate) fn device_configs(&self) -> Vec<DeviceConfig> {
@@ -209,8 +215,20 @@ impl Runtime {
     ///
     /// Not cancel safe between saving and going live: callers run it in a
     /// task of its own.
-    pub(crate) async fn add_devices(&self, mut new: Vec<DeviceConfig>) -> Result<usize, AddError> {
+    #[cfg(test)]
+    pub(crate) async fn add_devices(&self, new: Vec<DeviceConfig>) -> Result<usize, AddError> {
+        self.add_devices_named(new).await.map(|added| added.len())
+    }
+
+    /// [`Runtime::add_devices`], answering which devices were added: the id
+    /// each was handed with, and the one it has in the home (another when
+    /// that one was taken).
+    pub(crate) async fn add_devices_named(
+        &self,
+        mut new: Vec<DeviceConfig>,
+    ) -> Result<Vec<(DeviceId, DeviceId)>, AddError> {
         let _changing = self.changing.lock().await;
+        let asked: Vec<DeviceId>;
         {
             let configs = self.configs.read().unwrap_or_else(PoisonError::into_inner);
             // An entry identical to one already here (same driver, same
@@ -226,6 +244,7 @@ impl Runtime {
                 }
             }
             new = fresh;
+            asked = new.iter().map(|device| device.id.clone()).collect();
             for index in 0..new.len() {
                 let (earlier, rest) = new.split_at_mut(index);
                 let device = &mut rest[0];
@@ -239,8 +258,12 @@ impl Runtime {
             }
         }
         if new.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
+        let named: Vec<(DeviceId, DeviceId)> = asked
+            .into_iter()
+            .zip(new.iter().map(|device| device.id.clone()))
+            .collect();
         let mut built = Vec::with_capacity(new.len());
         for config in &new {
             // Like a device configured from the start: its own durable state.
@@ -283,7 +306,7 @@ impl Runtime {
             handles.insert(device.id, handle);
         }
         tracing::info!(devices = added, "devices added");
-        Ok(added)
+        Ok(named)
     }
 
     /// Changes what the household sees of one device: its name, its room,

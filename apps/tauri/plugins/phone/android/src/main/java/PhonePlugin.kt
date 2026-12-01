@@ -21,7 +21,7 @@
 //
 // Tauri runs these commands on Android's main thread.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.Manifest
 import android.app.Activity

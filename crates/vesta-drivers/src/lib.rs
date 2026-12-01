@@ -55,6 +55,7 @@ pub mod v2c {
 /// |---|---|---|
 /// | Smart Life / Tuya Smart | `tuya` | there is a registration: `VESTA_TUYA_CLIENT_ID` and `VESTA_TUYA_SCHEMA` in the environment when it runs, or else when it was built ([`tuya_registration`]) |
 /// | Shelly (found on the home network, no sign-in) | `shelly` | always (`vesta_driver_shelly::ShellyDevices`) |
+/// | Shelly BLU (a new Bluetooth sensor paired with a Shelly device of the home, no sign-in) | `shelly` | always (`vesta_driver_shelly::blu::BluPairing`) |
 /// | V2C (a car charger found on the home network, no sign-in) | `v2c` | always (`vesta_driver_v2c::V2cChargers`) |
 pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     #[allow(unused_mut)]
@@ -64,6 +65,13 @@ pub fn account_providers() -> Vec<Arc<dyn AccountProvider>> {
     providers.push(own_devices_only(
         vesta_driver_shelly::DRIVER,
         Arc::new(vesta_driver_shelly::ShellyDevices::on_the_home_network()),
+    ));
+    // Pairing a new Bluetooth sensor with a Shelly device of the home: only
+    // through the home's own Shelly devices.
+    #[cfg(feature = "shelly")]
+    providers.push(own_devices_only(
+        vesta_driver_shelly::DRIVER,
+        Arc::new(vesta_driver_shelly::blu::BluPairing::new()),
     ));
     // Nothing to register with either: the charger is found on the home
     // network (it does not announce itself, so its own network is asked).
@@ -183,6 +191,10 @@ impl AccountProvider for OwnDevicesOnly {
         self.app.info()
     }
 
+    fn radio_filter(&self) -> Option<vesta_core::account::RadioFilter> {
+        self.app.radio_filter()
+    }
+
     async fn begin(
         &self,
         mut existing: Vec<DeviceConfig>,
@@ -196,15 +208,18 @@ impl AccountProvider for OwnDevicesOnly {
 /// (`vesta-hubd --dev`). Never offered by a real hub.
 #[cfg(feature = "sim")]
 pub fn demo_account_providers() -> Vec<Arc<dyn AccountProvider>> {
-    vec![own_devices_only(
-        "sim",
-        Arc::new(vesta_driver_sim::DemoApp::new()),
-    )]
+    vec![
+        own_devices_only("sim", Arc::new(vesta_driver_sim::DemoApp::new())),
+        own_devices_only("sim", Arc::new(vesta_driver_sim::DemoNewThing::new())),
+    ]
 }
 
 /// The made-up app itself, for tests that need other waits.
 #[cfg(feature = "sim")]
 pub use vesta_driver_sim::DemoApp;
+/// The made-up device out of its box, for tests that need other waits.
+#[cfg(feature = "sim")]
+pub use vesta_driver_sim::DemoNewThing;
 
 /// Builds a driver from a device's driver-specific `config` object and
 /// what the Hub hands it for that device.
@@ -581,6 +596,10 @@ mod tests {
             offered.contains(&"shelly_devices".to_owned()),
             "{offered:?}"
         );
+        assert!(
+            offered.contains(&"shelly_blu_sensors".to_owned()),
+            "{offered:?}"
+        );
     }
 
     /// Finding a charger needs no registration either. Only its name and
@@ -607,6 +626,7 @@ mod tests {
                 id: "recorder".to_owned(),
                 name: "Recorder".to_owned(),
                 summary: vesta_core::LocalizedText::new("Test", "Prueba"),
+                way: None,
             }
         }
 
@@ -642,13 +662,14 @@ mod tests {
     #[test]
     fn the_demo_app_is_separate_from_the_real_ones() {
         let demo = demo_account_providers();
-        assert_eq!(demo.len(), 1);
-        assert_eq!(demo[0].info().id, DemoApp::ID);
+        let ids: Vec<String> = demo.iter().map(|provider| provider.info().id).collect();
+        assert_eq!(ids, [DemoApp::ID, DemoNewThing::ID]);
+        assert_eq!(demo[1].info().way(), vesta_core::account::AddWay::NewNearby);
         assert!(
             account_providers()
                 .iter()
-                .all(|provider| provider.info().id != DemoApp::ID),
-            "a real hub never offers the made-up app"
+                .all(|provider| !ids.contains(&provider.info().id)),
+            "a real hub never offers the made-up ones"
         );
     }
 
@@ -664,9 +685,11 @@ mod tests {
         assert_eq!(offered, tuya_registration().is_some());
         if !offered {
             // Only what needs no registration is left (finding Shelly
-            // devices and V2C chargers on the home network).
+            // devices and V2C chargers on the home network, pairing a
+            // Bluetooth sensor with a Shelly device of the home).
             assert!(account_providers().iter().all(|provider| {
-                ["shelly_devices", "v2c_chargers"].contains(&provider.info().id.as_str())
+                ["shelly_devices", "shelly_blu_sensors", "v2c_chargers"]
+                    .contains(&provider.info().id.as_str())
             }));
         }
     }
