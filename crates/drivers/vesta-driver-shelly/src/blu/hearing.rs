@@ -30,7 +30,7 @@ use tokio::time::Instant;
 use vesta_core::CapabilityState;
 
 use super::{BluAddr, Part};
-use crate::config::Address;
+use crate::config::Route;
 use crate::http::Http;
 use crate::rpc::{Failure, Request};
 
@@ -184,32 +184,30 @@ impl GatewayMap {
     }
 }
 
-/// Reads which sensor each BTHome component of the device at `address` is
-/// (`Shelly.GetComponents`, dynamic components only, every page), within
-/// `limit` in all. Every page must come from the device `expect` when it
-/// is known.
+/// Reads which sensor each BTHome component of the device reached by
+/// `route` is (`Shelly.GetComponents`, dynamic components only, every
+/// page), within `limit` in all. Every page must come from the device
+/// `expect` when it is known.
 pub(crate) async fn read_map(
     http: &Http,
-    address: &Address,
+    route: &Route,
     expect: Option<&str>,
     limit: Duration,
 ) -> Result<GatewayMap, Failure> {
-    tokio::time::timeout(limit, read_pages(http, address, expect))
+    tokio::time::timeout(limit, read_pages(http, route, expect))
         .await
         .map_err(|_| Failure::Timeout)?
 }
 
 async fn read_pages(
     http: &Http,
-    address: &Address,
+    route: &Route,
     expect: Option<&str>,
 ) -> Result<GatewayMap, Failure> {
     let mut map = GatewayMap::default();
     let mut offset: u16 = 0;
     for _ in 0..MAX_PAGES {
-        let answer = http
-            .call(address, Request::GetComponents { offset })
-            .await?;
+        let answer = http.call(route, Request::GetComponents { offset }).await?;
         if let (Some(expected), Some(src)) = (expect, answer.src.as_deref())
             && expected != src
         {
