@@ -36,6 +36,7 @@ use rs_matter::crypto::{
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::seal::{SealError, SecretSealer};
 
@@ -95,7 +96,7 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.0.zeroize();
     }
 }
 
@@ -149,8 +150,8 @@ impl fmt::Debug for Fabric {
 }
 
 impl Fabric {
-    pub fn ipk_bytes(&self) -> [u8; 16] {
-        let mut ipk = [0u8; 16];
+    pub fn ipk_bytes(&self) -> Zeroizing<[u8; 16]> {
+        let mut ipk = Zeroizing::new([0u8; 16]);
         ipk.copy_from_slice(&self.ipk.bytes()[..16]);
         ipk
     }
@@ -171,6 +172,7 @@ impl FabricStore {
         }
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -212,7 +214,7 @@ impl FabricStore {
     }
 
     fn open_secret(&self, name: &'static str) -> Result<Secret, FabricError> {
-        let sealed = match std::fs::read(self.secret_path(name)) {
+        let sealed = match std::fs::read(self.secret_path(name)).map(Zeroizing::new) {
             Ok(sealed) => sealed,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(FabricError::KeyMissing(name));
@@ -223,7 +225,7 @@ impl FabricStore {
     }
 
     fn save_secret(&self, name: &str, secret: &[u8; 32]) -> Result<(), FabricError> {
-        let sealed = self.sealer.seal(secret)?;
+        let sealed = Zeroizing::new(self.sealer.seal(secret)?);
         write_private(&self.secret_path(name), &sealed)?;
         Ok(())
     }
@@ -253,6 +255,7 @@ impl FabricStore {
             return Ok(fabric);
         }
         create_private_dir(&self.dir)?;
+        self.set_aside_orphans()?;
         let fabric = generate(crypto)?;
         self.save_secret("icac", fabric.icac_key.bytes())?;
         self.save_secret("node", fabric.node_key.bytes())?;
@@ -262,7 +265,32 @@ impl FabricStore {
         Ok(fabric)
     }
 
+    /// Keys without a `fabric.json` (a start killed while making the
+    /// fabric, or a `fabric.json` lost): moved aside, never overwritten, so
+    /// nothing that may be a fabric's only copy is destroyed.
+    fn set_aside_orphans(&self) -> Result<(), FabricError> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for name in ["icac", "node", "ipk"] {
+            let path = self.secret_path(name);
+            if path.exists() {
+                let aside =
+                    path.with_extension(format!("{}.orphan-{stamp}", self.sealer.extension()));
+                tracing::warn!(
+                    file = name,
+                    "a key of a Matter fabric was found without its fabric.json: kept aside"
+                );
+                std::fs::rename(&path, aside)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A node id for a new device, never given before (saved first).
+    // Used to add a device: only `test-support` until attestation (step 2).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn next_node_id(&self, fabric: &mut Fabric) -> Result<u64, FabricError> {
         let id = fabric.next_node_id;
         fabric.next_node_id = id.checked_add(1).ok_or(FabricError::Damaged)?;
@@ -325,7 +353,7 @@ fn generate<C: Crypto>(crypto: &C) -> Result<Fabric, FabricError> {
 
     let mut ipk = CanonAeadKey::new();
     rand.fill_bytes(ipk.access_mut());
-    let mut ipk32 = [0u8; 32];
+    let mut ipk32 = Zeroizing::new([0u8; 32]);
     ipk32[..16].copy_from_slice(ipk.access());
 
     Ok(Fabric {
@@ -338,7 +366,7 @@ fn generate<C: Crypto>(crypto: &C) -> Result<Fabric, FabricError> {
         noc,
         icac_key: Secret::new(*icac_key.access()),
         node_key: Secret::new(*node_key_canon.access()),
-        ipk: Secret::new(ipk32),
+        ipk: Secret::new(*ipk32),
         next_node_id: FIRST_DEVICE_NODE_ID,
     })
 }
@@ -417,7 +445,7 @@ mod tests {
     }
 
     fn crypto() -> impl Crypto {
-        crate::controller::new_crypto()
+        crate::controller::new_crypto().unwrap()
     }
 
     /// "Seals" with a pad; another pad (another keystore) opens nothing.
@@ -483,6 +511,7 @@ mod tests {
             for secret in [made.icac_key.bytes(), made.node_key.bytes()] {
                 assert!(!bytes.windows(32).any(|w| w == secret));
             }
+            assert!(!bytes.windows(16).any(|w| w == &made.ipk_bytes()[..]));
         }
         let before: Vec<_> = std::fs::read_dir(store.dir())
             .unwrap()
@@ -508,6 +537,25 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(after.len(), before.len() - 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn keys_without_their_fabric_are_set_aside_never_overwritten() {
+        let home = temp_dir("fabric-orphans");
+        let store = FabricStore::new(&home, Arc::new(Unsealed));
+        let first = store.load_or_create(&crypto()).unwrap();
+        std::fs::remove_file(store.dir().join(FABRIC_FILE)).unwrap();
+        let second = store.load_or_create(&crypto()).unwrap();
+        assert_ne!(second.fabric_id, first.fabric_id);
+        let kept: Vec<Vec<u8>> = std::fs::read_dir(store.dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".orphan-"))
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().any(|k| k.as_slice() == first.node_key.bytes()));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

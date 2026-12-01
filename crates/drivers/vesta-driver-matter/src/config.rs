@@ -72,6 +72,22 @@ impl MatterConfig {
                 "a Matter device's fabric index is never 0".to_owned(),
             ));
         }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut numbers = std::collections::BTreeSet::new();
+        for endpoint in &config.endpoints {
+            if !ids.insert(endpoint.id.as_str()) || !numbers.insert(endpoint.endpoint) {
+                return Err(DriverError::InvalidConfig(
+                    "a Matter device lists an endpoint twice".to_owned(),
+                ));
+            }
+            if let Some(range) = endpoint.color_temperature
+                && (range.min_kelvin == 0 || range.min_kelvin > range.max_kelvin)
+            {
+                return Err(DriverError::InvalidConfig(
+                    "a Matter device's white-tone range is the wrong way round".to_owned(),
+                ));
+            }
+        }
         Ok(config)
     }
 
@@ -112,5 +128,14 @@ mod tests {
         assert!(MatterConfig::from_value(&fabric_zero).is_err());
         let unknown = serde_json::json!({ "node_id": 16, "fabric_index": 2, "endpoints": value["endpoints"], "password": "x" });
         assert!(MatterConfig::from_value(&unknown).is_err());
+
+        let mut twice = value.clone();
+        let first = twice["endpoints"][0].clone();
+        twice["endpoints"].as_array_mut().unwrap().push(first);
+        assert!(MatterConfig::from_value(&twice).is_err());
+        let mut inverted = value.clone();
+        inverted["endpoints"][0]["color_temperature"] =
+            serde_json::json!({ "min_kelvin": 6500, "max_kelvin": 2000 });
+        assert!(MatterConfig::from_value(&inverted).is_err());
     }
 }

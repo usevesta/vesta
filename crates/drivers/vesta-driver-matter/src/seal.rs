@@ -33,10 +33,12 @@ pub trait SecretSealer: Send + Sync {
 /// No keystore: the secret is kept as it is, in a `0600` file. What protects
 /// it is the operating system's file permissions (and the disk's
 /// encryption, if the machine has it), as for the home's own key on Linux
-/// and macOS.
+/// and macOS. Not on Android, where the Keystore seals it.
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Unsealed;
 
+#[cfg(not(target_os = "android"))]
 impl SecretSealer for Unsealed {
     fn extension(&self) -> &'static str {
         "key"

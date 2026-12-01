@@ -16,13 +16,15 @@
 pub mod config;
 pub mod controller;
 pub mod device;
-pub mod fabric;
+pub(crate) mod fabric;
 pub mod mapping;
 pub mod seal;
 
 pub use controller::{ControllerError, ControllerOptions, MatterController};
 pub use device::{MatterDevice, endpoints_from};
-pub use seal::{SealError, SecretSealer, Unsealed};
+#[cfg(not(target_os = "android"))]
+pub use seal::Unsealed;
+pub use seal::{SealError, SecretSealer};
 
 /// The `driver` key of a Matter device in `config.json`.
 pub const DRIVER: &str = "matter";

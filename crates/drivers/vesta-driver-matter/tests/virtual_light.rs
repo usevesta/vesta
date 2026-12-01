@@ -188,10 +188,7 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     // VESTA taken off the light: its fabric is gone from it.
     let before = light.fabrics();
     assert!(before >= 1);
-    controller
-        .remove(added.node_id, added.fabric_index)
-        .await
-        .unwrap();
+    controller.remove(added.node_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while light.fabrics() >= before {
             tokio::time::sleep(Duration::from_millis(100)).await;

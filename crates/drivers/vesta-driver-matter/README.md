@@ -18,17 +18,28 @@ checking them (the `test-support` feature, never in an app).
     (the identity protection key) are each sealed by a `SecretSealer`. On the Android wall tablet
     that is the Keystore (wired with step 3); elsewhere they are `0600` files (`Unsealed`), as the
     home's own key is.
-  - The root's own key is dropped once the intermediate is signed.
-  - A fabric whose keys cannot be opened is never replaced by a new one.
+  - The root's own key is dropped once the intermediate is signed: the intermediate cannot be
+    rotated, and a new root would be a new fabric.
+  - A fabric whose keys cannot be opened is never replaced by a new one. Keys found without their
+    `fabric.json` are renamed aside (`*.orphan-<time>`), never overwritten.
   - The Hub's certificate carries the panels' CASE Authenticated Tag (`PANELS_CAT`).
 - **The controller** (`controller.rs`): one per home, on a thread of its own. rs-matter runs on its
   own executor (`async-io`, `embassy-time`), and the Hub's side talks to it through a channel.
   - **The Hub's node** opens no commissioning window, has no usable passcode or attestation
-    credentials, announces nothing (no mDNS responder), and serves nothing.
-  - **One UDP socket.** It is dual-stack on the home network, and loopback in tests.
-  - **Requests run concurrently:** command, subscribe, describe and `RemoveFabric`.
+    credentials, announces nothing (no mDNS responder), and its access list is empty: no node, the
+    Hub's own included, may read or change anything on it.
+  - **One UDP socket**, dual-stack on every interface (loopback in tests). Only datagrams from the
+    home network's addresses (loopback, link-local, IPv6 unique local, private IPv4) or from a
+    device's known address reach the stack; the rest are dropped unread.
+  - **Requests run concurrently:** command, subscribe, describe and `RemoveFabric` (with the index
+    the device itself reports for VESTA's fabric, read over the same session, so no other app's
+    fabric can be removed by mistake).
   - **Subscription reports** arrive through rs-matter's report handler and are routed to the
-    driver that subscribed.
+    driver that subscribed, by the node id CASE authenticated. Only the latest value of each
+    subscribed attribute waits for the driver, at most one report a second is asked for, and a
+    device may make its maximum interval at most an hour (Matter's own limit).
+  - **Started again** with a growing delay (1 s to 2 min) if the stack stops by itself; requests
+    caught in a restart are retried by the driver.
   - **Finding a device:** the stack asks where a node is, and the controller answers with the
     address the driver knows (its config, or where it was added). Looking it up on the home
     network with mDNS is step 3.
@@ -76,6 +87,10 @@ checking them (the `test-support` feature, never in an app).
 These need real devices or later steps:
 - A real device, a real home network, IPv4-only devices through the dual-stack socket, and how
   long real devices make the subscription's maximum interval.
+- The restart after the stack stops by itself is not exercised by a test (nothing here makes the
+  stack fail), nor is the empty access list (the light never reads from the Hub).
+- Home networks on addresses that are public (a few ISPs and offices number their LAN from
+  public ranges): their devices reach the stack only once their address is known.
 - Devices whose address changes: there is no mDNS lookup until step 3.
 - **The devices' administrator is the Hub's node id, not the panels' tag yet.** rs-matter's
   commissioner writes `fabric.node_id()` as `CaseAdminSubject`. VESTA's own commissioning (step 2)

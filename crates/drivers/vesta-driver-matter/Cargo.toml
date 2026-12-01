@@ -29,6 +29,7 @@ futures-lite = "2"
 futures-util = { workspace = true, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 async-trait.workspace = true
+zeroize = "1"
 base64.workspace = true
 getrandom.workspace = true
 serde.workspace = true

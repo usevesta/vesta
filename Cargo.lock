@@ -8080,6 +8080,7 @@ dependencies = [
  "tokio",
  "tracing",
  "vesta-core",
+ "zeroize",
 ]
 
 [[package]]

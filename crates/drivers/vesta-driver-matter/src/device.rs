@@ -26,6 +26,7 @@ use vesta_core::{
 use crate::config::{KelvinRange, MatterConfig, MatterEndpoint};
 use crate::controller::{
     ControllerError, Described, LightClusters, LightCommand, MatterController, Report, Reported,
+    Reports,
 };
 use crate::mapping::{
     cluster, device_type, kelvin_to_mireds, level_to_percent, mireds_to_kelvin, percent_to_level,
@@ -117,7 +118,7 @@ impl MatterDevice {
 fn driver_error(error: ControllerError) -> DriverError {
     match error {
         ControllerError::Timeout => DriverError::Timeout,
-        ControllerError::Stopped => DriverError::Offline,
+        ControllerError::Stopped | ControllerError::Interrupted => DriverError::Offline,
         // Details stay in the Hub's log; never shown as such.
         other => DriverError::Protocol(other.to_string()),
     }
@@ -177,7 +178,8 @@ impl DeviceDriver for MatterDevice {
                 let Some(range) = endpoint.color_temperature else {
                     return Err(DriverError::Unsupported);
                 };
-                let kelvin = kelvin.clamp(range.min_kelvin, range.max_kelvin);
+                // The range is checked when the entry is read (min <= max).
+                let kelvin = kelvin.max(range.min_kelvin).min(range.max_kelvin);
                 LightCommand::ColorTemperature {
                     mireds: kelvin_to_mireds(kelvin).ok_or(DriverError::Unsupported)?,
                     transition_tenths: transition_tenths(transition_ms),
@@ -199,10 +201,10 @@ impl DeviceDriver for MatterDevice {
         }
         let mut failures = 0usize;
         loop {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let reports = Arc::new(Reports::default());
             match self
                 .controller
-                .subscribe(self.config.node_id, self.clusters(), tx)
+                .subscribe(self.config.node_id, self.clusters(), reports.clone())
                 .await
             {
                 Ok(subscribed) => {
@@ -213,8 +215,8 @@ impl DeviceDriver for MatterDevice {
                         + SILENCE_MARGIN;
                     // Until the controller drops it, or the device falls
                     // silent: gone until subscribed again.
-                    while let Ok(Some(reports)) = tokio::time::timeout(silence, rx.recv()).await {
-                        self.publish(&sink, &reports).await?;
+                    while let Ok(latest) = tokio::time::timeout(silence, reports.next()).await {
+                        self.publish(&sink, &latest).await?;
                     }
                     tracing::info!(
                         node = format_args!("{:#x}", self.config.node_id),
@@ -260,8 +262,11 @@ pub fn endpoints_from(described: &[Described]) -> Vec<MatterEndpoint> {
                 name: default_name(endpoint_type).to_owned(),
                 on_off: true,
                 level: d.clusters.contains(&cluster::LEVEL_CONTROL),
-                color_temperature: d.mireds_range.and_then(|(min_mireds, max_mireds)| {
-                    // The *max* mireds is the warmest, so the min Kelvin.
+                color_temperature: d.mireds_range.and_then(|(a, b)| {
+                    // The *max* mireds is the warmest, so the min Kelvin. A
+                    // device that gives them the wrong way round is read the
+                    // right way.
+                    let (min_mireds, max_mireds) = (a.min(b), a.max(b));
                     Some(KelvinRange {
                         min_kelvin: mireds_to_kelvin(max_mireds)?,
                         max_kelvin: mireds_to_kelvin(min_mireds)?,
@@ -270,6 +275,9 @@ pub fn endpoints_from(described: &[Described]) -> Vec<MatterEndpoint> {
             }
         })
         .collect();
+    // An endpoint listed twice is mapped once.
+    let mut seen = std::collections::BTreeSet::new();
+    mapped.retain(|e| seen.insert(e.endpoint));
     if mapped.len() > 1 {
         for endpoint in &mut mapped {
             if let Ok(id) = EndpointId::new(format!("ep{}", endpoint.endpoint)) {
