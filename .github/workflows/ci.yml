@@ -28,6 +28,11 @@ env:
 # each job's first step asks `.github/scripts/only-documents.sh`, and every
 # later step runs only `if: steps.scope.outputs.code == 'true'`. A step
 # added to a job needs that line too.
+#
+# Repository-wide guards (a name the project does not hold, anywhere,
+# documents included) belong in the `guards` job at the end instead: it
+# runs on every change, documents-only ones too, in seconds and without
+# building anything (`.github/guards/README.md`).
 
 jobs:
   # The Rust checks run as two jobs side by side, the workspace's tests in
@@ -290,3 +295,24 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         working-directory: web
         run: pnpm test:e2e
+
+  # Cheap checks over the whole repository that always run: a pull request
+  # that changes only documents skips every other job's steps, and could
+  # otherwise bring back what a guard keeps out for the next change to pay
+  # for. Every `.github/guards/*.sh` runs, each to the end.
+  guards:
+    name: Repository guards (every change, documents too)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Every guard in .github/guards
+        run: |
+          shopt -s nullglob
+          failed=0
+          for guard in .github/guards/*.sh; do
+            echo "::group::$guard"
+            bash "$guard" || { echo "::error::$guard failed"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"
