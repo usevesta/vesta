@@ -23,6 +23,10 @@ pub const ALPN_API: &[u8] = b"vesta/api/1";
 /// A phone holding an invitation, talking to the invitation's door
 /// (`docs/architecture/invitations.md`, section 4). Only a door accepts it.
 pub const ALPN_INVITE: &[u8] = b"vesta/invite/1";
+/// An admin's phone lending its Bluetooth to one "Something new" flow of
+/// its home (`docs/architecture/new-devices.md`, "The borrowed radio").
+/// Only the home's endpoint on the home network accepts it.
+pub const ALPN_RADIO: &[u8] = b"vesta/radio/1";
 
 /// Application close codes. The phone turns them into plain sentences;
 /// none of them says anything about the secret.
@@ -48,6 +52,14 @@ pub(crate) mod close {
     /// it off. The phone keeps that, even if what the home told it first
     /// did not arrive.
     pub const AWAY_OFF: u32 = 8;
+    /// Only an admin's phone lends its radio.
+    pub const NOT_ADMIN: u32 = 9;
+    /// The home did not take the radio: no flow of this phone's by that
+    /// name, or it ended.
+    pub const NOT_LENT: u32 = 10;
+    /// The phone stopped lending: the home asked for more than the phone
+    /// ever lends (its own rules).
+    pub const OUTSIDE_RULES: u32 = 11;
 }
 
 /// `vesta/invite/1`: one bidirectional stream per request, framed both

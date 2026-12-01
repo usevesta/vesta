@@ -27,6 +27,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::io::DuplexStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
+use vesta_core::pairing::LentRadio;
 use vesta_core::{
     AwayState, Invitation, InvitationAlert, InvitationList, InvitationMade, InvitationNotice,
     InvitationReason, InvitationState, InviteRequest, Inviter, LetInResult, LinkError, LinkEvent,
@@ -44,6 +45,8 @@ const SECRET_BYTES: usize = 16;
 const EVENTS_BUFFERED: usize = 1024;
 /// Streams waiting for the Hub, like the real link's backlog.
 const STREAMS_BUFFERED: usize = 64;
+/// Lent radios waiting for the Hub.
+const RADIOS_BUFFERED: usize = 4;
 /// Bytes in flight each way on one in-memory stream.
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 /// Invitations open at once, as on the real link.
@@ -157,6 +160,9 @@ struct Shared {
     streams: mpsc::Sender<PhoneStream>,
     /// Until the Hub takes it.
     streams_rx: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
+    radios: mpsc::Sender<LentRadio>,
+    /// Until the Hub takes it.
+    radios_rx: Mutex<Option<mpsc::Receiver<LentRadio>>>,
 }
 
 impl Shared {
@@ -219,6 +225,7 @@ impl MemoryLink {
     pub fn with_phones(phones: Vec<Phone>) -> Self {
         let (events, _) = broadcast::channel(EVENTS_BUFFERED);
         let (streams, streams_rx) = mpsc::channel(STREAMS_BUFFERED);
+        let (radios, radios_rx) = mpsc::channel(RADIOS_BUFFERED);
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -228,6 +235,8 @@ impl MemoryLink {
                 events,
                 streams,
                 streams_rx: Mutex::new(Some(streams_rx)),
+                radios,
+                radios_rx: Mutex::new(Some(radios_rx)),
             }),
         }
     }
@@ -249,6 +258,21 @@ impl MemoryLink {
             return None;
         }
         self.open_stream_from(phone_id, true)
+    }
+
+    /// Plays a phone lending its radio to a flow, as the real link hands it
+    /// over once the phone's key and role were checked (an admin's phone,
+    /// on the home network): the Hub decides the rest. `Err` gives it back
+    /// when the Hub has too many waiting.
+    pub fn lend_radio(&self, lent: LentRadio) -> Result<(), LentRadio> {
+        self.shared
+            .radios
+            .try_send(lent)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(lent) | mpsc::error::TrySendError::Closed(lent) => {
+                    lent
+                }
+            })
     }
 
     /// Plays the real link telling the Hub that a phone used the home from
@@ -793,6 +817,14 @@ impl PhoneLink for MemoryLink {
     fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
         self.shared
             .streams_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn take_radios(&self) -> Option<mpsc::Receiver<LentRadio>> {
+        self.shared
+            .radios_rx
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()

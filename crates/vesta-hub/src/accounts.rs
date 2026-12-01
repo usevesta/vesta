@@ -64,6 +64,8 @@
 //! own once its devices are saved, whatever happens to the session; a flow
 //! that ends or is dropped before that is told ([`AccountFlow::cancel`]).
 
+mod radio;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -83,10 +85,12 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, sleep_until, timeout};
 use vesta_core::LocalizedText;
+use vesta_core::account::RadioFilter;
 use vesta_core::account::{
     AddProblem, AddWay, AddedDevice, MAX_WIFI_NAME_BYTES, MAX_WIFI_PASSWORD_CHARS, NewStep,
     WifiAnswer, WifiCredentials, WifiPassword, WifiProblem,
 };
+use vesta_core::pairing::{LentRadio, RadioLease};
 use vesta_core::{
     ACCOUNT_SESSION_IDLE_SECS, AccountAnswer, AccountChoice, AccountFailure, AccountFlow,
     AccountProvider, AccountProviderInfo, AccountProviders, AccountSession, AccountStep, FlowStep,
@@ -298,6 +302,9 @@ pub(crate) struct Accounts {
     beginning: tokio::sync::Mutex<()>,
     /// Work flows left once their devices were saved; ends with the Hub.
     after: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    /// The radios phones lend, until the first session of something new
+    /// starts serving them.
+    radios: Mutex<Option<tokio::sync::mpsc::Receiver<LentRadio>>>,
 }
 
 #[derive(Default)]
@@ -318,6 +325,9 @@ struct Session {
     started: Instant,
     /// Not ended yet (finished, failed or stopped).
     open: Arc<AtomicBool>,
+    /// What a phone's radio lent to it is narrowed to (the provider's
+    /// filter); `None`: it takes no radio.
+    filter: Option<RadioFilter>,
     touched: Instant,
     /// Held for a whole request: a sign-in does one thing at a time.
     state: Arc<tokio::sync::Mutex<SignIn>>,
@@ -370,6 +380,9 @@ enum SignIn {
         wifi_failures: u8,
         /// The step of something new shown last, if it was one.
         new_step: Option<NewStep>,
+        /// The phone's radio lent to it, numbered; dropped with the flow,
+        /// which ends the lending.
+        radio: Option<(u64, RadioLease)>,
     },
     /// Finished or failed. The sign-in itself is gone; the panel can still
     /// read how it ended (with the step of something new it stopped at),
@@ -433,6 +446,7 @@ impl Work {
 
 impl Accounts {
     pub(crate) fn new(runtime: Arc<Runtime>) -> Self {
+        let runtime_radios = runtime.phone_link().and_then(|link| link.take_radios());
         Self {
             runtime,
             providers: RwLock::new(Vec::new()),
@@ -442,6 +456,7 @@ impl Accounts {
             kept: Arc::new(Kept::default()),
             beginning: tokio::sync::Mutex::new(()),
             after: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
+            radios: Mutex::new(runtime_radios),
         }
     }
 
@@ -572,6 +587,7 @@ impl Accounts {
                 used_kept: None,
                 wifi_failures: 0,
                 new_step: None,
+                radio: None,
             },
             Err(reason) => SignIn::Ended(AccountStep::Failed { reason }, None, None),
         };
@@ -600,6 +616,7 @@ impl Accounts {
                 provider: info,
                 starter,
                 at_home_only,
+                filter: provider.radio_filter(),
                 started: Instant::now(),
                 open: Arc::new(AtomicBool::new(open)),
                 touched: Instant::now(),
@@ -610,6 +627,17 @@ impl Accounts {
             if !sessions.reaping {
                 sessions.reaping = true;
                 tokio::spawn(reap(Arc::downgrade(self)));
+            }
+            // Radios are lent to sessions of something new: served from
+            // the first one on.
+            if at_home_only
+                && let Some(radios) = self
+                    .radios
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            {
+                tokio::spawn(radio::serve(Arc::downgrade(self), radios));
             }
             drop(sessions);
             retire(gone);
@@ -2669,6 +2697,258 @@ mod tests {
         assert_eq!(
             accounts.begin("nope", &Identity::DEV).await.err(),
             Some(Refused::UnknownProvider)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A phone's radio, lent to a flow
+    // -----------------------------------------------------------------------
+
+    use vesta_core::account::{Advert, GattLink, GattUuid, NearbyRadio, RadioError};
+    use vesta_core::pairing::{LentRadio, RadioLending};
+
+    fn vendor_filter() -> RadioFilter {
+        RadioFilter {
+            manufacturer_ids: vec![0x0BA9],
+            services: vec![GattUuid(0x5f6d_4f53_5f52_5043_5f53_5643_5f49_445f)],
+        }
+    }
+
+    /// Something new that needs a radio: it keeps the one it is given.
+    #[derive(Default)]
+    struct Lends {
+        radio: Arc<Mutex<Option<Arc<dyn NearbyRadio>>>>,
+        gone: Arc<AtomicUsize>,
+    }
+
+    struct LendsFlow {
+        radio: Arc<Mutex<Option<Arc<dyn NearbyRadio>>>>,
+        gone: Arc<AtomicUsize>,
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountProvider for Lends {
+        fn info(&self) -> AccountProviderInfo {
+            AccountProviderInfo {
+                id: "lends".to_owned(),
+                name: "Lends".to_owned(),
+                summary: LocalizedText::new("Test", "Prueba"),
+                way: Some(AddWay::NewNearby),
+            }
+        }
+
+        fn radio_filter(&self) -> Option<RadioFilter> {
+            Some(vendor_filter())
+        }
+
+        async fn begin(
+            &self,
+            _existing: Vec<DeviceConfig>,
+        ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+            Ok(Box::new(LendsFlow {
+                radio: Arc::clone(&self.radio),
+                gone: Arc::clone(&self.gone),
+            }))
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountFlow for LendsFlow {
+        async fn step(&mut self) -> FlowStep {
+            FlowStep::Nearby {
+                title: LocalizedText::new("Near it", "Cerca"),
+                help: Vec::new(),
+            }
+        }
+
+        async fn answer(&mut self, _value: &str) -> Result<(), AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+
+        async fn finish(
+            &mut self,
+            _chosen: &[String],
+        ) -> Result<Vec<DeviceConfig>, AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+
+        fn attach_radio(&mut self, radio: Arc<dyn NearbyRadio>) {
+            *self.radio.lock().unwrap() = Some(radio);
+        }
+
+        fn radio_gone(&mut self) {
+            self.radio.lock().unwrap().take();
+            self.gone.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The phone's end of the radio (what the link would carry).
+    struct PhoneEnd;
+
+    #[vesta_core::async_trait]
+    impl NearbyRadio for PhoneEnd {
+        async fn scan(&self, _listen: Duration) -> Result<Vec<Advert>, RadioError> {
+            Ok(vec![Advert {
+                id: "1".to_owned(),
+                manufacturer_data: vec![(0x0BA9, vec![1])],
+                services: Vec::new(),
+                rssi: -50,
+            }])
+        }
+
+        async fn connect(&self, _advert: &str) -> Result<Box<dyn GattLink>, RadioError> {
+            Err(RadioError::OutOfReach)
+        }
+    }
+
+    fn lent(phone_id: &str, session: &str) -> (LentRadio, RadioLending) {
+        LentRadio::new(phone_id, session, Arc::new(PhoneEnd))
+    }
+
+    /// The Hub's answer to a lending, waited for a moment.
+    async fn answer_to(
+        lending: &mut RadioLending,
+    ) -> Option<(RadioFilter, tokio::sync::oneshot::Receiver<()>)> {
+        tokio::time::timeout(Duration::from_secs(5), lending.accepted())
+            .await
+            .expect("the Hub answers")
+    }
+
+    fn phone_of(id: &str, role: PhoneRole) -> Phone {
+        Phone {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            role,
+            added_at: vesta_core::Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            last_seen_at: None,
+            connected: true,
+            invited_by: None,
+            let_in_by: None,
+        }
+    }
+
+    fn with_link(tasks: &mut JoinSet<()>, link: &MemoryLink) -> Arc<Accounts> {
+        let options = HubOptions {
+            phone_link: Some(Arc::new(link.clone())),
+            ..HubOptions::default()
+        };
+        let runtime = Runtime::start(
+            &HubConfig::from_json(HOME).unwrap(),
+            &Registry::builtin(),
+            &options,
+            tasks,
+        );
+        Arc::new(Accounts::new(runtime))
+    }
+
+    #[tokio::test]
+    async fn a_lent_radio_reaches_only_the_flow_its_phone_started() {
+        let mut tasks = JoinSet::new();
+        let link = MemoryLink::with_phones(vec![
+            phone_of("phone-1", PhoneRole::Admin),
+            phone_of("phone-2", PhoneRole::Admin),
+            phone_of("phone-3", PhoneRole::Member),
+        ]);
+        let accounts = with_link(&mut tasks, &link);
+        let lends = Lends::default();
+        let (slot, gone) = (Arc::clone(&lends.radio), Arc::clone(&lends.gone));
+        accounts.set_demo_providers(vec![Arc::new(lends), Arc::new(NeverJoins::default())]);
+        // Something new of its own phone's, whose provider takes no radio.
+        let no_radio = accounts
+            .begin("never_joins", &phone("phone-1", false))
+            .await
+            .unwrap();
+        let (radio, mut lending) = lent("phone-1", &no_radio.id);
+        link.lend_radio(radio).unwrap();
+        assert!(answer_to(&mut lending).await.is_none(), "takes no radio");
+        // Starting again replaces it.
+        let session = accounts
+            .begin("lends", &phone("phone-1", false))
+            .await
+            .unwrap();
+
+        // Another admin's phone, a member's, a name that is no session: all
+        // told no.
+        for (phone_id, id) in [
+            ("phone-2", session.id.as_str()),
+            ("phone-3", session.id.as_str()),
+            ("phone-1", "not-a-session"),
+        ] {
+            let (radio, mut lending) = lent(phone_id, id);
+            link.lend_radio(radio).unwrap();
+            assert!(answer_to(&mut lending).await.is_none(), "{phone_id}");
+        }
+        assert!(slot.lock().unwrap().is_none());
+
+        // Its own phone: the flow gets it, narrowed to the provider's filter.
+        let (radio, mut lending) = lent("phone-1", &session.id);
+        link.lend_radio(radio).unwrap();
+        let (filter, _released) = answer_to(&mut lending).await.unwrap();
+        assert_eq!(filter, vendor_filter());
+        let radio = {
+            let mut radio = None;
+            for _ in 0..100 {
+                radio = slot.lock().unwrap().clone();
+                if radio.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            radio.expect("the flow has the radio")
+        };
+        assert_eq!(radio.scan(Duration::from_secs(1)).await.unwrap().len(), 1);
+
+        // The phone stops lending: the flow hears it.
+        drop(lending);
+        for _ in 0..100 {
+            if gone.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(gone.load(Ordering::SeqCst), 1);
+
+        // Removed from the home: what the flow still holds does nothing.
+        link.remove_phone("phone-1").await.unwrap();
+        assert_eq!(
+            radio.scan(Duration::from_secs(1)).await.err(),
+            Some(RadioError::Gone)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lending_ends_with_its_session() {
+        let mut tasks = JoinSet::new();
+        let link = MemoryLink::with_phones(vec![phone_of("phone-1", PhoneRole::Admin)]);
+        let accounts = with_link(&mut tasks, &link);
+        let lends = Lends::default();
+        let slot = Arc::clone(&lends.radio);
+        accounts.set_demo_providers(vec![Arc::new(lends)]);
+        let me = phone("phone-1", false);
+        let session = accounts.begin("lends", &me).await.unwrap();
+        let (radio, mut lending) = lent("phone-1", &session.id);
+        link.lend_radio(radio).unwrap();
+        let (_, released) = answer_to(&mut lending).await.unwrap();
+        let mut radio = None;
+        for _ in 0..100 {
+            radio = slot.lock().unwrap().clone();
+            if radio.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let radio = radio.expect("the flow has the radio");
+        accounts.cancel(&session.id, &me);
+        // The link closes the phone's connection when this resolves.
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("the lending is let go")
+            .unwrap_err();
+        // Whatever still holds the radio: the session is gone, so is it.
+        assert_eq!(
+            radio.scan(Duration::from_secs(1)).await.err(),
+            Some(RadioError::Gone)
         );
     }
 }
