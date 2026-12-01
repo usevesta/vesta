@@ -14,9 +14,17 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line numbers in backtraces and no other debug info: the same code and
+  # the same checks, with half as much to link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 # Third-party actions are pinned to full commit SHAs (supply-chain safety).
 # The tag each SHA points to is noted next to it.
+#
+# A pull request that changes only documents passes every job in seconds:
+# each job's first step asks `.github/scripts/only-documents.sh`, and every
+# later step runs only `if: steps.scope.outputs.code == 'true'`. A step
+# added to a job needs that line too.
 
 jobs:
   rust:
@@ -25,32 +33,72 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Only documents?
+        id: scope
+        run: |
+          .github/scripts/only-documents.sh
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.scope.outputs.code == 'true'
         with:
           toolchain: stable
           components: rustfmt, clippy
+      # Saved from main only: a pull request's copy was used once and pushed
+      # main's out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.code == 'true'
+        with:
+          save-if: true # measuring: this pull request's first run saves once
+      # Runs each test in a process of its own, every crate's at once: the
+      # slowest tests mostly wait, and `cargo test` waited for each crate's.
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        if: steps.scope.outputs.code == 'true'
+        with:
+          tool: cargo-nextest@0.9.152
+      # The packages from the cache when they are there: Ubuntu's mirror took
+      # up to 11 minutes to send them.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.scope.outputs.code == 'true'
+        with:
+          path: ~/apt-archives
+          key: apt-webkitgtk-${{ steps.scope.outputs.image }}
+          restore-keys: apt-webkitgtk-
       - name: System libraries for the Tauri app (WebKitGTK)
+        if: steps.scope.outputs.code == 'true'
         run: |
+          mkdir -p ~/apt-archives/partial
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true -o APT::Sandbox::User=root \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
       - name: Format
+        if: steps.scope.outputs.code == 'true'
         run: cargo fmt --all -- --check
       - name: Clippy
+        if: steps.scope.outputs.code == 'true'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The link alone and the hub's side alone: items only one side uses
       # warn in the other's build, which the all-features run never sees.
       - name: Clippy, the link without its features and with the hub's alone
+        if: steps.scope.outputs.code == 'true'
         run: |
           cargo clippy -p vesta-link --locked -- -D warnings
           cargo clippy -p vesta-link --features hub --all-targets --locked -- -D warnings
+      # Every test `cargo test --workspace --all-features` runs: nextest
+      # runs the tests, and the doc tests, which it does not, follow.
       - name: Tests
-        run: cargo test --workspace --all-features --locked
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          cargo nextest run --workspace --all-features --locked --no-fail-fast
+          cargo test --workspace --all-features --locked --doc
       # Checked here too, before the phone's app exports its own: the
       # workspace's tests alone must leave every crate's bindings as
       # committed (one crate's export never deletes another's folder).
       - name: TypeScript bindings are untouched by the workspace tests
+        if: steps.scope.outputs.code == 'true'
         run: |
           if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
             git status --porcelain -- web/src/api/generated
@@ -60,18 +108,30 @@ jobs:
       # `--all-features` builds the app with the hub inside; the phone's app is
       # the same crate without it, and exports its own bindings.
       - name: The phone's app (vesta-app without hub)
+        if: steps.scope.outputs.code == 'true'
         run: |
           cargo clippy -p vesta-app --all-targets --locked -- -D warnings
-          cargo test -p vesta-app --locked
+          cargo nextest run -p vesta-app --locked --no-fail-fast
+          cargo test -p vesta-app --locked --doc
+      # Gradle itself and the reader's libraries, kept from the last run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.scope.outputs.code == 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-reader-${{ hashFiles('apps/tauri/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties', 'apps/tauri/plugins/phone/reader-tests/*.gradle.kts') }}
       # The phone's own code reader (`QrReader.kt`, ZXing) against codes made
       # hard to read the way a screen at arm's length is: plain JVM, no
       # Android SDK, with the Android project's Gradle wrapper and the
       # runner's JDK 17.
       - name: The phone's code reader (Kotlin, on the JVM)
+        if: steps.scope.outputs.code == 'true'
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
         run: apps/tauri/src-tauri/gen/android/gradlew --no-daemon -p apps/tauri/plugins/phone/reader-tests test
       - name: TypeScript bindings are up to date
+        if: steps.scope.outputs.code == 'true'
         run: |
           if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
             git status --porcelain -- web/src/api/generated
@@ -88,20 +148,33 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Only documents?
+        id: scope
+        working-directory: .
+        run: .github/scripts/only-documents.sh
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.scope.outputs.code == 'true'
         with:
           package_json_file: web/package.json
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.scope.outputs.code == 'true'
         with:
           node-version: 24
           package-manager-cache: false
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm test
-      - run: pnpm build
+      - if: steps.scope.outputs.code == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.scope.outputs.code == 'true'
+        run: pnpm typecheck
+      - if: steps.scope.outputs.code == 'true'
+        run: pnpm lint
+      - if: steps.scope.outputs.code == 'true'
+        run: pnpm test
+      - if: steps.scope.outputs.code == 'true'
+        run: pnpm build
 
   e2e:
     name: End-to-end (web against a real hub)
@@ -109,26 +182,39 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Only documents?
+        id: scope
+        run: .github/scripts/only-documents.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.scope.outputs.code == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.code == 'true'
         with:
           shared-key: e2e
+          save-if: true # measuring: this pull request's first run saves once
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.scope.outputs.code == 'true'
         with:
           package_json_file: web/package.json
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.scope.outputs.code == 'true'
         with:
           node-version: 24
           package-manager-cache: false
       - name: Build the hub
+        if: steps.scope.outputs.code == 'true'
         run: cargo build -p vesta-hubd --locked
       - name: Install web dependencies
+        if: steps.scope.outputs.code == 'true'
         working-directory: web
         run: pnpm install --frozen-lockfile
       - name: End-to-end tests
+        if: steps.scope.outputs.code == 'true'
         working-directory: web
         run: pnpm test:e2e
