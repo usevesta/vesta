@@ -1040,7 +1040,7 @@ mod tests {
         }
     }
 
-    const FOLDER: &str = "/data/user/0/com.usevesta.app";
+    const FOLDER: &str = "/data/user/0/org.usevesta.app";
 
     fn starts(count: &std::sync::atomic::AtomicUsize) -> usize {
         count.load(std::sync::atomic::Ordering::SeqCst)

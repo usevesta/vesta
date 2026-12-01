@@ -15,7 +15,7 @@
 #   which lets Xcode create or renew profiles, identifiers and devices in
 #   the Apple account signed in to Xcode. This drops it: the app is signed
 #   only with what the Mac already has (an Apple Development identity and a
-#   profile that covers com.usevesta.app and the device), and fails plainly
+#   profile that covers org.usevesta.app and the device), and fails plainly
 #   when that is missing. To let Xcode fix that in your account, run
 #   `pnpm tauri ios build` yourself (and restore the project afterwards).
 set -eu

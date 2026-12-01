@@ -39,6 +39,7 @@
 
 mod driver;
 mod hearing;
+pub mod pairing;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -56,6 +57,7 @@ pub use driver::BluDriver;
 pub(crate) use driver::unix_now;
 pub use hearing::Hearing;
 pub(crate) use hearing::{Ears, GatewayMap, has_blu, read_map, touches};
+pub use pairing::BluPairing;
 
 /// Battery level at or below which a sensor's battery is shown as low.
 pub const LOW_BATTERY_PERCENT: u8 = 20;
@@ -86,6 +88,15 @@ impl BluAddr {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Its six bytes, in order.
+    pub(crate) fn bytes(&self) -> [u8; 6] {
+        let mut bytes = [0u8; 6];
+        for (byte, pair) in bytes.iter_mut().zip(self.0.split(':')) {
+            *byte = u8::from_str_radix(pair, 16).unwrap_or(0);
+        }
+        bytes
     }
 }
 
@@ -218,6 +229,9 @@ pub(crate) struct Model {
     pub name: &'static str,
     /// How often it speaks at least, whatever happens (documented).
     pub speaks_every: Duration,
+    /// The values it is documented to send that VESTA shows (BTHome
+    /// object ids), added when it is paired from the panel.
+    pub objects: &'static [u8],
 }
 
 const MINUTE: u64 = 60;
@@ -232,36 +246,43 @@ const MODELS: [Model; 7] = [
         id: 0x0001,
         name: "Shelly BLU Button1",
         speaks_every: Duration::from_secs(6 * HOUR),
+        objects: &[],
     },
     Model {
         id: 0x0002,
         name: "Shelly BLU DoorWindow",
         speaks_every: Duration::from_secs(6 * HOUR),
+        objects: &[0x2D],
     },
     Model {
         id: 0x0003,
         name: "Shelly BLU HT",
         speaks_every: Duration::from_secs(MINUTE),
+        objects: &[0x2E, 0x45],
     },
     Model {
         id: 0x0005,
         name: "Shelly BLU Motion",
         speaks_every: Duration::from_secs(6 * HOUR),
+        objects: &[0x21],
     },
     Model {
         id: 0x0011,
         name: "Shelly BLU H&T ZB",
         speaks_every: Duration::from_secs(MINUTE),
+        objects: &[0x2E, 0x45],
     },
     Model {
         id: 0x0013,
         name: "Shelly BLU Motion ZB",
         speaks_every: Duration::from_secs(2 * HOUR),
+        objects: &[0x21],
     },
     Model {
         id: 0x0014,
         name: "Shelly BLU Door/Window ZB",
         speaks_every: Duration::from_secs(HOUR),
+        objects: &[0x2D],
     },
 ];
 

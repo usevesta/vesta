@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.usevesta.phone"
+    namespace = "org.usevesta.phone"
     compileSdk = 36
 
     defaultConfig {

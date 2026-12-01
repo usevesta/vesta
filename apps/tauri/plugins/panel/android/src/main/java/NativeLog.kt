@@ -7,7 +7,7 @@
 // into nothing until then: this sends them to the same tag first. Once
 // Tauri sends them itself, its pipe replaces this one, which then ends.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.system.ErrnoException
 import android.system.Os

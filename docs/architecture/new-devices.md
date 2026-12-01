@@ -1,6 +1,6 @@
 # Adding something new: a device out of its box
 
-Status: **design, docs only; nothing built. Revised after an adversarial review ([findings and answers](#adversarial-review)); waiting for the owner's decisions ([section 9](#9-decisions-for-the-owner)).** It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
+Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69) and step 2 (the contract and a made-up provider: [as built](#the-contract-as-built-step-2)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
 
 ## Why this needs a design
 - **Today the panel adds Shelly devices that are already on the home's Wi-Fi** ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md), "Adding devices from the panel"): it listens for them on the home network, asks a password only when one is set, and lists what it found. A device out of its box is not on the Wi-Fi. Getting it there is done today with Shelly's app or the device's own page, and that is the missing step.
@@ -138,7 +138,7 @@ An installer sets up five devices in one afternoon. Typing the Wi-Fi password fi
 The face or fingerprint check matters because a phone is not always in one person's hand: in the headless topology the iPad on the wall *is* an admin phone ([`pairing.md`](pairing.md)), and anyone walking past it within the hour could otherwise reuse the installer's password. Whatever is chosen, **the home never shows a kept password back**: the screen says "Use the password you typed for {{network}} earlier?" and offers "Use another".
 
 ### Never in the API, a log or the panel's state
-- **The API.** The password is in one request body only (`POST …/wifi`); no answer, no session step, no snapshot and no WebSocket message carries it. A kept one shows as `remembered: true`.
+- **The API.** The password is in one request body only (`POST …/wifi`); no answer, no session step, no snapshot and no WebSocket message carries it. A kept one shows as the network's name in the step's `remembered`, never as the password; the phone asks for it with `remembered: true`.
 - **Its type.** `WifiPassword` prints as `<redacted>`, has no `Serialize`, and is zeroed when dropped. The flow receives it as that type, never as `&str` ([section 6](#the-wi-fi-seam)). The request frame that carries it, and the radio's buffers, are zeroed too (`Zeroizing`). That cannot cover every copy: the HTTP body's buffers, the QUIC stack's and the Bluetooth stack's are out of reach. The honest claim is "dropped as soon as it has been sent, and never written anywhere by VESTA".
 - **Logs.** Neither the Hub, the driver nor the phone logs a radio payload or a request frame that may carry it. A test captures the whole log of a flow (the Hub, the phone's Rust side, and Android's log for the plugin) and looks for the password and the device's password, as `tests/password_never_logged.rs` does today.
 - **The panel's state.** The field holds what is typed until it is sent, and is cleared then; it is never in the store, the URL, the screen's saved state or anything restored after a reload.
@@ -335,7 +335,7 @@ The routes of [`accounts.md`](accounts.md), with the additions of [section 6](#6
 - "Add a thing": `GET /api/v1/accounts` (each provider now says which way it adds things).
 - "Something new" on a phone: `POST /api/v1/accounts/{provider}/sessions`, then the app's `radio_lend(session)` command; the session's steps by `GET …/account-sessions/{id}` about every 1.5 s, as today. The panel calls nothing: it only explains.
 - Choosing, "Try again", the four characters: `POST …/answer`.
-- The Wi-Fi: `POST …/wifi` with `{ network, password }` or `{ network, remembered: true }` (the latter only after the phone's own check passed, which the app's existing check provides); refused answers come back as the same step with its error.
+- The Wi-Fi: `POST …/wifi` with `{ network, password }` or `{ network, remembered: true }`. The latter is sent by the phone's app itself, after its own face or fingerprint check, with the `vesta-confirmed-by` header its own code sets (the page cannot set it, as for sensitive commands); until the app does that (step 5), a phone types the password every time. Refused answers come back as the same step with its error.
 - Leaving the flow: the app's `radio_stop()`, then `DELETE …/{id}`. After the save this ends nothing but the screen ([section 4](#the-order-of-things)).
 - "What is it": `PATCH /api/v1/devices/{id}` (name, parts' names, type, room), as "Things in your home" does.
 - "Protect it": `POST /api/v1/devices/{id}/protect` (admins; runs steps 12 and 13 through the thing's provider).
@@ -407,6 +407,28 @@ The Wi-Fi is the home's, not a brand's, so the Hub owns its step, its keeping ([
 - The Hub shows it, takes the answer (`POST …/wifi`, refused from away), applies the keeping rule, and calls `AccountFlow::wifi(WifiCredentials)`, which a flow without that step refuses (the default).
 - `WifiCredentials { network: String, password: WifiPassword }`: `WifiPassword` has a redacting `Debug`, no `Serialize`, keeps the bytes exactly as typed, and is zeroed on drop. The flow must drop it once it has been sent (the `AccountFlow` contract, like tokens today).
 - A failed join comes back as `FlowStep::Wifi { error }`; the Hub counts those apart from other refused answers, at most 3 per device.
+
+### The contract as built (step 2)
+Step 2 built the contract in `vesta-core` (`account.rs`), the Hub's side in `vesta-hub` (`accounts.rs`) and a made-up provider in `vesta-driver-sim` (`new_thing.rs`, "Demo device", offered by `vesta-hubd --dev` and `--demo-app`), so the whole flow can be walked through the API without a device, a phone or a radio. Where it differs from the design above, and why:
+
+- **The new steps travel beside `step`, not in it.** Today's panel switches over every `AccountStep` it knows, and the panel's code is not changed before the redesign lands, so `AccountStep` keeps its variants and the session carries `new_step` (`NewStep`: `nearby`, `pick`, `wait`, `wifi`, `stopped`) next to a `step` today's panel already shows: `working` with the same title while the flow goes on, `failed` (`other`) when it stopped. The redesigned screens read `new_step`; after that the two can be one list.
+- **The new failures are their own closed list**, `AddProblem` (in `stopped`, with the provider's help: how to reset this model, say), for the same reason: today's panel keeps a typed list of `AccountFailure`. They are: `nothing_near`, `stopped_waiting`, `already_set_up`, `changed`, `password_taken`, `not_supported`, `out_of_reach`, `two_claim`, `no_match`, `not_found_on_network`, `wifi_failed`, `no_radio`. "From away" and "someone else is adding something new" are refusals of the request (`403 not_at_home`, `409 one_at_a_time`), not steps.
+- **The ids of what was added** are the session's `new_things`, not a field of `done` (which many tests compare whole).
+- **`wifi`'s problems** are `WifiProblem`: `could_not_join`, `too_far` (could not join, and it hears that network faintly), `cannot_use`, `password_needed`. The networks are `SeenNetwork { name?, signal: weak|fair|good, security: open|protected|needs_user|old|unknown }`.
+- **The Wi-Fi answer** (`POST …/wifi`, `WifiAnswer { network, password?, remembered }`, the password read straight into a `WifiPassword` and never written back out): refused from away (`403 not_at_home`) before the body is read; `422 not_asked` when the step is not the Wi-Fi; `422 invalid_request` for a name over 32 bytes, a password over 64 characters, an invisible character, or a password together with `remembered`. A kept password: only for the phone that typed it, within an hour of its last use (on both clocks; a sweep each minute drops what ran out), and only with the phone's own check in the `vesta-confirmed-by` header its app's own code sets after the prompt, never a field the page could send (`403 not_confirmed` without it; the panel never keeps one); `422 nothing_kept` otherwise. A typed password is kept only once the device is in the home, never when it could not join, and a kept one that could not join is forgotten (not when the device hears that network faintly). Three passwords that did not work end the flow (`stopped`, `wifi_failed`): the Hub counts one that the flow says failed, that the flow refused after taking it, or that was followed by another before the device was saved, so a flow that never reports a failure still takes at most three.
+- **The session of something new** is the starter's alone: anyone else gets `404 gone` (as for an id that does not exist), every request but cancelling is refused from away (`403 not_at_home`), the panel starts none (`403 use_a_phone`), two phones starting at once get one slot, one left by a removed (or demoted) phone frees it, other sign-ins never push it out, and it lasts at most 20 minutes. A flow the Hub ends for any reason before its devices are saved is told (`cancel`) first. Work a flow leaves after saving (`saved`) runs in the Hub's own set of tasks, at most 15 minutes, and ends with the Hub.
+- **The seam** (`AccountFlow`): `pick(id)` (a chosen option; refused like an answer), `wifi(WifiCredentials)`, `attach_radio(Arc<dyn NearbyRadio>)` and `radio_gone()`, `saved(&[AddedDevice]) -> Option<Box<dyn AfterSaving>>` (the Hub runs it in a task of its own; `AddedDevice` is the id the flow asked for and the one it has in the home), and `cancel()` (called before a flow that handed nothing over is dropped: cancelled, idle, replaced, pushed out; Matter's rollback). `AccountProvider::radio_filter()`; `vesta-drivers` passes it through.
+- **The radio seam** is as above, with `subscribe` (notifications) already in, for Matter's commissioning over Bluetooth; `GattUuid` is a 128-bit value.
+- **Not built yet, and why:**
+  - The "protection pending" mark, `POST /api/v1/devices/{id}/protect` and `replaces`: their first user is Shelly's flow (step 4), which will add them with the driver that needs them.
+  - The Hub's own `NearbyRadio`: a phone's radio over the link is step 3.
+
+What it leaves open for Matter's "shared from another app with its number" ([`matter.md`](matter.md), section 9), on purpose:
+- **The ways** are there: `code` and `shared` (both refused from away, like `new_nearby`).
+- **Recognising a code** is not: the Hub does not parse codes, and nothing yet asks the providers which recognises one. Matter's driver adds `AccountProvider::recognises(code)` (default no) and a route that starts the first provider that claims it.
+- **The code step** is not either: a `device_code` input kind would break today's panel's typed list of input kinds, so it is a `NewStep` of its own (typed, or read by the phone's scanner), added with its first user.
+- **Matter's outcomes** (`wrong_code`, `window_closed`, `device_full`, `cant_verify`, `refused_by_device`, `needs_thread_hub`) join `AddProblem` with its driver, and "Add anyway?" with the settings PIN becomes a `NewStep` with a PIN check in the Hub.
+- **Already there for it:** several things from one code (`new_things` is a list), named progress (`working` titles), rollback (`cancel`), Thread's credentials as a sibling of the Wi-Fi step (not built), and `subscribe` on the radio.
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
@@ -486,6 +508,26 @@ Decided here (say if not):
 - at most 3 Wi-Fi passwords per device;
 - every Gen2+ firmware is accepted; no minimum version;
 - no firmware updates.
+
+## Decisions taken by the owner (2026-12-01)
+The owner read the eleven decisions of [section 9](#9-decisions-for-the-owner) and answered: **all as recommended** ("todas las recomendadas"). The costs stand as they were put to him there. The sentences of section 5 are accepted as drafted; he will read them again on a real screen.
+
+1. **The near part:** an admin's VESTA app (phone or iPad) lends its Bluetooth; the home's driver does the talking. The wall tablet's own Bluetooth later.
+2. **The Wi-Fi password over Bluetooth:** accepted, once per attempt (at most 3), unencrypted as Shelly documents set-up; pairing added later only if the sniffer shows it encrypts.
+3. **Keeping it:** in the home's memory only, for the phone that typed it, for an hour after its last use, reused only after that phone's face or fingerprint check.
+4. **A password on every device VESTA sets up:** yes, made and kept by the home, shown to nobody.
+5. **Shelly's cloud:** off, set before the device ever joins.
+6. **Is it this one:** the wall switch (or its button) flipped a number of times the screen chooses, on "Now"; three tries; the label's last four characters only for devices with neither.
+7. **Who:** admins, no settings PIN; a kept password only after the phone's own check.
+8. **Removing:** "Remove and unlock it" offered at removal, in a later step.
+9. **Firmware updates:** none for now; "updates from the panel" is the next design.
+10. **Losing the home's folder:** accepted for now; a copy of the home is to be designed (by someone else) before households rely on this. What this design needs from it is [below](#what-it-needs-from-a-copy-of-the-home).
+11. **The words:** section 5 as drafted.
+
+### What it needs from a copy of the home
+- The passwords VESTA makes for devices, and the HTTPS keys it pins (step 1), are in the device entries of `config.json`: a copy must hold them, protected like them, or every such device needs a reset after the Hub is lost.
+- The Wi-Fi password is never on disk (decision 3): nothing to copy, and a copy must not add one.
+- Nothing in `state/` is needed for these devices.
 
 ## 10. The implementation plan
 Each is one pull request with its tests, against pretend devices and radios only; nothing talks to a real device, Shelly's cloud or any service from tests or CI. The screens wait for the interface's redesign, which is under way.

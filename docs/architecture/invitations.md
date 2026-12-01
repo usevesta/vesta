@@ -150,7 +150,7 @@ The phone knocks with **its own key for the home**, made when the person taps "O
 | An end-to-end encrypted messenger | Nothing of the message | — |
 | Link-preview robots (the sender's app or the messenger's servers fetching the address to draw a preview) | `GET /p` on the pairing domain, without the fragment (HTTP never sends it). The same static page for every invitation and every code | Nothing to use up: an invitation is used only by VESTA through the home's relays, never by fetching a page |
 | Mail scanners that open links in a sandbox, or rewrite them | The same page; no script runs on it. A rewriter keeps the whole link in its own records, or drops the fragment, which breaks the invitation (the page then has nothing to hand on) | As a provider that reads messages. A broken invitation: "I have an invitation" with the original text, or a new one sent through a messenger |
-| The page at the pairing domain (a static site the project must control; [`pairing.md`](pairing.md)) | Each browser that opens it: its address, its browser's name, when. Never the fragment, and no script to read it | Count openings; not tell invitations from codes, nor which home. **If whoever serves it were taken over**, a script added to the page could read every invitation opened in a browser before VESTA is installed. So invitations need the domain to be the project's, with the policy sent as a header, before they ship (pull request 4) |
+| The page at the pairing domain (`pair.usevesta.org`, on the project's own domain; a static site, nothing served yet; [`pairing.md`](pairing.md)) | Each browser that opens it: its address, its browser's name, when. Never the fragment, and no script to read it | Count openings; not tell invitations from codes, nor which home. **If whoever serves it were taken over**, a script added to the page could read every invitation opened in a browser before VESTA is installed. So invitations need the domain to be the project's, with the policy sent as a header, before they ship (pull request 4) |
 | The invited person's phone | The message in the messenger's history (and its backups), the browser's history if the page was opened there (with the fragment; some browsers sync their history to the browser's account), the clipboard if it was copied | Anyone who later reads those holds a link that is **spent** after the first answer and **dead** after its end: it never names the home, and its door never answers again |
 | The admin's phone | The same, in the conversation it was sent from | The same |
 
@@ -397,11 +397,11 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
 
 4. **The invited phone** (`apps/tauri`, `web/src/phone`): a version 2 link from the system or from "I have an invitation"; "Open", look, join, waiting with the number, every ending, the invitation kept in `homes.json` without its secret; then the home as usual.
    - **Tests:** `phone/tests.rs` against a real home and the test relay (joined after the number; every ending; nothing sent before "Open"; nothing logged, at every level); web unit tests; the Android emulator with the link sent as an intent (as for the code), against a home on this machine whose door uses the test relay.
-   - **Before invitations ship:** the pairing domain is the project's, served with the policy as a header, with the page's text and its verification files. Without the files, "I have an invitation" is the way in.
+   - **Before invitations ship:** the pairing domain (`pair.usevesta.org`, the project's since 2026-12-01) serves the page with the policy as a header, the page's text and its verification files: Android's `/.well-known/assetlinks.json` (the app's id and its release signing certificate's fingerprint) and Apple's `/.well-known/apple-app-site-association` (the app's id), with the app's Associated Domains entitlement on iOS; exactly what each holds is in [`pairing.md`](pairing.md), "Opening the app from the phone's own camera". None exists yet (no release signing key exists either), and until the page exists the name must not resolve at all (no parking page, no wildcard record: [`pairing.md`](pairing.md), "QR payload"). Until they do, an invitation opened from a message opens the browser (or, on Android, a chooser), never VESTA by itself, and **"I have an invitation" (pasting the link) is the way in**.
    - **Needed** the owner's decision 6 (taken) and [`away-from-home.md`](away-from-home.md)'s pull request 3 (merged, #40).
    - **As built, the phone's side without its screens** (the screens wait for the interface's redesign). Invitations stay off in every hub, so nothing a household can reach changes.
      - **Where an invitation comes in.**
-       - **From the system**: Android's intent, through the phone plugin as for the code (the same `https://pair.usevesta.com/p#…` links, told apart by their version), or a development build's terminal (desktop) or file (iOS simulator). All go through `Phone::receive`: an invitation arrives, a code joins as before.
+       - **From the system**: Android's intent, through the phone plugin as for the code (the same `https://pair.usevesta.org/p#…` links, told apart by their version; a link on any other host is not VESTA's and never arrives, [`pairing.md`](pairing.md), "QR payload"), or a development build's terminal (desktop) or file (iOS simulator). All go through `Phone::receive`: an invitation arrives, a code joins as before.
        - **Pasted**: `phone_invitation_paste`, for "I have an invitation". It answers `arrived`, `not_vesta`, `damaged` (an invitation by its version that does not read, `payload::is_invitation`), `outdated` or `code`.
        - **iOS**: no universal link yet (it needs the domain's verification file and an entitlement), so pasting is the way in there.
        - `phone_join` (the page's scanner) is unchanged: its outcomes and their words are the screens' to extend.
@@ -446,7 +446,7 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
        - the same link again added nothing;
        - a damaged one said so;
        - a code still went to the join;
-       - Android's own log shows the link only as `https://pair.usevesta.com/...`;
+       - Android's own log shows the link only as `https://<pairing domain>/...` (checked again with `pair.usevesta.org` on 2026-12-01);
        - the app's page, read over the WebView's debugging socket, saw the invitation in `phone_state` and "Not now" removed it.
 
        "Open" was not tried there: the made-up link's relay is not one to contact. Joining end to end is in the tests above.
@@ -493,7 +493,7 @@ Every screen reads its invitation from the phone's view, `PhoneState.invitations
 ### What both steps' screens still leave
 - **Step 3: Android's share sheet.** Android's WebView has no `navigator.share`, so the Android app offers "Copy" only. The fix is `ACTION_SEND` through the phone plugin: a plugin command, plus the line in `web/src/lib/share.ts` (in #56) that uses it where there is no `navigator.share`.
 - **An invitation scanned with the camera.** Today `phone_join` says "Something needs an update": `client::prepare` reads a version 2 link as one from a newer app. The screens give `JoinOutcome` a case for it, with its words, and hand the link to the invitation, as `Phone::receive` already does for links from the system. Until then, pasting covers it.
-- **iOS universal links.** An invitation opened from a message reaches the app on iOS only once the pairing domain serves Apple's association file and the app has the Associated Domains entitlement. Until then "I have an invitation" is the way in on iOS.
+- **iOS universal links.** An invitation opened from a message reaches the app on iOS only once the pairing domain serves Apple's association file and the app has the Associated Domains entitlement ([`pairing.md`](pairing.md), "Opening the app from the phone's own camera"). Until then it opens in the browser, and "I have an invitation" is the way in on iOS.
 - **The proposed sentences** above, and the sentences step 3 added (listed in #56's notes for step 3 as built), need the owner's eye before they ship.
 
 ## Decisions taken by the owner (2026-11-30)
@@ -530,7 +530,7 @@ Not asked, decided in this design (the owner may overturn any of them):
 - they survive a restart (`invitations.json`);
 - cancelling, refusing and "Seen" need no PIN;
 - the share sheet's message names neither the home nor the person;
-- the pairing domain must be the project's before invitations ship.
+- the pairing domain is the project's (`pair.usevesta.org`), the app reads links on no other host, and the domain must serve its page and verification files before invitations ship.
 
 ## Adversarial review
 Before hand-in, a reviewer was given only this document, `AGENTS.md`, `pairing.md`, `away-from-home.md`, the code and iroh's sources, and told to get into a home it was not invited to, or to take an invitation meant for someone else. It checked every claim about iroh against the 1.5.0 sources.

@@ -1,4 +1,4 @@
-package com.usevesta.app
+package org.usevesta.app
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

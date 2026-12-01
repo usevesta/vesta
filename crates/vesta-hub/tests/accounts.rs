@@ -799,6 +799,7 @@ impl AccountProvider for SlowApp {
             id: "slow_app".to_owned(),
             name: "Slow app".to_owned(),
             summary: LocalizedText::new("Test", "Prueba"),
+            way: None,
         }
     }
 
@@ -819,6 +820,7 @@ impl AccountFlow for SlowFlow {
                 name: "Slow lamp".to_owned(),
                 kind: EndpointType::Light,
                 status: FoundStatus::Ready,
+                note: None,
             }],
         }
     }
@@ -950,6 +952,7 @@ impl AccountProvider for AskingApp {
             id: "asking_app".to_owned(),
             name: "Asking app".to_owned(),
             summary: LocalizedText::new("Test", "Prueba"),
+            way: None,
         }
     }
 
@@ -984,6 +987,7 @@ impl AccountFlow for AskingFlow {
                 name: "Asked lamp".to_owned(),
                 kind: EndpointType::Light,
                 status: FoundStatus::Ready,
+                note: None,
             }],
         }
     }

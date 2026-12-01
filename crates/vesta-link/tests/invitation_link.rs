@@ -9,9 +9,7 @@
 
 use jiff::Timestamp;
 use vesta_link::away::RelayList;
-use vesta_link::payload::{
-    DEFAULT_PAIRING_DOMAIN, InvitationPayload, PairingSecret, PayloadError, read_link,
-};
+use vesta_link::payload::{InvitationPayload, PairingSecret, PayloadError, read_link};
 
 fn link(relays: &[&str]) -> String {
     InvitationPayload {
@@ -20,8 +18,7 @@ fn link(relays: &[&str]) -> String {
         ends_at: Timestamp::from_second(1_800_000_000).unwrap(),
         relays: RelayList::parse(relays.iter().copied()).unwrap(),
     }
-    .to_link(DEFAULT_PAIRING_DOMAIN)
-    .unwrap()
+    .to_link()
 }
 
 #[test]

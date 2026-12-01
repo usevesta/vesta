@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.usevesta.panel"
+    namespace = "org.usevesta.panel"
     compileSdk = 36
 
     defaultConfig {

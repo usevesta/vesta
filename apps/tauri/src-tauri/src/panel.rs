@@ -324,7 +324,7 @@ mod tests {
             "http://localhost:43123/",
             "https://127.0.0.1:43123/",
             "http://192.168.1.10:43123/",
-            "https://pair.usevesta.com/p#abc",
+            "https://pair.usevesta.org/p#abc",
             "https://example.com/",
             "data:text/html,hello",
             "file:///etc/hosts",

@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::task::{JoinHandle, JoinSet};
-use vesta_core::account::FlowStep;
+use vesta_core::account::{AddWay, FlowStep};
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
     AccountProviderInfo, DeviceConfig, DeviceId, EndpointType, FoundStatus, FoundThing,
@@ -121,6 +121,7 @@ impl AccountProvider for ShellyDevices {
                 "Shelly switches, plugs, dimmers, blinds, energy meters and door, motion and temperature sensors in your home",
                 "Interruptores, enchufes, reguladores, persianas, medidores de energía y sensores de puerta, movimiento y temperatura Shelly de tu casa",
             ),
+            way: Some(AddWay::OnNetwork),
         }
     }
 
@@ -687,7 +688,7 @@ fn sensor_entry(id: &DeviceId, name: &str, found: &BluFound) -> Option<DeviceCon
 }
 
 /// A free device id from `name` (`living_room_plug`, then `_2`, …).
-fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
+pub(crate) fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
     let room = vesta_core::room::id_for_name(name, |id: &RoomId| taken.contains(id.as_str()))?;
     DeviceId::new(room.as_str()).ok()
 }
@@ -874,6 +875,7 @@ impl Flow {
                     name: listed.name,
                     kind: listed.kind,
                     status,
+                    note: None,
                 },
                 needs: listed.needs.map(|needed| ids[needed].clone()),
                 config,

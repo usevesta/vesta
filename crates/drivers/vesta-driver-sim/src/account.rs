@@ -137,6 +137,7 @@ impl AccountProvider for DemoApp {
                 "Made-up lights, plugs and blinds, to try this out",
                 "Luces, enchufes y persianas de prueba, para ver cómo funciona",
             ),
+            way: None,
         }
     }
 
@@ -190,6 +191,7 @@ impl DemoFlow {
                 name: thing.name.to_owned(),
                 kind: thing.kind,
                 status: self.status(thing),
+                note: None,
             })
             .collect()
     }

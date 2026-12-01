@@ -1,13 +1,14 @@
 // The link in the code on the wall panel, when it reaches the app through
 // Android rather than the app's own scanner: the phone's camera app (or any
-// app) opens https://pair.usevesta.com/p#… (`pairing.md`, "QR payload").
+// app) opens https://pair.usevesta.org/p#… (`pairing.md`, "QR payload").
 //
 // The link holds a single-use secret: it is handed to Rust as it is, never
 // logged, never shown, and taken out of the activity's intent so a
-// recreated activity does not offer it again. Rust decodes it strictly;
-// here it only has to look like one.
+// recreated activity does not offer it again. Rust reads it strictly, the
+// host again included (`vesta-link`, `payload.rs`); here it only has to
+// look like one.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.content.ComponentName
 import android.content.Context
@@ -15,12 +16,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 
 object PairingLinks {
-    /** The pairing domain the app is registered for (`DEFAULT_PAIRING_DOMAIN`). */
-    const val HOST = "pair.usevesta.com"
+    /**
+     * The pairing domain, the only host the app claims and reads links on
+     * (`PAIRING_DOMAIN` in `vesta-link`; `vesta-link/tests/pairing_domain.rs`
+     * checks that this, the manifest and Rust agree).
+     */
+    const val HOST = "pair.usevesta.org"
     const val PATH = "/p"
 
     /** `AndroidManifest.xml`: the activity alias that carries the link filter. */
-    private const val ALIAS = "com.usevesta.phone.PairingLink"
+    private const val ALIAS = "org.usevesta.phone.PairingLink"
 
     /**
      * Makes sure Android hands this app the links (the alias is enabled in
