@@ -245,11 +245,31 @@ async fn a_door_sensor_is_found_added_and_seen_opening() {
     assert!(door.endpoints[0].capabilities.battery.is_some());
 
     // Heard, closed; then it opens.
-    until(&mut ws, |m| {
+    let ServerMessage::Availability(heard) = until(&mut ws, |m| {
         matches!(m, ServerMessage::Availability(change) if change.device_id == "front_door" && change.online)
     })
-    .await;
+    .await
+    else {
+        unreachable!();
+    };
+    // Last heard a minute ago (the pretend device heard it then), not when
+    // the Hub started.
+    let last_heard = heard.last_seen.expect("when it was last heard");
+    let ago = vesta_core::Timestamp::now().as_second() - last_heard.as_second();
+    assert!((55..=70).contains(&ago), "last heard {ago} s ago");
     until(&mut ws, |m| door_is(m, false)).await;
+    let (_, devices) = panel.call(Method::GET, "/api/v1/devices", None).await;
+    let devices: vesta_core::Snapshot = serde_json::from_value(devices).unwrap();
+    let door = devices
+        .devices
+        .iter()
+        .find(|device| device.id == "front_door")
+        .unwrap();
+    assert_eq!(
+        door.last_seen,
+        Some(last_heard),
+        "the same in the list of things"
+    );
     gateway.hear(DOOR, &[(45, json!(true))]);
     until(&mut ws, |m| door_is(m, true)).await;
 

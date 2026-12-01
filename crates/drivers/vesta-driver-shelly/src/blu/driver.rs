@@ -11,6 +11,12 @@
 //! documented to speak now and then whatever happens (a door/window sensor
 //! at least every 6 hours).
 //!
+//! **Last heard.** Every time the sensor is heard anew, and when it stops
+//! responding, the driver tells the Hub when it was last heard
+//! ([`EventSink::availability_heard`]): the time a device heard it, not the
+//! time the Hub happened to read that device, so "last heard 3 h ago" is
+//! right even just after the Hub starts.
+//!
 //! Sensors take no commands.
 
 use std::collections::HashMap;
@@ -125,6 +131,8 @@ impl DeviceDriver for BluDriver {
         let mut changes = self.hearing.subscribe();
         let mut online = false;
         let mut troubled = false;
+        // When the Hub was last told the sensor was heard.
+        let mut told: Option<f64> = None;
         let mut published: HashMap<Part, CapabilityState> = HashMap::new();
         loop {
             changes.mark_unchanged();
@@ -137,12 +145,15 @@ impl DeviceDriver for BluDriver {
                 );
             }
             troubled = view.gateways == 0 && view.troubled > 0;
-            if until.is_some() {
-                if !online {
-                    online = true;
-                    published.clear();
-                    tracing::info!(gateways = view.gateways, "the Bluetooth sensor is heard");
-                    sink.availability(true).await?;
+            if let (Some(_), Some(at)) = (until, view.at) {
+                if !online || told != Some(at) {
+                    if !online {
+                        online = true;
+                        published.clear();
+                        tracing::info!(gateways = view.gateways, "the Bluetooth sensor is heard");
+                    }
+                    sink.availability_heard(true, timestamp(at)).await?;
+                    told = Some(at);
                 }
                 for part in &self.config.parts {
                     let Some((state, at)) = view.readings.get(part) else {
@@ -175,7 +186,10 @@ impl DeviceDriver for BluDriver {
                     gateways = view.gateways,
                     "the Bluetooth sensor has not been heard for too long, or no Shelly device that hears it answers"
                 );
-                sink.availability(false).await?;
+                match told {
+                    Some(at) => sink.availability_heard(false, timestamp(at)).await?,
+                    None => sink.availability(false).await?,
+                }
             }
             let wake = until.map(|until| {
                 Instant::now() + Duration::from_secs_f64((until - now).clamp(0.0, 86_400.0 * 7.0))
