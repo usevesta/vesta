@@ -1,0 +1,72 @@
+== processor and memory of doorbell-clip (sampled every second by ps)
+waiting (10 s to 59 s): 0.08 % of one core on average, resident memory up to 8.4 MB
+ring and clip (60 s to 72 s): 0.17 % of one core on average, resident memory up to 9.0 MB
+whole run: 0.11 s of processor time, peak resident memory 9.0 MB
+
+== sockets of go2rtc
+COMMAND PID  FD TYPE DEVICE SIZE/OFF NODE NAME
+go2rtc_da 91859  4u IPv4 0x59bdd8462444c9fa 0t0 TCP 127.0.0.1:28554 (LISTEN)
+go2rtc_da 91859  5u IPv4 0x2bc28e501dee9eb1 0t0 TCP 127.0.0.1:21984 (LISTEN)
+go2rtc_da 91859  8u IPv4 0x5f3bead19349a468 0t0 TCP 127.0.0.1:28554->127.0.0.1:49475 (ESTABLISHED)
+go2rtc_da 91859  9u IPv4 0xc3b5a08bbb601ff2 0t0 TCP 127.0.0.1:28554->127.0.0.1:49476 (ESTABLISHED)
+== sockets of doorbell-clip
+COMMAND PID  FD TYPE DEVICE SIZE/OFF NODE NAME
+doorbell- 91870  6u IPv4 0xee24290147a05d62 0t0 TCP 127.0.0.1:49475->127.0.0.1:28554 (ESTABLISHED)
+RTSP without a password from loopback: ANSWERED (h264,1920,1080)
+API without a password from loopback (local_auth: true): HTTP 401
+
+== the clips
+[  0.060] connected (RTSP over TCP, loopback); H.264 at 90000 Hz; holding the last 5 s
+[ 10.061] waiting: 158 frames received; the buffer holds 6.47 s, 98 frames, 2.59 MB (peak 2.72 MB)
+[ 20.061] waiting: 308 frames received; the buffer holds 6.47 s, 98 frames, 2.55 MB (peak 2.74 MB)
+[ 30.062] waiting: 458 frames received; the buffer holds 6.47 s, 98 frames, 2.49 MB (peak 2.74 MB)
+[ 40.061] waiting: 608 frames received; the buffer holds 6.47 s, 98 frames, 2.50 MB (peak 2.74 MB)
+[ 50.061] waiting: 758 frames received; the buffer holds 6.47 s, 98 frames, 2.50 MB (peak 2.74 MB)
+[ 60.003] RING 1 (simulated) at stream time 60.400 s; the buffer gives 97 frames from the keyframe at 54.000 s, 6.40 s before the ring
+[ 60.062] recording: 908 frames received; the buffer holds 6.47 s, 98 frames, 2.48 MB (peak 2.74 MB)
+[ 69.977] ring 1 written: run/clips/ring-1.mp4 — stream time 54.000 s to 70.400 s, 16.40 s of video, 247 frames (9 keyframes), 6.35 MB, index at the front (fast start); the clip starts 6.40 s before the ring and ends 10.00 s after it; the writer's thread was busy 26.8 ms in all
+[ 70.060] waiting: 1058 frames received; the buffer holds 6.47 s, 98 frames, 2.48 MB (peak 2.74 MB)
+[ 80.061] waiting: 1208 frames received; the buffer holds 6.47 s, 98 frames, 2.49 MB (peak 2.74 MB)
+[ 90.061] waiting: 1358 frames received; the buffer holds 6.47 s, 98 frames, 2.48 MB (peak 2.74 MB)
+[100.002] RING 2 (simulated) at stream time 100.400 s; the buffer gives 97 frames from the keyframe at 94.000 s, 6.40 s before the ring
+[100.061] recording: 1508 frames received; the buffer holds 6.47 s, 98 frames, 2.49 MB (peak 2.74 MB)
+[109.969] ring 2 written: run/clips/ring-2.mp4 — stream time 94.000 s to 110.400 s, 16.40 s of video, 247 frames (9 keyframes), 6.36 MB, index at the front (fast start); the clip starts 6.40 s before the ring and ends 10.00 s after it; the writer's thread was busy 18.0 ms in all
+[109.970] done: 2 clip(s); the buffer's peak was 2.74 MB in 105 frames
+== the clips
+-- run/clips/ring-1.mp4
+codec_name=h264
+profile=Main
+width=1920
+height=1080
+avg_frame_rate=15/1
+nb_frames=247
+format_name=mov,mp4,m4a,3gp,3g2,mj2
+duration=16.466667
+size=6351081
+ffmpeg decoded every frame: 0 error line(s)
+AVFoundation: playable=true duration=16.467 s tracks=1
+AVFoundation: track vide 1920x1080 15.00 fps codec=avc1
+AVFoundation: frame at 0.000 s -> ring-1-00.00.png
+AVFoundation: frame at 6.400 s -> ring-1-06.40.png
+-- run/clips/ring-2.mp4
+codec_name=h264
+profile=Main
+width=1920
+height=1080
+avg_frame_rate=15/1
+nb_frames=247
+format_name=mov,mp4,m4a,3gp,3g2,mj2
+duration=16.466667
+size=6359060
+ffmpeg decoded every frame: 0 error line(s)
+AVFoundation: playable=true duration=16.467 s tracks=1
+AVFoundation: track vide 1920x1080 15.00 fps codec=avc1
+AVFoundation: frame at 0.000 s -> ring-2-00.00.png
+AVFoundation: frame at 6.400 s -> ring-2-06.40.png
+-- run/go2rtc-5s.mp4 (go2rtc's own /api/stream.mp4?duration=5)
+codec_name=h264
+nb_frames=N/A
+format_name=mov,mp4,m4a,3gp,3g2,mj2
+duration=3.400000
+size=1300553
+exit 0
