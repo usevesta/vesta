@@ -865,6 +865,9 @@ async fn hold(shared: &Shared, door: &Door, remote: &EndpointId) -> StatusNow {
         match (&status, ends) {
             (StatusNow::Waiting(_), _) => {}
             (StatusNow::NotYours, Some((at, mono_end))) => {
+                // By the book's clocks: its wall clock never earlier than a
+                // time already seen, as for every end.
+                let now = shared.lock().invites.observe(now);
                 return if now >= at || mono >= mono_end {
                     StatusNow::Ended
                 } else {
