@@ -10,6 +10,8 @@
 // Integration-test crate: helpers outside #[test] fns may panic too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,8 @@ use vesta_hub::{
     ApiAuth, Hub, HubOptions, JsonPinFile, MemoryLink, MemoryPinStore, PinRecord, PinStore,
     Registry, bind_loopback,
 };
+
+use common::shows_pin;
 
 const HOME: &str = r#"{
   "schema_version": 1,
@@ -533,7 +537,7 @@ async fn adding_someone_who_lives_here_takes_the_pin() {
         assert_eq!(right.body["window"]["role"], role);
         assert!(right.body["window"].get("guest_until").is_none());
         assert_eq!(right.body["pin_set"], true);
-        assert!(!right.text.contains(PIN));
+        assert!(!shows_pin(&right.text, PIN));
         let phone = link.join("Tablet").unwrap();
         assert_eq!(phone.expires_at, None);
         assert_eq!(serde_json::to_value(phone.role).unwrap(), role);
@@ -760,7 +764,7 @@ async fn the_pin_survives_a_restart_in_its_file_and_only_as_a_hash() {
     );
 
     let file = std::fs::read_to_string(&path).unwrap();
-    assert!(!file.contains(PIN));
+    assert!(!shows_pin(&file, PIN));
     let stored: Value = serde_json::from_str(&file).unwrap();
     assert_eq!(stored["schema_version"], 2);
     assert_eq!(stored["pin_hash"]["algorithm"], "argon2id");
@@ -1061,7 +1065,7 @@ async fn a_damaged_or_newer_pin_file_keeps_the_home_running() {
         "pin_unknown"
     );
     assert!(logged().contains("the settings PIN cannot be read"));
-    assert!(!logged().contains(PIN));
+    assert!(!shows_pin(&logged(), PIN));
 }
 
 #[tokio::test]
@@ -1110,7 +1114,7 @@ async fn removing_or_renaming_someone_who_lives_here_takes_the_pin() {
     let renamed = rename("member-phone", json!({ "name": "Hall tablet", "pin": PIN })).await;
     assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text);
     assert_eq!(renamed.body["name"], "Hall tablet");
-    assert!(!renamed.text.contains(PIN));
+    assert!(!shows_pin(&renamed.text, PIN));
     let removed = remove("admin-phone", Some(json!({ "pin": PIN }))).await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
     // Nothing to change asks for nothing.
@@ -1630,7 +1634,7 @@ async fn every_admin_hears_when_the_pin_is_chosen_or_changed() {
             heard,
             json!({ "type": "pairing_alert", "kind": "pin_changed" })
         );
-        assert!(!heard.to_string().contains(OTHER_PIN));
+        assert!(!shows_pin(&heard.to_string(), OTHER_PIN));
     }
 }
 
