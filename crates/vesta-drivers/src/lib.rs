@@ -636,10 +636,7 @@ mod tests {
         let demo = demo_account_providers();
         let ids: Vec<String> = demo.iter().map(|provider| provider.info().id).collect();
         assert_eq!(ids, [DemoApp::ID, DemoNewThing::ID]);
-        assert_eq!(
-            demo[1].info().way(),
-            vesta_core::account::AddWay::NewNearby
-        );
+        assert_eq!(demo[1].info().way(), vesta_core::account::AddWay::NewNearby);
         assert!(
             account_providers()
                 .iter()

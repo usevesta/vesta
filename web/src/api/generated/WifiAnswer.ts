@@ -2,7 +2,8 @@
 
 /**
  * `POST /api/v1/account-sessions/{id}/wifi`: the network for the device,
- * and its password, or the one this phone typed for it earlier.
+ * and its password, or the one this phone typed for it earlier. Read
+ * straight into a [`WifiPassword`]; never written back out.
  */
 export type WifiAnswer = { 
 /**
@@ -15,11 +16,8 @@ network: string,
  */
 password?: string, 
 /**
- * Use the password this phone typed for `network` earlier.
+ * Use the password this phone typed for `network` earlier. Taken only
+ * from the phone's app after its own face or fingerprint check (the
+ * `vesta-confirmed-by` header its own code sets, never the page).
  */
-remembered: boolean, 
-/**
- * The phone's own face or fingerprint check passed just now (needed
- * from a phone with `remembered`).
- */
-confirmed: boolean, };
+remembered: boolean, };

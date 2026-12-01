@@ -440,23 +440,22 @@ pub enum AddProblem {
 }
 
 /// `POST /api/v1/account-sessions/{id}/wifi`: the network for the device,
-/// and its password, or the one this phone typed for it earlier.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// and its password, or the one this phone typed for it earlier. Read
+/// straight into a [`WifiPassword`]; never written back out.
+#[derive(Deserialize, TS)]
 pub struct WifiAnswer {
     /// The network's name, as the device listed it or as typed (hidden).
     pub network: String,
     /// Exactly as typed (spaces too); absent for an open network, or with
     /// `remembered`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub password: Option<String>,
-    /// Use the password this phone typed for `network` earlier.
+    #[serde(default)]
+    #[ts(optional, as = "Option<String>")]
+    pub password: Option<WifiPassword>,
+    /// Use the password this phone typed for `network` earlier. Taken only
+    /// from the phone's app after its own face or fingerprint check (the
+    /// `vesta-confirmed-by` header its own code sets, never the page).
     #[serde(default)]
     pub remembered: bool,
-    /// The phone's own face or fingerprint check passed just now (needed
-    /// from a phone with `remembered`).
-    #[serde(default)]
-    pub confirmed: bool,
 }
 
 impl fmt::Debug for WifiAnswer {
@@ -465,7 +464,6 @@ impl fmt::Debug for WifiAnswer {
             .field("network", &self.network)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("remembered", &self.remembered)
-            .field("confirmed", &self.confirmed)
             .finish()
     }
 }
@@ -495,6 +493,12 @@ impl WifiPassword {
 impl fmt::Debug for WifiPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for WifiPassword {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 
