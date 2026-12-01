@@ -1,0 +1,30 @@
+# A proof, not for merging: a doorbell clip that starts before the ring,
+# written from Rust without re-encoding, from a made-up camera on loopback.
+# See README.md. Its own workspace, so the repository's workspace, its CI and
+# its lockfile are untouched.
+[workspace]
+
+[package]
+name = "doorbell-clip-proof"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "doorbell-clip"
+path = "src/main.rs"
+
+[dependencies]
+# RTSP client and H.264 depacketizer (Moonfire NVR's), pure Rust.
+retina = "=0.4.22"
+# MP4 muxer: no dependencies, no `unsafe`, Sans-I/O (the caller writes the
+# bytes), `no_std`-capable. The stable release, not the canaries.
+shiguredo_mp4 = "=2026.5.0"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "sync"] }
+futures = "0.3"
+url = "2"
+anyhow = "1"
+
+[profile.release]
+debug = false
