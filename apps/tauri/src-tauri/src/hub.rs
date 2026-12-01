@@ -68,9 +68,14 @@ use vesta_hub::{
 };
 use vesta_link::away::{RELAYS_ENV, RelayList, default_for_build};
 use vesta_link::lookup::{Announcer, Mdns};
+use vesta_link::seal::KeySealer;
 use vesta_link::{LinkHost, LinkOptions};
 
 use crate::panel::Panel;
+
+/// The wall tablet's own key sealed by the Android Keystore.
+#[cfg(target_os = "android")]
+pub(crate) mod android_seal;
 
 /// Where the dev Hub listens unless `VESTA_HUB_ORIGIN` says otherwise.
 /// Must match the default in `web/vite.config.ts`.
@@ -113,15 +118,28 @@ pub fn for_panel<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<Arc<InProcess
         }
         None => app.path().app_data_dir().context("no app data directory")?,
     };
-    home(&data_dir, StartedBy::Panel)
+    // On the wall tablet the home's key is sealed by the Keystore, which
+    // the panel reaches through its plugin (`android_seal`).
+    #[cfg(target_os = "android")]
+    let sealer = Some(android_seal::from_panel(app));
+    #[cfg(not(target_os = "android"))]
+    let sealer = None;
+    home(&data_dir, StartedBy::Panel, sealer)
 }
 
 /// The home kept in `data_dir`, running in this process: the one already
 /// running, whoever started it, or one started now. Never a second one: a
 /// start waits for one in progress and uses it, and waits for one that is
 /// stopping to be gone (its folder, port and link free) before starting.
-pub fn home(data_dir: &Path, by: StartedBy) -> anyhow::Result<Arc<InProcessHub>> {
-    HOME.get_or_start(data_dir, by, || start(data_dir))
+/// `sealer`: what seals the home's key at rest, where the platform has a
+/// keystore for it (the Android wall tablet); `None` keeps it a `0600`
+/// file.
+pub fn home(
+    data_dir: &Path,
+    by: StartedBy,
+    sealer: Option<Arc<dyn KeySealer>>,
+) -> anyhow::Result<Arc<InProcessHub>> {
+    HOME.get_or_start(data_dir, by, || start(data_dir, sealer))
 }
 
 /// The home running in this process, if one runs.
@@ -272,7 +290,7 @@ enum PanelOrigin {
 
 /// Starts the Hub kept in `data_dir`, with the UI Tauri embedded in the app
 /// (or the dev server's, in development).
-fn start(data_dir: &Path) -> anyhow::Result<InProcessHub> {
+fn start(data_dir: &Path, sealer: Option<Arc<dyn KeySealer>>) -> anyhow::Result<InProcessHub> {
     let context = crate::context();
     let dev_url = tauri::is_dev()
         .then(|| context.config().build.dev_url.clone())
@@ -292,7 +310,7 @@ fn start(data_dir: &Path) -> anyhow::Result<InProcessHub> {
         Some(_) => None,
         None => Some(Arc::new(EmbeddedUi::new(context)) as Arc<dyn UiAssets>),
     };
-    start_with(data_dir, dev_url, ui, Arc::new(Mdns::new()))
+    start_with(data_dir, dev_url, ui, Arc::new(Mdns::new()), sealer)
 }
 
 /// [`start`], with what it takes from the build and the platform given.
@@ -301,6 +319,7 @@ fn start_with(
     dev_url: Option<Url>,
     ui: Option<Arc<dyn UiAssets>>,
     announcer: Arc<dyn Announcer>,
+    sealer: Option<Arc<dyn KeySealer>>,
 ) -> anyhow::Result<InProcessHub> {
     let home = HomeFolder::load(data_dir)?;
     let mut options = HubOptions {
@@ -313,7 +332,7 @@ fn start_with(
     }
 
     let (hub, listener, link) = async_runtime::block_on(async {
-        let (hub, link) = start_home(home, options, announcer).await?;
+        let (hub, link) = start_home(home, options, announcer, sealer).await?;
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \
@@ -428,8 +447,9 @@ async fn start_home(
     home: HomeFolder,
     mut options: HubOptions,
     announcer: Arc<dyn Announcer>,
+    sealer: Option<Arc<dyn KeySealer>>,
 ) -> anyhow::Result<(Hub, Option<Arc<LinkHost>>)> {
-    let link = start_link(&home, announcer).await;
+    let link = start_link(&home, announcer, sealer).await;
     // Phones it keeps but cannot list now may be of people who live here:
     // the settings PIN then fails closed.
     let unlisted = link.is_none() && keeps_phones(home.dir());
@@ -466,7 +486,11 @@ async fn start_home(
 /// ([`HomeFolder::name_for_phones`]), announced on the home network by
 /// `announcer` (multicast DNS in the app). `None` when it cannot start:
 /// the home runs without phones (AGENTS.md rule 7), and the log says why.
-async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<Arc<LinkHost>> {
+async fn start_link(
+    home: &HomeFolder,
+    announcer: Arc<dyn Announcer>,
+    sealer: Option<Arc<dyn KeySealer>>,
+) -> Option<Arc<LinkHost>> {
     let started = async {
         HomeFolder::prepare(home.dir())?;
         let mut options = LinkOptions::new(home.dir(), home.name_for_phones());
@@ -474,6 +498,7 @@ async fn start_link(home: &HomeFolder, announcer: Arc<dyn Announcer>) -> Option<
         options.away = relays_for_this_build();
         options.away_switched_off = !vesta_hub::read_away_choice(&home.away_path()).on;
         options.measure = crate::measure_for_this_build();
+        options.sealer = sealer;
         LinkHost::start(options)
             .await
             .context("could not start the link for phones")
@@ -866,6 +891,7 @@ mod tests {
             HomeFolder::load(&dir).unwrap(),
             sessions(),
             Arc::new(network.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -898,6 +924,7 @@ mod tests {
             HomeFolder::load(&dir).unwrap(),
             sessions(),
             Arc::new(network.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -928,6 +955,7 @@ mod tests {
             HomeFolder::load(&held).unwrap(),
             sessions(),
             Arc::new(network.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -944,6 +972,7 @@ mod tests {
             HomeFolder::load(&marked).unwrap(),
             sessions(),
             Arc::new(network.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -1174,7 +1203,7 @@ mod tests {
             ready.wait();
             one.get_or_start(&dir, by, || {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                start_with(&dir, None, None, Arc::new(network.clone()))
+                start_with(&dir, None, None, Arc::new(network.clone()), None)
             })
             .unwrap()
         };
@@ -1201,7 +1230,7 @@ mod tests {
 
         let again = one
             .get_or_start(&dir, StartedBy::Panel, || {
-                start_with(&dir, None, None, Arc::new(network.clone()))
+                start_with(&dir, None, None, Arc::new(network.clone()), None)
             })
             .unwrap();
         assert!(!Arc::ptr_eq(&again, &panel));

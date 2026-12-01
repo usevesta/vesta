@@ -1382,3 +1382,509 @@ async fn finds_sensors_heard_by_devices() {
     }
     let _ = BUTTON;
 }
+
+// ---------------------------------------------------------------------------
+// Devices that ask for HTTPS (factory firmware 2.0.0 and later)
+// ---------------------------------------------------------------------------
+
+use crate::mock::{Redirect, Redirected};
+
+/// The entry of a device that asked for HTTPS when it was added: its key
+/// as it is now.
+fn pinned_config_for(mock: &MockShelly, components: Vec<Component>) -> ShellyConfig {
+    let mut config = config_for(mock, components);
+    config.https = Some(Https::new(
+        mock.key_pin().expect("a device with HTTPS"),
+        mock.https_port().expect("a device with HTTPS"),
+    ));
+    config
+}
+
+/// Requests the device took over plain HTTP (redirects are not requests).
+fn plain_calls(mock: &MockShelly) -> usize {
+    mock.calls()
+        .iter()
+        .filter(|call| matches!(call.channel, "http" | "ws"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_device_that_asked_for_https_is_reached_only_there() {
+    let mock = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    let mut device = start(pinned_config_for(&mock, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    device.state("main", on(false)).await;
+    device
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    device.state("main", on(true)).await;
+    // Pushed over its secure WebSocket.
+    mock.change("switch:0", json!({ "output": false, "source": "button" }));
+    device.state("main", on(false)).await;
+
+    let calls = mock.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.channel == "https" && call.method == "Switch.Set")
+    );
+    assert!(calls.iter().any(|call| call.channel == "wss"));
+    assert_eq!(plain_calls(&mock), 0, "never plain HTTP: {calls:?}");
+    assert_eq!(mock.redirected(), 0, "not even a request to be redirected");
+
+    // The same device later (a restart of the home): its key, nothing else.
+    drop(device);
+    let mut again = start(pinned_config_for(&mock, PLUG.to_vec()), nothing_heard());
+    again.online(true).await;
+    again
+        .run("main", Command::OnOff(OnOffCommand::Toggle))
+        .await
+        .unwrap();
+    again.state("main", on(true)).await;
+    assert_eq!(plain_calls(&mock), 0);
+    assert_eq!(mock.redirected(), 0);
+}
+
+#[tokio::test]
+async fn a_changed_key_is_refused_never_pinned_again() {
+    for push in [true, false] {
+        let mock = MockShelly::start(MockDevice::plug().factory_2())
+            .await
+            .unwrap();
+        let mut config = pinned_config_for(&mock, PLUG.to_vec());
+        config.push = push;
+        let pinned = config.https;
+        let mut device = start(config, nothing_heard());
+        device.online(true).await;
+        device.state("main", on(false)).await;
+        let before = mock.calls().len();
+
+        // A reset, a new certificate, or something else in its place: the
+        // open channel is closed, and every new connection shows a new key.
+        mock.change_key().unwrap();
+        mock.set_push(false);
+        device.online(false).await;
+        assert!(matches!(
+            device.run("main", Command::OnOff(OnOffCommand::On)).await,
+            Err(DriverError::Offline)
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Nothing reached it after the key changed, and the entry still
+        // holds the key it was added with.
+        assert_eq!(mock.calls().len(), before, "{:?}", mock.calls());
+        assert_eq!(device.driver.config().https, pinned);
+        assert_eq!(plain_calls(&mock), 0);
+        assert_eq!(mock.redirected(), 0);
+        while let Ok(event) = device.events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    BusEvent::Availability(AvailabilityChange { online: true, .. })
+                ),
+                "{event:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_asks_for_https_without_a_key_is_refused() {
+    // An entry written by hand, or before VESTA knew: no key for it. The
+    // home does not take the first key it meets later; a person adds the
+    // device again from the panel.
+    let mock = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    let mut device = start(config_for(&mock, PLUG.to_vec()), nothing_heard());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    while let Ok(event) = device.events.try_recv() {
+        assert!(!matches!(event, BusEvent::State(_)), "{event:?}");
+        assert!(
+            !matches!(
+                event,
+                BusEvent::Availability(AvailabilityChange { online: true, .. })
+            ),
+            "{event:?}"
+        );
+    }
+    assert!(matches!(
+        device.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::Offline)
+    ));
+    assert!(mock.redirected() > 0, "it asked");
+    assert!(
+        mock.calls().is_empty(),
+        "nothing went to HTTPS: {:?}",
+        mock.calls()
+    );
+    assert_eq!(device.driver.config().https, None);
+}
+
+#[tokio::test]
+async fn follows_a_device_with_https_to_its_new_address_by_its_key() {
+    let old = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    // Something else that claims its id, with a key of its own.
+    let impostor = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    // The same id over plain HTTP: not it either (never plain HTTP to it).
+    let plain = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut device = start(pinned_config_for(&old, PLUG.to_vec()), nothing_heard());
+    device.online(true).await;
+    let new = old.moved().await.unwrap();
+    // On loopback the HTTPS port is new too; a real device keeps 443.
+    let mut config = pinned_config_for(&old, PLUG.to_vec());
+    config.https = Some(Https::new(
+        old.key_pin().unwrap(),
+        new.https_port().unwrap(),
+    ));
+    drop(device);
+    let finder = Arc::new(Fixed(vec![heard(&impostor), heard(&plain), heard(&new)]));
+    let mut device = start(config, finder);
+    // Its address changed.
+    old.set_away(true);
+    device.online(true).await;
+    device
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    assert!(new.methods().contains(&"Switch.Set".to_owned()));
+    for other in [&impostor, &plain] {
+        assert!(!other.methods().contains(&"Switch.Set".to_owned()));
+        assert_eq!(plain_calls(other), 0, "{:?}", other.calls());
+    }
+    assert_eq!(plain_calls(&new), 0);
+}
+
+#[tokio::test]
+async fn signs_in_to_a_protected_device_over_https() {
+    for push in [true, false] {
+        let mock = MockShelly::start(MockDevice::plug().factory_2().with_password("s3cret pass"))
+            .await
+            .unwrap();
+        let mut config = pinned_config_for(&mock, PLUG.to_vec());
+        config.password = Some(Password::new("s3cret pass"));
+        config.push = push;
+        let mut device = start(config, nothing_heard());
+        device.online(true).await;
+        device
+            .run("main", Command::OnOff(OnOffCommand::On))
+            .await
+            .unwrap();
+        device.state("main", on(true)).await;
+        mock.expire_nonce();
+        device
+            .run("main", Command::OnOff(OnOffCommand::Off))
+            .await
+            .unwrap();
+        device.state("main", on(false)).await;
+        let calls = mock.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.channel == "https" && c.method == "Switch.Set" && c.authenticated)
+        );
+        if push {
+            assert!(calls.iter().any(|c| c.channel == "wss" && c.authenticated));
+        }
+        assert_eq!(mock.refused_passwords(), 0);
+        assert_eq!(plain_calls(&mock), 0);
+    }
+}
+
+#[tokio::test]
+async fn sensors_are_heard_through_a_device_with_https() {
+    let mock = MockShelly::start(MockDevice::gateway().factory_2())
+        .await
+        .unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        pinned_config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact, Part::Battery], &hearing, LONG);
+    gateway.online(true).await;
+    door.online(true).await;
+    door.state("main", contact(false)).await;
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.state("main", contact(true)).await;
+    let calls = mock.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.channel == "https" && c.method == "Shelly.GetComponents"),
+        "{calls:?}"
+    );
+    assert_eq!(plain_calls(&mock), 0);
+}
+
+#[tokio::test]
+async fn the_search_finds_both_kinds_and_pins_the_new_one() {
+    let plain = MockShelly::start(MockDevice::plug().with_name("Desk lamp"))
+        .await
+        .unwrap();
+    let moved = MockShelly::start(
+        MockDevice::pro_4pm()
+            .with_name("Kitchen box")
+            .redirecting(Redirect::Moved, Redirected::All),
+    )
+    .await
+    .unwrap();
+    let permanent = MockShelly::start(
+        MockDevice::dimmer()
+            .with_name("Hall dimmer")
+            .redirecting(Redirect::Permanent, Redirected::All),
+    )
+    .await
+    .unwrap();
+    let shelly = provider(&[&plain, &moved, &permanent]);
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let shown: Vec<(&str, FoundStatus)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.status))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Desk lamp", FoundStatus::Ready),
+            ("Hall dimmer", FoundStatus::Ready),
+            ("Kitchen box", FoundStatus::Ready),
+        ]
+    );
+    let chosen: Vec<String> = found.iter().map(|thing| thing.id.clone()).collect();
+    let entries = flow.finish(&chosen).await.unwrap();
+    let by_name = |name: &str| {
+        entry(
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("added"),
+        )
+    };
+    assert_eq!(by_name("Desk lamp").https, None, "plain HTTP, as always");
+    for (name, mock) in [("Kitchen box", &moved), ("Hall dimmer", &permanent)] {
+        let config = by_name(name);
+        assert_eq!(
+            config.https,
+            Some(Https::new(
+                mock.key_pin().unwrap(),
+                mock.https_port().unwrap()
+            )),
+            "{name}: its key and port, from either kind of redirect"
+        );
+        assert_eq!(config.host, mock.host());
+        // Asked over HTTPS after the redirect, and nothing but reading.
+        assert!(mock.calls().iter().all(|c| c.channel == "https"));
+        assert!(mock.methods().iter().all(|m| m.starts_with("Shelly.Get")));
+    }
+    // Every entry runs.
+    for added in &entries {
+        let mut device = start(entry(added), nothing_heard());
+        device.online(true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_protected_device_with_https_is_opened_by_its_password() {
+    let mock = MockShelly::start(
+        MockDevice::plug()
+            .with_name("Garden plug")
+            .factory_2()
+            .with_password("right"),
+    )
+    .await
+    .unwrap();
+    let shelly = provider(&[&mock]);
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    assert!(matches!(settled(flow.as_mut()).await, FlowStep::Ask { .. }));
+    flow.answer("right").await.unwrap();
+    let FlowStep::Review { found } = flow.step().await else {
+        panic!("expected the list");
+    };
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
+    let config = entry(&entries[0]);
+    assert_eq!(config.password, Some(Password::new("right")));
+    assert_eq!(
+        config.https.map(|https| https.public_key_sha256),
+        mock.key_pin()
+    );
+    assert!(
+        mock.calls()
+            .iter()
+            .filter(|c| c.authenticated)
+            .all(|c| c.channel == "https"),
+        "the password only ever went over HTTPS"
+    );
+    assert_eq!(plain_calls(&mock), 0);
+}
+
+#[tokio::test]
+async fn a_device_that_redirects_only_some_requests_still_works() {
+    // Only `POST /rpc`: met over HTTPS when added, then HTTPS and its
+    // secure WebSocket.
+    let rpc_only = MockShelly::start(
+        MockDevice::plug()
+            .with_name("Desk lamp")
+            .redirecting(Redirect::Moved, Redirected::OnlyRpc),
+    )
+    .await
+    .unwrap();
+    // Only the WebSocket: `POST /rpc` answers plain, so it is added as a
+    // plain device and read now and then (no push channel).
+    let ws_only = MockShelly::start(
+        MockDevice::plug()
+            .with_id("shellyplusplugs-000000000002")
+            .with_name("Lamp two")
+            .redirecting(Redirect::Permanent, Redirected::OnlyWebSocket),
+    )
+    .await
+    .unwrap();
+    let shelly = provider(&[&rpc_only, &ws_only]);
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let chosen: Vec<String> = found.iter().map(|thing| thing.id.clone()).collect();
+    let entries = flow.finish(&chosen).await.unwrap();
+    let config_of = |mock: &MockShelly| {
+        entries
+            .iter()
+            .map(entry)
+            .find(|config| config.device_id.as_deref() == Some(mock.id().as_str()))
+            .expect("added")
+    };
+    let secure = config_of(&rpc_only);
+    assert!(secure.https.is_some());
+    let plain = config_of(&ws_only);
+    assert_eq!(plain.https, None);
+
+    for (config, mock) in [(secure, &rpc_only), (plain, &ws_only)] {
+        let mut device = start(config, nothing_heard());
+        device.online(true).await;
+        device
+            .run("main", Command::OnOff(OnOffCommand::On))
+            .await
+            .unwrap();
+        device.state("main", on(true)).await;
+        assert!(mock.methods().contains(&"Switch.Set".to_owned()));
+    }
+    assert!(rpc_only.calls().iter().any(|c| c.channel == "wss"));
+    assert_eq!(plain_calls(&rpc_only), 0);
+    assert!(ws_only.calls().iter().all(|c| c.channel == "http"));
+}
+
+#[tokio::test]
+async fn a_device_of_the_home_with_a_changed_key_is_never_sent_its_password() {
+    let mock = MockShelly::start(MockDevice::gateway().factory_2().with_password("right"))
+        .await
+        .unwrap();
+    let pinned = pinned_config_for(&mock, PLUG.to_vec());
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "hall", "name": "Hall", "driver": "shelly",
+            "config": {
+                "host": pinned.host, "device_id": mock.id(), "password": "right",
+                "https": pinned.https,
+                "components": [{ "type": "switch", "id": 0, "power": true }]
+            }
+        }))
+        .unwrap(),
+    ];
+    mock.change_key().unwrap();
+    let shelly = provider(&[&mock]);
+    let mut flow = shelly.begin(home.clone()).await.unwrap();
+    // Asked over HTTPS to its key only: another key answers, so nothing
+    // is asked and nothing is offered (the driver says what to do).
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    ));
+    assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+    assert_eq!(mock.redirected(), 0, "never plain HTTP");
+}
+
+#[tokio::test]
+async fn the_search_asks_a_pinned_device_of_the_home_only_over_https() {
+    let mock = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    let pinned = pinned_config_for(&mock, PLUG.to_vec());
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "desk_lamp", "name": "Desk lamp", "driver": "shelly",
+            "config": serde_json::to_value(&pinned).unwrap()
+        }))
+        .unwrap(),
+    ];
+    let mut flow = provider(&[&mock]).begin(home).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "Desk lamp");
+    assert_eq!(found[0].status, FoundStatus::AlreadyAdded);
+    assert_eq!(mock.redirected(), 0, "not even asked who it is in plain");
+    assert_eq!(plain_calls(&mock), 0);
+}
+
+#[tokio::test]
+async fn two_things_answering_as_one_device_are_not_offered() {
+    // A device that asks for HTTPS, and something on plain HTTP that
+    // claims its id (it would always answer first).
+    let real = MockShelly::start(MockDevice::plug().with_name("Garden plug").factory_2())
+        .await
+        .unwrap();
+    let impostor = MockShelly::start(MockDevice::plug().with_name("Garden plug"))
+        .await
+        .unwrap();
+    let other = MockShelly::start(MockDevice::dimmer().with_name("Hall dimmer"))
+        .await
+        .unwrap();
+    assert_eq!(real.id(), impostor.id());
+    let mut flow = provider(&[&real, &impostor, &other])
+        .begin(Vec::new())
+        .await
+        .unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let names: Vec<&str> = found.iter().map(|thing| thing.name.as_str()).collect();
+    assert_eq!(names, ["Hall dimmer"], "neither of the two is offered");
+}
+
+#[tokio::test]
+async fn an_entry_without_a_key_is_not_followed_to_something_else() {
+    // The device asks for HTTPS and its entry has no key: refused at its
+    // address, and not looked for elsewhere, where something on plain HTTP
+    // claims its id.
+    let real = MockShelly::start(MockDevice::plug().factory_2().with_password("right"))
+        .await
+        .unwrap();
+    let impostor = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut config = config_for(&real, PLUG.to_vec());
+    config.password = Some(Password::new("right"));
+    let mut device = start(config, Arc::new(Fixed(vec![heard(&impostor)])));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    while let Ok(event) = device.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BusEvent::Availability(AvailabilityChange { online: true, .. })
+            ),
+            "{event:?}"
+        );
+    }
+    assert!(impostor.calls().is_empty(), "{:?}", impostor.calls());
+    assert!(real.calls().is_empty(), "{:?}", real.calls());
+}

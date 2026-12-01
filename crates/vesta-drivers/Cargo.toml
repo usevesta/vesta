@@ -40,7 +40,8 @@ vesta-driver-matter = { path = "../drivers/vesta-driver-matter", optional = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 # A Shelly device added through the Hub's session API and switched, end to
 # end (tests/shelly_hub.rs), and a Bluetooth sensor it hears
-# (tests/shelly_blu_hub.rs): the Hub, and the driver's pretend device.
+# (tests/shelly_blu_hub.rs), and one that asks for HTTPS
+# (tests/shelly_https_hub.rs): the Hub, and the driver's pretend device.
 vesta-driver-shelly = { workspace = true, features = ["mock"] }
 # The same for a V2C charger (tests/v2c_hub.rs): its pretend charger.
 vesta-driver-v2c = { workspace = true, features = ["mock"] }
@@ -63,6 +64,10 @@ required-features = ["shelly"]
 
 [[test]]
 name = "shelly_blu_hub"
+required-features = ["shelly"]
+
+[[test]]
+name = "shelly_https_hub"
 required-features = ["shelly"]
 
 [[test]]
