@@ -1,0 +1,41 @@
+# A proof, not for merging: rs-matter as a Matter controller inside a Rust
+# process, against a virtual on/off light, on loopback only.
+# See README.md. Its own workspace, so the repository's workspace, its CI and
+# its lockfile are untouched.
+[workspace]
+
+[package]
+name = "matter-light-proof"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "virtual-light"
+path = "src/bin/virtual_light.rs"
+
+[[bin]]
+name = "controller"
+path = "src/bin/controller.rs"
+
+[dependencies]
+# Pure Rust: `rustcrypto` is the crypto backend (no OpenSSL, no mbedTLS, no C).
+rs-matter = { version = "=0.5.1", default-features = false, features = ["os", "rustcrypto", "log"] }
+async-io = "2"
+futures-lite = "2"
+log = "0.4"
+env_logger = "0.11"
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
+static_cell = "2"
+# rs-matter's timers are embassy-time's: a std time driver and a timer queue,
+# as rs-matter's own examples and tests set them up.
+embassy-time = { version = "0.5", features = ["std"] }
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
+
+[profile.release]
+# The futures of an unoptimized build are large; the proof runs either way.
+debug = false
