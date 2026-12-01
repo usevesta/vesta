@@ -366,20 +366,28 @@ app" → **"Shelly BLU"** (`blu::BluPairing`, `src/blu/pairing.rs`) pairs a new 
 device of the home, over the device's local API: no Shelly app, no account.
 
 1. **Looking.** Every Shelly device of the home that can listen (Pro, Gen3, Gen4; a Plus is never
-   asked) is asked who it is, which sensors it already has (`Shelly.GetComponents`), and then to
-   look for sensors nearby for 30 s: `BTHome.StartDeviceDiscovery`, sent on a push channel of its
-   own, because the `device_discovered` events come only that way ("notifications cannot be
-   received over HTTP"). The person presses the sensor's button meanwhile (a door sensor: opens
-   and closes the door).
-2. **The list.** Each sensor heard, once, through the device that hears it best (`rssi`):
+   asked) is asked who it is (without its password: a device answers that without one), which
+   sensors it already has (`Shelly.GetComponents`), and then to look for sensors nearby for 30 s:
+   `BTHome.StartDeviceDiscovery`, sent on a push channel of its own, because the
+   `device_discovered` events come only that way ("notifications cannot be received over HTTP").
+   That is one more of the device's six channels, for about 35 s. The person presses the sensor's
+   button meanwhile (a door sensor: opens and closes the door). **Never asked**: a device set up
+   to be watched only (`read_only`) or read now and then (`"push": false`), one saved without its
+   own id, and one that answers with another id.
+2. **The list.** Each sensor heard, once, through the device that hears it best (`rssi`), the
+   strongest first (the one being pressed is usually nearest, a neighbour's last):
    - **ready**: a known model (door/window, motion, H&T), unencrypted; or one already paired with
-     a device of the home but not in the home yet;
+     any device of the home that looked, but not in the home yet (it is then carried on with that
+     device, never paired with a second one);
    - **already here**: its address is in the home (shown with the home's name for it);
    - **not supported yet**, each with a sentence (`FoundThing.note`, English and Spanish) saying
      why and what to do: **locked with a code** ("It is locked with a code. Pair it once with the
      Shelly app, then find it here with “Shelly”."); a **button** ("VESTA cannot show its presses
      yet"); a kind VESTA does not know.
-3. **Pairing what was chosen.** `BTHome.AddDevice` on that device; then which values the sensor
+3. **Pairing what was chosen.** First, who answers at the device's address, again: minutes may
+   have passed, and nothing is written unless it is still the device chosen; every answer while
+   pairing must carry that device's id. Then `BTHome.AddDevice` on that device (the id it reports
+   for the new sensor must be a new one, 200–299); then which values the sensor
    has sent (`BTHomeDevice.GetKnownObjects`, asked again for up to 10 s while it has said nothing,
    else the values its model is documented to send); then `BTHome.AddSensor` for each value VESTA
    shows. Its entry is the same as when it is found with "Shelly" (`{ "blu": … }`), and the
@@ -387,10 +395,19 @@ device of the home, over the device's local API: no Shelly app, no account.
    which again within 2 s, and at once the first time).
 
 **Never a sensor nobody can see.** A pairing that stops halfway is undone when nothing of it
-reports yet: `BTHome.DeleteDevice`, only for a sensor this pairing added. If that fails too (the
-device stopped answering), the sensor stays paired and **pairing it again carries it on**: it is
-listed as ready, nothing is added twice, only its missing values are. A sensor already paired
-with a device (in the Shelly app, or by a pairing that stopped) is never removed.
+reports yet: `BTHome.DeleteDevice`, only for a sensor this pairing added, and only after the
+device confirms that component is the chosen sensor's (it reads which sensor is which first). If
+that fails too (the device stopped answering), the sensor stays paired and **pairing it again
+carries it on**: it is listed as ready, nothing is added twice, only its missing values are. A
+sensor already paired with a device (in the Shelly app, or by a pairing that stopped) is never
+removed. Each pairing runs as a task of its own, so one that has started always ends, undo
+included, even if the Hub stops waiting (it waits 90 s); the add starts no new pairing after 60 s,
+and the ones left are added by doing it again.
+
+**Only the pairing can send these.** The four requests carry a token (`blu::pairing::Pairs`) only
+that module can make, so the compiler keeps the rest of the crate (the device's own driver, the
+search) from ever sending them; a test also reads every other source file to catch one named by
+mistake.
 
 **Encrypted sensors are never paired here.** The device needs the sensor's key, which only
 Shelly's app can read from the sensor; VESTA never asks for it, keeps it or logs it. Such a

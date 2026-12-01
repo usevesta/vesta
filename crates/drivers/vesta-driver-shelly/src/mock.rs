@@ -173,6 +173,17 @@ impl MockDevice {
         self
     }
 
+    /// Sensor `addr` (a model of the BLU table) is already paired with it,
+    /// with none of its values added: a pairing that stopped halfway.
+    #[must_use]
+    pub fn with_paired(self, addr: &str, model_id: u16) -> Self {
+        let id = (200..300)
+            .find(|id| !self.dynamic.contains_key(&format!("bthomedevice:{id}")))
+            .unwrap_or(299);
+        let heard = (unix_now() - 60.0).round();
+        self.with_blu(id, addr, None, (model_id, ""), 100, heard)
+    }
+
     /// The nearby sensor `addr` has not said what it sends yet.
     #[must_use]
     pub fn quiet(mut self, addr: &str) -> Self {

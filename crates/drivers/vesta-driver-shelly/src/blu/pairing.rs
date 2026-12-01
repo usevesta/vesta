@@ -59,6 +59,22 @@ use crate::rpc::{Failure, Request};
 /// Opaque to the frontend; not the driver key.
 pub const PROVIDER_ID: &str = "shelly_blu_sensors";
 
+/// Proof that a request which pairs was built here: only this module can
+/// make one, so the compiler keeps every other part of the crate from
+/// sending them ([`crate::rpc::Request::pairs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pairs(());
+
+impl Pairs {
+    /// For the closed list's own tests.
+    #[cfg(test)]
+    pub(crate) const TEST: Self = Self(());
+}
+
+/// The whole add stops starting new pairings after this (the Hub waits
+/// 90 s for it); a pairing already started always ends, undo included.
+const ADD_BUDGET: Duration = Duration::from_secs(60);
+
 fn text(en: &str, es: &str) -> LocalizedText {
     LocalizedText::new(en, es)
 }
@@ -126,7 +142,9 @@ impl BluPairing {
 #[derive(Clone)]
 struct Gateway {
     address: Address,
-    id: Option<String>,
+    /// Its own id, as saved when it was added: only that device is ever
+    /// asked to look or pair.
+    id: String,
     password: Option<Password>,
 }
 
@@ -165,12 +183,18 @@ impl Home {
             let Ok(config) = ShellyConfig::from_value(&device.config) else {
                 continue;
             };
-            let Ok(address) = config.address() else {
+            // Set up to be watched only, or read now and then: never sent
+            // anything, never asked to look (a channel of its own). A
+            // hand-written entry without its id is not written to either.
+            if config.read_only || !config.push {
+                continue;
+            }
+            let (Ok(address), Some(id)) = (config.address(), config.device_id) else {
                 continue;
             };
             home.gateways.push(Gateway {
                 address,
-                id: config.device_id,
+                id,
                 password: config.password,
             });
         }
@@ -242,26 +266,36 @@ struct Looked {
     heard: Vec<Heard>,
 }
 
+/// Asks the device at `gateway`'s address who it is, without its password
+/// (a device answers that without one): nothing that merely claims its id
+/// elsewhere is sent a proof of the password.
+async fn identify(gateway: &Gateway, timing: Timing) -> Result<discovery::DeviceInfo, Failure> {
+    let http = Http::new(timing.request, None, crate::source_name())
+        .map_err(|e| Failure::Protocol(e.to_string()))?;
+    discovery::identify(&http, &gateway.address).await
+}
+
 /// One device looks for sensors nearby. `None` when it cannot listen or
 /// does not answer (logged).
 async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
-    let http = Http::new(
-        timing.request,
-        gateway.password.clone(),
-        crate::source_name(),
-    )
-    .ok()?;
-    let info = match discovery::identify(&http, &gateway.address).await {
+    // Who it is, asked without the password (answered without it).
+    let info = match identify(&gateway, timing).await {
         Ok(info) => info,
         Err(failure) => {
             tracing::info!(%failure, "a Shelly device of the home did not answer");
             return None;
         }
     };
-    if gateway.id.as_deref().is_some_and(|id| id != info.id) {
+    if info.id != gateway.id {
         tracing::warn!("another device answers at a Shelly device's address: not asked to look");
         return None;
     }
+    let http = Http::new(
+        timing.request,
+        gateway.password.clone(),
+        crate::source_name(),
+    )
+    .ok()?;
     if !can_listen(&info) {
         return None;
     }
@@ -286,7 +320,7 @@ async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
             return None;
         }
     };
-    if src.as_deref().is_some_and(|src| src != info.id) {
+    if src.as_deref() != Some(info.id.as_str()) {
         push.close().await;
         return None;
     }
@@ -295,6 +329,7 @@ async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
     match push
         .ask(Request::BluDiscover {
             duration_s: timing.look_s,
+            by: Pairs(()),
         })
         .await
     {
@@ -306,7 +341,7 @@ async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
                     break;
                 }
                 Ok(Ok(Incoming::Events { src, events })) => {
-                    if src.as_deref().is_some_and(|src| src != info.id) {
+                    if src.as_deref() != Some(info.id.as_str()) {
                         continue;
                     }
                     let mut done = false;
@@ -362,6 +397,9 @@ struct Plan {
     via_id: String,
     /// Its `bthomedevice` id there, when it is already paired with it.
     paired: Option<u16>,
+    /// The `bthomedevice` ids the device had when it looked: a new
+    /// pairing's id is never one of them.
+    known_ids: BTreeSet<u16>,
     /// The device id and name it gets in the home.
     device_id: DeviceId,
     name: String,
@@ -374,6 +412,23 @@ struct Draft {
     via: Gateway,
     via_id: String,
     paired: Option<u16>,
+    known_ids: BTreeSet<u16>,
+}
+
+/// The `bthomedevice` ids in a device's map.
+fn device_ids(map: &GatewayMap) -> BTreeSet<u16> {
+    map.devices
+        .keys()
+        .filter_map(|key| key.split_once(':')?.1.parse().ok())
+        .collect()
+}
+
+/// The `bthomedevice` id of sensor `addr` in a device's map.
+fn paired_id(map: &GatewayMap, addr: &BluAddr) -> Option<u16> {
+    map.devices
+        .iter()
+        .find(|(_, device)| &device.addr == addr)
+        .and_then(|(key, _)| key.split_once(':')?.1.parse().ok())
 }
 
 struct Candidate {
@@ -492,12 +547,11 @@ impl Flow {
         let mut seen: BTreeMap<BluAddr, Seen<'_>> = BTreeMap::new();
         for one in looked {
             for heard in &one.heard {
-                let paired = one.map.devices.iter().find_map(|(key, device)| {
-                    (device.addr == heard.addr)
-                        .then(|| key.split_once(':')?.1.parse::<u16>().ok())
-                        .flatten()
-                        .map(|id| (one, id))
-                });
+                // Paired with any device of the home that looked: carried
+                // on there, never paired a second time elsewhere.
+                let paired = looked
+                    .iter()
+                    .find_map(|other| paired_id(&other.map, &heard.addr).map(|id| (other, id)));
                 match seen.get_mut(&heard.addr) {
                     Some(known) => {
                         known.heard.encrypted |= heard.encrypted;
@@ -530,6 +584,7 @@ impl Flow {
             status: FoundStatus,
             note: Option<LocalizedText>,
             plan: Option<Draft>,
+            rssi: i64,
         }
         let mut listed: Vec<Listed> = Vec::new();
         for (addr, one) in seen {
@@ -541,6 +596,7 @@ impl Flow {
                     status: FoundStatus::AlreadyAdded,
                     note: None,
                     plan: None,
+                    rssi: one.heard.rssi,
                 }
             } else if one.heard.encrypted && one.paired.is_none() {
                 Listed {
@@ -548,6 +604,7 @@ impl Flow {
                     status: FoundStatus::Unsupported,
                     note: Some(locked()),
                     plan: None,
+                    rssi: one.heard.rssi,
                 }
             } else if documented.is_some_and(|model| model.objects.is_empty()) {
                 Listed {
@@ -555,6 +612,7 @@ impl Flow {
                     status: FoundStatus::Unsupported,
                     note: Some(a_button()),
                     plan: None,
+                    rssi: one.heard.rssi,
                 }
             } else if documented.is_none() && one.paired.is_none() {
                 Listed {
@@ -562,6 +620,7 @@ impl Flow {
                     status: FoundStatus::Unsupported,
                     note: Some(unknown_kind()),
                     plan: None,
+                    rssi: one.heard.rssi,
                 }
             } else {
                 let (via, paired) = match one.paired {
@@ -578,12 +637,20 @@ impl Flow {
                         via: via.gateway.clone(),
                         via_id: via.id.clone(),
                         paired,
+                        known_ids: device_ids(&via.map),
                     }),
+                    rssi: one.heard.rssi,
                 }
             };
             listed.push(item);
         }
-        listed.sort_by_key(|item| item.name.to_lowercase());
+        // The strongest first: the one being pressed is usually nearest;
+        // a neighbour's is usually last.
+        listed.sort_by(|a, b| {
+            b.rssi
+                .cmp(&a.rssi)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         let mut taken = self.home.ids.clone();
         let mut candidates = Vec::with_capacity(listed.len());
         for (index, item) in listed.into_iter().enumerate() {
@@ -596,6 +663,7 @@ impl Flow {
                     via: draft.via,
                     via_id: draft.via_id,
                     paired: draft.paired,
+                    known_ids: draft.known_ids,
                     device_id,
                     name: item.name.clone(),
                 })
@@ -697,6 +765,18 @@ impl From<Failure> for Stopped {
     }
 }
 
+/// Sends `request` to the device of `plan`, and takes its answer only from
+/// that device (every answer during a pairing must say who it is).
+async fn call(http: &Http, plan: &Plan, request: Request) -> Result<Value, Failure> {
+    let answer = http.call(&plan.via.address, request).await?;
+    if answer.src.as_deref() != Some(plan.via_id.as_str()) {
+        return Err(Failure::Protocol(
+            "a different device answers at this address".to_owned(),
+        ));
+    }
+    Ok(answer.result)
+}
+
 /// Adds the values VESTA shows of the sensor paired as `bthomedevice:<id>`;
 /// returns the parts it reports.
 async fn add_values(
@@ -705,13 +785,12 @@ async fn add_values(
     id: u16,
     timing: Timing,
 ) -> Result<Vec<Part>, Stopped> {
-    let address = &plan.via.address;
     // What it has sent so far: a sensor just paired may need a moment (or
     // another press of its button).
     let deadline = Instant::now() + timing.objects_within;
     let known = loop {
-        let answer = http.call(address, Request::BluKnownObjects { id }).await?;
-        let known = known_objects(&answer.result);
+        let result = call(http, plan, Request::BluKnownObjects { id }).await?;
+        let known = known_objects(&result);
         if known.iter().any(|o| senses(o.obj_id).is_some()) || Instant::now() >= deadline {
             break known;
         }
@@ -744,16 +823,17 @@ async fn add_values(
         );
     }
     for (obj_id, idx) in wanted {
-        if let Err(failure) = http
-            .call(
-                address,
-                Request::BluAddSensor {
-                    addr: plan.addr.bytes(),
-                    obj_id,
-                    idx,
-                },
-            )
-            .await
+        if let Err(failure) = call(
+            http,
+            plan,
+            Request::BluAddSensor {
+                addr: plan.addr.bytes(),
+                obj_id,
+                idx,
+                by: Pairs(()),
+            },
+        )
+        .await
         {
             return Err(Stopped {
                 failure,
@@ -770,38 +850,50 @@ async fn add_values(
 
 /// Pairs one sensor (or carries on a pairing that stopped halfway), and
 /// writes its entry.
-async fn pair(plan: &Plan, timing: Timing) -> Result<DeviceConfig, Failure> {
+async fn pair(plan: Plan, timing: Timing) -> Result<DeviceConfig, Failure> {
+    // Minutes may have passed since it looked: the device at the address
+    // must still be the one chosen before anything is written to it.
+    let gateway = Gateway {
+        address: plan.via.address.clone(),
+        id: plan.via_id.clone(),
+        password: None,
+    };
+    if identify(&gateway, timing).await?.id != plan.via_id {
+        return Err(Failure::Protocol(
+            "a different device answers at this address".to_owned(),
+        ));
+    }
     let http = Http::new(
         timing.request,
         plan.via.password.clone(),
         crate::source_name(),
     )
     .map_err(|e| Failure::Protocol(e.to_string()))?;
-    let address = &plan.via.address;
     let (id, ours) = match plan.paired {
         Some(id) => (id, false),
         None => {
-            let answer = http
-                .call(
-                    address,
-                    Request::BluAddDevice {
-                        addr: plan.addr.bytes(),
-                    },
-                )
-                .await?;
-            if answer.src.as_deref().is_some_and(|src| src != plan.via_id) {
-                return Err(Failure::Protocol(
-                    "a different device answers at this address".to_owned(),
-                ));
-            }
-            let id = added(&answer.result, "bthomedevice").ok_or_else(|| {
-                Failure::Protocol("the device did not say what it added".to_owned())
-            })?;
+            let result = call(
+                &http,
+                &plan,
+                Request::BluAddDevice {
+                    addr: plan.addr.bytes(),
+                    by: Pairs(()),
+                },
+            )
+            .await?;
+            // A new component: in the dynamic range, and not one the device
+            // already had (else it is not this pairing's, and is never
+            // undone).
+            let id = added(&result, "bthomedevice")
+                .filter(|id| (200..=299).contains(id) && !plan.known_ids.contains(id))
+                .ok_or_else(|| {
+                    Failure::Protocol("the device did not say what it added".to_owned())
+                })?;
             tracing::info!("a Bluetooth sensor was paired with a Shelly device");
             (id, true)
         }
     };
-    match add_values(&http, plan, id, timing).await {
+    match add_values(&http, &plan, id, timing).await {
         Ok(parts) => {
             let entry = BluEntry {
                 blu: BluConfig {
@@ -827,17 +919,38 @@ async fn pair(plan: &Plan, timing: Timing) -> Result<DeviceConfig, Failure> {
         }
         Err(stopped) => {
             if ours && !stopped.reporting {
-                // Undone: no sensor is left that nobody can see.
-                match http.call(address, Request::BluDeleteDevice { id }).await {
-                    Ok(_) => tracing::info!("a pairing that stopped halfway was undone"),
-                    Err(failure) => tracing::warn!(
-                        %failure,
-                        "a pairing that stopped halfway could not be undone; pairing it again carries it on"
-                    ),
-                }
+                undo(&http, &plan, id, timing).await;
             }
             Err(stopped.failure)
         }
+    }
+}
+
+/// Undoes this pairing's `bthomedevice:<id>`, once the device confirms it
+/// is the chosen sensor's: no sensor is left that nobody can see, and no
+/// other is ever removed.
+async fn undo(http: &Http, plan: &Plan, id: u16, timing: Timing) {
+    let key = format!("bthomedevice:{id}");
+    let ours = read_map(
+        http,
+        &plan.via.address,
+        Some(&plan.via_id),
+        timing.request * 2,
+    )
+    .await
+    .is_ok_and(|map| map.devices.get(&key).is_some_and(|d| d.addr == plan.addr));
+    if !ours {
+        tracing::warn!(
+            "a pairing that stopped halfway was left as it was: the device did not confirm it"
+        );
+        return;
+    }
+    match call(http, plan, Request::BluDeleteDevice { id, by: Pairs(()) }).await {
+        Ok(_) => tracing::info!("a pairing that stopped halfway was undone"),
+        Err(failure) => tracing::warn!(
+            %failure,
+            "a pairing that stopped halfway could not be undone; pairing it again carries it on"
+        ),
     }
 }
 
@@ -873,13 +986,24 @@ impl AccountFlow for Flow {
             .filter_map(|c| c.plan.clone())
             .collect();
         self.stage = Stage::Failed(AccountFailure::Gone);
+        let started = Instant::now();
         let mut configs = Vec::new();
-        for plan in &plans {
-            match pair(plan, self.timing).await {
-                Ok(config) => configs.push(config),
-                Err(failure) => {
+        for (index, plan) in plans.iter().enumerate() {
+            if started.elapsed() >= ADD_BUDGET {
+                tracing::warn!(
+                    left = plans.len() - index,
+                    "no time left to pair the other Bluetooth sensors; pairing them again adds them"
+                );
+                break;
+            }
+            // Its own task: a pairing once started always ends (its undo
+            // included), even if the Hub stops waiting for this one.
+            match tokio::spawn(pair(plan.clone(), self.timing)).await {
+                Ok(Ok(config)) => configs.push(config),
+                Ok(Err(failure)) => {
                     tracing::warn!(%failure, "a Bluetooth sensor could not be paired");
                 }
+                Err(_) => tracing::warn!("a Bluetooth sensor's pairing stopped"),
             }
         }
         if configs.is_empty() && !plans.is_empty() {

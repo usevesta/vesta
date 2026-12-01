@@ -1430,18 +1430,19 @@ async fn pairs_a_new_sensor_with_a_device_of_the_home() {
     assert_eq!(
         shown,
         [
+            // The strongest first.
+            ("Shelly BLU HT", FoundStatus::Ready, false),
             // Locked with a code: not paired here, with words to act on.
             ("Shelly BLU DoorWindow", FoundStatus::Unsupported, true),
-            ("Shelly BLU HT", FoundStatus::Ready, false),
         ]
     );
-    let note = found[0].note.as_ref().unwrap();
+    let note = found[1].note.as_ref().unwrap();
     assert!(
         note.en.contains("Shelly app") && note.es.contains("app Shelly"),
         "{note:?}"
     );
 
-    let entries = flow.finish(&[found[1].id.clone()]).await.unwrap();
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
     assert_eq!(entries.len(), 1);
     let ht = &entries[0];
     assert_eq!(ht.id, "shelly_blu_ht");
@@ -1566,7 +1567,8 @@ async fn a_sensor_that_has_not_spoken_yet_gets_its_documented_values() {
         .await
         .unwrap();
     let found = review(flow.as_mut()).await;
-    let entries = flow.finish(&[found[1].id.clone()]).await.unwrap();
+    assert_eq!(found[0].name, "Shelly BLU HT");
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(mock.blu_values(crate::mock::NEW_HT), [0x2E, 0x45]);
     assert!(
@@ -1603,4 +1605,86 @@ async fn nothing_in_the_home_can_listen() {
         }
     );
     assert_eq!(plug.methods(), ["Shelly.GetDeviceInfo"]);
+}
+
+#[tokio::test]
+async fn a_device_watched_only_or_read_now_and_then_is_never_asked() {
+    let mock = MockShelly::start(MockDevice::gateway_with_new_sensors())
+        .await
+        .unwrap();
+    let pairing = crate::blu::pairing::quick();
+    for (key, value) in [("read_only", json!(true)), ("push", json!(false))] {
+        let mut entry = gateway_entry(&mock, None);
+        entry.config[key] = value;
+        let mut flow = pairing.begin(vec![entry]).await.unwrap();
+        assert_eq!(
+            settled(flow.as_mut()).await,
+            FlowStep::Failed {
+                reason: AccountFailure::NothingFound
+            },
+            "{key}"
+        );
+    }
+    // Nor one saved without its own id.
+    let mut entry = gateway_entry(&mock, None);
+    entry.config.as_object_mut().unwrap().remove("device_id");
+    let mut flow = pairing.begin(vec![entry]).await.unwrap();
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed { .. }
+    ));
+    assert!(mock.methods().is_empty(), "{:?}", mock.methods());
+}
+
+#[tokio::test]
+async fn nothing_is_written_to_another_device_at_the_address() {
+    let mock = MockShelly::start(MockDevice::gateway_with_new_sensors())
+        .await
+        .unwrap();
+    let mut flow = crate::blu::pairing::quick()
+        .begin(vec![gateway_entry(&mock, None)])
+        .await
+        .unwrap();
+    let found = review(flow.as_mut()).await;
+    // Another device took the address while the person chose.
+    mock.replace_with("shelly1pmminig3-000000000009");
+    assert_eq!(
+        flow.finish(&[found[0].id.clone()]).await,
+        Err(AccountFailure::Other)
+    );
+    assert!(!mock.methods().iter().any(|m| m == "BTHome.AddDevice"));
+}
+
+#[tokio::test]
+async fn a_sensor_paired_with_one_device_is_carried_on_there() {
+    // The first device already has the H&T (a pairing that stopped); the
+    // second hears it better.
+    let first = MockShelly::start(
+        MockDevice::gateway_with_new_sensors().with_paired(crate::mock::NEW_HT, 0x0003),
+    )
+    .await
+    .unwrap();
+    let second = MockShelly::start(
+        MockDevice::gateway()
+            .with_id("shelly1pmminig3-000000000002")
+            .with_nearby(crate::mock::NEW_HT, 0x0003, "SBHT-003C", -40, false),
+    )
+    .await
+    .unwrap();
+    let mut second_entry = gateway_entry(&second, None);
+    second_entry.id = DeviceId::new("kitchen_switch").unwrap();
+    let mut flow = crate::blu::pairing::quick()
+        .begin(vec![gateway_entry(&first, None), second_entry])
+        .await
+        .unwrap();
+    let found = review(flow.as_mut()).await;
+    let ht = found
+        .iter()
+        .find(|thing| thing.name == "Shelly BLU HT")
+        .unwrap();
+    assert_eq!(ht.status, FoundStatus::Ready);
+    let entries = flow.finish(std::slice::from_ref(&ht.id)).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(first.blu_values(crate::mock::NEW_HT), [0x2E, 0x45]);
+    assert!(!second.has_blu(crate::mock::NEW_HT), "never paired twice");
 }

@@ -34,6 +34,8 @@
 use serde_json::{Map, Value, json};
 use vesta_core::DriverError;
 
+use crate::blu::pairing::Pairs;
+
 /// Every request VESTA sends to a Shelly device.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Request {
@@ -75,23 +77,28 @@ pub(crate) enum Request {
     /// Bluetooth sensors nearby for `duration_s` seconds and tells each one
     /// it hears (`device_discovered`) on the push channel. Only when the
     /// household asks to add a new sensor.
-    BluDiscover { duration_s: u8 },
+    BluDiscover { duration_s: u8, by: Pairs },
     /// `BTHome.AddDevice { config: { addr } }`: pairs the sensor `addr`
     /// with the device (a new `bthomedevice` component). Only for a sensor
     /// the household chose.
-    BluAddDevice { addr: [u8; 6] },
+    BluAddDevice { addr: [u8; 6], by: Pairs },
     /// `BTHomeDevice.GetKnownObjects { id }`: which values a paired sensor
     /// has sent so far (reads only).
     BluKnownObjects { id: u16 },
     /// `BTHome.AddSensor { config: { addr, obj_id, idx } }`: one value of a
     /// paired sensor that VESTA shows (open or closed, movement,
     /// temperature, humidity), so the device reports it.
-    BluAddSensor { addr: [u8; 6], obj_id: u8, idx: u8 },
+    BluAddSensor {
+        addr: [u8; 6],
+        obj_id: u8,
+        idx: u8,
+        by: Pairs,
+    },
     /// `BTHome.DeleteDevice { id }`: undoes a pairing of VESTA's own that
     /// stopped before the sensor could report anything, so no sensor is
     /// left that nobody can see. Never for a sensor VESTA did not add in
     /// the same pairing.
-    BluDeleteDevice { id: u16 },
+    BluDeleteDevice { id: u16, by: Pairs },
 }
 
 /// `aa:bb:cc:dd:ee:ff`.
@@ -207,12 +214,16 @@ impl Request {
                 Some(Value::Object(params))
             }
             Self::CoverGoToPosition { id, pos } => Some(json!({ "id": id, "pos": pos })),
-            Self::BluDiscover { duration_s } => Some(json!({ "duration": duration_s })),
-            Self::BluAddDevice { addr } => Some(json!({ "config": { "addr": addr_text(addr) } })),
-            Self::BluKnownObjects { id } | Self::BluDeleteDevice { id } => {
+            Self::BluDiscover { duration_s, .. } => Some(json!({ "duration": duration_s })),
+            Self::BluAddDevice { addr, .. } => {
+                Some(json!({ "config": { "addr": addr_text(addr) } }))
+            }
+            Self::BluKnownObjects { id } | Self::BluDeleteDevice { id, .. } => {
                 Some(json!({ "id": id }))
             }
-            Self::BluAddSensor { addr, obj_id, idx } => Some(json!({
+            Self::BluAddSensor {
+                addr, obj_id, idx, ..
+            } => Some(json!({
                 "config": { "addr": addr_text(addr), "obj_id": obj_id, "idx": idx }
             })),
         }
@@ -336,17 +347,25 @@ mod tests {
             Request::CoverClose { id: 0 },
             Request::CoverStop { id: 0 },
             Request::CoverGoToPosition { id: 0, pos: 50 },
-            Request::BluDiscover { duration_s: 30 },
+            Request::BluDiscover {
+                duration_s: 30,
+                by: Pairs::TEST,
+            },
             Request::BluAddDevice {
                 addr: [0, 0, 0x5e, 0, 0x53, 1],
+                by: Pairs::TEST,
             },
             Request::BluKnownObjects { id: 200 },
             Request::BluAddSensor {
                 addr: [0, 0, 0x5e, 0, 0x53, 1],
                 obj_id: 45,
                 idx: 0,
+                by: Pairs::TEST,
             },
-            Request::BluDeleteDevice { id: 200 },
+            Request::BluDeleteDevice {
+                id: 200,
+                by: Pairs::TEST,
+            },
         ]
     }
 
@@ -413,7 +432,8 @@ mod tests {
     }
 
     /// Only the panel's pairing (`blu/pairing.rs`) builds a request that
-    /// pairs: no other file of the crate names one.
+    /// pairs. The compiler enforces it (they carry `Pairs`, which only that
+    /// module can make); this also catches one named elsewhere by mistake.
     #[test]
     fn only_the_pairing_flow_pairs() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -456,24 +476,37 @@ mod tests {
     fn pairing_frames_like_the_documented_ones() {
         let addr = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x2a];
         assert_eq!(
-            Request::BluDiscover { duration_s: 25 }.params(),
+            Request::BluDiscover {
+                duration_s: 25,
+                by: Pairs::TEST
+            }
+            .params(),
             Some(json!({ "duration": 25 }))
         );
         assert_eq!(
-            Request::BluAddDevice { addr }.params(),
+            Request::BluAddDevice {
+                addr,
+                by: Pairs::TEST
+            }
+            .params(),
             Some(json!({ "config": { "addr": "00:00:5e:00:53:2a" } }))
         );
         assert_eq!(
             Request::BluAddSensor {
                 addr,
                 obj_id: 2,
-                idx: 3
+                idx: 3,
+                by: Pairs::TEST
             }
             .params(),
             Some(json!({ "config": { "addr": "00:00:5e:00:53:2a", "obj_id": 2, "idx": 3 } }))
         );
         assert_eq!(
-            Request::BluDeleteDevice { id: 200 }.params(),
+            Request::BluDeleteDevice {
+                id: 200,
+                by: Pairs::TEST
+            }
+            .params(),
             Some(json!({ "id": 200 }))
         );
         assert_eq!(

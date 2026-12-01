@@ -326,10 +326,20 @@ async fn a_new_sensor_is_paired_from_the_panel_and_heard() {
     let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws"))
         .await
         .unwrap();
-    until(&mut ws, |m| {
-        matches!(m, ServerMessage::Availability(change) if change.device_id == "hall_switch" && change.online)
-    })
-    .await;
+    // Online already in the first snapshot, or a moment later.
+    let ServerMessage::Snapshot(first) = recv(&mut ws).await else {
+        panic!("expected a snapshot first");
+    };
+    if !first
+        .devices
+        .iter()
+        .any(|d| d.id == "hall_switch" && d.online)
+    {
+        until(&mut ws, |m| {
+            matches!(m, ServerMessage::Availability(change) if change.device_id == "hall_switch" && change.online)
+        })
+        .await;
+    }
 
     let session = panel
         .session(
@@ -360,8 +370,8 @@ async fn a_new_sensor_is_paired_from_the_panel_and_heard() {
     assert_eq!(
         listed,
         [
-            ("Shelly BLU DoorWindow", FoundStatus::Unsupported, true),
             ("Shelly BLU HT", FoundStatus::Ready, false),
+            ("Shelly BLU DoorWindow", FoundStatus::Unsupported, true),
         ]
     );
 
@@ -369,7 +379,7 @@ async fn a_new_sensor_is_paired_from_the_panel_and_heard() {
         .session(
             Method::POST,
             &format!("/api/v1/account-sessions/{id}/add"),
-            Some(json!({ "things": [found[1].id] })),
+            Some(json!({ "things": [found[0].id] })),
         )
         .await;
     assert_eq!(done.step, AccountStep::Done { added: 1 });
