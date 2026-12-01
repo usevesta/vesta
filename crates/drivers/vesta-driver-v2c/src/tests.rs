@@ -150,12 +150,29 @@ fn charger_ep() -> EndpointId {
     EndpointId::new("charger").unwrap()
 }
 
-/// A port nobody listens on.
+/// A port nobody listens on, so connecting is refused at once, and that no
+/// test's mock charger can be given. Mocks bind `127.0.0.1:0`, so the
+/// system picks their ports from its range for that (from 32768 on Linux,
+/// 49152 on macOS); this picks one below it, free when chosen. A port the
+/// system picked and freed again could be handed to another test's mock
+/// starting meanwhile (tests run in parallel), which then answered at the
+/// "dead" address: `does_not_look_elsewhere_without_knowing_the_charger`
+/// failed now and then.
 pub(crate) async fn dead_host() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr.to_string()
+    const FIRST: usize = 20_000;
+    const SPAN: usize = 10_000;
+    // Another test run on this machine at the same time starts elsewhere.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let offset = std::process::id() as usize;
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(FIRST + (offset + n) % SPAN).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr.to_string();
+        }
+    }
+    panic!("no free port below the system's range for 127.0.0.1:0");
 }
 
 // ---------------------------------------------------------------------------
