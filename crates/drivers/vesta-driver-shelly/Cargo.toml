@@ -10,20 +10,27 @@ publish.workspace = true
 [features]
 # A pretend Shelly device on loopback (`mock`), for tests outside this crate
 # and the `mock_shelly` example. Never part of a hub.
-mock = ["dep:axum"]
+mock = ["dep:axum", "dep:rcgen"]
 
 [dependencies]
 axum = { workspace = true, optional = true, features = ["http1", "json", "tokio", "ws"] }
+# The pin of a device's HTTPS key, as text (RFC 7469's base64 form).
+base64.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
 # The client nonce of the device's digest authentication.
 getrandom.workspace = true
 # Finding the devices on the home network (they announce `_shelly._tcp`).
 mdns-sd.workspace = true
-# Plain HTTP on the LAN: the devices' RPC endpoint (`POST /rpc`). The
-# library still wants a TLS set-up once another driver turns rustls on in
-# the same build (`rustls-no-provider`): it gets one that trusts nothing, so
-# no https:// address could ever be reached (see `src/http.rs`).
+# A pretend device's own HTTPS certificate (feature `mock` and tests only;
+# already in the build through iroh's relay).
+rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }
+# The devices' RPC endpoint (`POST /rpc`) on the LAN: plain HTTP, or HTTPS
+# for the devices that ask for it, with the rustls set-up of `src/tls.rs`
+# (`rustls-no-provider`: the ring provider is chosen there).
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
+# TLS for the devices that ask for HTTPS: the handshake and its signature
+# checks are rustls' own (ring), and the device's certificate is checked
+# against the key pinned when it was added (`src/tls.rs`).
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,13 +38,18 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
-# The devices' push channel: their WebSocket at `ws://<device>/rpc`.
+# The secure push channel (`wss://`) over the same rustls set-up; already in
+# the build through reqwest. ring, never aws-lc.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The devices' push channel: their WebSocket at `ws://<device>/rpc`, or
+# `wss://` over tokio-rustls.
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 vesta-core.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio", "ws"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # `io-std`, `io-util`: the `mock_shelly` example reads what to make its
 # pretend sensors say from the terminal.
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }

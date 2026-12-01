@@ -7,7 +7,8 @@
 //! ([`model`] has the table). The driver:
 //!
 //! - **reads** the device's state from its push channel, the WebSocket at
-//!   `ws://<device>/rpc` ([`push`]): the full status once, then what
+//!   `ws://<device>/rpc` ([`push`]; `wss://` for a device that asked for
+//!   HTTPS): the full status once, then what
 //!   changes (`NotifyStatus`), and the full status again every 30 s to
 //!   check the channel still works. While the channel is down (or with
 //!   `"push": false`) it polls `Shelly.GetStatus` over HTTP ([`http`])
@@ -23,6 +24,10 @@
 //! - **signs in** to a device with a password the documented way (digest
 //!   authentication, [`digest`]); the password lives in the device's
 //!   config only and is never logged.
+//! - **speaks HTTPS** to a device that asked for it when it was added
+//!   (factory firmware 2.0.0 and later redirect plain HTTP to HTTPS), to
+//!   the key it showed then and to no other ([`tls`]); never plain HTTP to
+//!   it again.
 //! - **follows** the device when its address changes: after a minute
 //!   without answers it looks for it by its id on the home network
 //!   ([`discovery`]).
@@ -62,6 +67,7 @@ mod push;
 mod rpc;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,9 +84,9 @@ use vesta_core::{
 
 pub use crate::account::ShellyDevices;
 use crate::blu::{BluDriver, Hearing};
-use crate::config::Address;
+use crate::config::{Address, Route};
 pub use crate::config::{
-    Component, DEFAULT_POLL_INTERVAL_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_COMPONENTS,
+    Component, DEFAULT_POLL_INTERVAL_MS, DEFAULT_REQUEST_TIMEOUT_MS, Https, MAX_COMPONENTS,
     MAX_POLL_INTERVAL_MS, MAX_REQUEST_TIMEOUT_MS, MIN_POLL_INTERVAL_MS, MIN_REQUEST_TIMEOUT_MS,
     Password, ShellyConfig,
 };
@@ -88,6 +94,7 @@ use crate::discovery::{Finder, Mdns};
 use crate::http::Http;
 use crate::push::{Incoming, Push};
 use crate::rpc::{Failure, Request};
+pub use crate::tls::{InvalidKeyPin, KeyPin};
 
 /// The `driver` key of Shelly devices in `config.json`.
 pub const DRIVER: &str = "shelly";
@@ -310,6 +317,15 @@ impl ShellyDriver {
             .clone()
     }
 
+    /// How the device is reached now: its address, and HTTPS to its pinned
+    /// key when its entry has one (never plain HTTP then).
+    fn route(&self) -> Route {
+        Route {
+            address: self.address(),
+            https: self.config.https,
+        }
+    }
+
     fn known_id(&self) -> Option<String> {
         lock(&self.known_id).clone()
     }
@@ -476,7 +492,7 @@ impl ShellyDriver {
             let id = self.known_id();
             // Bounded: commands wait for the same connection meanwhile.
             let limit = self.timing.request_timeout.saturating_mul(2);
-            match blu::read_map(&self.http, &self.address(), id.as_deref(), limit).await {
+            match blu::read_map(&self.http, &self.route(), id.as_deref(), limit).await {
                 Ok(map) => {
                     tracing::debug!(
                         sensors = map.devices.len(),
@@ -513,6 +529,13 @@ impl ShellyDriver {
     ) -> Result<(), DriverError> {
         watch.failures = watch.failures.saturating_add(1);
         watch.failing_since.get_or_insert_with(Instant::now);
+        if watch.failures == 1
+            && matches!(failure, Failure::KeyChanged | Failure::AsksForHttps { .. })
+        {
+            // Not a device that is away: one the home will not talk to
+            // until a person adds it again. Said once per streak.
+            tracing::warn!(%failure, "the Shelly device is not used");
+        }
         if watch.online && watch.failures >= self.timing.offline_after {
             watch.online = false;
             watch.published.clear();
@@ -530,7 +553,7 @@ impl ShellyDriver {
 
     /// One reading over HTTP.
     async fn read(&self) -> Result<Map<String, Value>, Failure> {
-        let answer = self.http.call(&self.address(), Request::GetStatus).await?;
+        let answer = self.http.call(&self.route(), Request::GetStatus).await?;
         self.accept(answer.src.as_deref())?;
         match answer.result {
             Value::Object(status) => Ok(status),
@@ -547,7 +570,7 @@ impl ShellyDriver {
         refresh: &mut mpsc::Receiver<Refresh>,
     ) -> Result<(), DriverError> {
         let opened = Push::open(
-            &self.address(),
+            &self.route(),
             self.src.clone(),
             self.config.password.clone(),
             self.timing.request_timeout,
@@ -670,7 +693,9 @@ impl ShellyDriver {
             devices = heard.len(),
             "the Shelly device does not answer; looking for it on the home network"
         );
-        match discovery::find_again(heard, &id, self.timing.request_timeout).await {
+        match discovery::find_again(heard, &id, self.config.https, self.timing.request_timeout)
+            .await
+        {
             Some(found) => {
                 tracing::info!(from = %current, to = %found, "found the Shelly device at a new address");
                 *self.address.write().unwrap_or_else(PoisonError::into_inner) = found;
@@ -723,7 +748,7 @@ impl DeviceDriver for ShellyDriver {
         let started = Instant::now();
         let answer = timeout(
             self.timing.command_budget,
-            self.http.call(&self.address(), request),
+            self.http.call(&self.route(), request),
         )
         .await
         .map_err(|_| DriverError::Timeout)?;

@@ -1,7 +1,13 @@
-//! Plain HTTP to the device: `POST /rpc` with a whole request frame, one
-//! request at a time, a timeout on each, no proxy, no redirects, a fresh
-//! connection every time (the devices answer with `Connection: close`,
-//! "RPC Channels": "It does not support connection keepalive").
+//! HTTP to the device: `POST /rpc` with a whole request frame, one request
+//! at a time, a timeout on each, no proxy, a fresh connection every time
+//! (the devices answer with `Connection: close`, "RPC Channels": "It does
+//! not support connection keepalive").
+//!
+//! Plain HTTP, or HTTPS to the device's pinned key once it asked for it
+//! ([`crate::tls`]). Redirects are never followed: a device that answers
+//! plain HTTP with one is asking for HTTPS ([`Failure::AsksForHttps`]),
+//! and only the caller decides what to do about it. A device reached over
+//! HTTPS that shows another key is refused ([`Failure::KeyChanged`]).
 //!
 //! A device with a password answers `401` with a digest challenge; the
 //! request is sent once more with the proof, and the nonce is kept for the
@@ -12,21 +18,34 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use serde_json::Value;
 use vesta_core::DriverError;
 
-use crate::config::{Address, Password};
+use crate::config::{Password, Route};
 use crate::digest::{Challenge, Session};
 use crate::rpc::{Answer, Failure, Request, answer_of};
+use crate::tls::{self, KeyPin, Verifier};
 
 /// Longest answer read (a full status or config of the largest devices is
 /// a few tens of KiB).
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const RPC_PATH: &str = "/rpc";
 
-pub(crate) struct Http {
+/// The HTTPS client for one pinned key, and its verifier (which tells a
+/// changed key from other failures).
+struct Secure {
+    pin: KeyPin,
+    verifier: Arc<Verifier>,
     client: reqwest::Client,
+}
+
+pub(crate) struct Http {
+    /// Plain HTTP only: its TLS set-up trusts nothing.
+    plain: reqwest::Client,
+    /// Built the first time the device is reached over HTTPS.
+    secure: Mutex<Option<Secure>>,
+    timeout: Duration,
     password: Option<Password>,
     /// The device's last challenge, reused while it accepts it.
     session: Mutex<Option<Session>>,
@@ -54,9 +73,9 @@ fn request_error(error: &reqwest::Error) -> Failure {
     }
 }
 
-/// TLS that trusts no certificate. The devices speak plain HTTP; reqwest
-/// still needs a TLS set-up (and panics without one once rustls is in the
-/// build), so it gets one that can reach nothing.
+/// TLS that trusts no certificate, for the plain-HTTP client: reqwest still
+/// needs a TLS set-up (and panics without one once rustls is in the build),
+/// so it gets one that can reach nothing.
 fn no_tls() -> Result<rustls::ClientConfig, DriverError> {
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -68,33 +87,70 @@ fn no_tls() -> Result<rustls::ClientConfig, DriverError> {
     Ok(config)
 }
 
+/// What both clients share: a timeout on everything, no pool, no proxy,
+/// never a redirect.
+fn client(timeout: Duration, tls: rustls::ClientConfig) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(false)
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(2)))
+        .pool_max_idle_per_host(0)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("vesta")
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// What a redirect asks for: HTTPS (at the port of its `Location`), or
+/// something this driver does not go to.
+pub(crate) fn redirected(location: Option<&str>) -> Failure {
+    match tls::https_port(location) {
+        Some(port) => Failure::AsksForHttps { port },
+        None => Failure::Protocol("the device redirects somewhere else than HTTPS".to_owned()),
+    }
+}
+
 impl Http {
     pub(crate) fn new(
         timeout: Duration,
         password: Option<Password>,
         src: String,
     ) -> Result<Self, DriverError> {
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(no_tls()?)
-            .https_only(false)
-            .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(2)))
-            .pool_max_idle_per_host(0)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("vesta")
-            .build()
-            .map_err(|e| {
-                DriverError::InvalidConfig(format!("cannot create the HTTP client: {e}"))
-            })?;
+        let plain = client(timeout, no_tls()?).map_err(|e| {
+            DriverError::InvalidConfig(format!("cannot create the HTTP client: {e}"))
+        })?;
         Ok(Self {
-            client,
+            plain,
+            secure: Mutex::new(None),
+            timeout,
             password,
             session: Mutex::new(None),
             one_at_a_time: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             src,
         })
+    }
+
+    /// The HTTPS client for `pin` (made once per key).
+    fn secure(&self, pin: KeyPin) -> Result<(reqwest::Client, Arc<Verifier>), Failure> {
+        let mut secure = self.secure.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(made) = secure.as_ref()
+            && made.pin == pin
+        {
+            return Ok((made.client.clone(), Arc::clone(&made.verifier)));
+        }
+        let verifier = Arc::new(Verifier::pinned(pin));
+        let config = Arc::clone(&verifier).client_config()?;
+        let client = client(self.timeout, config)
+            .map_err(|e| Failure::Protocol(format!("cannot create the HTTPS client: {e}")))?;
+        *secure = Some(Secure {
+            pin,
+            verifier: Arc::clone(&verifier),
+            client: client.clone(),
+        });
+        Ok((client, verifier))
     }
 
     fn header(&self) -> Option<String> {
@@ -105,28 +161,48 @@ impl Http {
             .map(|session| session.http_header(RPC_PATH))
     }
 
-    /// Sends `request` to the device at `address` and reads its answer.
-    pub(crate) async fn call(
-        &self,
-        address: &Address,
-        request: Request,
-    ) -> Result<Answer, Failure> {
+    /// Sends `request` to the device by `route` and reads its answer.
+    pub(crate) async fn call(&self, route: &Route, request: Request) -> Result<Answer, Failure> {
         let _turn = self.one_at_a_time.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = Value::Object(request.frame(id, &self.src)).to_string();
-        let url = address.url("http", RPC_PATH);
+        let url = route.url(RPC_PATH, false);
+        let (client, verifier) = match &route.https {
+            None => (self.plain.clone(), None),
+            Some(https) => {
+                let (client, verifier) = self.secure(https.public_key_sha256)?;
+                (client, Some(verifier))
+            }
+        };
         let mut fresh_challenge = false;
         loop {
-            let mut builder = self
-                .client
+            let mut builder = client
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone());
             if let Some(header) = self.header() {
                 builder = builder.header(AUTHORIZATION, header);
             }
-            let mut response = builder.send().await.map_err(|e| request_error(&e))?;
+            if let Some(verifier) = &verifier {
+                verifier.forget();
+            }
+            let mut response = builder.send().await.map_err(|e| match &verifier {
+                Some(verifier) if verifier.mismatch() => Failure::KeyChanged,
+                _ => request_error(&e),
+            })?;
             let status = response.status();
+            if status.is_redirection() {
+                if route.https.is_some() {
+                    return Err(Failure::Protocol(
+                        "the device redirected a secure request".to_owned(),
+                    ));
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok());
+                return Err(redirected(location));
+            }
             if status == StatusCode::UNAUTHORIZED {
                 let password = self.password.as_ref().ok_or(Failure::NeedsPassword)?;
                 if fresh_challenge {
