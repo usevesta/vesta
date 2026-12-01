@@ -232,7 +232,7 @@ under `org.usevesta`: the plugins' Android namespaces and Kotlin packages are `o
 and `org.usevesta.phone` (their JNI names follow), their components, actions and queues take those
 prefixes, and the macOS and iOS keychain service is `org.usevesta.app.home-key`. Until 2026-12-01 it
 was `com.usevesta.app`, which names a domain the project does not hold; nothing had been published,
-so nothing is migrated, and `apps/tauri/src-tauri/tests/app_identifier.rs` fails if that name comes
+so nothing is migrated, and `.github/guards/the-old-app-identifier.sh` fails if that name comes
 back outside this sentence. To every system, a test build installed under the old identifier is
 another app: it stays installed next to the new one, and its home, its sealed keys and the phones
 added to it do not carry over. Remove it to start clean: on Android, `adb uninstall` with the old
