@@ -27,8 +27,10 @@ use vesta_core::pairing::PhoneRole;
 
 use crate::RandomError;
 use crate::away::{RelayList, is_global};
+// One sealing design for the phone's keys and the wall tablet's own (`seal`).
 use crate::lookup::LookupSecret;
 use crate::payload::{PairingPayload, PayloadError, is_home_network};
+pub use crate::seal::{KeySealer, KeyStoreError};
 use crate::wire::{
     ALPN_API, ALPN_PAIR, LinkInfo, MAX_INFO_BYTES, MAX_RESPONSE_BYTES, PairRequest, PairResponse,
     close,
@@ -722,15 +724,6 @@ async fn step<T>(timeout: Duration, future: impl Future<Output = T>) -> Result<T
         .map_err(|_| PairError::Unreachable)
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum KeyStoreError {
-    #[error("could not read or write this phone's key for the home")]
-    Io(#[from] std::io::Error),
-    /// The stored key is unusable: the app says "Add this phone again".
-    #[error("this phone's key for the home is damaged")]
-    Damaged,
-}
-
 /// Where this phone's per-home keys rest. One key per home, named by the
 /// home's public key.
 pub trait KeyStore: Send + Sync {
@@ -752,21 +745,6 @@ impl<K: KeyStore + ?Sized> KeyStore for Box<K> {
     fn remove(&self, hub: &EndpointId) -> Result<(), KeyStoreError> {
         (**self).remove(hub)
     }
-}
-
-/// Seals and opens this phone's per-home keys with a key that never leaves
-/// the OS keystore (on Android an AES key in the Android Keystore, which
-/// is not exported and is not in any backup). A sealed key copied to
-/// another device, or kept after the app's data was cleared, opens
-/// nothing there: the app says "Add this phone again".
-pub trait KeySealer: Send + Sync {
-    /// Seals a home key for storage. Authenticated encryption: a sealed key
-    /// that was changed does not open.
-    fn seal(&self, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError>;
-    /// Opens what [`KeySealer::seal`] made. [`KeyStoreError::Damaged`]
-    /// when it never will (the keystore's key is gone or the sealed key was
-    /// changed); [`KeyStoreError::Io`] for a failure that may pass.
-    fn open(&self, sealed: &[u8]) -> Result<[u8; 32], KeyStoreError>;
 }
 
 /// Keys as files sealed by a [`KeySealer`], one per home, in a directory of

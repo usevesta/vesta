@@ -968,4 +968,6 @@ pub fn phone_dismiss(shell: State<'_, PhoneShell>) -> Result<(), PhoneError> {
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
+mod log_search;
+#[cfg(test)]
 mod tests;

@@ -26,6 +26,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vesta_core::DriverError;
 
+use crate::tls::{self, KeyPin};
+
 /// Default time between two readings while the push channel is down.
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
 /// Never ask more often: the devices serve every request on a small chip,
@@ -143,6 +145,41 @@ impl fmt::Debug for Password {
     }
 }
 
+/// A device that asked for HTTPS when it was added: where it serves it, and
+/// its key. Every request then goes there, and only to that key; plain HTTP
+/// is never used for it again (`crate::tls`). Not a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Https {
+    /// The SHA-256 of its certificate's public key, in base64.
+    pub public_key_sha256: KeyPin,
+    /// Its HTTPS port. Default 443.
+    #[serde(
+        default = "default_https_port",
+        skip_serializing_if = "is_default_https_port"
+    )]
+    pub port: u16,
+}
+
+const fn default_https_port() -> u16 {
+    tls::DEFAULT_PORT
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_https_port(port: &u16) -> bool {
+    *port == tls::DEFAULT_PORT
+}
+
+impl Https {
+    /// At `port` (443 is the default), with the key `public_key_sha256`.
+    pub fn new(public_key_sha256: KeyPin, port: u16) -> Self {
+        Self {
+            public_key_sha256,
+            port,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShellyConfig {
@@ -159,6 +196,11 @@ pub struct ShellyConfig {
     /// access"). The user name is always `admin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Password>,
+    /// The device asked for HTTPS when it was added (factory firmware 2.0.0
+    /// and later): its port and the key it showed. With it, only HTTPS to
+    /// that key; without it, plain HTTP, as for every device before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<Https>,
     /// The parts VESTA shows.
     pub components: Vec<Component>,
     /// Monitoring only: VESTA reads the device but never sends it a
@@ -194,6 +236,7 @@ impl fmt::Debug for ShellyConfig {
             .field("host", &self.host)
             .field("device_id", &self.device_id)
             .field("password", &self.password.as_ref().map(|_| "<hidden>"))
+            .field("https", &self.https)
             .field("components", &self.components)
             .field("read_only", &self.read_only)
             .field("push", &self.push)
@@ -248,6 +291,7 @@ impl ShellyConfig {
             host: host.into(),
             device_id: None,
             password: None,
+            https: None,
             components,
             read_only: false,
             push: true,
@@ -315,6 +359,9 @@ impl ShellyConfig {
         }) {
             return invalid("password must be the one set for the device".to_owned());
         }
+        if self.https.is_some_and(|https| https.port == 0) {
+            return invalid("https.port must be a number from 1 to 65535".to_owned());
+        }
         if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&self.poll_interval_ms) {
             return invalid(format!(
                 "poll_interval_ms must be between {MIN_POLL_INTERVAL_MS} and {MAX_POLL_INTERVAL_MS}"
@@ -330,6 +377,15 @@ impl ShellyConfig {
 
     pub(crate) fn address(&self) -> Result<Address, DriverError> {
         Address::parse(&self.host)
+    }
+
+    /// How the device is reached: its address, over HTTPS to its key when
+    /// it has one (the driver, and pairing a Bluetooth sensor through it).
+    pub(crate) fn route(&self) -> Result<Route, DriverError> {
+        Ok(Route {
+            address: self.address()?,
+            https: self.https,
+        })
     }
 
     pub(crate) fn poll_interval(&self) -> Duration {
@@ -389,6 +445,42 @@ impl Address {
             format!("{scheme}://{}{path}", self.host)
         } else {
             format!("{scheme}://{}:{}{path}", self.host, self.port)
+        }
+    }
+}
+
+/// How a device is reached: plain HTTP at its address, or HTTPS at the same
+/// host, to its pinned key only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub address: Address,
+    pub https: Option<Https>,
+}
+
+impl Route {
+    /// Plain HTTP at `address` (a device not met yet, or one that never
+    /// asked for HTTPS).
+    pub(crate) fn plain(address: Address) -> Self {
+        Self {
+            address,
+            https: None,
+        }
+    }
+
+    /// `http://host[:port]path`, or `https://host[:port]path` (and `ws`,
+    /// `wss` when `websocket`).
+    pub(crate) fn url(&self, path: &str, websocket: bool) -> String {
+        match (&self.https, websocket) {
+            (None, false) => self.address.url("http", path),
+            (None, true) => self.address.url("ws", path),
+            (Some(https), websocket) => {
+                let scheme = if websocket { "wss" } else { "https" };
+                if https.port == tls::DEFAULT_PORT {
+                    format!("{scheme}://{}{path}", self.address.host)
+                } else {
+                    format!("{scheme}://{}:{}{path}", self.address.host, https.port)
+                }
+            }
         }
     }
 }
@@ -516,6 +608,48 @@ mod tests {
         }
     }
 
+    /// The pin of a key, as an entry holds it (32 bytes of 0x2a).
+    const PIN: &str = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
+
+    #[test]
+    fn a_device_that_asked_for_https() {
+        let config = ShellyConfig::from_value(&json!({
+            "host": "192.0.2.21",
+            "device_id": "shelly1pmg4-000000000001",
+            "https": { "public_key_sha256": PIN },
+            "components": [{ "type": "switch", "id": 0 }]
+        }))
+        .unwrap();
+        let https = config.https.unwrap();
+        assert_eq!(https.port, 443);
+        assert_eq!(https.public_key_sha256.to_base64(), PIN);
+        let route = config.route().unwrap();
+        assert_eq!(route.url("/rpc", false), "https://192.0.2.21/rpc");
+        assert_eq!(route.url("/rpc", true), "wss://192.0.2.21/rpc");
+        // Written back the same way, the default port left out.
+        let written = serde_json::to_value(&config).unwrap();
+        assert_eq!(written["https"], json!({ "public_key_sha256": PIN }));
+
+        let mut elsewhere = config.clone();
+        elsewhere.https = Some(Https::new(https.public_key_sha256, 8443));
+        elsewhere.host = "192.0.2.21:8080".to_owned();
+        let route = elsewhere.route().unwrap();
+        assert_eq!(route.url("/rpc", false), "https://192.0.2.21:8443/rpc");
+        assert_eq!(route.url("/rpc", true), "wss://192.0.2.21:8443/rpc");
+        assert_eq!(
+            serde_json::to_value(&elsewhere).unwrap()["https"],
+            json!({ "public_key_sha256": PIN, "port": 8443 })
+        );
+
+        // Without it: plain HTTP, as always.
+        let mut plain = config;
+        plain.https = None;
+        let route = plain.route().unwrap();
+        assert_eq!(route.url("/rpc", false), "http://192.0.2.21/rpc");
+        assert_eq!(route.url("/rpc", true), "ws://192.0.2.21/rpc");
+        assert!(serde_json::to_value(&plain).unwrap().get("https").is_none());
+    }
+
     #[test]
     fn rejects_bad_configs() {
         let switch = json!([{ "type": "switch", "id": 0 }]);
@@ -539,6 +673,12 @@ mod tests {
             json!({ "host": "192.0.2.21", "components": switch, "request_timeout_ms": 9_000 }),
             json!({ "host": "192.0.2.21", "components": switch, "local_key": "x" }),
             json!({ "host": "192.0.2.21", "components": [{ "type": "cover", "id": 0 }], "read_only": true }),
+            json!({ "host": "192.0.2.21", "components": switch, "https": {} }),
+            json!({ "host": "192.0.2.21", "components": switch, "https": { "public_key_sha256": "AAAA" } }),
+            json!({ "host": "192.0.2.21", "components": switch,
+                    "https": { "public_key_sha256": PIN, "port": 0 } }),
+            json!({ "host": "192.0.2.21", "components": switch,
+                    "https": { "public_key_sha256": PIN, "verify": false } }),
             json!("192.0.2.21"),
         ] {
             assert!(

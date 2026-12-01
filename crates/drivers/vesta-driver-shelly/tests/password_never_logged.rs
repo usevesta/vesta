@@ -1,5 +1,7 @@
 //! The device's password never reaches the log: not when it is right, not
-//! when it is wrong, not when the panel's search asks for it. Nor does a
+//! when it is wrong, not when the panel's search asks for it, over plain
+//! HTTP or over HTTPS. A device whose key changed, or that asks for HTTPS
+//! with no key noted, is said in words a person can act on. Nor does a
 //! Bluetooth sensor's encryption key, even from a device that shows it
 //! (the documentation says none does), and it never reaches the sensor's
 //! entry. Alone in its own test binary, so that every log line of every
@@ -21,7 +23,7 @@ use vesta_core::{
 use vesta_driver_shelly::blu::{BluAddr, BluConfig, BluDriver, BluPairing, Hearing, Part};
 use vesta_driver_shelly::discovery::{Finder, Heard};
 use vesta_driver_shelly::mock::{DOOR, MockDevice, MockShelly};
-use vesta_driver_shelly::{Component, Password, ShellyConfig, ShellyDevices, ShellyDriver};
+use vesta_driver_shelly::{Component, Https, Password, ShellyConfig, ShellyDevices, ShellyDriver};
 
 const SECRET: &str = "hunter2-SECRET";
 /// A sensor's AES key, as 32 hex digits ("BTHomeDevice" settings, `key`).
@@ -94,10 +96,20 @@ async fn hear_the_door(mock: &MockShelly) {
     door_task.abort();
 }
 
+/// Its entry: plain HTTP, or HTTPS to its key as it is now.
+fn https_of(mock: &MockShelly) -> Option<Https> {
+    Some(Https::new(mock.key_pin()?, mock.https_port()?))
+}
+
 async fn run_for_a_while(mock: &MockShelly, password: Option<&str>) {
+    run_pinned(mock, password, https_of(mock)).await;
+}
+
+async fn run_pinned(mock: &MockShelly, password: Option<&str>, https: Option<Https>) {
     let mut config = ShellyConfig::new(mock.host(), vec![Component::Switch { id: 0, power: true }]);
     config.device_id = Some(mock.id());
     config.password = password.map(Password::new);
+    config.https = https;
     config.rediscover = false;
     config.poll_interval_ms = 1_000;
     config.request_timeout_ms = 500;
@@ -215,6 +227,54 @@ async fn the_password_is_never_logged() {
         "the device's own entry keeps its password"
     );
 
+    // The same over HTTPS: a device from the factory with 2.0.0, found by
+    // the search, then run with the right password, a wrong one, none.
+    let secure = MockShelly::start(MockDevice::plug().factory_2().with_password(SECRET))
+        .await
+        .unwrap();
+    let shelly = ShellyDevices::with_finder(Arc::new(Fixed(vec![Heard {
+        ip: std::net::Ipv4Addr::LOCALHOST,
+        port: secure.addr().port(),
+    }])))
+    .with_waits(Duration::from_millis(10), Duration::from_millis(500));
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    let mut step = flow.step().await;
+    while matches!(step, FlowStep::Working { .. }) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        step = flow.step().await;
+    }
+    assert!(matches!(step, FlowStep::Ask { .. }), "{step:?}");
+    assert!(flow.answer("wrong-SECRET-guess").await.is_err());
+    flow.answer(SECRET).await.unwrap();
+    let FlowStep::Review { found } = flow.step().await else {
+        panic!("expected the list");
+    };
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
+    tracing::info!(?entries, "added over HTTPS");
+    run_for_a_while(&secure, Some(SECRET)).await;
+    run_for_a_while(&secure, Some("wrong-SECRET-guess")).await;
+    // Its key changes: refused, in words.
+    let noted = https_of(&secure);
+    secure.change_key().unwrap();
+    run_pinned(&secure, Some("wrong-SECRET-guess"), noted).await;
+    // A device that asks for HTTPS, with an entry that has no key for it.
+    let unnoted = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    let mut config = ShellyConfig::new(
+        unnoted.host(),
+        vec![Component::Switch { id: 0, power: true }],
+    );
+    config.device_id = Some(unnoted.id());
+    config.request_timeout_ms = 500;
+    let driver = Arc::new(ShellyDriver::new(config).unwrap());
+    let (tx, _events) = mpsc::channel(64);
+    let sink = EventSink::new(DeviceId::new("unnoted").unwrap(), tx);
+    let looping = Arc::clone(&driver);
+    let task = tokio::spawn(async move { looping.run(sink).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    task.abort();
+
     // Pairing a new sensor through a protected device (looking for it on
     // a push channel of its own, then adding it over HTTP).
     let nearby = MockShelly::start(MockDevice::gateway_with_new_sensors().with_password(SECRET))
@@ -247,6 +307,10 @@ async fn the_password_is_never_logged() {
 
     let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     for expected in [
+        "added over HTTPS",
+        "another key than the one noted when it was added",
+        "asks for a secure connection and the home has no key noted for it",
+        "remove it from the home and add it again from the panel",
         "the Shelly device answers",
         "did not accept the password",
         "has a password and none is set",

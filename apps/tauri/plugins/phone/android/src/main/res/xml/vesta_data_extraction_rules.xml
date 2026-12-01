@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12 and later (`android:dataExtractionRules`, AndroidManifest.xml):
+  nothing of this app leaves the device, neither to Google's cloud backup
+  nor to another device in a transfer. `android:allowBackup="false"` already
+  stops cloud backup, and every backup on Android 11 and earlier, but on
+  some makers' devices not a device-to-device transfer. Every private
+  folder Android can copy is excluded in both, the device-protected ones
+  included (Android's "Back up user data with Auto Backup":
+  https://developer.android.com/identity/data/autobackup).
+
+  Why nothing at all: what VESTA keeps is the home (its key, its phones,
+  devices' passwords, the settings PIN's record) or a phone's homes, and a
+  copy without the Keystore's keys, which never leave the device, opens
+  nothing. See pairing.md, "Data at rest".
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

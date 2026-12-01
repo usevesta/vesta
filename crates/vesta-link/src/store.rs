@@ -5,7 +5,10 @@
 //!   by invitation, who invited it. No pairing secret is ever written.
 //! - `invitations.json`: the open invitations (`host/invites.rs`).
 //! - `identity.key`: the home's secret key (32 raw bytes), made on first
-//!   start.
+//!   start; or, where the app has an OS keystore to seal it with (the
+//!   Android wall tablet), `identity.sealed`: the same key sealed by a key
+//!   the keystore holds ([`load_or_create_sealed_identity`]), and no
+//!   `identity.key` at all once it was moved.
 //! - `link.json`: the port the link listened on, so the next start listens
 //!   on the same one and phones find the home where they left it.
 //! - `lookup.key`: the secret the home's name on the home network is
@@ -14,8 +17,9 @@
 //!   changes (`lookup`).
 //!
 //! All are written to a temporary file and renamed, with mode 0600 on
-//! unix. On Android the data dir is app-private storage; wrapping
-//! `identity.key` with an Android Keystore key is a later platform task.
+//! unix. On Android the data dir is app-private storage, left out of every
+//! backup and device transfer by the app's manifest (`pairing.md`, "Data at
+//! rest").
 
 use std::path::{Path, PathBuf};
 
@@ -28,9 +32,16 @@ use vesta_core::pairing::{MAX_PHONE_NAME_CHARS, PairingGrant, Phone, PhoneRole};
 
 use crate::RandomError;
 use crate::lookup::{LookupSecret, SECRET_LEN};
+use crate::seal::{KeySealer, KeyStoreError};
 
 pub const CLIENTS_FILE: &str = "clients.json";
 pub const IDENTITY_FILE: &str = "identity.key";
+/// The home's key sealed by the OS keystore ([`load_or_create_sealed_identity`]).
+pub const IDENTITY_SEALED_FILE: &str = "identity.sealed";
+/// The public half of the sealed key (32 bytes, not secret: it is the
+/// home's address). It tells whether a plain `identity.key` is the home's
+/// own when the sealed one cannot be opened.
+pub const IDENTITY_PUBLIC_FILE: &str = "identity.pub";
 /// Where the link listened last time.
 pub const LINK_FILE: &str = "link.json";
 /// Version of `link.json`.
@@ -70,6 +81,18 @@ pub enum StoreError {
     /// phones (and undo each other's removals).
     #[error("another hub is already using this data directory")]
     InUse,
+    /// The home's sealed key is there but will never open: the keystore's
+    /// key that sealed it is gone (the app's data restored without it, the
+    /// keystore reset) or the file was changed. Nothing is replaced: a new
+    /// key would be a new home, and every phone would have to be added
+    /// again; only the household decides that.
+    #[error("{IDENTITY_SEALED_FILE} cannot be opened: the key that sealed it is gone")]
+    SealedKeyGone,
+    /// No key at all, sealed or not, in a folder that lists phones: the
+    /// home's key was lost. Nothing is made in its place, for the same
+    /// reason.
+    #[error("the home's key is missing from a folder that lists phones")]
+    IdentityMissing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +623,8 @@ fn sweep_temp_files(dir: &Path) {
         let ours = [
             CLIENTS_FILE,
             IDENTITY_FILE,
+            IDENTITY_SEALED_FILE,
+            IDENTITY_PUBLIC_FILE,
             INVITATIONS_FILE,
             LINK_FILE,
             LOOKUP_FILE,
@@ -692,6 +717,11 @@ pub fn save_link_port(dir: &Path, port: u16) -> Result<(), StoreError> {
 
 /// The home's secret key from `identity.key` in `dir`, created on first
 /// start. The public half is the home's address for its phones.
+///
+/// It never makes a new key over an old home: a folder whose key a
+/// keystore sealed (`identity.sealed`, which this path cannot open) is
+/// [`StoreError::SealedKeyGone`], and one that lists phones but has no key
+/// is [`StoreError::IdentityMissing`].
 pub fn load_or_create_identity(dir: &Path) -> Result<SecretKey, StoreError> {
     let path = dir.join(IDENTITY_FILE);
     match std::fs::read(&path) {
@@ -703,12 +733,271 @@ pub fn load_or_create_identity(dir: &Path) -> Result<SecretKey, StoreError> {
             Ok(SecretKey::from_bytes(&key))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A home whose key a keystore sealed (the Android wall tablet)
+            // is not opened by this build: never a new key over it.
+            let sealed = dir
+                .join(IDENTITY_SEALED_FILE)
+                .try_exists()
+                .map_err(|e| io(IDENTITY_SEALED_FILE, e))?;
+            if sealed {
+                return Err(StoreError::SealedKeyGone);
+            }
+            // Nor over a home that lists phones: its key was lost.
+            let lists_phones = dir
+                .join(CLIENTS_FILE)
+                .try_exists()
+                .map_err(|e| io(CLIENTS_FILE, e))?;
+            if lists_phones {
+                return Err(StoreError::IdentityMissing);
+            }
             std::fs::create_dir_all(dir).map_err(|e| io(IDENTITY_FILE, e))?;
             let key = crate::new_secret_key()?;
             crate::write_private(&path, &key.to_bytes()).map_err(|e| io(IDENTITY_FILE, e))?;
             Ok(key)
         }
         Err(source) => Err(io(IDENTITY_FILE, source)),
+    }
+}
+
+/// Largest sealed key read back: a nonce, the key and a tag are a few
+/// dozen bytes; anything far larger is not one of ours.
+const MAX_SEALED_IDENTITY_BYTES: u64 = 4096;
+
+/// The home's secret key, kept sealed by `sealer` in `identity.sealed`
+/// (the Android wall tablet, where the Android Keystore holds the key that
+/// seals it: `pairing.md`, "Identities"). Made on first start, or moved
+/// there from a plain `identity.key` left by an earlier version: the home
+/// keeps its identity, and no phone has to be added again.
+///
+/// The move never leaves a moment without a readable key, wherever the
+/// process is killed: the sealed copy is written beside the plain one
+/// (atomically), read back, opened and compared, and only then is the
+/// plain one removed. A start that finds both uses the sealed one once it
+/// opens and removes the plain one; a sealed copy that does not open while
+/// the plain one is still there is made again from it, and a keystore that
+/// does not answer right now leaves the plain key in use for this run, but
+/// only when the plain key is provably the home's: its public half is the
+/// one kept beside the sealed key (`identity.pub`). When the keystore cannot
+/// seal right now, the plain key is used for this run and the move is tried
+/// again at the next start.
+///
+/// It never makes a new key over an old home: a sealed key that will not
+/// open is [`StoreError::SealedKeyGone`], and no key at all in a folder
+/// that lists phones is [`StoreError::IdentityMissing`]. Either leaves the
+/// folder as it was; what to do is the household's choice.
+pub fn load_or_create_sealed_identity(
+    dir: &Path,
+    sealer: &dyn KeySealer,
+) -> Result<SecretKey, StoreError> {
+    let sealed_path = dir.join(IDENTITY_SEALED_FILE);
+    let plain_path = dir.join(IDENTITY_FILE);
+    let plain = read_plain_identity(&plain_path)?;
+    let Some(sealed) = read_sealed_identity(&sealed_path)? else {
+        return match plain {
+            Plain::Key(key) => Ok(seal_and_retire(dir, sealer, *key)),
+            Plain::Damaged => Err(damaged(IDENTITY_FILE)),
+            Plain::Missing => {
+                let lists_phones = dir
+                    .join(CLIENTS_FILE)
+                    .try_exists()
+                    .map_err(|e| io(CLIENTS_FILE, e))?;
+                if lists_phones {
+                    return Err(StoreError::IdentityMissing);
+                }
+                create_sealed_identity(dir, sealer)
+            }
+        };
+    };
+    // An empty answer stands for a file far too large to be ours.
+    let opened = if sealed.is_empty() {
+        Err(KeyStoreError::Damaged)
+    } else {
+        sealer.open(&sealed)
+    };
+    match opened {
+        Ok(mut bytes) => {
+            let key = SecretKey::from_bytes(&bytes);
+            bytes.fill(0);
+            tighten(&sealed_path).map_err(|e| io(IDENTITY_SEALED_FILE, e))?;
+            if !is_the_homes(dir, &key)? {
+                // Missing or changed: the sealed key, which opened, is right.
+                let written =
+                    crate::write_private(&dir.join(IDENTITY_PUBLIC_FILE), key.public().as_bytes());
+                if let Err(error) = written {
+                    tracing::warn!(%error, "could not write {IDENTITY_PUBLIC_FILE}");
+                }
+            }
+            retire_plain(dir, &plain, &key);
+            Ok(key)
+        }
+        Err(KeyStoreError::Damaged) => match plain {
+            Plain::Key(key) if is_the_homes(dir, &key)? => {
+                tracing::warn!(
+                    "{IDENTITY_SEALED_FILE} does not open but {IDENTITY_FILE}, the same key, is \
+                     still there: sealing it again from it"
+                );
+                Ok(seal_and_retire(dir, sealer, *key))
+            }
+            Plain::Key(_) | Plain::Missing | Plain::Damaged => Err(StoreError::SealedKeyGone),
+        },
+        Err(KeyStoreError::Io(source)) => match plain {
+            Plain::Key(key) if is_the_homes(dir, &key)? => {
+                tracing::warn!(
+                    "the keystore did not open the home's key right now: using {IDENTITY_FILE}, \
+                     the same key and still there, for this run"
+                );
+                Ok(*key)
+            }
+            Plain::Key(_) | Plain::Missing | Plain::Damaged => {
+                Err(io(IDENTITY_SEALED_FILE, source))
+            }
+        },
+    }
+}
+
+/// Whether `key` is the one whose public half was kept beside the sealed
+/// key. Without that record nothing can tell, and the answer is no.
+fn is_the_homes(dir: &Path, key: &SecretKey) -> Result<bool, StoreError> {
+    match std::fs::read(dir.join(IDENTITY_PUBLIC_FILE)) {
+        Ok(bytes) => Ok(bytes.as_slice() == key.public().as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(io(IDENTITY_PUBLIC_FILE, source)),
+    }
+}
+
+/// What `identity.key` holds.
+enum Plain {
+    Missing,
+    Key(Box<SecretKey>),
+    /// Not 32 bytes: not a key.
+    Damaged,
+}
+
+fn read_plain_identity(path: &Path) -> Result<Plain, StoreError> {
+    match std::fs::read(path) {
+        Ok(mut bytes) => {
+            let key: Result<[u8; 32], _> = bytes.as_slice().try_into();
+            bytes.fill(0);
+            Ok(match key {
+                Ok(mut key) => {
+                    let secret = SecretKey::from_bytes(&key);
+                    key.fill(0);
+                    Plain::Key(Box::new(secret))
+                }
+                Err(_) => Plain::Damaged,
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Plain::Missing),
+        Err(source) => Err(io(IDENTITY_FILE, source)),
+    }
+}
+
+fn read_sealed_identity(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match std::fs::metadata(path) {
+        // Not ours: it opens nothing (see the caller).
+        Ok(meta) if meta.len() > MAX_SEALED_IDENTITY_BYTES => Ok(Some(Vec::new())),
+        Ok(_) => match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(io(IDENTITY_SEALED_FILE, source)),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(io(IDENTITY_SEALED_FILE, source)),
+    }
+}
+
+/// A new home: a new key, sealed, proved to open, never written in the
+/// clear.
+fn create_sealed_identity(dir: &Path, sealer: &dyn KeySealer) -> Result<SecretKey, StoreError> {
+    std::fs::create_dir_all(dir).map_err(|e| io(IDENTITY_SEALED_FILE, e))?;
+    let key = crate::new_secret_key()?;
+    seal_identity(dir, sealer, &key)?;
+    Ok(key)
+}
+
+/// Seals `key` into `identity.sealed` and proves it opens to the same key.
+/// A copy that opens to something else is removed.
+fn seal_identity(dir: &Path, sealer: &dyn KeySealer, key: &SecretKey) -> Result<(), StoreError> {
+    let path = dir.join(IDENTITY_SEALED_FILE);
+    // The public half first: whatever is sealed below is this key.
+    crate::write_private(&dir.join(IDENTITY_PUBLIC_FILE), key.public().as_bytes())
+        .map_err(|e| io(IDENTITY_PUBLIC_FILE, e))?;
+    let mut bytes = key.to_bytes();
+    let sealed = sealer.seal(&bytes);
+    bytes.fill(0);
+    let sealed = sealed.map_err(|e| keystore(IDENTITY_SEALED_FILE, e))?;
+    crate::write_private(&path, &sealed).map_err(|e| io(IDENTITY_SEALED_FILE, e))?;
+    let back = std::fs::read(&path).map_err(|e| io(IDENTITY_SEALED_FILE, e))?;
+    let mut opened = sealer
+        .open(&back)
+        .map_err(|e| keystore(IDENTITY_SEALED_FILE, e))?;
+    let same = SecretKey::from_bytes(&opened).public() == key.public();
+    opened.fill(0);
+    if !same {
+        let _ = std::fs::remove_file(&path);
+        return Err(damaged(IDENTITY_SEALED_FILE));
+    }
+    Ok(())
+}
+
+/// Moves a plain key into `identity.sealed` and removes the plain one once
+/// the sealed one is proved; if that cannot be done now, the plain key
+/// stays (and is used) until the next start tries again.
+fn seal_and_retire(dir: &Path, sealer: &dyn KeySealer, key: SecretKey) -> SecretKey {
+    match seal_identity(dir, sealer, &key) {
+        Ok(()) => {
+            remove_plain(dir);
+            tracing::info!("the home's key is now sealed by the keystore; its plain copy is gone");
+        }
+        Err(error) => tracing::warn!(
+            "the home's key stays in {IDENTITY_FILE} for now ({error}): sealing it is tried again \
+             at the next start"
+        ),
+    }
+    key
+}
+
+/// The sealed key opened: a plain copy of the same key, or a damaged one,
+/// is removed. A plain key that is a *different* key was put there by
+/// someone else: it is not used, and left as it is.
+fn retire_plain(dir: &Path, plain: &Plain, key: &SecretKey) {
+    match plain {
+        Plain::Missing => {}
+        Plain::Key(other) if other.public() != key.public() => tracing::error!(
+            "{IDENTITY_FILE} holds another key than the home's sealed one: it is not used, and \
+             left as it is"
+        ),
+        Plain::Key(_) | Plain::Damaged => remove_plain(dir),
+    }
+}
+
+fn remove_plain(dir: &Path) {
+    let removed = match std::fs::remove_file(dir.join(IDENTITY_FILE)) {
+        Ok(()) => sync_dir(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    };
+    if let Err(error) = removed {
+        tracing::warn!(
+            %error,
+            "could not remove the plain {IDENTITY_FILE}: it is removed at the next start"
+        );
+    }
+}
+
+/// The removal itself must survive a power cut.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn keystore(file: &'static str, error: KeyStoreError) -> StoreError {
+    match error {
+        KeyStoreError::Io(source) => io(file, source),
+        KeyStoreError::Damaged => damaged(file),
     }
 }
 
@@ -842,6 +1131,9 @@ mod link_port_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod sealed_tests;
 
 #[cfg(test)]
 mod tests {

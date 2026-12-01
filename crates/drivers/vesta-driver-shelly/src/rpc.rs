@@ -267,6 +267,17 @@ pub(crate) enum Failure {
     Throttled,
     #[error("the device refused the request (code {code}: {message})")]
     Refused { code: i64, message: String },
+    /// It answered plain HTTP with a redirect to HTTPS (factory firmware
+    /// 2.0.0 and later, `crate::tls`). Never followed.
+    #[error(
+        "the device asks for a secure connection and the home has no key noted for it: remove it from the home and add it again from the panel"
+    )]
+    AsksForHttps { port: u16 },
+    /// Its secure connection showed another key than the pinned one.
+    #[error(
+        "the device's secure connection shows another key than the one noted when it was added, so it is not used: if it was reset or given a new certificate on purpose, remove it from the home and add it again from the panel"
+    )]
+    KeyChanged,
     #[error("{0}")]
     Protocol(String),
 }

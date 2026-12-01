@@ -22,13 +22,24 @@
 //! `BTHome.AddDevice` and `BTHome.AddSensor` (and removed with
 //! `BTHome.DeleteDevice`); [`MockShelly::fail`] makes one method fail.
 //!
+//! A device that left the factory with firmware 2.0.0 or later
+//! ([`MockDevice::factory_2`]) serves HTTPS with a certificate of its own
+//! (a fresh key, as Shelly's own authority's certificates cannot be had
+//! here) on a second port, and answers plain HTTP, `POST /rpc` and the
+//! WebSocket's upgrade alike, with a redirect there ("Setting up HTTPS":
+//! port 80 "will redirect all requests to HTTPS when enhanced_security is
+//! enabled"). What a real device answers exactly is not documented, so it
+//! can give either of the plausible answers ([`Redirect`]), and redirect
+//! only some requests ([`Redirected`]). [`MockShelly::change_key`] gives
+//! it a new key, as a reset or a new certificate would.
+//!
 //! Nothing here talks to real hardware.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -38,11 +49,17 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
+use rustls::ServerConfig;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Map, Value, json};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 use crate::digest;
+use crate::tls::KeyPin;
 
 fn object(text: &str) -> Map<String, Value> {
     match serde_json::from_str(text) {
@@ -102,6 +119,27 @@ fn unix_now() -> f64 {
         .map_or(0.0, |since| since.as_secs_f64())
 }
 
+/// What a device with HTTPS answers to plain HTTP. The documentation says
+/// it redirects, not with what; both of these are plausible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirect {
+    /// `301 Moved Permanently` to `https://<host>:<port>/rpc`.
+    Moved,
+    /// `308 Permanent Redirect` to `https://<host>:<port>/`.
+    Permanent,
+}
+
+/// Which plain-HTTP requests a device with HTTPS redirects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirected {
+    /// Every one (what the documentation says).
+    All,
+    /// `POST /rpc` only; its WebSocket still answers plain.
+    OnlyRpc,
+    /// The WebSocket's upgrade only; `POST /rpc` still answers plain.
+    OnlyWebSocket,
+}
+
 /// What a pretend device is.
 #[derive(Debug, Clone)]
 pub struct MockDevice {
@@ -120,6 +158,10 @@ pub struct MockDevice {
     /// know the time (`sys.unixtime` is `null`).
     clock: Option<f64>,
     nearby: Vec<Nearby>,
+    /// It serves HTTPS (factory firmware 2.0.0 and later), and how it
+    /// answers plain HTTP.
+    https: Option<(Redirect, Redirected)>,
+    firmware: &'static str,
 }
 
 impl MockDevice {
@@ -145,6 +187,8 @@ impl MockDevice {
             dynamic: Map::new(),
             clock: Some(0.0),
             nearby: Vec::new(),
+            https: None,
+            firmware: "1.4.4",
         }
     }
 
@@ -478,6 +522,22 @@ impl MockDevice {
         self
     }
 
+    /// Left the factory with firmware 2.0.0 or later: HTTPS with a key of
+    /// its own, and every plain-HTTP request redirected there (`301`).
+    #[must_use]
+    pub fn factory_2(self) -> Self {
+        self.redirecting(Redirect::Moved, Redirected::All)
+    }
+
+    /// Serves HTTPS, and answers plain HTTP with `redirect` for `which`
+    /// requests.
+    #[must_use]
+    pub fn redirecting(mut self, redirect: Redirect, which: Redirected) -> Self {
+        self.https = Some((redirect, which));
+        self.firmware = "2.2.1";
+        self
+    }
+
     /// With this device id (`shellyplusplugs-000000000002`).
     #[must_use]
     pub fn with_id(mut self, id: &str) -> Self {
@@ -493,7 +553,7 @@ impl MockDevice {
 /// One request the device received.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
-    /// `http` or `ws`.
+    /// `http`, `ws`, `https` or `wss`.
     pub channel: &'static str,
     pub method: String,
     pub params: Value,
@@ -519,6 +579,10 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
+    /// Its HTTPS port and set-up, when it has one.
+    https: Option<Secure>,
+    /// Plain-HTTP requests answered with a redirect.
+    redirected: AtomicU64,
     notify: broadcast::Sender<Map<String, Value>>,
     /// Events (`NotifyEvent`) for the clients that listen.
     events: broadcast::Sender<Value>,
@@ -527,6 +591,69 @@ struct Shared {
     nonces: AtomicU64,
     /// WebSockets open right now.
     open_channels: AtomicU64,
+}
+
+/// A device's HTTPS: where, and its current certificate.
+struct Secure {
+    port: u16,
+    config: Mutex<Arc<ServerConfig>>,
+    pin: Mutex<KeyPin>,
+}
+
+/// A certificate with a fresh key for `id`, and the pin of that key.
+fn certificate(id: &str) -> std::io::Result<(Arc<ServerConfig>, KeyPin)> {
+    let error = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+    let made = rcgen::generate_simple_self_signed(vec![id.to_owned()]).map_err(|e| error(&e))?;
+    let pin = KeyPin::of(made.cert.der()).map_err(|e| error(&e))?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| error(&e))?
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .map_err(|e| error(&e))?;
+    Ok((Arc::new(config), pin))
+}
+
+/// The HTTPS port: a TLS handshake with the current certificate, then the
+/// same routes.
+struct TlsListener {
+    tcp: TcpListener,
+    shared: Arc<Shared>,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Ok((tcp, addr)) = self.tcp.accept().await else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
+            let Some(secure) = &self.shared.https else {
+                continue;
+            };
+            let config = Arc::clone(&secure.config.lock().unwrap_or_else(PoisonError::into_inner));
+            let handshake = TlsAcceptor::from(config).accept(tcp);
+            if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(2), handshake).await {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+/// Which port served a request.
+#[derive(Clone)]
+struct Served {
+    shared: Arc<Shared>,
+    secure: bool,
 }
 
 /// Counts a WebSocket as open while it lives.
@@ -563,11 +690,15 @@ pub struct MockShelly {
     addr: SocketAddr,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
+    secure_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for MockShelly {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(task) = &self.secure_task {
+            task.abort();
+        }
     }
 }
 
@@ -579,10 +710,52 @@ impl MockShelly {
 
     /// On `addr`.
     pub async fn start_on(addr: SocketAddr, device: MockDevice) -> std::io::Result<Self> {
+        Self::start_with(addr, device, None).await
+    }
+
+    /// The same device (its id, its state and, with HTTPS, its key) at a
+    /// new address on 127.0.0.1, as after a new lease.
+    pub async fn moved(&self) -> std::io::Result<Self> {
+        let device = self.shared.lock().device.clone();
+        let key = self.shared.https.as_ref().map(|secure| {
+            (
+                Arc::clone(&secure.config.lock().unwrap_or_else(PoisonError::into_inner)),
+                *secure.pin.lock().unwrap_or_else(PoisonError::into_inner),
+            )
+        });
+        Self::start_with(SocketAddr::from(([127, 0, 0, 1], 0)), device, key).await
+    }
+
+    async fn start_with(
+        addr: SocketAddr,
+        device: MockDevice,
+        key: Option<(Arc<ServerConfig>, KeyPin)>,
+    ) -> std::io::Result<Self> {
         let (notify, _) = broadcast::channel(64);
         let (events, _) = broadcast::channel(64);
         let (generation, _) = watch::channel(0);
+        let secure_listener = if device.https.is_some() {
+            let tcp = TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?;
+            let (config, pin) = match key {
+                Some(key) => key,
+                None => certificate(&device.id)?,
+            };
+            let secure = Secure {
+                port: tcp.local_addr()?.port(),
+                config: Mutex::new(config),
+                pin: Mutex::new(pin),
+            };
+            Some((tcp, secure))
+        } else {
+            None
+        };
+        let (secure_tcp, https) = match secure_listener {
+            Some((tcp, secure)) => (Some(tcp), Some(secure)),
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
+            https,
+            redirected: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 device,
                 nonces: HashMap::new(),
@@ -599,15 +772,66 @@ impl MockShelly {
             nonces: AtomicU64::new(1),
             open_channels: AtomicU64::new(0),
         });
-        let app = Router::new()
-            .route("/rpc", get(websocket).post(http_rpc))
-            .with_state(Arc::clone(&shared));
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let routes = |secure: bool| {
+            Router::new()
+                .route("/rpc", get(websocket).post(http_rpc))
+                .with_state(Served {
+                    shared: Arc::clone(&shared),
+                    secure,
+                })
+        };
+        let app = routes(false);
+        let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self { addr, shared, task })
+        let secure_task = secure_tcp.map(|tcp| {
+            let listener = TlsListener {
+                tcp,
+                shared: Arc::clone(&shared),
+            };
+            let app = routes(true);
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            })
+        });
+        Ok(Self {
+            addr,
+            shared,
+            task,
+            secure_task,
+        })
+    }
+
+    /// Its HTTPS port, when it has one.
+    pub fn https_port(&self) -> Option<u16> {
+        self.shared.https.as_ref().map(|secure| secure.port)
+    }
+
+    /// The pin of its current HTTPS key, when it has one.
+    pub fn key_pin(&self) -> Option<KeyPin> {
+        self.shared
+            .https
+            .as_ref()
+            .map(|secure| *secure.pin.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// A new HTTPS key (a reset, a new certificate, or another device that
+    /// took its place): new connections get the new certificate.
+    pub fn change_key(&self) -> std::io::Result<()> {
+        let Some(secure) = &self.shared.https else {
+            return Ok(());
+        };
+        let (config, pin) = certificate(&self.id())?;
+        *secure.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+        *secure.pin.lock().unwrap_or_else(PoisonError::into_inner) = pin;
+        Ok(())
+    }
+
+    /// Plain-HTTP requests it answered with a redirect so far.
+    pub fn redirected(&self) -> u64 {
+        self.shared.redirected.load(Ordering::SeqCst)
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -990,8 +1214,8 @@ fn run(
             "mac": "000000000001",
             "model": device.model,
             "gen": device.generation,
-            "fw_id": "20241011-114455/1.4.4-g6d2a586",
-            "ver": "1.4.4",
+            "fw_id": format!("20241011-114455/{}-g6d2a586", device.firmware),
+            "ver": device.firmware,
             "app": device.app,
             "auth_en": device.password.is_some(),
             "auth_domain": device.password.as_ref().map(|_| device.id.clone()),
@@ -1236,10 +1460,46 @@ fn answer(inner: &Inner, asked: &Asked, result: Result<Value, (i64, String)>) ->
     frame
 }
 
-async fn http_rpc(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+/// A plain-HTTP request this device answers with a redirect to HTTPS, if it
+/// does (`websocket`: the WebSocket's upgrade).
+fn redirect(served: &Served, websocket: bool) -> Option<Response> {
+    if served.secure {
+        return None;
+    }
+    let shared = &served.shared;
+    let port = shared.https.as_ref()?.port;
+    let (style, which) = shared.lock().device.https?;
+    let redirects = match which {
+        Redirected::All => true,
+        Redirected::OnlyRpc => !websocket,
+        Redirected::OnlyWebSocket => websocket,
+    };
+    if !redirects {
+        return None;
+    }
+    shared.redirected.fetch_add(1, Ordering::SeqCst);
+    let (status, location) = match style {
+        Redirect::Moved => (
+            StatusCode::MOVED_PERMANENTLY,
+            format!("https://127.0.0.1:{port}/rpc"),
+        ),
+        Redirect::Permanent => (
+            StatusCode::PERMANENT_REDIRECT,
+            format!("https://127.0.0.1:{port}/"),
+        ),
+    };
+    Some((status, [(header::LOCATION, location)]).into_response())
+}
+
+async fn http_rpc(State(served): State<Served>, headers: HeaderMap, body: Bytes) -> Response {
+    let shared = Arc::clone(&served.shared);
     if shared.lock().away {
         std::future::pending::<()>().await;
     }
+    if let Some(redirect) = redirect(&served, false) {
+        return redirect;
+    }
+    let channel = if served.secure { "https" } else { "http" };
     let Some(asked) = serde_json::from_slice::<Value>(&body)
         .ok()
         .as_ref()
@@ -1280,7 +1540,7 @@ async fn http_rpc(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
             Ok(()) => authenticated = true,
             Err(stale) => {
                 inner.calls.push(Call {
-                    channel: "http",
+                    channel,
                     method: asked.method.clone(),
                     params: asked.params.clone(),
                     authenticated: false,
@@ -1302,7 +1562,7 @@ async fn http_rpc(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         }
     }
     inner.calls.push(Call {
-        channel: "http",
+        channel,
         method: asked.method.clone(),
         params: asked.params.clone(),
         authenticated,
@@ -1317,7 +1577,11 @@ async fn http_rpc(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         .into_response()
 }
 
-async fn websocket(State(shared): State<Arc<Shared>>, upgrade: WebSocketUpgrade) -> Response {
+async fn websocket(State(served): State<Served>, upgrade: WebSocketUpgrade) -> Response {
+    let shared = Arc::clone(&served.shared);
+    if let Some(redirect) = redirect(&served, true) {
+        return redirect;
+    }
     let (away, push) = {
         let inner = shared.lock();
         (inner.away, inner.push)
@@ -1328,7 +1592,8 @@ async fn websocket(State(shared): State<Arc<Shared>>, upgrade: WebSocketUpgrade)
     if !push {
         return StatusCode::NOT_FOUND.into_response();
     }
-    upgrade.on_upgrade(move |socket| channel(socket, shared))
+    let secure = served.secure;
+    upgrade.on_upgrade(move |socket| channel(socket, shared, secure))
 }
 
 /// Checks the `auth` object of a WebSocket frame.
@@ -1358,7 +1623,8 @@ fn ws_verdict(inner: &mut Inner, frame: &Value) -> Result<(), bool> {
     )
 }
 
-async fn channel(socket: WebSocket, shared: Arc<Shared>) {
+async fn channel(socket: WebSocket, shared: Arc<Shared>, secure: bool) {
+    let name = if secure { "wss" } else { "ws" };
     let _open = Open::new(&shared.open_channels);
     let (mut tx, mut rx) = socket.split();
     let mut notifications = shared.notify.subscribe();
@@ -1382,7 +1648,7 @@ async fn channel(socket: WebSocket, shared: Arc<Shared>) {
                         inner.device.password.is_some() && asked.method != "Shelly.GetDeviceInfo";
                     let verdict = if protected { ws_verdict(&mut inner, &frame) } else { Ok(()) };
                     inner.calls.push(Call {
-                        channel: "ws",
+                        channel: name,
                         method: asked.method.clone(),
                         params: asked.params.clone(),
                         authenticated: protected && verdict.is_ok(),

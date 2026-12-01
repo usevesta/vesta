@@ -50,7 +50,7 @@ use vesta_core::{
 };
 
 use super::{BluAddr, BluConfig, BluEntry, GatewayMap, Part, model, read_map};
-use crate::config::{Address, Password, ShellyConfig};
+use crate::config::{Password, Route, ShellyConfig};
 use crate::discovery;
 use crate::http::Http;
 use crate::push::{Incoming, Push};
@@ -141,7 +141,9 @@ impl BluPairing {
 /// A Shelly device of the home, as its entry says.
 #[derive(Clone)]
 struct Gateway {
-    address: Address,
+    /// Its address, over HTTPS to its pinned key when it asked for HTTPS
+    /// when it was added.
+    route: Route,
     /// Its own id, as saved when it was added: only that device is ever
     /// asked to look or pair.
     id: String,
@@ -189,11 +191,11 @@ impl Home {
             if config.read_only || !config.push {
                 continue;
             }
-            let (Ok(address), Some(id)) = (config.address(), config.device_id) else {
+            let (Ok(route), Some(id)) = (config.route(), config.device_id) else {
                 continue;
             };
             home.gateways.push(Gateway {
-                address,
+                route,
                 id,
                 password: config.password,
             });
@@ -272,7 +274,7 @@ struct Looked {
 async fn identify(gateway: &Gateway, timing: Timing) -> Result<discovery::DeviceInfo, Failure> {
     let http = Http::new(timing.request, None, crate::source_name())
         .map_err(|e| Failure::Protocol(e.to_string()))?;
-    discovery::identify(&http, &gateway.address).await
+    discovery::identify(&http, &gateway.route).await
 }
 
 /// One device looks for sensors nearby. `None` when it cannot listen or
@@ -299,7 +301,7 @@ async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
     if !can_listen(&info) {
         return None;
     }
-    let map = match read_map(&http, &gateway.address, Some(&info.id), timing.request * 2).await {
+    let map = match read_map(&http, &gateway.route, Some(&info.id), timing.request * 2).await {
         Ok(map) => map,
         Err(failure) => {
             tracing::info!(%failure, "a Shelly device did not say which sensors it has");
@@ -307,7 +309,7 @@ async fn look(gateway: Gateway, timing: Timing) -> Option<Looked> {
         }
     };
     let (mut push, src, _) = match Push::open(
-        &gateway.address,
+        &gateway.route,
         crate::source_name(),
         gateway.password.clone(),
         timing.request,
@@ -768,7 +770,7 @@ impl From<Failure> for Stopped {
 /// Sends `request` to the device of `plan`, and takes its answer only from
 /// that device (every answer during a pairing must say who it is).
 async fn call(http: &Http, plan: &Plan, request: Request) -> Result<Value, Failure> {
-    let answer = http.call(&plan.via.address, request).await?;
+    let answer = http.call(&plan.via.route, request).await?;
     if answer.src.as_deref() != Some(plan.via_id.as_str()) {
         return Err(Failure::Protocol(
             "a different device answers at this address".to_owned(),
@@ -854,7 +856,7 @@ async fn pair(plan: Plan, timing: Timing) -> Result<DeviceConfig, Failure> {
     // Minutes may have passed since it looked: the device at the address
     // must still be the one chosen before anything is written to it.
     let gateway = Gateway {
-        address: plan.via.address.clone(),
+        route: plan.via.route.clone(),
         id: plan.via_id.clone(),
         password: None,
     };
@@ -933,7 +935,7 @@ async fn undo(http: &Http, plan: &Plan, id: u16, timing: Timing) {
     let key = format!("bthomedevice:{id}");
     let ours = read_map(
         http,
-        &plan.via.address,
+        &plan.via.route,
         Some(&plan.via_id),
         timing.request * 2,
     )
