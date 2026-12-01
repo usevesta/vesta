@@ -65,7 +65,7 @@
              against it). autoVerify: Android opens the app for these links
              without asking only once it has verified that the domain names
              this app, with https://pair.usevesta.org/.well-known/assetlinks.json
-             listing com.usevesta.app and the SHA-256 fingerprint of the
+             listing org.usevesta.app and the SHA-256 fingerprint of the
              release signing certificate (pairing.md, "Opening the app from
              the phone's own camera"). Neither exists yet: until then the
              link opens in the browser, or in VESTA if the person picks it,
@@ -73,10 +73,10 @@
              domain for that file when the app is installed (and, depending on
              its version, again on updates or in the background). -->
         <activity-alias
-            android:name="com.usevesta.phone.PairingLink"
+            android:name="org.usevesta.phone.PairingLink"
             android:enabled="true"
             android:exported="true"
-            android:targetActivity="com.usevesta.app.MainActivity">
+            android:targetActivity="org.usevesta.app.MainActivity">
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

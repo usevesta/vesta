@@ -162,7 +162,7 @@ mod android {
     use super::{CameraPermission, NewTie, NotConfirmed, Scanned, SealError, SystemReader};
 
     /// `android/src/main/java/PhonePlugin.kt`.
-    pub(super) const PACKAGE: &str = "com.usevesta.phone";
+    pub(super) const PACKAGE: &str = "org.usevesta.phone";
     pub(super) const CLASS: &str = "PhonePlugin";
     /// `PhonePlugin.LINK_EVENT`.
     const LINK_EVENT: &str = "link";

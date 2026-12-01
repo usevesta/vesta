@@ -106,7 +106,7 @@ fn normalized(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Each `usevesta.<name>` in `bytes` that is not the project's domain, with
-/// its line. Reverse-DNS identifiers (`com.usevesta.…`, `org.usevesta.…`)
+/// its line. Reverse-DNS identifiers (`org.usevesta.…`, and `com.` ones)
 /// name no domain and are skipped, as is `usevesta.` followed by no name
 /// (a format string).
 fn other_domains(bytes: &[u8]) -> Vec<(usize, String)> {

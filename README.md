@@ -222,9 +222,26 @@ dev UI (open the same `/api/v1/session?code=…` path on `http://localhost:5173`
 
 `apps/tauri` is the Tauri v2 app. With `--features hub` it runs the hub in-process and shows the
 wall panel in a native window. The home lives in the app data folder (e.g. `~/Library/Application
-Support/com.usevesta.app/` on macOS), laid out like `vesta-hubd --home`: with nothing there it is a
+Support/org.usevesta.app/` on macOS), laid out like `vesta-hubd --home`: with nothing there it is a
 new home and the panel shows the first run; delete the folder's `config.json`, `dashboard.json`,
 `settings-pin.json` and `state/` to start over (and the link's files below, to forget the phones).
+
+**The app's identifier is `org.usevesta.app`** everywhere: Android's application id, Apple's bundle
+id, the data folders and keychain items named after it. Whatever else is named after the app goes
+under `org.usevesta`: the plugins' Android namespaces and Kotlin packages are `org.usevesta.panel`
+and `org.usevesta.phone` (their JNI names follow), their components, actions and queues take those
+prefixes, and the macOS and iOS keychain service is `org.usevesta.app.home-key`. Until 2026-12-01 it
+was `com.usevesta.app`, which names a domain the project does not hold; nothing had been published,
+so nothing is migrated, and `apps/tauri/src-tauri/tests/app_identifier.rs` fails if that name comes
+back outside this sentence. To every system, a test build installed under the old identifier is
+another app: it stays installed next to the new one, and its home, its sealed keys and the phones
+added to it do not carry over. Remove it to start clean: on Android, `adb uninstall` with the old
+identifier (its data folder under `/data/user/0/` and its Keystore keys go with it; a wall tablet
+must lose it, or its home service keeps starting with the tablet); on macOS, quit it and delete its
+folder in `~/Library/Application Support/` and its `home-key` items in the login keychain; on iOS
+and iPadOS, delete the app (its container goes; the new app cannot read the old one's Keychain
+items). Phones added to a test home under the old identifier are added again from the new home's
+panel.
 
 Phones are added from the panel ("Add a phone") as with `vesta-hubd --home`: the app runs the
 home's link to its phones from the same folder (its key, `clients.json`, `link.json`,
@@ -290,8 +307,8 @@ On macOS the app keeps its key for each home in the login keychain. A rebuilt de
 program to macOS, so the first time it reads a key an earlier build saved, macOS asks for the
 login password ("Always Allow" ends it for that build). `VESTA_DEV_FILE_KEYS=1` makes a debug build
 keep its keys in `0600` files instead (development only). Its homes are in
-`~/Library/Application Support/com.usevesta.app/phone/`; delete that folder (and the keychain
-items named `com.usevesta.app.home-key`) to start over.
+`~/Library/Application Support/org.usevesta.app/phone/`; delete that folder (and the keychain
+items named `org.usevesta.app.home-key`) to start over.
 
 On Android (same prerequisites as the tablet, below):
 
@@ -299,9 +316,9 @@ On Android (same prerequisites as the tablet, below):
 cd apps/tauri
 pnpm tauri android build --debug --target aarch64 --apk      # without --features hub
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
-adb shell am start -n com.usevesta.app/.MainActivity
+adb shell am start -n org.usevesta.app/.MainActivity
 # The link from the code, as the phone's camera app would hand it over (keep the quotes: `#`)
-adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.org/p#…' com.usevesta.app"
+adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.org/p#…' org.usevesta.app"
 ```
 
 The app reads the code with the camera, after asking for it in plain words (and showing the way to
@@ -321,7 +338,7 @@ cd apps/tauri
 pnpm tauri android build --debug --target aarch64 --apk      # the phone's app: without --features hub
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 adb shell setprop debug.vesta.scanner own      # until the phone restarts
-adb shell am start -n com.usevesta.app/.MainActivity
+adb shell am start -n org.usevesta.app/.MainActivity
 adb logcat -s RustStdoutStderr:V VestaPhone:V  # "debug.vesta.scanner = own: the app's own scanner reads"
 adb shell setprop debug.vesta.scanner ''       # back to the rule: Google's when it can read right now
 ```
@@ -335,7 +352,7 @@ scanner (`the system's scanner state=Ready` reads with Google's; any other state
 **Opening the app from the phone's own camera** needs the pairing domain (`pair.usevesta.org`, the
 project's) to vouch for the app; nothing of VESTA's is served there yet, so the link opens in the browser, and
 scanning inside the app is the way in. For Android, `https://pair.usevesta.org/.well-known/assetlinks.json`
-must list `com.usevesta.app` with the SHA-256 fingerprint of the certificate the app is signed with
+must list `org.usevesta.app` with the SHA-256 fingerprint of the certificate the app is signed with
 (a release key; debug keys differ per machine); the app already asks Android to verify it
 (`autoVerify`, so installing it makes Android ask that host for the file). For iOS,
 `https://pair.usevesta.org/.well-known/apple-app-site-association` with the app's Team ID and bundle
@@ -362,13 +379,13 @@ cd apps/tauri
 # Debug APK with the hub in-process, for 64-bit ARM tablets and emulators
 pnpm tauri android build --debug --target aarch64 --apk --features hub
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
-adb shell am start -n com.usevesta.app/.MainActivity
+adb shell am start -n org.usevesta.app/.MainActivity
 # Rust logs (the hub too), Tauri and the page's console
 adb logcat -s RustStdoutStderr:V Tauri/Console:V
 ```
 
-The home lives in the app's private folder (`/data/user/0/com.usevesta.app/`, reachable with
-`adb shell run-as com.usevesta.app` on debug builds); a fresh install shows the first run. Phones
+The home lives in the app's private folder (`/data/user/0/org.usevesta.app/`, reachable with
+`adb shell run-as org.usevesta.app` on debug builds); a fresh install shows the first run. Phones
 reach the tablet's home through the link, also with the screen off (how the emulator's link can
 be reached from the computer: [`docs/architecture/android-hub.md`](docs/architecture/android-hub.md),
 "Phones"). Debug builds can be inspected from desktop Chrome at
@@ -428,10 +445,10 @@ was measured):
 A full kiosk (the tablet locked to VESTA, updates without asking) needs Device Owner and comes
 later (see the roadmap).
 
-To watch the service with `adb`: `adb shell dumpsys activity services com.usevesta.app`
+To watch the service with `adb`: `adb shell dumpsys activity services org.usevesta.app`
 (`HomeService`, `isForeground=true`), `adb shell dumpsys notification --noredact` (the notice),
 `adb shell dumpsys power | grep vesta` (the wake lock). The hub's port is in
-`adb shell run-as com.usevesta.app cat /data/user/0/com.usevesta.app/panel-port`. Who started
+`adb shell run-as org.usevesta.app cat /data/user/0/org.usevesta.app/panel-port`. Who started
 the home is in the log (`adb logcat -s RustStdoutStderr:V VestaHome:V`: "started by the home's
 service", or "by the panel"), also when the service started it before any panel opened.
 
@@ -511,9 +528,9 @@ app's own proxy), so build it, install it and run it. In a **simulator**, from `
 ```sh
 ./scripts/ios-build.sh --debug --target aarch64-sim
 xcrun simctl install <simulator> src-tauri/gen/apple/build/arm64-sim/VESTA.app
-SIMCTL_CHILD_VESTA_DEV_LINKS=1 xcrun simctl launch <simulator> com.usevesta.app
+SIMCTL_CHILD_VESTA_DEV_LINKS=1 xcrun simctl launch <simulator> org.usevesta.app
 # Its log (Tauri sends the app's output to the system log)
-xcrun simctl spawn <simulator> log show --last 5m --predicate 'subsystem == "com.usevesta.app"'
+xcrun simctl spawn <simulator> log show --last 5m --predicate 'subsystem == "org.usevesta.app"'
 ```
 
 A simulator has no camera, so the scan screen says so, and a **debug** build started with
@@ -522,14 +539,14 @@ deletes it (release builds do not have this; the link never reaches the page or 
 code on the home's panel (Settings → Phones → Add a phone):
 
 ```sh
-C=$(xcrun simctl get_app_container <simulator> com.usevesta.app data)
+C=$(xcrun simctl get_app_container <simulator> org.usevesta.app data)
 cargo run -p vesta-hub --example read_code -- code.png > "$C/tmp/.vesta-dev-link.part" \
   && mv "$C/tmp/.vesta-dev-link.part" "$C/tmp/vesta-dev-link"
 ```
 
 The app keeps its key for each home in the **Keychain**, this device only
 (`WhenUnlockedThisDeviceOnly`: never in a backup, never on another phone), and its homes in
-`Library/Application Support/com.usevesta.app/phone/` in the app's container. iOS gives the Keychain
+`Library/Application Support/org.usevesta.app/phone/` in the app's container. iOS gives the Keychain
 only to an app with an application identifier. A device build always has one; Xcode gives a
 simulator build one too when the Mac has a signing identity. A simulator build without one keeps its
 keys in `0600` files in its container instead and says so in its log.
@@ -544,9 +561,9 @@ xcrun devicectl device install app --device <the iPhone> \
 
 The build writes `src-tauri/gen/apple/build/arm64/VESTA.ipa` and the signed app in the archive above
 (about 150 MB with debug information). The app asks for no capability of its own: its signature has
-the application identifier `<prefix>.com.usevesta.app`, the team and `get-task-allow`, which is what
+the application identifier `<prefix>.org.usevesta.app`, the team and `get-task-allow`, which is what
 every development build has, and the Keychain group iOS gives it is that same identifier. So signing
-needs an Apple Development identity and a development profile that covers `com.usevesta.app` and the
+needs an Apple Development identity and a development profile that covers `org.usevesta.app` and the
 device on the Mac. A wildcard team profile that Xcode already manages is enough; with the script, no
 Apple account is touched. No multicast entitlement and no associated domains yet (below).
 

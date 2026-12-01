@@ -212,7 +212,7 @@ mod android {
     use super::{NetworkClass, PanelEvent};
 
     /// `android/src/main/java/PanelPlugin.kt`.
-    pub(super) const PACKAGE: &str = "com.usevesta.panel";
+    pub(super) const PACKAGE: &str = "org.usevesta.panel";
     pub(super) const CLASS: &str = "PanelPlugin";
     /// `PanelPlugin.PANEL_EVENT`.
     const PANEL_EVENT: &str = "panel";
