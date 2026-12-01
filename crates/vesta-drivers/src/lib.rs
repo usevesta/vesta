@@ -9,6 +9,7 @@
 //! | `v2c` | `v2c` | `vesta-driver-v2c` (V2C Trydan EV chargers) |
 //! | `tuya` | `tuya` | `vesta-driver-tuya` (Tuya devices, local protocol 3.3–3.5) |
 //! | `shelly` | `shelly` | `vesta-driver-shelly` (Shelly devices, Gen2 and later: relays, plugs, dimmers, covers, energy meters, and the Shelly BLU sensors they hear; local RPC API) |
+//! | `matter` | `matter` | `vesta-driver-matter` (Matter devices, any brand: the Hub as a controller with a fabric of its own), registered with the home's controller only ([`Registry::register_matter`]) |
 //!
 //! The Hub asks a [`Registry`] to build one driver per configured device and
 //! never learns which crate it came from. Each factory gets the device's
@@ -313,6 +314,21 @@ impl Registry {
     ) -> &mut Self {
         self.settings.insert(driver.into(), settings);
         self
+    }
+
+    /// Matter devices, through the home's controller (one per home, shared
+    /// by them all: `vesta_driver_matter::MatterController`).
+    #[cfg(feature = "matter")]
+    pub fn register_matter(
+        &mut self,
+        controller: Arc<vesta_driver_matter::MatterController>,
+    ) -> &mut Self {
+        self.register(vesta_driver_matter::DRIVER, move |config, _context| {
+            Ok(Arc::new(vesta_driver_matter::MatterDevice::from_config(
+                config,
+                controller.clone(),
+            )?) as Arc<dyn DeviceDriver>)
+        })
     }
 
     /// What the household may change on a device of `driver`, if anything.

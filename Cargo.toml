@@ -9,6 +9,7 @@ members = [
     "crates/drivers/vesta-driver-v2c",
     "crates/drivers/vesta-driver-tuya",
     "crates/drivers/vesta-driver-shelly",
+    "crates/drivers/vesta-driver-matter",
     "apps/hubd",
     "apps/tauri/src-tauri",
     "apps/tauri/plugins/panel",
