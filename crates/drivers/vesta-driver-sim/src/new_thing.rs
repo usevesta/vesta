@@ -440,7 +440,7 @@ struct Ready {
 
 #[async_trait]
 impl AfterSaving for Ready {
-    async fn run(self: Box<Self>) {
+    async fn run(self: Box<Self>, _home: std::sync::Arc<dyn vesta_core::account::SavedDevices>) {
         tokio::time::sleep(self.wait).await;
         tracing::info!(devices = ?self.ids, "the made-up new device is ready");
     }

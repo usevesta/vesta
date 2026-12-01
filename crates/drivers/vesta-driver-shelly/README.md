@@ -109,6 +109,7 @@ your things" step too (`docs/architecture/first-run.md`).
 | `poll_interval_ms` | 5000 | Between readings while the push channel is down, 1000–60000. |
 | `request_timeout_ms` | 3000 | Per request, 200–4000 (below the Hub's 5 s command timeout). |
 | `rediscover` | `true` | Follow the device to a new address (needs `device_id`). |
+| `protection_pending` | `false` | Set up by VESTA and saved with its `password`, which the device has not been given yet. Until then, it asks for none. Not a secret; cleared once it is protected ("Something new"). |
 
 The hub learns what a device can do before the driver has talked to it, so `components` are
 written down once, when the device is added (as a Tuya device's data points are). A device that
@@ -314,19 +315,41 @@ From the documentation's changelog and its "Authentication" page, read on 2026-1
 | "Reject cross-origin (CSRF) requests on the /rpc endpoint" (2.2.2, not released yet) | VESTA's requests carry no `Origin`; unaffected, to confirm once it ships. |
 | Secure provisioning (1.7.5), pairing for RPC over Bluetooth (2.0.0) | Set-up only, not this driver's (`docs/architecture/new-devices.md`). |
 
-## Something new: a device out of its box (step 4a, not offered yet)
+## Something new: a device out of its box (steps 4a and 4b, not offered yet)
 
 `src/new_device/` sets up a Shelly that has never been on a network, through the Bluetooth a
-phone lends the home (`docs/architecture/new-devices.md`). Step 4a goes as far as the device
-joining the Wi-Fi and being found on the home network. It is built from Shelly's pages and proven
-against pretend devices only, and **no household is offered it yet**. Step 4b adds what must come
-before that:
+phone lends the home (`docs/architecture/new-devices.md`). It is built from Shelly's pages and
+proven against pretend devices only.
 
-- the entry saved first, with a password the home makes;
-- `Shelly.SetAuth`;
-- the access point and Bluetooth RPC closed;
-- the check again;
-- replacing an earlier entry of the same device.
+**No household is offered it yet.** Today's panel lists every provider as an app to connect, and
+only a phone can start this one. The phone's radio (step 5) and the redesigned screens come first.
+
+- **Step 4a** goes as far as the device joining the Wi-Fi and being found on the home network.
+- **Step 4b** saves it and protects it, in `protect`:
+  1. **Saved first.** The entry is saved with a password the home makes (32 random bytes; nobody
+     sees it), marked `protection_pending`. The device asks for no password yet, so the driver
+     talks to it as to any other.
+  2. **A device set up again keeps its place.** When the home already has an entry with its
+     Shelly id, it goes on only if that entry's device no longer answers to the home's password at
+     its address. Otherwise it is "already set up", and is never told the Wi-Fi. A pretend device
+     claiming an id of the home's cannot take over its entry. Once saved, the new entry's
+     settings move into the old one (`adopt`), which keeps its name, room and screens.
+  3. **Protected**, on the home network, in the work after saving (whatever happens to the
+     screen):
+     - immediately before, still no password on it (someone else's: its entry goes);
+     - `Shelly.SetAuth` with `ha1` only (the password never leaves the home), then proven:
+       refused without it, answered with it;
+     - its access point and its RPC over Bluetooth off, and read back;
+     - checked again as it left the factory (a change: its entry goes);
+     - the mark cleared.
+
+     Not reached: nothing undone. The device works, with its mark and no password yet.
+- **Not built yet:**
+  - "Protect it" for an entry whose protection did not finish (`POST /api/v1/devices/{id}/protect`);
+  - `mock_shelly --new`;
+  - the whole flow through a real Hub.
+
+  These come with the phone's radio and the screens.
 
 The pieces:
 
@@ -910,6 +933,13 @@ Pairing from the panel (built from the documentation's BTHome pages and examples
     person's reaction are not measured. The probe's `watch` shows how readings follow flips.
 39. **Whether the label's last four characters are those of the address** the device reports
     (`new-devices.md`, item 12).
+40. **`Shelly.SetAuth` right after joining**:
+    - over plain HTTP or HTTPS;
+    - whether `GetDeviceInfo` still answers without the password;
+    - whether the password then also covers RPC over Bluetooth;
+    - whether the access point and Bluetooth RPC stay off once switched off.
+
+    (`new-devices.md`, items 9 and 10.)
 
 ## Tests
 

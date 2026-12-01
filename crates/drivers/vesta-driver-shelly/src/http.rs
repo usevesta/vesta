@@ -167,9 +167,44 @@ impl Http {
 
     /// Sends `request` to the device by `route` and reads its answer.
     pub(crate) async fn call(&self, route: &Route, request: Request) -> Result<Answer, Failure> {
+        self.send(route, request.method(), |id, src| {
+            Value::Object(request.frame(id, src)).to_string()
+        })
+        .await
+    }
+
+    /// One request of the set-up list (`new_device::setup`), on the home
+    /// network: protecting a device just set up, and checking it again.
+    /// Never the everyday list's way in: only this flow sends these.
+    pub(crate) async fn call_setup(
+        &self,
+        route: &Route,
+        setup: &crate::new_device::setup::Setup<'_>,
+    ) -> Result<Answer, Failure> {
+        self.send(route, setup.method(), |id, src| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "src": src,
+                "method": setup.method(),
+                "params": setup.params(),
+            })
+            .to_string()
+        })
+        .await
+    }
+
+    /// Sends one frame, `body(id, src)`, answering challenges with the
+    /// password and following no redirect.
+    async fn send(
+        &self,
+        route: &Route,
+        method: &str,
+        body: impl FnOnce(u64, &str) -> String,
+    ) -> Result<Answer, Failure> {
         let _turn = self.one_at_a_time.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = Value::Object(request.frame(id, &self.src)).to_string();
+        let body = body(id, &self.src);
         let url = route.url(RPC_PATH, false);
         let (client, verifier) = match &route.https {
             None => (self.plain.clone(), None),
@@ -234,24 +269,19 @@ impl Http {
             }
             if !status.is_success() {
                 return Err(Failure::Protocol(format!(
-                    "{} answered HTTP {}",
-                    request.method(),
+                    "{method} answered HTTP {}",
                     status.as_u16()
                 )));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|e| request_error(&e))? {
                 if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(Failure::Protocol(format!(
-                        "{} answered too much",
-                        request.method()
-                    )));
+                    return Err(Failure::Protocol(format!("{method} answered too much")));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let frame: Value = serde_json::from_slice(&bytes).map_err(|_| {
-                Failure::Protocol(format!("{} did not answer JSON", request.method()))
-            })?;
+            let frame: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Failure::Protocol(format!("{method} did not answer JSON")))?;
             return answer_of(&frame);
         }
     }

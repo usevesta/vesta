@@ -704,9 +704,44 @@ pub struct AddedDevice {
 
 /// Work a flow leaves once its devices are saved; see
 /// [`AccountFlow::saved`]. It runs to its end, or until the Hub stops.
+/// `home` lets it change the entries its flow added, and only those: a
+/// device given its password marks its entry protected, one someone else
+/// took is removed, one set up again takes its old entry's place.
 #[async_trait]
 pub trait AfterSaving: Send + 'static {
-    async fn run(self: Box<Self>);
+    async fn run(self: Box<Self>, home: Arc<dyn SavedDevices>);
+}
+
+/// The changes the work after saving may make to the home, on the entries
+/// its flow added (and the ones those adopted) only. Given by the Hub.
+#[async_trait]
+pub trait SavedDevices: Send + Sync {
+    /// Replaces the driver settings of `id`: its name, room, parts and
+    /// screens stay, and the device starts again with the new ones.
+    async fn set_config(&self, id: &DeviceId, config: serde_json::Value) -> Result<(), SavedError>;
+
+    /// Takes `id` out of the home.
+    async fn remove(&self, id: &DeviceId) -> Result<(), SavedError>;
+
+    /// `into`, an entry of the same driver already in the home, takes the
+    /// driver settings of `from`, and `from` goes: a device reset and set up
+    /// again keeps its name, room and screens. From then on `into` may be
+    /// changed, `from` no longer.
+    async fn adopt(&self, into: &DeviceId, from: &DeviceId) -> Result<(), SavedError>;
+}
+
+/// Why the home did not make a change after saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SavedError {
+    /// Not an entry this work may change (or another driver's).
+    #[error("not an entry this work may change")]
+    NotAllowed,
+    /// The driver cannot run with those settings: nothing was saved.
+    #[error("the driver cannot run with those settings")]
+    Invalid,
+    /// It could not be saved.
+    #[error("the home could not save it")]
+    Failed,
 }
 
 // ---------------------------------------------------------------------------

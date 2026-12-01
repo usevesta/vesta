@@ -12,6 +12,7 @@ pub mod gatt;
 pub mod near;
 #[cfg(any(test, feature = "mock"))]
 pub mod pretend;
+pub mod protect;
 pub mod setup;
 #[cfg(test)]
 mod tests;

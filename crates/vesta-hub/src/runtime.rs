@@ -629,14 +629,54 @@ impl Runtime {
         .map_err(SettingsError::Refused)?;
         let mut next = config;
         next.config = checked;
+        let settings = household.settings(&next.config);
+        self.swap_config(id, next).await.map_err(|failure| match failure {
+            SwapError::Invalid => {
+                // The message may name a field; the value is never in it.
+                tracing::warn!(device = %id, "new settings the driver cannot run with: not saved");
+                SettingsError::Refused(SettingRefusal::Invalid)
+            }
+            SwapError::Store(error) => SettingsError::Store(error),
+        })?;
+        tracing::info!(device = %id, "device settings changed; the device started again with them");
+        Ok(vesta_core::DeviceSettings { settings })
+    }
+
+    /// Replaces the driver settings of `id` with `config` (work a sign-in
+    /// left after saving: a device's password marked set, say): built,
+    /// saved, then live, as [`Runtime::change_settings`]. Its name, room
+    /// and parts stay.
+    ///
+    /// Not cancel safe between saving and going live: callers run it in a
+    /// task of its own.
+    pub(crate) async fn replace_driver_config(
+        &self,
+        id: &DeviceId,
+        config: serde_json::Value,
+    ) -> Result<(), SwapError> {
+        let _changing = self.changing.lock().await;
+        let Some(mut next) = self.running_config(id) else {
+            return Err(SwapError::Invalid);
+        };
+        if next.config == config {
+            return Ok(());
+        }
+        next.config = config;
+        self.swap_config(id, next).await?;
+        tracing::info!(device = %id, "a device's settings were replaced; it started again with them");
+        Ok(())
+    }
+
+    /// Builds the driver for `next`, saves it, and only then puts it in
+    /// place of the running one. Holds `changing`.
+    async fn swap_config(&self, id: &DeviceId, next: DeviceConfig) -> Result<(), SwapError> {
         // Built before it is saved: settings the driver cannot run with are
         // never saved. Its own durable state, as before.
         let context = DriverContext::new(self.driver_state.open(id));
-        let driver = self.registry.build(&next, &context).map_err(|_| {
-            // The message may name a field; the value is never in it.
-            tracing::warn!(device = %id, "new settings the driver cannot run with: not saved");
-            SettingsError::Refused(SettingRefusal::Invalid)
-        })?;
+        let driver = self
+            .registry
+            .build(&next, &context)
+            .map_err(|_| SwapError::Invalid)?;
 
         let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
         let to_store = next.clone();
@@ -644,7 +684,7 @@ impl Runtime {
             .await
             .context("config store task failed")
             .and_then(|stored| stored)
-            .map_err(SettingsError::Store)?;
+            .map_err(SwapError::Store)?;
 
         // Saved: from here on nothing can fail and nothing awaits.
         if let Some(handle) = self
@@ -670,7 +710,6 @@ impl Runtime {
                 *device = fresh;
             }
         }
-        let settings = household.settings(&next.config);
         if let Some(config) = self
             .configs
             .write()
@@ -691,8 +730,7 @@ impl Runtime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id.clone(), handle);
-        tracing::info!(device = %id, "device settings changed; the device started again with them");
-        Ok(vesta_core::DeviceSettings { settings })
+        Ok(())
     }
 
     /// The home's name and whether it is set up, as anyone of it may see
@@ -1095,6 +1133,15 @@ pub(crate) enum ChangeError {
 }
 
 /// Why a device's settings were not changed. Nothing changed.
+/// Why a device's driver settings were not replaced.
+#[derive(Debug)]
+pub(crate) enum SwapError {
+    /// No such running device, or a driver that cannot run with them.
+    Invalid,
+    /// The store failed. Hub-side only: the message may name paths.
+    Store(anyhow::Error),
+}
+
 #[derive(Debug)]
 pub(crate) enum SettingsError {
     /// No such device in the home (or its driver does not run).

@@ -149,6 +149,9 @@ pub struct MockDevice {
     status: Map<String, Value>,
     config: Map<String, Value>,
     password: Option<String>,
+    /// Its digest secret as `Shelly.SetAuth` gives it (only `ha1`, never
+    /// the password): when set, it is what proofs are checked against.
+    ha1: Option<String>,
     /// Power a relay's load draws while on, in W.
     load_w: f64,
     generation: u8,
@@ -248,6 +251,11 @@ impl Fresh {
 }
 
 impl MockDevice {
+    /// Whether it asks for a password.
+    fn protected(&self) -> bool {
+        self.password.is_some() || self.ha1.is_some()
+    }
+
     fn new(id: &str, app: &str, model: &str, status: Map<String, Value>) -> Self {
         let mut config = Map::new();
         for key in status.keys() {
@@ -265,6 +273,7 @@ impl MockDevice {
             status,
             config,
             password: None,
+            ha1: None,
             load_w: 42.5,
             generation: 2,
             dynamic: Map::new(),
@@ -1242,6 +1251,40 @@ impl MockShelly {
         crate::model::overlay(&mut device.status, &patch);
     }
 
+    /// Someone else puts a password on it.
+    pub fn take_with_password(&self, password: &str) {
+        self.shared.lock().device.password = Some(password.to_owned());
+    }
+
+    /// Someone changes `what` on it (see [`MockDevice::changed`]).
+    pub fn someone_changes(&self, what: &'static str) {
+        let mut inner = self.shared.lock();
+        if let Some(fresh) = &mut inner.device.fresh {
+            fresh.changed.push(what);
+        }
+        if what == "mqtt" {
+            inner.device.config.insert(
+                "mqtt".to_owned(),
+                json!({ "enable": true, "server": "broker.example:1883" }),
+            );
+        }
+    }
+
+    /// Its `ha1`, once `Shelly.SetAuth` gave it one.
+    pub fn ha1(&self) -> Option<String> {
+        self.shared.lock().device.ha1.clone()
+    }
+
+    /// Whether its access point, and its RPC over Bluetooth, are on.
+    pub fn open_ways(&self) -> (bool, bool) {
+        self.shared
+            .lock()
+            .device
+            .fresh
+            .as_ref()
+            .map_or((false, false), |fresh| (fresh.ap, fresh.ble_rpc))
+    }
+
     /// Whether its cloud connection is on.
     pub fn cloud_on(&self) -> bool {
         self.shared
@@ -1468,17 +1511,12 @@ fn check(
     method: &str,
     uri: &str,
 ) -> Result<(), bool> {
-    let Some(password) = inner.device.password.clone() else {
-        return Ok(());
+    let ha1 = match (&inner.device.ha1, &inner.device.password) {
+        (Some(ha1), _) => ha1.clone(),
+        (None, Some(password)) => digest::ha1(digest::USER, &inner.device.id, password),
+        (None, None) => return Ok(()),
     };
-    let expected = digest::response(
-        &digest::ha1(digest::USER, &inner.device.id, &password),
-        nonce,
-        nc,
-        cnonce,
-        method,
-        uri,
-    );
+    let expected = digest::response(&ha1, nonce, nc, cnonce, method, uri);
     if expected != response {
         inner.refused_passwords += 1;
         return Err(false);
@@ -1557,6 +1595,19 @@ fn run(
     if inner.failing.iter().any(|m| m == method) {
         return Err((-1, "Internal error".to_owned()));
     }
+    if method == "Shelly.SetAuth" {
+        // As the "Shelly" page describes it: `user` is always `admin`, the
+        // realm its id; only `ha1` is kept (`null` takes the password off).
+        let realm = params.get("realm").and_then(Value::as_str);
+        if params.get("user").and_then(Value::as_str) != Some(digest::USER)
+            || realm != Some(inner.device.id.as_str())
+        {
+            return Err((-103, "Invalid argument".to_owned()));
+        }
+        inner.device.ha1 = params.get("ha1").and_then(Value::as_str).map(str::to_owned);
+        inner.device.password = None;
+        return Ok(Value::Null);
+    }
     if inner.device.fresh.is_some() && set_up_method(method) {
         let joined = |inner: &Inner| {
             inner
@@ -1589,8 +1640,8 @@ fn run(
                 "fw_id": format!("20241011-114455/{}-g6d2a586", device.firmware),
                 "ver": device.firmware,
                 "app": device.app,
-                "auth_en": device.password.is_some(),
-                "auth_domain": device.password.as_ref().map(|_| device.id.clone()),
+                "auth_en": device.protected(),
+                "auth_domain": device.protected().then(|| device.id.clone()),
             });
             if let Some(fresh) = &device.fresh {
                 info["mac"] = fresh.mac_text().into();
@@ -2019,7 +2070,7 @@ async fn http_rpc(State(served): State<Served>, headers: HeaderMap, body: Bytes)
         return StatusCode::BAD_REQUEST.into_response();
     };
     let mut inner = shared.lock();
-    let protected = inner.device.password.is_some() && asked.method != "Shelly.GetDeviceInfo";
+    let protected = inner.device.protected() && asked.method != "Shelly.GetDeviceInfo";
     let mut authenticated = false;
     if protected {
         let fields = headers
@@ -2156,7 +2207,7 @@ async fn channel(socket: WebSocket, shared: Arc<Shared>, secure: bool) {
                 let reply = {
                     let mut inner = shared.lock();
                     let protected =
-                        inner.device.password.is_some() && asked.method != "Shelly.GetDeviceInfo";
+                        inner.device.protected() && asked.method != "Shelly.GetDeviceInfo";
                     let verdict = if protected { ws_verdict(&mut inner, &frame) } else { Ok(()) };
                     inner.calls.push(Call {
                         channel: name,
