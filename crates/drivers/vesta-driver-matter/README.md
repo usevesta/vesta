@@ -74,7 +74,8 @@ can be added from "Connect an app" with the number that app shows.
   taken at the commit in `paa/SOURCE.md` and refreshed at release by `paa/refresh.sh`. Nothing is
   asked of the ledger at run time.
 - **"It's already in another app"** (`provider.rs`, `SharedDevices`): the way in for a device shared
-  from another app with its 11-digit number, on the Hub's provider seam.
+  from another app with its 11-digit number, the contract's `shared` way (at home only, on the
+  panel or a phone).
   1. The number is asked for; its check digit catches a typo before anything is sent.
   2. The home network is listened to (`discover.rs`, `_matterc._udp` with the number's short
      discriminator).
@@ -83,8 +84,10 @@ can be added from "Connect an app" with the number that app shows.
   4. The device is listed with its maker's product name (cleaned) and handed to the Hub, `verified`
      kept in its entry.
 
-  A device added but never handed over has VESTA taken off it again. What waits for
-  `new-devices.md`'s contract is listed in `matter.md`, step 3.
+  What ends it is an `AddProblem` with the panel's words (device full, can't verify, failed the
+  check, a lock not verified, the clock wrong, refused by the device). A flow that ends before its
+  device was saved takes VESTA off it again (`cancel`). What the contract leaves for later is
+  listed in `matter.md`, step 3.
 - **Finding a device again** (`discover.rs`): the controller hands the stack the address it knows,
   and looks the device up on the home network too (`_matter._tcp`, its operational name). The
   address that answers is used from then on. Only a candidate: CASE decides.

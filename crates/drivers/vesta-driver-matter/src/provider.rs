@@ -3,20 +3,18 @@
 //! 11-digit number that app shows, added to the home's fabric as one more
 //! administrator, over the home network alone.
 //!
-//! On today's provider seam (`accounts.md`), which `new-devices.md`'s
-//! contract extends. What waits for that contract (`new-devices.md`,
-//! section 6, "What it leaves open for Matter"), and is stubbed here:
-//! - **the way**: `AddWay::Shared` puts this under "It's already in another
-//!   app"; until then the provider has a brand-free name, and no app offers
-//!   it (`vesta_drivers::matter_providers`);
-//! - **the code step**: an `ask` with today's `code` input, not its own step;
-//! - **Matter's outcomes** (wrong number, window closed, device full, can't
-//!   verify, refused by the device): today's closest [`AccountFailure`], the
-//!   exact outcome in the Hub's log;
+//! On `new-devices.md`'s contract (section 6): the way in is
+//! [`AddWay::Shared`] ("It's already in another app"), refused from away
+//! and started on the panel or a phone at home; Matter's outcomes are
+//! [`AddProblem`]s; a flow that ends before its device was saved takes VESTA
+//! off it again ([`AccountFlow::cancel`], and when dropped). What the
+//! contract leaves for later, and is not here:
+//! - **the code as its own step** (typed, or read by the phone's scanner):
+//!   an `ask` with today's `code` input, typed;
 //! - **"Add anyway" with the settings PIN** (D3): a device that cannot be
-//!   verified is refused for now, as no step can check the PIN yet;
-//! - **rollback** (the contract's `cancel`): done here when the flow is
-//!   dropped holding a device it added but did not hand over.
+//!   verified is refused, as no step can check the PIN yet
+//!   ([`AddProblem::CantVerify`], [`AddProblem::FailedCheck`]);
+//! - **`recognises(code)`**, for "Scan the code on the device".
 //!
 //! The words are the ones written down in `matter.md`, "The screens still to
 //! build"; none of them says Matter (D6).
@@ -31,7 +29,7 @@ use async_trait::async_trait;
 use rs_matter::pairing::qr::QrPayload;
 use vesta_core::account::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
-    AccountProviderInfo, FlowStep, FoundStatus, FoundThing, LocalizedText,
+    AccountProviderInfo, AddProblem, AddWay, FlowStep, FoundStatus, FoundThing, LocalizedText,
 };
 use vesta_core::{DeviceConfig, DeviceId, EndpointType, RoomId};
 
@@ -96,13 +94,14 @@ impl AccountProvider for SharedDevices {
     fn info(&self) -> AccountProviderInfo {
         AccountProviderInfo {
             id: PROVIDER_ID.to_owned(),
-            // Stub: `AddWay::Shared` replaces this with the panel's own
-            // words ("It's already in another app").
+            // The panel shows the way's own words ("It's already in another
+            // app"), not a brand: this is the only shared way.
             name: "VESTA".to_owned(),
             summary: text(
                 "Something already in another app, with the number that app shows",
                 "Algo que ya está en otra app, con el número que te muestra esa app",
             ),
+            way: Some(AddWay::Shared),
         }
     }
 
@@ -135,6 +134,7 @@ enum Outcome {
     /// Every device that answered refused the number.
     WrongNumber,
     Failed(AccountFailure),
+    Stopped(AddProblem),
 }
 
 /// The device, on the home's fabric, not yet handed to the home.
@@ -148,6 +148,7 @@ enum Phase {
     Working(tokio::task::JoinHandle<Outcome>),
     Review(Box<Found>),
     Failed(AccountFailure),
+    Stopped(AddProblem),
     /// Handed over: the home owns it now.
     Done,
 }
@@ -196,6 +197,7 @@ impl AccountFlow for SharedFlow {
                 Ok(Outcome::Added(found)) => Phase::Review(found),
                 Ok(Outcome::WrongNumber) => Phase::Asking(Some(AccountFailure::WrongAnswer)),
                 Ok(Outcome::Failed(reason)) => Phase::Failed(reason),
+                Ok(Outcome::Stopped(problem)) => Phase::Stopped(problem),
                 Err(_) => Phase::Failed(AccountFailure::Other),
             };
         }
@@ -221,9 +223,14 @@ impl AccountFlow for SharedFlow {
                     } else {
                         FoundStatus::Ready
                     },
+                    note: None,
                 }],
             },
             Phase::Failed(reason) => FlowStep::Failed { reason: *reason },
+            Phase::Stopped(problem) => FlowStep::Stopped {
+                reason: *problem,
+                help: help_for(*problem),
+            },
             Phase::Done => FlowStep::Failed {
                 reason: AccountFailure::Gone,
             },
@@ -283,6 +290,54 @@ impl AccountFlow for SharedFlow {
         self.phase = Phase::Done;
         Ok(vec![entry])
     }
+
+    /// The flow ends before its device was saved: VESTA is taken off it.
+    async fn cancel(&mut self) {
+        match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Review(found) => {
+                take_off(Arc::clone(&self.controller), found.added.node_id).await;
+            }
+            Phase::Working(task) => {
+                // Still adding it: finished in a task of its own, then
+                // taken off, so the Hub need not wait.
+                let controller = Arc::clone(&self.controller);
+                tokio::spawn(async move {
+                    if let Ok(Outcome::Added(found)) = task.await {
+                        take_off(controller, found.added.node_id).await;
+                    }
+                });
+            }
+            Phase::Asking(_) | Phase::Failed(_) | Phase::Stopped(_) | Phase::Done => {}
+        }
+    }
+}
+
+/// What to do next, in the panel's words (`matter.md`, "The screens still
+/// to build"), for the problems that have more to say than their name.
+fn help_for(problem: AddProblem) -> Vec<LocalizedText> {
+    match problem {
+        AddProblem::DeviceFull => vec![text(
+            "This device can't be used by more apps. Remove it from an app you no longer use, then try again.",
+            "Este dispositivo no admite más apps. Quítalo de una app que ya no uses y vuelve a intentarlo.",
+        )],
+        AddProblem::CantVerify => vec![text(
+            "VESTA can't confirm who made this device. It may be newer than this version of VESTA. Update VESTA and try again.",
+            "VESTA no puede confirmar quién ha fabricado este dispositivo. Puede que sea más nuevo que esta versión de VESTA. Actualiza VESTA y vuelve a intentarlo.",
+        )],
+        AddProblem::FailedCheck => vec![text(
+            "This device didn't pass VESTA's check. It may not be genuine.",
+            "Este dispositivo no ha pasado la comprobación de VESTA. Puede que no sea original.",
+        )],
+        AddProblem::LockNotVerified => vec![text(
+            "For your safety, VESTA only adds door locks and openers it can confirm are genuine.",
+            "Por tu seguridad, VESTA solo añade cerraduras y abridores que puede confirmar que son originales.",
+        )],
+        AddProblem::WrongClock => vec![text(
+            "VESTA can't check this device because this panel's date and time are wrong. Fix them in the tablet's settings and try again.",
+            "VESTA no puede comprobar este dispositivo porque la fecha y la hora de esta pantalla están mal. Corrígelas en los ajustes de la tableta y vuelve a intentarlo.",
+        )],
+        _ => Vec::new(),
+    }
 }
 
 impl Drop for SharedFlow {
@@ -306,7 +361,7 @@ impl Drop for SharedFlow {
                     }
                 });
             }
-            Phase::Asking(_) | Phase::Failed(_) | Phase::Done => {}
+            Phase::Asking(_) | Phase::Failed(_) | Phase::Stopped(_) | Phase::Done => {}
         }
     }
 }
@@ -369,14 +424,33 @@ async fn add_first(
                     ?verdict,
                     "a device was not added: VESTA could not verify it"
                 );
-                return Outcome::Failed(AccountFailure::Other);
+                return Outcome::Stopped(match verdict {
+                    crate::Verdict::NotRecognised => AddProblem::CantVerify,
+                    _ => AddProblem::FailedCheck,
+                });
+            }
+            Err(NotAdded::SensitiveUnverified) => {
+                tracing::warn!("a lock or opener was not added: VESTA could not verify it");
+                return Outcome::Stopped(AddProblem::LockNotVerified);
+            }
+            Err(NotAdded::WrongClock) => {
+                tracing::warn!("a device could not be checked: the clock is wrong");
+                return Outcome::Stopped(AddProblem::WrongClock);
             }
             Err(NotAdded::Controller(ControllerError::Timeout)) => {
                 tracing::warn!("adding a device ran out of time");
-                return Outcome::Failed(AccountFailure::Expired);
+                return Outcome::Stopped(AddProblem::StoppedWaiting);
+            }
+            Err(NotAdded::Controller(ControllerError::Refused(why))) => {
+                tracing::warn!(why, "a device refused to be added");
+                return Outcome::Stopped(if why.contains("TableFull") {
+                    AddProblem::DeviceFull
+                } else {
+                    AddProblem::RefusedByDevice
+                });
             }
             Err(NotAdded::Controller(error)) => {
-                tracing::warn!(%error, "a device refused to be added");
+                tracing::warn!(%error, "a device could not be added");
                 return Outcome::Failed(AccountFailure::Other);
             }
         }

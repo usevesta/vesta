@@ -365,26 +365,25 @@ Each step is one pull request unless said otherwise; sizes are honest guesses fo
    - a bridge's parts counted as unverified (with the first bridge);
    - a fingerprint of the attested certificate kept with the mark.
 3. **The screens** (about 1 week, on the redesign): [the screens](#the-screens-still-to-build), through `new-devices.md`'s contract. **Built, all but the screens**: the way in for a device shared from another app with its number (D2), in Rust up to the Hub's API. **As built**:
-   - **The flow** (`provider.rs`, `SharedDevices`), on today's provider seam (`accounts.md`), which `new-devices.md`'s contract extends.
+   - **The flow** (`provider.rs`, `SharedDevices`), on `new-devices.md`'s contract (#87): the way `shared` ("It's already in another app"), refused from away, started on the panel or on a phone at home. The Hub let the panel start no at-home way, since none had a radio; a shared device needs only its number, so the panel may start this one.
      1. The number is asked for, with the words written down above (none says Matter). Its check digit catches a typo before anything is sent.
      2. The home network is listened to for devices open to be added whose discriminator matches the number (`_matterc._udp`, subtype `_S<n>`, 6 s, at most 8 answers).
-     3. Each one that answers is tried in turn, until one takes the number. "Wrong number" is shown only when every one refused it.
+     3. Each one that answers is tried in turn, until one takes the number. "Wrong number" (the question again, with its error) is shown only when every one refused it.
      4. The device is checked and added (step 2); its maker's product name, cleaned, is its first name, and its endpoints come from its descriptor.
      5. The device is listed, and the entry is handed to the Hub with `verified` kept in it.
 
-     A device added but never handed over (the person left, the session timed out, a kind VESTA cannot show) has VESTA taken off it again when the flow is dropped.
+     A flow that ends before its device was saved (the person left, the session timed out, a kind VESTA cannot show) takes VESTA off the device again (`cancel`, and when dropped).
+   - **Matter's outcomes join `AddProblem`**, each with the words written down above as its help: `device_full`, `cant_verify` (maker not recognised), `failed_check`, `lock_not_verified`, `wrong_clock`, `refused_by_device`; a device that stopped waiting is `stopped_waiting`; nothing answering is today's "nothing found". The TypeScript types are regenerated; no screen uses them yet.
    - **Finding devices again** (`discover.rs`): when the stack needs a device, the controller hands it the address it knows at once and looks the device up on the home network too (`_matter._tcp`, by its operational name). The address that answers replaces the known one for the next try. Whatever answers is only a candidate: PASE and CASE decide who it is.
    - **The app** (`apps/tauri`, feature `matter`, off by default) starts the controller with the home, from the home's folder. On the wall tablet the fabric's keys are sealed by the Keystore through the sealer of the home's own key (`hub/matter.rs`); without one there the controller does not start, never keeping the keys in the clear. It registers the driver and offers the way in. If the controller cannot start, the home runs without Matter devices.
    - **Tests**:
      - Through the Hub's own API (`vesta-drivers/tests/matter_hub.rs`): a typo refused; the virtual light's number; the light found, verified, listed, added, saved with `verified`; then switched on over the WebSocket, confirmed by its report. No session word says Matter.
-     - At the driver: a well-formed wrong number is refused by the light and asked again, with nothing left on it; leaving at the list releases the light.
+     - At the driver: against the shipped roots the light stops as `failed_check` with nothing left on it; a well-formed wrong number is refused by the light and asked again; leaving at the list releases the light.
+     - At the Hub: the panel may start the shared way at home, nobody from away.
 
-   **Stubbed until `new-devices.md`'s contract is merged** (its branch reserves `AddWay::Shared` and leaves these to this driver):
-   - the way (`way: shared`, "It's already in another app"), so the provider has a placeholder name and only `matter` builds offer it, under "Connect an app";
-   - the code as its own step (today an `ask` with the `code` input);
-   - Matter's outcomes (wrong number, window closed, device full, can't verify, refused by the device) as `AddProblem`s: today the closest `AccountFailure`, with the exact outcome in the log;
-   - "Add anyway" with the settings PIN (D3): a device that cannot be verified is refused, as no step can check the PIN yet;
-   - the contract's `cancel` for rollback, done for now when the flow is dropped;
+   **What the contract leaves for later, not here** (`new-devices.md`, section 6):
+   - the code as its own step (typed, or read by a phone's scanner): today an `ask` with the `code` input, typed;
+   - "Add anyway" with the settings PIN (D3), a step with the Hub's PIN check: a device that cannot be verified stops as `cant_verify` or `failed_check`;
    - `recognises(code)`, for "Scan the code on the device".
 
    **Not here**:

@@ -7,4 +7,4 @@
  * (`new-devices.md`, section 5) and come with the interface's redesign,
  * when the two lists can become one.
  */
-export type AddProblem = "nothing_near" | "stopped_waiting" | "already_set_up" | "changed" | "password_taken" | "not_supported" | "out_of_reach" | "two_claim" | "no_match" | "not_found_on_network" | "wifi_failed" | "no_radio";
+export type AddProblem = "nothing_near" | "stopped_waiting" | "already_set_up" | "changed" | "password_taken" | "not_supported" | "out_of_reach" | "two_claim" | "no_match" | "not_found_on_network" | "wifi_failed" | "no_radio" | "device_full" | "cant_verify" | "failed_check" | "lock_not_verified" | "wrong_clock" | "refused_by_device";

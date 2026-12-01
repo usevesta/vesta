@@ -295,8 +295,8 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
     use rs_matter::BasicCommData;
-    use rs_matter::pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
     use rs_matter::dm::devices::test::TEST_BASIC_COMM;
+    use rs_matter::pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
     use vesta_core::account::{AccountFailure, AccountProvider, FlowStep};
     use vesta_driver_matter::SharedDevices;
     use vesta_driver_matter::discover::Fixed;
@@ -312,9 +312,6 @@ async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
             commissionable: vec![light.address],
         }),
     );
-    let mut flow = provider.begin(Vec::new()).await.unwrap();
-    assert!(matches!(flow.step().await, FlowStep::Ask { error: None, .. }));
-
     async fn settle(flow: &mut Box<dyn vesta_core::account::AccountFlow>) -> FlowStep {
         for _ in 0..600 {
             let step = flow.step().await;
@@ -325,6 +322,35 @@ async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
         }
         panic!("still working after 30 s");
     }
+
+    // Against the roots a real home trusts, the light's test credentials
+    // stop it: "didn't pass VESTA's check", in both languages, nothing left.
+    let shipped = SharedDevices::new(
+        controller.clone(),
+        Arc::new(Fixed {
+            commissionable: vec![light.address],
+        }),
+    );
+    assert_eq!(
+        shipped.info().way,
+        Some(vesta_core::account::AddWay::Shared)
+    );
+    let mut flow = shipped.begin(Vec::new()).await.unwrap();
+    flow.answer(&light_code()).await.unwrap();
+    let step = settle(&mut flow).await;
+    let FlowStep::Stopped { reason, help } = step else {
+        panic!("{step:?}");
+    };
+    assert_eq!(reason, vesta_core::account::AddProblem::FailedCheck);
+    assert!(help[0].es.contains("comprobación"), "{help:?}");
+    assert_eq!(light.fabrics(), 0);
+    drop(flow);
+
+    let mut flow = provider.begin(Vec::new()).await.unwrap();
+    assert!(matches!(
+        flow.step().await,
+        FlowStep::Ask { error: None, .. }
+    ));
 
     // Well formed, check digit right, not the light's passcode.
     let other = BasicCommData {
@@ -363,6 +389,9 @@ async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
     })
     .await
     .expect("the light released");
+    controller.stop();
+    std::fs::remove_dir_all(home).unwrap();
+}
 
 /// A pretend device on loopback that answers PASE's first message with
 /// `iterations`, then says whether the next message (Pake1) came, which

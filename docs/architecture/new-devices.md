@@ -429,6 +429,7 @@ What it leaves open for Matter's "shared from another app with its number" ([`ma
 - **The code step** is not either: a `device_code` input kind would break today's panel's typed list of input kinds, so it is a `NewStep` of its own (typed, or read by the phone's scanner), added with its first user.
 - **Matter's outcomes** (`wrong_code`, `window_closed`, `device_full`, `cant_verify`, `refused_by_device`, `needs_thread_hub`) join `AddProblem` with its driver, and "Add anyway?" with the settings PIN becomes a `NewStep` with a PIN check in the Hub.
 - **Already there for it:** several things from one code (`new_things` is a list), named progress (`working` titles), rollback (`cancel`), Thread's credentials as a sibling of the Wi-Fi step (not built), and `subscribe` on the radio.
+- **Taken by Matter's driver** (`matter.md`, step 3): the `shared` way, which the panel may start too (it needs no radio, only the number typed); `device_full`, `cant_verify`, `failed_check`, `lock_not_verified`, `wrong_clock` and `refused_by_device` joined `AddProblem`; `cancel` takes VESTA off a device not saved. The code is still an `ask`, and "Add anyway?" still waits for its step.
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
