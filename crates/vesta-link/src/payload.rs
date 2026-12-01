@@ -4,7 +4,7 @@
 //! apart by the payload's version.
 //!
 //! ```text
-//! https://<pairing domain>/p#<base64url(payload)>
+//! https://pair.usevesta.org/p#<base64url(payload)>
 //! code       = 1 ‖ hub EndpointId (32) ‖ secret (16) ‖ LAN address hints
 //! hint       = 4 ‖ IPv4 (4) ‖ port (2, big endian)
 //!            | 6 ‖ IPv6 (16) ‖ port (2, big endian)
@@ -16,6 +16,9 @@
 //! Both are at most [`MAX_PAYLOAD_LEN`] bytes. The version is read before
 //! anything else, so a link of a later version is "made by a newer
 //! version" whatever its length.
+//!
+//! The host is always [`PAIRING_DOMAIN`]: a link on any other host is not
+//! VESTA's, and is refused before anything after it is read.
 //!
 //! The part after `#` never reaches a server. The link holds a secret, so
 //! it is never logged and `Debug` never prints it.
@@ -36,9 +39,12 @@ use crate::away::RelayList;
 pub const PAYLOAD_VERSION: u8 = 1;
 /// The payload version of an invitation.
 pub const INVITATION_VERSION: u8 = 2;
-/// Where the QR code's link points by default: a static page of the project
-/// that only explains how to install VESTA (`pairing.md`, "QR payload").
-pub const DEFAULT_PAIRING_DOMAIN: &str = "pair.usevesta.com";
+/// The host of every pairing link, written and read: a domain the project
+/// holds, whose static page only explains how to install VESTA, and the
+/// only host the app claims from the system (the phone plugin's Android
+/// manifest; `pairing.md`, "QR payload"). Not configurable: a link on any
+/// other host is not VESTA's.
+pub const PAIRING_DOMAIN: &str = "pair.usevesta.org";
 /// Bytes of a pairing secret (128 bits).
 pub const SECRET_LEN: usize = 16;
 /// A link never carries more address hints than this.
@@ -121,8 +127,6 @@ pub enum PayloadError {
     UnknownVersion,
     #[error("the pairing link holds too many addresses")]
     TooManyAddrs,
-    #[error("the pairing domain is not a host name")]
-    InvalidDomain,
     /// A code on the panel, given where an invitation was expected.
     #[error("this is a code for the wall panel, not an invitation")]
     NotAnInvitation,
@@ -193,21 +197,17 @@ impl PairingPayload {
         })
     }
 
-    /// `https://<domain>/p#<payload>`: the text of the QR code.
-    pub fn to_link(&self, domain: &str) -> Result<String, PayloadError> {
-        if !is_host(domain) {
-            return Err(PayloadError::InvalidDomain);
-        }
-        Ok(format!(
-            "https://{domain}/p#{}",
-            URL_SAFE_NO_PAD.encode(self.to_bytes())
-        ))
+    /// `https://<PAIRING_DOMAIN>/p#<payload>`: the text of the QR code.
+    pub fn to_link(&self) -> String {
+        link_of(&self.to_bytes())
     }
 
-    /// Reads a scanned link. The domain is not checked against a list: it
-    /// is a convenience for opening the app, never a security check (the
-    /// phone only ever talks to the key inside the payload). An invitation
-    /// is [`PayloadError::UnknownVersion`] here: read links with
+    /// Reads a scanned link: [`PayloadError::NotALink`] on any host but
+    /// [`PAIRING_DOMAIN`]. The host is not what keeps pairing safe (the
+    /// phone only ever talks to the key inside the payload, and anyone can
+    /// write a link on the pairing domain); it keeps the app to the links
+    /// it claims from the system. An invitation is
+    /// [`PayloadError::UnknownVersion`] here: read links with
     /// [`read_link`] to tell the two apart.
     pub fn from_link(link: &str) -> Result<Self, PayloadError> {
         let (version, fragment) = fragment_of(link)?;
@@ -246,16 +246,27 @@ pub fn is_invitation(link: &str) -> bool {
     matches!(fragment_of(link), Ok((INVITATION_VERSION, _)))
 }
 
-/// The fragment of `https://<host>/p#<fragment>` and the version its first
-/// byte holds, read before its length: a link of a later version is "made
-/// by a newer version" whatever its length.
+/// `https://<PAIRING_DOMAIN>/p#<base64url(payload)>`.
+fn link_of(payload: &[u8]) -> String {
+    format!(
+        "https://{PAIRING_DOMAIN}/p#{}",
+        URL_SAFE_NO_PAD.encode(payload)
+    )
+}
+
+/// The fragment of `https://<PAIRING_DOMAIN>/p#<fragment>` and the version
+/// its first byte holds, read before its length: a link of a later version
+/// is "made by a newer version" whatever its length. Any other host (a
+/// port, credentials or a trailing dot included) is [`PayloadError::NotALink`]
+/// before anything after it is read; the host's case does not matter, as
+/// in DNS.
 fn fragment_of(link: &str) -> Result<(u8, &str), PayloadError> {
     let rest = link
         .trim()
         .strip_prefix("https://")
         .ok_or(PayloadError::NotALink)?;
     let (host, rest) = rest.split_once('/').ok_or(PayloadError::NotALink)?;
-    if !is_host(host) {
+    if !host.eq_ignore_ascii_case(PAIRING_DOMAIN) {
         return Err(PayloadError::NotALink);
     }
     let fragment = rest.strip_prefix("p#").ok_or(PayloadError::NotALink)?;
@@ -376,19 +387,14 @@ impl InvitationPayload {
         })
     }
 
-    /// `https://<domain>/p#<payload>`: the text sent to the person.
-    pub fn to_link(&self, domain: &str) -> Result<String, PayloadError> {
-        if !is_host(domain) {
-            return Err(PayloadError::InvalidDomain);
-        }
-        Ok(format!(
-            "https://{domain}/p#{}",
-            URL_SAFE_NO_PAD.encode(self.to_bytes())
-        ))
+    /// `https://<PAIRING_DOMAIN>/p#<payload>`: the text sent to the person.
+    pub fn to_link(&self) -> String {
+        link_of(&self.to_bytes())
     }
 
     /// Reads an invitation; a code on the panel is
-    /// [`PayloadError::NotAnInvitation`].
+    /// [`PayloadError::NotAnInvitation`], and a link on any host but
+    /// [`PAIRING_DOMAIN`] [`PayloadError::NotALink`].
     pub fn from_link(link: &str) -> Result<Self, PayloadError> {
         let (version, fragment) = fragment_of(link)?;
         if version == PAYLOAD_VERSION {
@@ -502,16 +508,6 @@ fn take<const N: usize>(bytes: &[u8]) -> Result<([u8; N], &[u8]), PayloadError> 
     Ok((*head, tail))
 }
 
-/// A plain host name, optionally with a port: nothing that could smuggle a
-/// path, credentials or a second fragment into the link.
-fn is_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -582,8 +578,8 @@ mod tests {
     #[test]
     fn link_round_trips() {
         let original = payload(&["192.0.2.10:4433", "[2001:db8::10]:4433"]);
-        let link = original.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
-        assert!(link.starts_with("https://pair.usevesta.com/p#"));
+        let link = original.to_link();
+        assert!(link.starts_with("https://pair.usevesta.org/p#"));
         // base64url without padding: safe inside a URL fragment.
         let fragment = link.split_once('#').unwrap().1;
         assert!(
@@ -601,7 +597,7 @@ mod tests {
     #[test]
     fn link_without_hints_round_trips() {
         let original = payload(&[]);
-        let read = PairingPayload::from_link(&original.to_link("example.org").unwrap()).unwrap();
+        let read = PairingPayload::from_link(&original.to_link()).unwrap();
         assert_eq!(read.hub, original.hub);
         assert!(read.addrs.is_empty());
         assert_eq!(original.to_bytes().len(), FIXED_LEN);
@@ -667,27 +663,86 @@ mod tests {
 
     #[test]
     fn links_that_are_not_ours_are_refused() {
-        let good = payload(&[]).to_link("example.org").unwrap();
+        let good = payload(&[]).to_link();
         let fragment = good.split_once('#').unwrap().1;
+        let host = PAIRING_DOMAIN;
         for bad in [
             String::new(),
             "hello".to_owned(),
-            format!("http://example.org/p#{fragment}"),
-            format!("https://example.org/q#{fragment}"),
-            format!("https://example.org/p?x=1#{fragment}"),
-            format!("https://user@example.org/p#{fragment}"),
+            format!("http://{host}/p#{fragment}"),
+            format!("https://{host}/q#{fragment}"),
+            format!("https://{host}/p?x=1#{fragment}"),
             format!("https:///p#{fragment}"),
-            "https://example.org/p#".to_owned(),
-            "https://example.org/p#not base64!".to_owned(),
-            format!("https://example.org/p#{fragment}="),
-            format!("https://example.org/p#{}", "A".repeat(4000)),
+            format!("https://{host}/p#"),
+            format!("https://{host}/p#not base64!"),
+            format!("https://{host}/p#{fragment}="),
+            format!("https://{host}/p#{}", "A".repeat(4000)),
         ] {
             assert!(PairingPayload::from_link(&bad).is_err(), "{bad}");
         }
-        assert_eq!(
-            payload(&[]).to_link("exa mple/..").unwrap_err(),
-            PayloadError::InvalidDomain
+    }
+
+    /// A link on any host but the pairing domain is not VESTA's, however
+    /// good what follows it: refused as "not a link" before its version is
+    /// read, by every reader.
+    #[test]
+    fn a_link_on_another_host_is_not_ours() {
+        let code = payload(&["192.168.1.20:4433"]).to_link();
+        let invitation = invitation(&["https://relay.example.org"]).to_link();
+        let later = format!(
+            "https://{PAIRING_DOMAIN}/p#{}",
+            URL_SAFE_NO_PAD.encode([3u8; 60])
         );
+        let host = PAIRING_DOMAIN;
+        for good in [&code, &invitation, &later] {
+            let fragment = good.split_once('#').unwrap().1;
+            for bad in [
+                format!("https://example.org/p#{fragment}"),
+                // Names that are not the project's (split, so that the
+                // repository's guard does not find them here).
+                format!("https://pair.usevesta.{}/p#{fragment}", "com"),
+                format!("https://pair.usevesta.{}/p#{fragment}", "dev"),
+                format!("https://pair.usevesta.{}/p#{fragment}", "app"),
+                format!("https://{host}.example.org/p#{fragment}"),
+                format!("https://evil-{host}/p#{fragment}"),
+                format!("https://x.{host}/p#{fragment}"),
+                format!("https://{host}./p#{fragment}"),
+                format!("https://{host}:443/p#{fragment}"),
+                format!("https://{host}:8443/p#{fragment}"),
+                format!("https://user@{host}/p#{fragment}"),
+                format!("https://{host}@example.org/p#{fragment}"),
+                format!("https://{host}\\@example.org/p#{fragment}"),
+                format!("https://{host}%2F/p#{fragment}"),
+                format!("https://pair.usevesta/p#{fragment}"),
+                format!("https://localhost/p#{fragment}"),
+                format!("https://127.0.0.1/p#{fragment}"),
+            ] {
+                assert_eq!(
+                    read_link(&bad).unwrap_err(),
+                    PayloadError::NotALink,
+                    "{bad}"
+                );
+                assert_eq!(
+                    PairingPayload::from_link(&bad).unwrap_err(),
+                    PayloadError::NotALink,
+                    "{bad}"
+                );
+                assert_eq!(
+                    InvitationPayload::from_link(&bad).unwrap_err(),
+                    PayloadError::NotALink,
+                    "{bad}"
+                );
+                assert!(!is_invitation(&bad), "{bad}");
+            }
+        }
+        // DNS ignores case, and so does the reader; spaces around are
+        // trimmed, as before.
+        let shouting = code.replacen(PAIRING_DOMAIN, &PAIRING_DOMAIN.to_ascii_uppercase(), 1);
+        assert!(matches!(read_link(&shouting).unwrap(), Scanned::Code(_)));
+        assert!(matches!(
+            read_link(&format!("  {invitation}\n")).unwrap(),
+            Scanned::Invitation(_)
+        ));
     }
 
     #[test]
@@ -710,8 +765,8 @@ mod tests {
     #[test]
     fn an_invitation_round_trips() {
         let original = invitation(&["https://relay.example.org", "https://8.8.4.4:8443"]);
-        let link = original.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
-        assert!(link.starts_with("https://pair.usevesta.com/p#"));
+        let link = original.to_link();
+        assert!(link.starts_with("https://pair.usevesta.org/p#"));
         let read = InvitationPayload::from_link(&link).unwrap();
         assert_eq!(read.door, original.door);
         assert!(bool::from(read.secret.ct_eq(&original.secret)));
@@ -721,12 +776,10 @@ mod tests {
         assert!(is_invitation(&link));
         // Damaged after its version: still an invitation by its version.
         assert!(is_invitation(&format!("{}A", &link[..link.len() - 4])));
-        let code = payload(&["192.168.1.20:4433"])
-            .to_link("example.org")
-            .unwrap();
+        let code = payload(&["192.168.1.20:4433"]).to_link();
         assert!(matches!(read_link(&code).unwrap(), Scanned::Code(_)));
         assert!(!is_invitation(&code));
-        assert!(!is_invitation("https://example.org/"));
+        assert!(!is_invitation(&format!("https://{PAIRING_DOMAIN}/")));
         assert_eq!(
             InvitationPayload::from_link(&code).unwrap_err(),
             PayloadError::NotAnInvitation
@@ -817,7 +870,7 @@ mod tests {
         };
         let bytes = n0.to_bytes();
         assert_eq!(bytes.len(), 162);
-        let link = n0.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
+        let link = n0.to_link();
         assert_eq!(link.split_once('#').unwrap().1.len(), 216);
         assert_eq!(InvitationPayload::from_link(&link).unwrap().relays.len(), 4);
 
@@ -860,7 +913,7 @@ mod tests {
         }
         let mut n0 = invitation(&[]);
         n0.relays = crate::away::default_relays();
-        let link = n0.to_link(DEFAULT_PAIRING_DOMAIN).unwrap();
+        let link = n0.to_link();
         assert_eq!(read_as_before(&link), Err(PayloadError::UnknownVersion));
         // This version's reader of codes says the same.
         assert_eq!(
@@ -874,7 +927,7 @@ mod tests {
     #[test]
     fn the_version_is_read_before_the_length() {
         let longer = format!(
-            "https://example.org/p#{}",
+            "https://{PAIRING_DOMAIN}/p#{}",
             URL_SAFE_NO_PAD.encode([3u8; 900])
         );
         assert_eq!(
@@ -887,21 +940,18 @@ mod tests {
         );
         // A version this build reads, too long to be one: damaged.
         let too_long = format!(
-            "https://example.org/p#{}",
+            "https://{PAIRING_DOMAIN}/p#{}",
             URL_SAFE_NO_PAD.encode([2u8; 300])
         );
         assert_eq!(read_link(&too_long).unwrap_err(), PayloadError::Malformed);
         let too_long = format!(
-            "https://example.org/p#{}",
+            "https://{PAIRING_DOMAIN}/p#{}",
             URL_SAFE_NO_PAD.encode([1u8; 300])
         );
         assert_eq!(read_link(&too_long).unwrap_err(), PayloadError::Malformed);
-        for short in [
-            "https://example.org/p#A",
-            "https://example.org/p#AgI",
-            "https://example.org/p#",
-        ] {
-            assert!(read_link(short).is_err(), "{short}");
+        for short in ["A", "AgI", ""] {
+            let short = format!("https://{PAIRING_DOMAIN}/p#{short}");
+            assert!(read_link(&short).is_err(), "{short}");
         }
     }
 

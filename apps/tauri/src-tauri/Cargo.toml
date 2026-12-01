@@ -1,6 +1,6 @@
 [package]
 name = "vesta-app"
-description = "VESTA app (com.usevesta.app): the wall panel with the Hub in-process (`--features hub`), or a client"
+description = "VESTA app (org.usevesta.app): the wall panel with the Hub in-process (`--features hub`), or a client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

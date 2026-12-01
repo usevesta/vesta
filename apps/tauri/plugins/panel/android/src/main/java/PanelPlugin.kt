@@ -2,7 +2,7 @@
 // only (`tauri-plugin-vesta-panel`); the plugin has no permissions, so the
 // page cannot reach these commands.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.Manifest
 import android.app.Activity
@@ -28,7 +28,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import com.usevesta.phone.KeySeal
+import org.usevesta.phone.KeySeal
 
 @InvokeArg
 class KeepScreenOnArgs {

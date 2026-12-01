@@ -92,7 +92,7 @@ the shell signs the panel in again on launch. No secret ever reaches JavaScript:
   `postMessage` bridge, which reports the sender's origin, and Tauri checks the same capability.
 - On Android, plain HTTP is allowed only to `127.0.0.1` and `localhost`, in debug and release
   builds (a network security config in `apps/tauri/plugins/panel`); every other host needs TLS.
-  The remembered port lives in the app's private data folder (`/data/user/0/com.usevesta.app/`).
+  The remembered port lives in the app's private data folder (`/data/user/0/org.usevesta.app/`).
 - On Android the Hub may run before the panel opens: its foreground service starts it when the
   tablet has started and after Android restarted the process, without the panel. The panel then
   signs in to that Hub (one per process), on its origin, with a fresh one-time code, exactly as

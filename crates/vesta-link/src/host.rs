@@ -47,8 +47,7 @@ use vesta_core::pairing::{
 use crate::away::RelayList;
 use crate::lookup::{Announcement, Announcer, LookupSecret};
 use crate::payload::{
-    DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, in_own_prefix, is_home_hint,
-    is_home_network, is_iroh_mapped,
+    MAX_ADDR_HINTS, PairingPayload, in_own_prefix, is_home_hint, is_home_network, is_iroh_mapped,
 };
 use crate::seal::KeySealer;
 use crate::store::{
@@ -154,8 +153,6 @@ pub struct LinkOptions {
     /// What phones that join are told the home is called ("(home name) is
     /// ready"), until [`LinkHost::set_home_name`] says otherwise.
     pub home_name: String,
-    /// Host of the link in the QR code; see [`DEFAULT_PAIRING_DOMAIN`].
-    pub pairing_domain: String,
     /// Where to listen. `None`: every interface, on the port the link used
     /// last time (remembered in `link.json` in `data_dir`, so phones find
     /// the home where they left it after a restart), or any free port the
@@ -214,7 +211,6 @@ impl LinkOptions {
         Self {
             data_dir: data_dir.into(),
             home_name: home_name.into(),
-            pairing_domain: DEFAULT_PAIRING_DOMAIN.to_owned(),
             bind: None,
             clock: Arc::new(SystemClock),
             pair_timeout: PAIR_TIMEOUT,
@@ -832,7 +828,6 @@ pub struct LinkHost {
     /// The relays this home offers for use away from home, whether the
     /// household has it on or off; `None`: none in this build.
     offered: Option<RelayList>,
-    pairing_domain: String,
     /// Listens on every interface (the default), not on one address given
     /// in [`LinkOptions::bind`].
     everywhere: bool,
@@ -1265,7 +1260,6 @@ impl LinkHost {
         let LinkOptions {
             data_dir,
             home_name,
-            pairing_domain,
             bind,
             clock,
             pair_timeout,
@@ -1409,7 +1403,7 @@ impl LinkHost {
         #[allow(unused_mut)]
         let mut away_ctl = AwayCtl::new(shared.clone(), pools, secret_key, bind);
         #[allow(unused_mut)]
-        let mut invite_ctl = door::InviteCtl::new(shared.clone(), pairing_domain.clone());
+        let mut invite_ctl = door::InviteCtl::new(shared.clone());
         #[cfg(test)]
         {
             invite_ctl.test_relays.clone_from(&relays);
@@ -1423,7 +1417,6 @@ impl LinkHost {
             away: Arc::new(away_ctl),
             invites: Arc::new(invite_ctl),
             offered: offered.clone(),
-            pairing_domain,
             everywhere,
             streams: Mutex::new(Some(streams_rx)),
             radios: Mutex::new(Some(radios_rx)),
@@ -1769,11 +1762,8 @@ impl LinkHost {
             secret: view.secret,
             addrs,
         };
-        let link = payload
-            .to_link(&self.pairing_domain)
-            .map_err(|_| LinkError::Unavailable)?;
         Ok(PairingTicket {
-            link,
+            link: payload.to_link(),
             grant: view.grant,
             rotates_at: view.rotates_at,
             closes_at: view.closes_at,

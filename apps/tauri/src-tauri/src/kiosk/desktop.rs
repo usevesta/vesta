@@ -64,7 +64,7 @@ impl<R: Runtime> KioskHost for DesktopKiosk<R> {
                 .idle(true)
                 .reason("Wall panel")
                 .app_name("VESTA")
-                .app_reverse_domain("com.usevesta.app")
+                .app_reverse_domain("org.usevesta.app")
                 .create()
                 .map_err(|error| {
                     tracing::warn!(%error, "could not keep the screen awake");

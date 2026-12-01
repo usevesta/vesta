@@ -2,7 +2,7 @@
 //! that times out as usual, and the window after Android rebuilt it.
 //!
 //! - When the phone's camera app (or any app) opens
-//!   `https://pair.usevesta.com/p#…`, Android starts VESTA with it (or hands
+//!   `https://pair.usevesta.org/p#…`, Android starts VESTA with it (or hands
 //!   it to the running app). The phone plugin keeps it until Rust takes it,
 //!   and Rust joins the home: the link never reaches the page. The page
 //!   shows how it went from the phone's state, like a join from the scanner.

@@ -27,7 +27,9 @@
 //!   fails, to exercise error paths.
 //! - `seed`: makes failures deterministic (tests).
 //! - `ring_every_sec` (`doorbell` only): rings periodically, emitting
-//!   `occupancy.detected` and `doorbell.pressed`.
+//!   `occupancy.detected` and `doorbell.pressed`. `VESTA_SIM_RING_EVERY_SEC`
+//!   in the hub's environment replaces it for every simulated doorbell
+//!   that rings by itself ([`ENV_RING_EVERY_SEC`]).
 //! - `solar` (`ev_charger` only, default `true`): the home has solar panels.
 //! - `battery` (`ev_charger` only, default `false`): the home has a battery.
 //! - `hours` (`ev_charger` only, default `"reported"`): `"on_request"`
@@ -111,6 +113,34 @@ pub enum SimModel {
     EvCharger,
     SmartPlug,
     RobotVacuum,
+}
+
+/// Seconds between a simulated doorbell's rings, in place of every
+/// doorbell's own `ring_every_sec`: the end-to-end doorbell test
+/// (`web/e2e/doorbell.e2e.ts`) sets it on the hub it starts, so the first
+/// ring comes in seconds instead of the demo's three minutes. A doorbell
+/// that does not ring by itself never starts to; anything but a whole
+/// number of seconds, at least 1, is ignored with a warning.
+pub const ENV_RING_EVERY_SEC: &str = "VESTA_SIM_RING_EVERY_SEC";
+
+/// How often a doorbell rings by itself: `configured`, or `from_env`
+/// ([`ENV_RING_EVERY_SEC`]) instead when it is a whole number of seconds,
+/// at least 1. `None` when the doorbell does not ring by itself.
+fn ring_every_sec(configured: Option<u64>, from_env: Option<&str>) -> Option<u64> {
+    let configured = configured?;
+    let Some(value) = from_env else {
+        return Some(configured);
+    };
+    match value.trim().parse::<u64>() {
+        Ok(sec) if sec >= 1 => Some(sec),
+        _ => {
+            tracing::warn!(
+                value,
+                "{ENV_RING_EVERY_SEC} is not a whole number of seconds, at least 1: ignored"
+            );
+            Some(configured)
+        }
+    }
 }
 
 /// The device's driver config (`devices[].config` in `config.json`).
@@ -1040,7 +1070,11 @@ impl DeviceDriver for SimDriver {
             sink.state(&endpoint, state).await?;
         }
 
-        let ring_every = self.config.ring_every_sec.map(Duration::from_secs);
+        let ring_every = ring_every_sec(
+            self.config.ring_every_sec,
+            std::env::var(ENV_RING_EVERY_SEC).ok().as_deref(),
+        )
+        .map(Duration::from_secs);
         let mut next_ring = ring_every.map(|every| Instant::now() + every);
         let mut clear_occupancy: Option<Instant> = None;
         let mut next_step: Option<Instant> = None;
