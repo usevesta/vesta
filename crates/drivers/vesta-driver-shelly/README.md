@@ -215,19 +215,27 @@ be found from the panel nor controlled.
   has, the password if it has one) goes to that key only. Its entry keeps the key and the port
   (`https`).
 - **From then on, HTTPS to that key and nothing else.** Requests go to
-  `https://<host>[:port]/rpc`, the push channel to `wss://<host>[:port]/rpc`. A device with
-  `https` is never spoken to over plain HTTP again, not even to ask who it is.
+  `https://<host>[:port]/rpc`, the push channel to `wss://<host>[:port]/rpc`. The driver never
+  speaks plain HTTP to a device with `https` again, not even to ask who it is, and the panel's
+  search asks it over HTTPS to its key at the address the home has for it. (At an address where
+  the home has no pinned device, the search's first "who are you?" is plain HTTP: it cannot know
+  who is there.)
 - **A changed key is a refusal, never a new pin.** A device that shows another key (it was reset,
   given a new certificate, or something else answers in its place) is treated as not responding,
   is sent nothing, not even a password proof, and the log says what to do: "the device's secure
   connection shows another key than the one noted when it was added, so it is not used: if it was
   reset or given a new certificate on purpose, remove it from the home and add it again from the
-  panel". Adding it again is the only way to a new key.
+  panel". Adding it again is the only way to a new key. A certificate that cannot even be read
+  counts as another key. The panel's search, asking it over HTTPS to its key, gets nothing and
+  does not list it; the panel shows it only as not responding until the screens carry the
+  sentence below (a status of its own in the search's list would need a change to the panel's
+  types, left for the interface's redesign).
 - **A device that asks for HTTPS while its entry has no key** (an entry written by hand, or a
   device that started redirecting after it was added) is refused the same way: the driver does
   not trust the first key it meets at some later moment. The log says: "the device asks for a
   secure connection and the home has no key noted for it: remove it from the home and add it
-  again from the panel".
+  again from the panel". A refused device is not looked for at other addresses: it did answer
+  at its own, and something elsewhere claiming its id is not it.
 - **A device that redirects only some requests** still works. One that redirects `POST /rpc` is
   met over HTTPS when it is added, and then uses HTTPS and its secure WebSocket. One that redirects
   only the WebSocket's upgrade is added as a plain device and read every few seconds, without its
@@ -278,6 +286,9 @@ in one place only, when the device is added from the panel.
   them. Nothing on the wire can tell, since Shelly's authority is not published. Plain HTTP had
   that weakness at every moment; with the pin it is one moment, chosen by the person adding the
   device.
+- **Two answering as one.** Something that announces itself at another address with the same id
+  (on plain HTTP it would always answer before a device that asks for HTTPS) is not a way in:
+  when two things answer the search as one device, neither is offered, and the log says so.
 - **Nor what was done to the device before:** a certificate planted on a device during its open
   set-up window is the key it shows (`docs/architecture/new-devices.md`, "As it left the factory").
 
@@ -653,10 +664,13 @@ with 2.0.0):
     WebSocket is not redirected, push still works over plain HTTP for a device added plain.
 20. **Which port `_shelly._tcp` announces** on such a device (80 is assumed; a device that
     announced 443 would not be met by the search).
-21. **Its certificate**: the key type (ECDSA or RSA; rustls' ring verifier takes both), the TLS
-    versions it speaks (1.2 at least), and whether its key stays the same across a firmware update
-    and after a factory reset (a key that changes with an update would make the device show as
-    changed and need adding again).
+21. **Its certificate**: that rustls can read it (it accepts version 3 certificates only and
+    refuses unknown critical extensions; one it cannot read makes the device impossible to add,
+    with a line in the log) and its key type: rustls with ring verifies ECDSA P-256 and P-384,
+    Ed25519, and RSA of 2048 to 8192 bits, not P-521, which Shelly's HTTPS page lists among the
+    curves a user's own certificate may use. Also the TLS versions it speaks (1.2 at least), and
+    whether its key stays the same across a firmware update and after a factory reset (a key that
+    changes with an update would make the device show as changed and need adding again).
 22. **How long a handshake takes** on the device: every request is a new connection (the devices
     keep none alive), resumed when the device allows it; a command must still finish within the
     Hub's 5 s.
@@ -685,8 +699,10 @@ back, and change state by themselves.
   plain HTTP; a password over HTTPS and its secure WebSocket; Bluetooth sensors heard through it;
   the panel's search finding a plain device and two that redirect (each kind of redirect) and
   pinning their keys; a protected one opened by its password; devices that redirect only `POST
-  /rpc` or only the WebSocket; a device of the home whose key changed is never sent its password
-  by the search.
+  /rpc` or only the WebSocket; a device of the home asked by the search over HTTPS to its key, never
+  plain, and, when its key changed, not asked anything nor listed; two things answering as one
+  device, neither offered; an entry without a key not followed to something on plain HTTP that
+  claims its id.
 - `src/tests.rs`: a plug switched and its power shown; a button press pushed; the push channel
   dropping and coming back; polling without it; a device going away and coming back (with and
   without push); a protected device (with an expired nonce), a wrong and a missing password; every

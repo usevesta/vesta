@@ -182,6 +182,10 @@ struct Watch {
     failures: u32,
     failing_since: Option<Instant>,
     last_scan: Option<Instant>,
+    /// The last failure was a refusal (a changed key, or HTTPS asked with
+    /// no key noted): the device did answer at its address, so it is not
+    /// looked for elsewhere.
+    refused: bool,
     /// What the device hears from Bluetooth sensors.
     ears: blu::Ears,
 }
@@ -464,6 +468,7 @@ impl ShellyDriver {
         watch.status = status;
         watch.failures = 0;
         watch.failing_since = None;
+        watch.refused = false;
         self.ours.store(true, Ordering::SeqCst);
         if !watch.online {
             watch.online = true;
@@ -529,9 +534,8 @@ impl ShellyDriver {
     ) -> Result<(), DriverError> {
         watch.failures = watch.failures.saturating_add(1);
         watch.failing_since.get_or_insert_with(Instant::now);
-        if watch.failures == 1
-            && matches!(failure, Failure::KeyChanged | Failure::AsksForHttps { .. })
-        {
+        watch.refused = matches!(failure, Failure::KeyChanged | Failure::AsksForHttps { .. });
+        if watch.failures == 1 && watch.refused {
             // Not a device that is away: one the home will not talk to
             // until a person adds it again. Said once per streak.
             tracing::warn!(%failure, "the Shelly device is not used");
@@ -663,6 +667,7 @@ impl ShellyDriver {
     fn should_rediscover(&self, watch: &Watch) -> bool {
         self.config.rediscover
             && !watch.online
+            && !watch.refused
             && self.known_id().is_some()
             && watch
                 .failing_since

@@ -1801,16 +1801,90 @@ async fn a_device_of_the_home_with_a_changed_key_is_never_sent_its_password() {
     ];
     mock.change_key().unwrap();
     let shelly = provider(&[&mock]);
-    let mut flow = shelly.begin(home).await.unwrap();
+    let mut flow = shelly.begin(home.clone()).await.unwrap();
+    // Asked over HTTPS to its key only: another key answers, so nothing
+    // is asked and nothing is offered (the driver says what to do).
+    assert!(matches!(
+        settled(flow.as_mut()).await,
+        FlowStep::Failed {
+            reason: AccountFailure::NothingFound
+        }
+    ));
+    assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+    assert_eq!(mock.redirected(), 0, "never plain HTTP");
+}
+
+#[tokio::test]
+async fn the_search_asks_a_pinned_device_of_the_home_only_over_https() {
+    let mock = MockShelly::start(MockDevice::plug().factory_2())
+        .await
+        .unwrap();
+    let pinned = pinned_config_for(&mock, PLUG.to_vec());
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "desk_lamp", "name": "Desk lamp", "driver": "shelly",
+            "config": serde_json::to_value(&pinned).unwrap()
+        }))
+        .unwrap(),
+    ];
+    let mut flow = provider(&[&mock]).begin(home).await.unwrap();
     let FlowStep::Review { found } = settled(flow.as_mut()).await else {
         panic!("expected the list");
     };
-    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "Desk lamp");
     assert_eq!(found[0].status, FoundStatus::AlreadyAdded);
-    assert!(
-        mock.calls().iter().all(|c| !c.authenticated),
-        "{:?}",
-        mock.calls()
-    );
-    assert!(!mock.methods().contains(&"Shelly.GetComponents".to_owned()));
+    assert_eq!(mock.redirected(), 0, "not even asked who it is in plain");
+    assert_eq!(plain_calls(&mock), 0);
+}
+
+#[tokio::test]
+async fn two_things_answering_as_one_device_are_not_offered() {
+    // A device that asks for HTTPS, and something on plain HTTP that
+    // claims its id (it would always answer first).
+    let real = MockShelly::start(MockDevice::plug().with_name("Garden plug").factory_2())
+        .await
+        .unwrap();
+    let impostor = MockShelly::start(MockDevice::plug().with_name("Garden plug"))
+        .await
+        .unwrap();
+    let other = MockShelly::start(MockDevice::dimmer().with_name("Hall dimmer"))
+        .await
+        .unwrap();
+    assert_eq!(real.id(), impostor.id());
+    let mut flow = provider(&[&real, &impostor, &other])
+        .begin(Vec::new())
+        .await
+        .unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let names: Vec<&str> = found.iter().map(|thing| thing.name.as_str()).collect();
+    assert_eq!(names, ["Hall dimmer"], "neither of the two is offered");
+}
+
+#[tokio::test]
+async fn an_entry_without_a_key_is_not_followed_to_something_else() {
+    // The device asks for HTTPS and its entry has no key: refused at its
+    // address, and not looked for elsewhere, where something on plain HTTP
+    // claims its id.
+    let real = MockShelly::start(MockDevice::plug().factory_2().with_password("right"))
+        .await
+        .unwrap();
+    let impostor = MockShelly::start(MockDevice::plug()).await.unwrap();
+    let mut config = config_for(&real, PLUG.to_vec());
+    config.password = Some(Password::new("right"));
+    let mut device = start(config, Arc::new(Fixed(vec![heard(&impostor)])));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    while let Ok(event) = device.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BusEvent::Availability(AvailabilityChange { online: true, .. })
+            ),
+            "{event:?}"
+        );
+    }
+    assert!(impostor.calls().is_empty(), "{:?}", impostor.calls());
+    assert!(real.calls().is_empty(), "{:?}", real.calls());
 }

@@ -21,8 +21,9 @@ futures-util = { workspace = true, features = ["sink", "std"] }
 getrandom.workspace = true
 # Finding the devices on the home network (they announce `_shelly._tcp`).
 mdns-sd.workspace = true
-# A pretend device's own HTTPS certificate (feature `mock` and tests only;
-# already in the build through iroh's relay).
+# A pretend device's own HTTPS certificate (feature `mock` and tests only,
+# never in a product build; already in the lockfile through iroh's relay
+# tests).
 rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }
 # The devices' RPC endpoint (`POST /rpc`) on the LAN: plain HTTP, or HTTPS
 # for the devices that ask for it, with the rustls set-up of `src/tls.rs`

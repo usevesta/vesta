@@ -88,11 +88,15 @@ fn no_tls() -> Result<rustls::ClientConfig, DriverError> {
 }
 
 /// What both clients share: a timeout on everything, no pool, no proxy,
-/// never a redirect.
-fn client(timeout: Duration, tls: rustls::ClientConfig) -> Result<reqwest::Client, String> {
+/// never a redirect. The pinned one sends nothing but HTTPS (`secure`).
+fn client(
+    timeout: Duration,
+    tls: rustls::ClientConfig,
+    secure: bool,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .https_only(false)
+        .https_only(secure)
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(2)))
         .pool_max_idle_per_host(0)
@@ -118,7 +122,7 @@ impl Http {
         password: Option<Password>,
         src: String,
     ) -> Result<Self, DriverError> {
-        let plain = client(timeout, no_tls()?).map_err(|e| {
+        let plain = client(timeout, no_tls()?, false).map_err(|e| {
             DriverError::InvalidConfig(format!("cannot create the HTTP client: {e}"))
         })?;
         Ok(Self {
@@ -143,7 +147,7 @@ impl Http {
         }
         let verifier = Arc::new(Verifier::pinned(pin));
         let config = Arc::clone(&verifier).client_config()?;
-        let client = client(self.timeout, config)
+        let client = client(self.timeout, config, true)
             .map_err(|e| Failure::Protocol(format!("cannot create the HTTPS client: {e}")))?;
         *secure = Some(Secure {
             pin,

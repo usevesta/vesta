@@ -128,6 +128,14 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// What the last certificate shown was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Key(KeyPin),
+    /// A certificate rustls could not read: never the pinned key.
+    Unreadable,
+}
+
 /// Accepts the device whose key is pinned, or, at first contact, notes
 /// the key of whatever answers. Either way rustls still verifies the
 /// handshake's signature against that key.
@@ -136,9 +144,9 @@ pub(crate) struct Verifier {
     /// `None`: first contact (any key, noted).
     expected: Option<KeyPin>,
     provider: Arc<CryptoProvider>,
-    /// The key of the last certificate shown (not refreshed by a resumed
-    /// session, which shows none).
-    seen: Mutex<Option<KeyPin>>,
+    /// The last certificate shown (not refreshed by a resumed session,
+    /// which shows none).
+    seen: Mutex<Option<Seen>>,
 }
 
 impl Verifier {
@@ -158,8 +166,12 @@ impl Verifier {
         }
     }
 
-    fn seen(&self) -> Option<KeyPin> {
+    fn seen(&self) -> Option<Seen> {
         *self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn see(&self, seen: Seen) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
     }
 
     /// Forgets the last key seen (before a new connection).
@@ -167,10 +179,12 @@ impl Verifier {
         *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The last connection showed a key other than the pinned one.
+    /// The last connection showed a key other than the pinned one (or a
+    /// certificate that could not be read).
     pub(crate) fn mismatch(&self) -> bool {
         match (self.expected, self.seen()) {
-            (Some(expected), Some(seen)) => expected != seen,
+            (Some(expected), Some(Seen::Key(seen))) => expected != seen,
+            (Some(_), Some(Seen::Unreadable)) => true,
             _ => false,
         }
     }
@@ -196,8 +210,14 @@ impl ServerCertVerifier for Verifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let pin = KeyPin::of(end_entity)?;
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(pin);
+        let pin = match KeyPin::of(end_entity) {
+            Ok(pin) => pin,
+            Err(error) => {
+                self.see(Seen::Unreadable);
+                return Err(error);
+            }
+        };
+        self.see(Seen::Key(pin));
         match self.expected {
             Some(expected) if expected != pin => Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -285,9 +305,12 @@ pub(crate) async fn first_contact(
     let verifier = Arc::new(Verifier::first_contact());
     let stream = handshake(host, port, Arc::clone(&verifier), limit).await?;
     drop(stream);
-    verifier
-        .seen()
-        .ok_or_else(|| Failure::Protocol("the device showed no certificate".to_owned()))
+    match verifier.seen() {
+        Some(Seen::Key(pin)) => Ok(pin),
+        _ => Err(Failure::Protocol(
+            "the device showed no certificate that could be read".to_owned(),
+        )),
+    }
 }
 
 /// A secure connection to the device whose key is `pin`
@@ -311,11 +334,14 @@ pub(crate) fn https_port(location: Option<&str>) -> Option<u16> {
         return Some(DEFAULT_PORT);
     };
     let rest = location.trim();
-    let scheme_len = "https://".len();
-    if rest.len() < scheme_len || !rest[..scheme_len].eq_ignore_ascii_case("https://") {
+    let scheme = "https://";
+    if !rest
+        .get(..scheme.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    {
         return None;
     }
-    let rest = &rest[scheme_len..];
+    let rest = rest.get(scheme.len()..)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -325,6 +351,9 @@ pub(crate) fn https_port(location: Option<&str>) -> Option<u16> {
         let (_, tail) = after.split_once(']')?;
         tail.strip_prefix(':')
     } else {
+        if authority.matches(':').count() > 1 {
+            return None;
+        }
         authority.rsplit_once(':').map(|(_, port)| port)
     };
     match port {
@@ -453,7 +482,7 @@ mod tests {
             let port = server(device.cert.der().clone(), &thief.signing_key, 2, old).await;
             let failure = connect("127.0.0.1", port, pin, LIMIT).await.err().unwrap();
             assert!(
-                matches!(failure, Failure::Protocol(_)),
+                matches!(&failure, Failure::Protocol(message) if message.contains("BadSignature")),
                 "the key matched, the signature did not (TLS 1.2 only: {old}): {failure:?}"
             );
             assert!(first_contact("127.0.0.1", port, LIMIT).await.is_err());
@@ -493,6 +522,9 @@ mod tests {
             "https://192.0.2.21:0/",
             "https://192.0.2.21:99999/",
             "https://192.0.2.21:x/",
+            "https://192.0.2.21:443:80/",
+            "httpsé://192.0.2.21/",
+            "httpé",
         ] {
             assert_eq!(https_port(Some(elsewhere)), None, "{elsewhere}");
         }

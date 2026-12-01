@@ -203,6 +203,16 @@ impl Home {
         home
     }
 
+    /// The HTTPS of a device the home reaches at `address` with a pinned
+    /// key: the search asks it over HTTPS to that key, never plain HTTP.
+    fn pinned_at(&self, address: &Address) -> Option<Https> {
+        self.shelly
+            .values()
+            .chain(self.hosts.values())
+            .filter(|known| Address::parse(&known.host).ok().as_ref() == Some(address))
+            .find_map(|known| known.https)
+    }
+
     /// The device as the home knows it, if it is already here.
     fn has(&self, info: &DeviceInfo, address: &Address) -> Option<&Known> {
         self.shelly
@@ -411,9 +421,31 @@ async fn heard_by(address: &Address, id: &str, known: &Known, request: Duration)
     }
 }
 
-/// Who answers at `address`, and how it is reached: plain HTTP, or, when it
-/// asks for HTTPS, HTTPS to the key it shows at this first contact.
-async fn meet(http: &Http, address: Address, limit: Duration) -> Option<(Route, DeviceInfo)> {
+/// Who answers at `address`, and how it is reached. Where the home already
+/// reaches a device with a pinned key, over HTTPS to that key only;
+/// elsewhere plain HTTP, or, when it asks for HTTPS, HTTPS to the key it
+/// shows at this first contact.
+async fn meet(
+    http: &Http,
+    address: Address,
+    pinned: Option<Https>,
+    limit: Duration,
+) -> Option<(Route, DeviceInfo)> {
+    if let Some(https) = pinned {
+        let route = Route {
+            address,
+            https: Some(https),
+        };
+        return match discovery::identify(http, &route).await {
+            Ok(info) => Some((route, info)),
+            Err(failure) => {
+                // A changed key, or not there: never met plain, never
+                // pinned again here (the driver says what to do).
+                tracing::info!(%failure, "a Shelly device of the home did not answer to its key");
+                None
+            }
+        };
+    }
     let mut route = Route::plain(address);
     let failure = match discovery::identify(http, &route).await {
         Ok(info) => return Some((route, info)),
@@ -426,7 +458,10 @@ async fn meet(http: &Http, address: Address, limit: Duration) -> Option<(Route, 
                         Err(failure) => failure,
                     }
                 }
-                Err(failure) => failure,
+                Err(failure) => {
+                    tracing::info!(%failure, "a Shelly device asks for HTTPS and could not be met there");
+                    return None;
+                }
             }
         }
         Err(failure) => failure,
@@ -438,7 +473,9 @@ async fn meet(http: &Http, address: Address, limit: Duration) -> Option<(Route, 
 /// Asks one device who it is and, if it lets VESTA, what it has.
 async fn probe(heard: Heard, timing: Timing, home: Home) -> Option<Probed> {
     let http = Http::new(timing.request, None, crate::source_name()).ok()?;
-    let (route, info) = meet(&http, heard.address(), timing.request).await?;
+    let address = heard.address();
+    let pinned = home.pinned_at(&address);
+    let (route, info) = meet(&http, address, pinned, timing.request).await?;
     if info.generation.is_some_and(|generation| generation < 2) {
         return None;
     }
@@ -474,7 +511,7 @@ async fn search(finder: Arc<dyn Finder>, timing: Timing, home: Home) -> Vec<Prob
         heard = heard.len(),
         "looked for Shelly devices on the home network"
     );
-    let mut found: Vec<Probed> = Vec::new();
+    let mut answered: Vec<Probed> = Vec::new();
     for chunk in heard
         .into_iter()
         .take(discovery::MAX_DEVICES)
@@ -486,12 +523,31 @@ async fn search(finder: Arc<dyn Finder>, timing: Timing, home: Home) -> Vec<Prob
             probes.spawn(probe(*heard, timing, home.clone()));
         }
         while let Some(done) = probes.join_next().await {
-            if let Ok(Some(probed)) = done
-                && !found.iter().any(|known| known.id() == probed.id())
-            {
-                found.push(probed);
+            if let Ok(Some(probed)) = done {
+                answered.push(probed);
             }
         }
+    }
+    // Every device answers at one address. Two answers with the same id are
+    // two things claiming to be one device (one of them pretending, or
+    // something between the Hub and it): neither is offered, rather than
+    // whichever answered first (a device that asks for HTTPS always answers
+    // after a plain one).
+    let mut found: Vec<Probed> = Vec::new();
+    let mut doubled: BTreeSet<String> = BTreeSet::new();
+    for probed in answered {
+        if found.iter().any(|known| known.id() == probed.id()) {
+            doubled.insert(probed.id().to_owned());
+        } else {
+            found.push(probed);
+        }
+    }
+    if !doubled.is_empty() {
+        tracing::warn!(
+            devices = doubled.len(),
+            "more than one thing on the home network answers as the same Shelly device; it is not offered"
+        );
+        found.retain(|probed| !doubled.contains(probed.id()));
     }
     // The same order every time.
     found.sort_by(|a, b| a.id().cmp(b.id()));
