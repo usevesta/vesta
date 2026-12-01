@@ -1,23 +1,17 @@
-//! The pairing domain is one the project holds ([`PAIRING_DOMAIN`],
-//! `pairing.md`, "QR payload"), and the app claims from the system exactly
-//! the host it reads links from.
+//! The app claims from the system exactly the host it reads links from:
+//! the pairing domain ([`PAIRING_DOMAIN`], `pairing.md`, "QR payload"), one
+//! the project holds.
 //!
-//! The project's domain is `usevesta.org`. Any other `usevesta.<name>` is a
-//! domain the project does not hold (the one the code used before belongs
-//! to someone else, and the one first named in its place was never
-//! registered): nothing in the repository names one, outside the one
-//! sentence in `pairing.md` that records why the pairing domain changed.
+//! That no file names a domain the project does not hold (any
+//! `usevesta.<name>` but `usevesta.org`, documents included) is checked by
+//! `.github/guards/domains-the-project-does-not-hold.sh`, which CI runs on
+//! every change, a pull request of documents alone included.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use vesta_link::PAIRING_DOMAIN;
 
-/// The project's own domain name after `usevesta.`.
-const OURS: &str = "org";
-/// The one file that may name another, on one line: the sentence that says
-/// why the pairing domain changed.
-const RECORD: &str = "docs/architecture/pairing.md";
 /// The phone plugin's code that tells Android's links apart, and the
 /// manifest that claims them.
 const PAIRING_LINKS_KT: &str = "apps/tauri/plugins/phone/android/src/main/java/PairingLinks.kt";
@@ -78,129 +72,6 @@ fn contents() -> Option<Vec<(String, Vec<u8>)>> {
             .map(|(bytes, path)| (path, bytes))
             .collect(),
     )
-}
-
-/// `bytes` in lower case, with the ways code and URLs spell a dot (`\.`,
-/// `\\.`, `[.]`, `%2e`) written as one. Newlines stay where they were.
-fn normalized(bytes: &[u8]) -> Vec<u8> {
-    let lower = bytes.to_ascii_lowercase();
-    let mut out = Vec::with_capacity(lower.len());
-    let mut at = 0;
-    while at < lower.len() {
-        let rest = &lower[at..];
-        let dot = [&b"\\\\."[..], b"\\.", b"[.]", b"%2e"]
-            .into_iter()
-            .find(|form| rest.starts_with(form));
-        match dot {
-            Some(form) => {
-                out.push(b'.');
-                at += form.len();
-            }
-            None => {
-                out.push(lower[at]);
-                at += 1;
-            }
-        }
-    }
-    out
-}
-
-/// Each `usevesta.<name>` in `bytes` that is not the project's domain, with
-/// its line. Reverse-DNS identifiers (`org.usevesta.…`, and `com.` ones)
-/// name no domain and are skipped, as is `usevesta.` followed by no name
-/// (a format string).
-fn other_domains(bytes: &[u8]) -> Vec<(usize, String)> {
-    const NAME: &[u8] = b"usevesta.";
-    let text = normalized(bytes);
-    let mut found = Vec::new();
-    let mut line = 1;
-    let mut counted = 0;
-    for at in 0..text.len() {
-        if !text[at..].starts_with(NAME) {
-            continue;
-        }
-        line += text[counted..at].iter().filter(|&&b| b == b'\n').count();
-        counted = at;
-        let before = &text[at.saturating_sub(4)..at];
-        if before == b"com." || before == b"org." {
-            continue;
-        }
-        let word: String = text[at + NAME.len()..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
-            .map(|&b| char::from(b))
-            .collect();
-        if !word.is_empty() && word != OURS {
-            found.push((line, format!("usevesta.{word}")));
-        }
-    }
-    found
-}
-
-#[test]
-fn no_file_names_a_domain_the_project_does_not_hold() {
-    let Some(contents) = contents() else { return };
-    let mut found = Vec::new();
-    for (path, bytes) in contents {
-        for (line, name) in other_domains(&bytes) {
-            found.push((path.clone(), line, name));
-        }
-    }
-    let elsewhere: Vec<String> = found
-        .iter()
-        .filter(|(path, _, _)| path != RECORD)
-        .map(|(path, line, name)| format!("{path}:{line} ({name})"))
-        .collect();
-    assert!(
-        elsewhere.is_empty(),
-        "not the project's domain (usevesta.{OURS}): the pairing domain is {PAIRING_DOMAIN}. Found at {elsewhere:?}"
-    );
-    // The record names each at most once, in one sentence (one line).
-    let mut names: Vec<&String> = found.iter().map(|(_, _, name)| name).collect();
-    let all = names.len();
-    names.sort();
-    names.dedup();
-    assert_eq!(
-        names.len(),
-        all,
-        "{RECORD} names one more than once: {found:?}"
-    );
-    let mut lines: Vec<usize> = found.iter().map(|(_, line, _)| *line).collect();
-    lines.dedup();
-    assert!(
-        lines.len() <= 1,
-        "{RECORD} names them only in the one sentence that says why the pairing domain changed: lines {lines:?}"
-    );
-}
-
-#[test]
-fn the_guard_finds_what_it_must() {
-    let found = |text: &str| -> Vec<String> {
-        other_domains(text.as_bytes())
-            .into_iter()
-            .map(|(line, name)| format!("{line}:{name}"))
-            .collect()
-    };
-    // Built from pieces, so that this file names none of them.
-    let name = "usevesta";
-    assert_eq!(
-        found(&format!("x\nhttps://pair.{name}.{}/p#", "com")),
-        [format!("2:{name}.{}", "com")]
-    );
-    assert_eq!(
-        found(&format!(r"^https://pair\.{name}\.{}/p#", "dev")),
-        [format!("1:{name}.{}", "dev")]
-    );
-    assert_eq!(
-        found(&format!("{name}[.]{} and {name}%2E{}", "APP", "com")),
-        [format!("1:{name}.{}", "app"), format!("1:{name}.{}", "com")]
-    );
-    assert!(
-        found(&format!(
-            "pair.{name}.{OURS} com.{name}.app org.{name}.panel pair.{name}.{{}}"
-        ))
-        .is_empty()
-    );
 }
 
 /// The values of attribute `name` in `text`: `name="…"` or `name='…'`,
