@@ -158,7 +158,9 @@ impl Writer {
 }
 
 /// Runs on a thread of its own, so that the camera's stream is never held
-/// up by the disk. `max_frames` sizes the space kept for the index.
+/// up by the disk. `max_frames` sizes the space kept for the index. A
+/// recording that does not end cleanly (the sender gone without `End`, a
+/// clock that went back, a disk error) is deleted, never renamed.
 pub fn write(
     dir: &Path,
     name: &str,
@@ -167,6 +169,21 @@ pub fn write(
     rx: Receiver<Msg>,
 ) -> Result<Report> {
     let part = dir.join(format!("{name}.part"));
+    let result = write_part(dir, name, &part, clock_rate, max_frames, rx);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+fn write_part(
+    dir: &Path,
+    name: &str,
+    part: &Path,
+    clock_rate: u32,
+    max_frames: usize,
+    rx: Receiver<Msg>,
+) -> Result<Report> {
     let path = dir.join(name);
     let mut busy = Duration::ZERO;
     let t = Instant::now();
@@ -179,9 +196,8 @@ pub fn write(
         ..Default::default()
     };
     let muxer = Mp4FileMuxer::with_options(options).map_err(|e| anyhow::anyhow!("mp4: {e:?}"))?;
-    let mut file = BufWriter::new(
-        File::create(&part).with_context(|| format!("creating {}", part.display()))?,
-    );
+    let mut file =
+        BufWriter::new(File::create(part).with_context(|| format!("creating {}", part.display()))?);
     let initial = muxer.initial_boxes_bytes();
     file.write_all(initial)?;
     let pos = initial.len() as u64;
@@ -201,15 +217,24 @@ pub fn write(
     let mut pending: Option<Frame> = None;
     let mut last_duration: u32 = clock_rate / 15;
     loop {
-        let msg = rx.recv().unwrap_or(Msg::End);
+        let Ok(msg) = rx.recv() else {
+            bail!("the recording was cut short");
+        };
         let t = Instant::now();
         match msg {
             Msg::Frame(f) => {
                 if let Some(prev) = pending.take() {
+                    // Frames come in decoding order with presentation times;
+                    // without B-frames (what cameras send) those only grow.
+                    // B-frames, or a clock that went back, would need
+                    // composition offsets this proof does not write.
+                    if f.ts <= prev.ts {
+                        bail!(
+                            "a frame's time did not grow (B-frames, or the camera's clock went back)"
+                        );
+                    }
                     let d = u32::try_from(f.ts - prev.ts)
-                        .ok()
-                        .filter(|d| *d > 0)
-                        .unwrap_or(last_duration);
+                        .context("a gap too long between two frames")?;
                     last_duration = d;
                     w.sample(&prev, d)?;
                 }
@@ -243,7 +268,7 @@ pub fn write(
     file.sync_all()?;
     let bytes = file.metadata()?.len();
     drop(file);
-    std::fs::rename(&part, &path)?;
+    std::fs::rename(part, &path)?;
     File::open(dir)?.sync_all()?;
     busy += t.elapsed();
 

@@ -17,6 +17,7 @@ mod clip;
 mod preroll;
 
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -84,11 +85,15 @@ fn args() -> Result<Args> {
 /// A clip being recorded: frames go to its writer's thread until `until`.
 struct Recording {
     n: usize,
+    start_ts: i64,
     ring_ts: i64,
     until: i64,
     tx: mpsc::Sender<clip::Msg>,
     handle: std::thread::JoinHandle<Result<clip::Report>>,
 }
+
+/// A recording ends at most this long after it starts, however many rings.
+const MAX_CLIP_SECS: f64 = 120.0;
 
 fn mb(bytes: usize) -> f64 {
     bytes as f64 / 1e6
@@ -132,7 +137,12 @@ async fn main() -> Result<()> {
         .context("SETUP")?;
     let mut session = Box::pin(
         session
-            .play(PlayOptions::default())
+            // A camera whose clock jumps (by more than 10 s) ends the session
+            // instead of making the buffer's arithmetic go wrong.
+            .play(
+                PlayOptions::default()
+                    .enforce_timestamps_with_max_jump_secs(NonZeroU32::MIN.saturating_add(9)),
+            )
             .await
             .context("PLAY")?
             .demuxed()?,
@@ -224,8 +234,12 @@ async fn main() -> Result<()> {
                     continue;
                 };
                 if let Some(r) = &mut recording {
-                    // A second ring while recording: the same clip goes on.
-                    r.until = r.until.max(ring_ts + (a.post * hz as f64) as i64);
+                    // A second ring while recording: the same clip goes on, up
+                    // to MAX_CLIP_SECS from its start.
+                    r.until = r
+                        .until
+                        .max(ring_ts + (a.post * hz as f64) as i64)
+                        .min(r.start_ts + (MAX_CLIP_SECS * hz as f64) as i64);
                     println!("[{:7.3}] ring {n} during clip {}: it now ends later", t(), r.n);
                     continue;
                 }
@@ -244,8 +258,10 @@ async fn main() -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let dir = a.out.clone();
                 let name = format!("ring-{n}.mp4");
-                // Generous: the index's space for (pre + post + 10 s) at 60 fps.
-                let max_frames = ((a.pre + a.post + 10.0) * 60.0) as usize;
+                // The index's space for the longest a recording can be (the
+                // seconds before, MAX_CLIP_SECS, one keyframe interval more) at
+                // 60 fps, so that it stays at the front even when extended.
+                let max_frames = ((a.pre + MAX_CLIP_SECS + 10.0) * 60.0) as usize;
                 let handle = std::thread::Builder::new()
                     .name(format!("clip-{n}"))
                     .spawn(move || clip::write(&dir, &name, clock_rate, max_frames, rx))?;
@@ -254,6 +270,7 @@ async fn main() -> Result<()> {
                 }
                 recording = Some(Recording {
                     n,
+                    start_ts: first,
                     ring_ts,
                     until: ring_ts + (a.post * hz as f64) as i64,
                     tx,

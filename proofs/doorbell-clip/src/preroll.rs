@@ -31,6 +31,11 @@ pub struct Params {
     pub height: u16,
 }
 
+/// Hard limits, whatever the camera sends: a camera that never sends another
+/// keyframe, or sends enormous frames, must not eat the Hub's memory.
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_FRAMES: usize = 4_000;
+
 pub struct Preroll {
     frames: VecDeque<Frame>,
     /// How far back a clip must be able to start, in the stream's ticks.
@@ -52,6 +57,12 @@ impl Preroll {
     }
 
     pub fn push(&mut self, frame: Frame) {
+        // Time never goes back in a stream: if it does (a camera restarted
+        // its clock), what is held no longer lines up with what comes, so
+        // start again.
+        if self.frames.back().is_some_and(|b| frame.ts <= b.ts) {
+            self.clear();
+        }
         // A buffer starts at a keyframe: frames before the first one cannot
         // be decoded by anybody.
         if self.frames.is_empty() && !frame.keyframe {
@@ -60,6 +71,7 @@ impl Preroll {
         self.bytes += frame.data.len();
         self.frames.push_back(frame);
         self.trim();
+        self.cap();
         self.peak_bytes = self.peak_bytes.max(self.bytes);
         self.peak_frames = self.peak_frames.max(self.frames.len());
     }
@@ -89,6 +101,33 @@ impl Preroll {
                 _ => break,
             }
         }
+    }
+
+    /// Over a hard limit: drop the oldest keyframe interval; with no second
+    /// keyframe to cut at, drop everything (nothing held can be used).
+    fn cap(&mut self) {
+        while self.bytes > MAX_BYTES || self.frames.len() > MAX_FRAMES {
+            let next_key = self
+                .frames
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, f)| f.keyframe)
+                .map(|(i, _)| i);
+            match next_key {
+                Some(i) => {
+                    for f in self.frames.drain(..i) {
+                        self.bytes -= f.data.len();
+                    }
+                }
+                None => self.clear(),
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
     }
 
     /// The frames a clip starting at `start_ts` begins with: from the last
@@ -191,6 +230,40 @@ mod tests {
             buf.push(f);
         }
         assert!(buf.frames.front().unwrap().keyframe);
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_starts_the_buffer_again() {
+        let mut buf = Preroll::new(5 * HZ);
+        let frames = stream(15, 30, 100);
+        for f in frames.iter().cloned() {
+            buf.push(f);
+        }
+        // The camera restarts its clock: the next frame is older.
+        let mut back = frames[0].clone();
+        back.keyframe = false;
+        buf.push(back);
+        assert_eq!(buf.len(), 0, "a non-keyframe after a reset is dropped");
+        buf.push(frames[0].clone());
+        assert_eq!(buf.len(), 1);
+    }
+
+    #[test]
+    fn a_camera_without_keyframes_cannot_fill_the_memory() {
+        let mut buf = Preroll::new(5 * HZ);
+        let p = params();
+        // One keyframe, then frames for ever, each 1 MB, faster than `keep`
+        // would ever trim.
+        for i in 0..200 {
+            buf.push(Frame {
+                ts: 1_000 + i,
+                keyframe: i == 0,
+                data: Arc::from(vec![0u8; 1024 * 1024]),
+                params: p.clone(),
+            });
+            assert!(buf.bytes() <= MAX_BYTES);
+        }
+        assert!(buf.peak_bytes <= MAX_BYTES);
     }
 
     #[test]

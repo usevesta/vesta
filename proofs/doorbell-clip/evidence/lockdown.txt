@@ -1,0 +1,26 @@
+go2rtc version 1.10.0 (e220416) darwin/arm64
+== the Hub's go2rtc: its network listeners (TCP and UDP)
+IPv4 TCP 127.0.0.1:8655 (LISTEN)
+IPv4 UDP 127.0.0.1:8655 
+== its Unix sockets
+unix g.sock
+== the socket file and folder
+drwx------@ .
+srwxr-xr-x@ g.sock
+== the API without the password: /api -> 401
+== with the password:
+   /api -> 200
+   /api/frame.mp4?src=d7f3 -> 200
+   /api/webrtc?src=d7f3 -> 405
+   /api/ws?src=d7f3 -> 400
+== paths outside allow_paths, with the password (404 = never registered):
+   /api/config -> 404
+   /api/exit -> 404
+   /api/streams -> 404
+   /api/stream.mp4?src=d7f3 -> 404
+   /api/frame.jpeg?src=d7f3 -> 404
+   /api/restart -> 404
+   /onvif/device_service -> 404
+== one frame of the camera through the socket, the RTSP server off: h264,640,360
+== the camera's password is not in the configuration file (it came from the environment)
+== the camera's password is not in go2rtc's log

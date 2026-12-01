@@ -3,7 +3,7 @@
 #   1. go2rtc (official release, downloaded into .tools/ and checked against
 #      the digest GitHub publishes) plays a made-up camera: ffmpeg's test
 #      picture with noise, H.264 1920x1080 at 15 fps, a keyframe every 2 s,
-#      no extra keyframes on scene cuts (as a camera), about 3 Mbit/s, served over RTSP on 127.0.0.1:8554 only;
+#      no extra keyframes on scene cuts (as a camera), about 3 Mbit/s, served over RTSP on loopback only;
 #   2. doorbell-clip (Rust) holds its last seconds and, on two simulated
 #      rings, writes two clips that start before each ring;
 #   3. its processor time and memory are sampled every second;
@@ -16,6 +16,11 @@ cd "$(dirname "$0")"
 PRE=${1:-5}
 POST=${2:-10}
 RINGS=${3:-60,100}
+# Ports on loopback, away from go2rtc's defaults (8554 is also the Android
+# emulator's own control port).
+RTSP_PORT=${RTSP_PORT:-28554}
+API_PORT=${API_PORT:-21984}
+WEBRTC_PORT=${WEBRTC_PORT:-28555}
 GO2RTC_VERSION=v1.10.0
 GO2RTC_SHA256=637090072bef360f373de716e5db8764f609282b871e2efaf942d2e5504fac2b
 
@@ -45,16 +50,16 @@ app:
 log:
   level: info
 api:
-  listen: "127.0.0.1:1984"
+  listen: "127.0.0.1:${API_PORT}"
   username: proof
   password: "$PW"
   local_auth: true
 rtsp:
-  listen: "127.0.0.1:8554"
+  listen: "127.0.0.1:${RTSP_PORT}"
   username: proof
   password: "$PW"
 webrtc:
-  listen: "127.0.0.1:8555"
+  listen: "127.0.0.1:${WEBRTC_PORT}"
   ice_servers: []
 srtp:
   listen: ""
@@ -72,13 +77,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 i=0
-until nc -z 127.0.0.1 8554 2>/dev/null; do
+until nc -z 127.0.0.1 "$RTSP_PORT" 2>/dev/null; do
   i=$((i + 1)); [ $i -gt 50 ] && { echo "go2rtc did not start"; cat run/go2rtc.log; exit 1; }
   sleep 0.1
 done
+# Something else may hold a port (then nc above talked to it, not to go2rtc).
+sleep 0.5
+if grep -q 'address already in use' run/go2rtc.log; then
+  echo "a port is taken by another program (RTSP_PORT=$RTSP_PORT API_PORT=$API_PORT WEBRTC_PORT=$WEBRTC_PORT):"
+  grep 'address already in use' run/go2rtc.log; exit 1
+fi
 
 CAMERA_USER=proof CAMERA_PASSWORD="$PW" ./target/release/doorbell-clip \
-  --url rtsp://127.0.0.1:8554/doorcam --pre "$PRE" --post "$POST" --ring-at "$RINGS" \
+  --url rtsp://127.0.0.1:${RTSP_PORT}/doorcam --pre "$PRE" --post "$POST" --ring-at "$RINGS" \
   --out run/clips > run/recorder.log 2>&1 &
 REC=$!
 START=$(date +%s)
@@ -96,17 +107,17 @@ while kill -0 "$REC" 2>/dev/null; do
     # go2rtc's RTSP server skips its password for loopback clients: anything
     # on the same machine can read the stream without it.
     if ffprobe -v error -rtsp_transport tcp -select_streams v -show_entries stream=codec_name,width,height \
-        -of csv=p=0 rtsp://127.0.0.1:8554/doorcam > run/rtsp-without-password.txt 2>&1; then
+        -of csv=p=0 rtsp://127.0.0.1:${RTSP_PORT}/doorcam > run/rtsp-without-password.txt 2>&1; then
       echo "RTSP without a password from loopback: ANSWERED ($(cat run/rtsp-without-password.txt))" >> run/sockets.txt
     else
       echo "RTSP without a password from loopback: refused" >> run/sockets.txt
     fi
     # The API with local_auth: true refuses loopback without the password.
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:1984/api/streams")
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${API_PORT}/api/streams")
     echo "API without a password from loopback (local_auth: true): HTTP $code" >> run/sockets.txt
     # go2rtc writing an MP4 itself: from the request on, never before it.
     curl -s -u "proof:$PW" -o run/go2rtc-5s.mp4 \
-      "http://127.0.0.1:1984/api/stream.mp4?src=doorcam&duration=5&filename=go2rtc-5s.mp4" &
+      "http://127.0.0.1:${API_PORT}/api/stream.mp4?src=doorcam&duration=5&filename=go2rtc-5s.mp4" &
   fi
   sleep 1
   n=$(( $(date +%s) - START ))
