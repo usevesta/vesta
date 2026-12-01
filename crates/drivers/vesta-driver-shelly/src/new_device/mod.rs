@@ -7,5 +7,11 @@
 //! of a real device.
 
 pub mod air;
+pub mod flow;
 pub mod gatt;
+pub mod near;
+#[cfg(any(test, feature = "mock"))]
+pub mod pretend;
 pub mod setup;
+#[cfg(test)]
+mod tests;

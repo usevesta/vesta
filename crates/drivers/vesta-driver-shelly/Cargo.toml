@@ -60,9 +60,19 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "r
 # Captures the driver's log in a test, to prove the password is never in it.
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
+# The step-0 probe's Bluetooth (`examples/shelly_probe.rs`): CoreBluetooth
+# through btleplug, on macOS only. Never in a product build, and never
+# compiled on Linux, so CI needs nothing new.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+btleplug = "0.13"
+uuid = "1"
+
 [[example]]
 name = "mock_shelly"
 required-features = ["mock"]
+
+[[example]]
+name = "shelly_probe"
 
 # Alone in its own process: it captures the log of every task.
 [[test]]

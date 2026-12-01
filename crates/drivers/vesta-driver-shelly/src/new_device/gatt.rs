@@ -181,6 +181,13 @@ impl BleRpc {
         Err(BleError::Radio(RadioError::Refused))
     }
 
+    /// Which characteristic took the request's length: `Some(false)` the
+    /// knowledge base's TX control, `Some(true)` the other (the API page's
+    /// reading); `None` before the first request.
+    pub fn length_swapped(&self) -> Option<bool> {
+        self.swapped
+    }
+
     /// Lets the device go.
     pub async fn close(self) {
         self.link.close().await;

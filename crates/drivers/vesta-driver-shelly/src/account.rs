@@ -224,7 +224,7 @@ impl Home {
 
 /// A Bluetooth sensor a device hears.
 #[derive(Debug, Clone)]
-struct BluFound {
+pub(crate) struct BluFound {
     addr: BluAddr,
     /// Its name in the Shelly app.
     name: Option<String>,
@@ -348,7 +348,7 @@ fn object(value: Value) -> Map<String, Value> {
 
 /// What a device's read gives: its status, its settings, the Bluetooth
 /// sensors it hears.
-type Read = (Map<String, Value>, Map<String, Value>, Vec<BluFound>);
+pub(crate) type Read = (Map<String, Value>, Map<String, Value>, Vec<BluFound>);
 
 /// The Bluetooth sensors the device `id` with this `status` hears (none
 /// when it does not say).
@@ -372,7 +372,7 @@ async fn sensors(
 }
 
 /// Reads the device `id`'s status and settings, with `password` if given.
-async fn read(
+pub(crate) async fn read(
     route: &Route,
     id: &str,
     password: Option<Password>,
@@ -426,7 +426,7 @@ async fn heard_by(address: &Address, id: &str, known: &Known, request: Duration)
 /// reaches a device with a pinned key, over HTTPS to that key only;
 /// elsewhere plain HTTP, or, when it asks for HTTPS, HTTPS to the key it
 /// shows at this first contact.
-async fn meet(
+pub(crate) async fn meet(
     http: &Http,
     address: Address,
     pinned: Option<Https>,
@@ -556,7 +556,7 @@ async fn search(finder: Arc<dyn Finder>, timing: Timing, home: Home) -> Vec<Prob
 }
 
 /// The name a device has in the Shelly app, else its model's.
-fn device_name(info: &DeviceInfo, settings: &Map<String, Value>) -> String {
+pub(crate) fn device_name(info: &DeviceInfo, settings: &Map<String, Value>) -> String {
     settings
         .get("sys")
         .and_then(|sys| sys.get("device"))
@@ -571,14 +571,14 @@ fn device_name(info: &DeviceInfo, settings: &Map<String, Value>) -> String {
 }
 
 /// A plug's relays power whatever is plugged in.
-fn is_plug(info: &DeviceInfo) -> bool {
+pub(crate) fn is_plug(info: &DeviceInfo) -> bool {
     info.app
         .as_deref()
         .is_some_and(|app| app.to_ascii_lowercase().contains("plug"))
 }
 
 /// What the device mostly is, for the icon in the list.
-fn kind_of(components: &[Component], info: &DeviceInfo) -> EndpointType {
+pub(crate) fn kind_of(components: &[Component], info: &DeviceInfo) -> EndpointType {
     let has = |kind: &str| components.iter().any(|c| c.kind() == kind);
     if has("cover") {
         EndpointType::WindowCovering
@@ -596,7 +596,7 @@ fn kind_of(components: &[Component], info: &DeviceInfo) -> EndpointType {
 }
 
 /// The `config.json` entry for a device that can be added.
-fn entry(
+pub(crate) fn entry(
     id: &DeviceId,
     name: &str,
     route: &Route,
