@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! cargo run -p vesta-driver-shelly --features mock --example mock_shelly -- \
-//!     --kind plug --name "Desk lamp" [--port 18181] [--password secret] [--no-announce]
+//!     --kind plug --name "Desk lamp" [--port 18181] [--password secret] [--https] [--no-announce]
 //! ```
 //!
 //! It answers on `127.0.0.1` only and announces itself (`_shelly._tcp`)
@@ -12,7 +12,9 @@
 //! `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`, `pmmini`, `sensor`,
 //! and `gateway`: a relay that hears two Bluetooth sensors, a door and a
 //! motion sensor. Type `door`, `motion` or `still` and Enter (and `quit`)
-//! to make them speak. Stop it with Ctrl-C.
+//! to make them speak. `--https`: a device from the factory with firmware
+//! 2.0.0 or later, which serves HTTPS with a key of its own on a second
+//! port and redirects plain HTTP there. Stop it with Ctrl-C.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -25,7 +27,7 @@ use vesta_driver_shelly::mock::{DOOR, MOTION, MockDevice, MockShelly};
 fn usage() -> ! {
     eprintln!(
         "usage: mock_shelly [--kind plug|pro4pm|dimmer|shutter|pro3em|proem|pmmini|sensor|gateway] \
-         [--name NAME] [--port PORT] [--password PASSWORD] [--no-announce]"
+         [--name NAME] [--port PORT] [--password PASSWORD] [--https] [--no-announce]"
     );
     std::process::exit(2)
 }
@@ -37,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut port = 0u16;
     let mut password: Option<String> = None;
     let mut announce = true;
+    let mut https = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -50,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--password" => password = Some(args.next().unwrap_or_else(|| usage())),
             "--no-announce" => announce = false,
+            "--https" => https = true,
             _ => usage(),
         }
     }
@@ -71,12 +75,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(password) = &password {
         device = device.with_password(password);
     }
+    if https {
+        device = device.factory_2();
+    }
     let id = device.id().to_owned();
     let mock = MockShelly::start_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), device).await?;
     println!(
         "pretend Shelly `{id}` ({kind}) answering on http://{}/rpc",
         mock.host()
     );
+    if let (Some(port), Some(pin)) = (mock.https_port(), mock.key_pin()) {
+        println!(
+            "it asks for HTTPS: plain HTTP is redirected to https://127.0.0.1:{port}/rpc, \
+             where it shows the key {pin}"
+        );
+    }
 
     let daemon = if announce {
         let daemon = ServiceDaemon::new()?;

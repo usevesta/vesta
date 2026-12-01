@@ -57,6 +57,8 @@ pub mod homes;
 mod host;
 #[cfg(feature = "client")]
 pub mod proxy;
+#[cfg(any(feature = "hub", feature = "client"))]
+pub mod seal;
 #[cfg(feature = "hub")]
 pub mod store;
 #[cfg(feature = "test-relays")]
