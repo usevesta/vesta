@@ -117,6 +117,10 @@ name = "away"
 required-features = ["hub", "client"]
 
 [[test]]
+name = "radio"
+required-features = ["hub", "client"]
+
+[[test]]
 name = "test_relays"
 required-features = ["test-relays"]
 

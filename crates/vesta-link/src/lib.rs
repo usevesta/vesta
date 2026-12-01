@@ -47,6 +47,8 @@ pub mod lookup;
 #[cfg(any(feature = "hub", feature = "client"))]
 pub mod measure;
 pub mod payload;
+#[cfg(any(feature = "hub", feature = "client"))]
+pub mod radio;
 mod wire;
 
 #[cfg(feature = "client")]
@@ -121,7 +123,7 @@ pub use iroh::{EndpointId, SecretKey};
 pub use payload::{PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network};
 #[cfg(feature = "hub")]
 pub use store::Inviter;
-pub use wire::{ALPN_API, ALPN_PAIR};
+pub use wire::{ALPN_API, ALPN_PAIR, ALPN_RADIO};
 
 /// Fills `buf` from the operating system's CSPRNG.
 pub(crate) fn os_random(buf: &mut [u8]) -> Result<(), RandomError> {

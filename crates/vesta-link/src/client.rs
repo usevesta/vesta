@@ -201,7 +201,7 @@ pub async fn pair_prepared(
     options: &ClientOptions,
 ) -> Result<Joined, PairError> {
     let Pending { payload, key } = pending;
-    let endpoint = endpoint(key.clone(), options)
+    let endpoint = client_endpoint(key.clone(), options)
         .await
         .map_err(|_| PairError::Unreachable)?;
     let result = pair_on(&endpoint, &payload, suggested_name, STEP_TIMEOUT).await;
@@ -614,7 +614,7 @@ pub async fn connect_within(
         return Err(ConnectError::Unreachable);
     }
     let attempt = Attempt {
-        endpoint: endpoint(key, options)
+        endpoint: client_endpoint(key, options)
             .await
             .map_err(|_| ConnectError::Unreachable)?,
         kept: false,
@@ -677,7 +677,7 @@ fn connect_error(reason: &ConnectionError) -> ConnectError {
     }
 }
 
-fn close_code(reason: &ConnectionError) -> Option<u32> {
+pub(crate) fn close_code(reason: &ConnectionError) -> Option<u32> {
     match reason {
         ConnectionError::ApplicationClosed(frame) => {
             u32::try_from(frame.error_code.into_inner()).ok()
@@ -692,12 +692,15 @@ pub(crate) fn on_loopback(addrs: &[SocketAddr]) -> bool {
     !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback())
 }
 
-fn hub_addr(hub: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
+pub(crate) fn hub_addr(hub: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
     EndpointAddr::from_parts(hub, addrs.iter().copied().map(TransportAddr::Ip))
 }
 
 /// The phone's endpoint: no relays, no address lookup, nothing published.
-async fn endpoint(key: SecretKey, options: &ClientOptions) -> Result<Endpoint, String> {
+pub(crate) async fn client_endpoint(
+    key: SecretKey,
+    options: &ClientOptions,
+) -> Result<Endpoint, String> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(RelayMode::Disabled)
