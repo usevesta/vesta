@@ -185,6 +185,12 @@ impl Runtime {
         *self.store.write().unwrap_or_else(PoisonError::into_inner) = store;
     }
 
+    /// The link to the home's phones, if it has one: who is still an admin,
+    /// for a sign-in that only one phone may hold.
+    pub(crate) fn phone_link(&self) -> Option<&Arc<dyn PhoneLink>> {
+        self.phone_link.as_ref()
+    }
+
     /// The home's devices as configured, for a sign-in that needs to know
     /// what is already there. Holds device secrets: Hub-side only.
     pub(crate) fn device_configs(&self) -> Vec<DeviceConfig> {

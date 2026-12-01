@@ -678,10 +678,12 @@ pub trait AccountFlow: Send + 'static {
         None
     }
 
-    /// The person left, or the session expired or made room for another,
-    /// before it was handed over: undo what can be undone on the device
-    /// (Matter's commissioning, later). Called before the flow is dropped,
-    /// within a few seconds; the default does nothing.
+    /// The flow ends before anything it found was saved: the person left,
+    /// the session expired or made room for another, or the Hub ended it
+    /// (too many refused answers or passwords, a step that failed or took
+    /// too long, a crash). Undo what can be undone on the device (Matter's
+    /// commissioning, later). Called before the flow is dropped, within a
+    /// few seconds; the default does nothing.
     async fn cancel(&mut self) {}
 }
 
