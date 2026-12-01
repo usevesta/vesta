@@ -239,6 +239,13 @@ pub fn read_link(link: &str) -> Result<Scanned, PayloadError> {
     }
 }
 
+/// Whether `link` is an invitation by its version, damaged or not: an app
+/// says "This invitation is damaged" rather than "not a VESTA code" for
+/// one that does not read. Reads nothing else.
+pub fn is_invitation(link: &str) -> bool {
+    matches!(fragment_of(link), Ok((INVITATION_VERSION, _)))
+}
+
 /// The fragment of `https://<host>/p#<fragment>` and the version its first
 /// byte holds, read before its length: a link of a later version is "made
 /// by a newer version" whatever its length.
@@ -711,10 +718,15 @@ mod tests {
         assert_eq!(read.ends_at, original.ends_at);
         assert_eq!(read.relays, original.relays);
         assert!(matches!(read_link(&link).unwrap(), Scanned::Invitation(_)));
+        assert!(is_invitation(&link));
+        // Damaged after its version: still an invitation by its version.
+        assert!(is_invitation(&format!("{}A", &link[..link.len() - 4])));
         let code = payload(&["192.168.1.20:4433"])
             .to_link("example.org")
             .unwrap();
         assert!(matches!(read_link(&code).unwrap(), Scanned::Code(_)));
+        assert!(!is_invitation(&code));
+        assert!(!is_invitation("https://example.org/"));
         assert_eq!(
             InvitationPayload::from_link(&code).unwrap_err(),
             PayloadError::NotAnInvitation

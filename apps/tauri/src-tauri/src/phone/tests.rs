@@ -308,14 +308,23 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         "allow-phone-scan",
         "allow-phone-scan-cancel",
     ];
+    // Invitations, on every phone ("I have an invitation" needs no camera).
+    let invitations = [
+        "allow-phone-invitation-paste",
+        "allow-phone-invitation-open",
+        "allow-phone-invitation-join",
+        "allow-phone-invitation-dismiss",
+    ];
     // A computer: no camera at all.
-    assert_eq!(super::permissions_with(false, &[]), common);
+    let computer: Vec<&str> = common.iter().chain(&invitations).copied().collect();
+    assert_eq!(super::permissions_with(false, &[]), computer);
     // Android: the app's own scanner, and of the system's only a scan and
     // its cancel (the camera permission is the app's).
     let android = super::permissions_with(true, &super::ANDROID_SYSTEM_SCANNER);
     let expected: Vec<&str> = common
         .iter()
         .chain(&own_scanner)
+        .chain(&invitations)
         .copied()
         .chain(["barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"])
         .collect();
@@ -323,7 +332,8 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     // iOS: the system's scanner only, as before.
     let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
     assert_eq!(&ios[..8], common);
-    assert_eq!(ios.len(), 13);
+    assert_eq!(&ios[8..12], invitations);
+    assert_eq!(ios.len(), 17);
     for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");

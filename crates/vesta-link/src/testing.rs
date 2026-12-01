@@ -56,3 +56,19 @@ pub fn relay() -> RelayList {
 pub(crate) fn in_use() -> Option<RelayMap> {
     RELAY.get().cloned()
 }
+
+/// The forms an invitation's secret would take if it were written down
+/// (base64 as links write it, standard base64, hex), for tests that look
+/// for it in files and logs. Empty for a link that does not read.
+pub fn secret_forms(link: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let Ok(payload) = crate::payload::InvitationPayload::from_link(link) else {
+        return Vec::new();
+    };
+    let secret = payload.secret.expose();
+    vec![
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
+        base64::engine::general_purpose::STANDARD.encode(secret),
+        secret.iter().map(|byte| format!("{byte:02x}")).collect(),
+    ]
+}
