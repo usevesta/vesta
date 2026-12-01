@@ -14,6 +14,7 @@
 
 mod support;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +28,7 @@ use vesta_core::units::Percent;
 use vesta_core::{Command, DeviceDriver, DeviceId, EndpointId, EventSink};
 use vesta_driver_matter::config::MatterConfig;
 use vesta_driver_matter::{
-    ControllerOptions, MatterController, MatterDevice, NotAdded, Policy, Roots, Unsealed,
+    ControllerOptions, Failure, MatterController, MatterDevice, NotAdded, Policy, Roots, Unsealed,
     Unverified, Verdict, endpoints_from,
 };
 
@@ -104,13 +105,18 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     let controller =
         MatterController::start(&home, Arc::new(Unsealed), ControllerOptions::loopback()).unwrap();
 
-    // Against the roots a real home trusts: not recognised, refused, and
+    // Against the roots a real home trusts: test credentials, refused, and
     // nothing left on the light.
     let refused = controller
         .commission(light.address, PASSCODE, Unverified::Refuse)
         .await;
     assert!(
-        matches!(refused, Err(NotAdded::NotVerified(Verdict::NotRecognised))),
+        matches!(
+            refused,
+            Err(NotAdded::NotVerified(Verdict::Failed(
+                Failure::TestMaterial
+            )))
+        ),
         "{refused:?}"
     );
     assert_eq!(light.fabrics(), 0);
@@ -119,7 +125,16 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     let (questions, mut asked) = mpsc::unbounded_channel();
     let answering = tokio::spawn(async move {
         let question: vesta_driver_matter::Question = asked.recv().await.unwrap();
-        assert!(matches!(question.verdict, Verdict::NotRecognised));
+        assert!(matches!(
+            question.verdict,
+            Verdict::Failed(Failure::TestMaterial)
+        ));
+        // What it says it is, asked over PASE: a white-tone light.
+        assert!(
+            question.device_types.contains(&0x010C),
+            "{:x?}",
+            question.device_types
+        );
         question.answer.send(false).unwrap();
     });
     let refused = controller
@@ -280,6 +295,138 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     })
     .await
     .expect("the fabric removed");
+    controller.stop();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A pretend device on loopback that answers PASE's first message with
+/// `iterations`, then says whether the next message (Pake1) came, which
+/// only happens if the answer was taken.
+fn pbkdf_answerer(iterations: u32) -> (SocketAddr, std::sync::mpsc::Receiver<bool>) {
+    use std::net::UdpSocket;
+
+    let fake = UdpSocket::bind("[::1]:0").unwrap();
+    let address = fake.local_addr().unwrap();
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 1500];
+        let Ok((len, from)) = fake.recv_from(&mut buffer) else {
+            return;
+        };
+        let request = buffer[..len].to_vec();
+        // The message header: flags, session id, security flags, counter,
+        // then the node ids the flags announce.
+        let flags = request[0];
+        let counter = &request[4..8];
+        let mut at = 8;
+        let source = (flags & 0x04 != 0).then(|| {
+            at += 8;
+            request[at - 8..at].to_vec()
+        });
+        at += match flags & 0x03 {
+            1 => 8,
+            2 => 2,
+            _ => 0,
+        };
+        // The protocol header: exchange flags, opcode, exchange id,
+        // protocol id, then an acknowledged counter if any.
+        let exchange_flags = request[at];
+        let exchange = &request[at + 2..at + 4];
+        at += 6;
+        if exchange_flags & 0x02 != 0 {
+            at += 4;
+        }
+        let payload = &request[at..];
+        let random_at = payload
+            .windows(3)
+            .position(|w| w == [0x30, 0x01, 0x20])
+            .expect("the initiator's random")
+            + 3;
+        let initiator_random = &payload[random_at..random_at + 32];
+
+        let mut answer = Vec::new();
+        answer.push(if source.is_some() { 0x01 } else { 0x00 });
+        answer.extend_from_slice(&[0, 0, 0]);
+        answer.extend_from_slice(&7u32.to_le_bytes());
+        if let Some(source) = &source {
+            answer.extend_from_slice(source);
+        }
+        // Acknowledging the request, reliable, PBKDFParamResponse.
+        answer.extend_from_slice(&[0x06, 0x21]);
+        answer.extend_from_slice(exchange);
+        answer.extend_from_slice(&[0x00, 0x00]);
+        answer.extend_from_slice(counter);
+        answer.extend_from_slice(&[0x15, 0x30, 0x01, 0x20]);
+        answer.extend_from_slice(initiator_random);
+        answer.extend_from_slice(&[0x30, 0x02, 0x20]);
+        answer.extend_from_slice(&[0x5A; 32]);
+        answer.extend_from_slice(&[0x25, 0x03, 0x34, 0x12]);
+        answer.extend_from_slice(&[0x35, 0x04, 0x26, 0x01]);
+        answer.extend_from_slice(&iterations.to_le_bytes());
+        answer.extend_from_slice(&[0x30, 0x02, 0x10]);
+        answer.extend_from_slice(&[0xA5; 16]);
+        answer.extend_from_slice(&[0x18, 0x18]);
+        let _ = fake.send_to(&answer, from);
+
+        // Pake1 (opcode 0x22) comes only if the answer was taken.
+        fake.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut pake1 = false;
+        while let Ok((len, _)) = fake.recv_from(&mut buffer) {
+            let flags = buffer[0];
+            let mut at = 8 + if flags & 0x04 != 0 { 8 } else { 0 };
+            at += match flags & 0x03 {
+                1 => 8,
+                2 => 2,
+                _ => 0,
+            };
+            if len > at + 1 && buffer[at + 1] == 0x22 {
+                pake1 = true;
+                break;
+            }
+        }
+        let _ = said.send(pake1);
+    });
+    (address, heard)
+}
+
+/// A host answering in a device's place asks for 4,294,967,295 PBKDF
+/// iterations: the patched PASE (`vendor/rs-matter-sc`) refuses before any
+/// PBKDF runs. Without the bound this would hold the controller's only
+/// thread for hours. The same pretend device with a count Matter allows
+/// gets PASE's next message, so the answer itself is well formed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_asking_for_billions_of_iterations_is_refused_at_once() {
+    let home = temp_home();
+    let controller =
+        MatterController::start(&home, Arc::new(Unsealed), ControllerOptions::loopback()).unwrap();
+
+    // A count Matter allows: taken, and PASE goes on (to nobody).
+    let (address, heard) = pbkdf_answerer(1_000);
+    let tried = controller
+        .commission(address, PASSCODE, Unverified::Refuse)
+        .await;
+    assert!(matches!(tried, Err(NotAdded::NoSession(_))), "{tried:?}");
+    assert!(heard.recv().unwrap(), "a well-formed answer is taken");
+
+    // Billions: refused at once, and PASE goes no further.
+    let (address, heard) = pbkdf_answerer(u32::MAX);
+    let started = std::time::Instant::now();
+    let tried = tokio::time::timeout(
+        Duration::from_secs(20),
+        controller.commission(address, PASSCODE, Unverified::Refuse),
+    )
+    .await
+    .expect("refused, not after billions of iterations");
+    assert!(matches!(tried, Err(NotAdded::NoSession(_))), "{tried:?}");
+    // The refusal itself is at once; the stack then resends its status
+    // report to a device that never acknowledges it, for a few seconds.
+    // Billions of iterations would take hours.
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "refused, not computed: {:?}",
+        started.elapsed()
+    );
+    assert!(!heard.recv().unwrap(), "PASE went no further");
     controller.stop();
     std::fs::remove_dir_all(home).unwrap();
 }

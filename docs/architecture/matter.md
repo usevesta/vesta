@@ -332,20 +332,38 @@ Each step is one pull request unless said otherwise; sizes are honest guesses fo
    - **The mark, enforced in two places.**
      - The device's entry keeps `verified`; an unverified entry with a door, gate, garage door or lock type is refused.
      - `DeviceDriver::unverified` is a brand-free fact, defaulting to `false` for every other driver. The Hub never shows an unverified device's endpoint as a kind that guards access, whatever the config says; the household's own changes were already limited to lights, plugs and switches.
-   - **The outcomes told apart**: verified, not recognised, failed (with the check that failed, said only in the log), no session (the number was not accepted or nothing answered), refused by the device (`ArmFailSafe` or `AddNOC`, with its status), timed out (two minutes overall).
+   - **The outcomes told apart**: verified; not recognised (a chain to no root VESTA ships, with nothing in it that is test material); failed (with the check that failed, said only in the log); the Hub's clock wrong (never offered "add anyway"); a lock or closure that is not verified (refused without asking, from the device types it gives over PASE); no session (the number was not accepted or nothing answered); refused by the device (`ArmFailSafe` or `AddNOC`, with its status); timed out (PASE and each half of the first phase within 30 s, the household's minute apart). Whatever ends the first phase, timing out included, disarms the fail-safe; the second phase is never cancelled, as the device may keep the fabric as soon as it gets `CommissioningComplete`.
    - **Tests** (the virtual light, loopback). The light:
      - is refused against the shipped roots, with nothing left on it;
      - is refused when the household says no;
      - is added unverified when the household says yes;
      - is verified against the CHIP SDK's test root, with the panels' tag, and not the Hub's node id, as its administrator.
 
-     Unit tests cover tampered signatures, a replayed challenge, a wrong nonce, the intermediate in the device's place, a wrong clock, broken elements, test material under the real policy, a wrong CSR signature, and both forms of ids.
+     Unit tests cover tampered signatures, a replayed challenge, a wrong nonce, the intermediate in the device's place, a wrong clock, broken elements, test material under the real policy, a wrong CSR signature, and both forms of ids. A pretend device that asks for 4 billion PBKDF iterations is refused (the same answer with 1,000 is taken).
+   - **Reviewed** by a separate adversarial reviewer. It found no way to get a device that is not genuine verified. It found five weaknesses, all fixed:
+     1. the overall timeout skipped the cleanup;
+     2. test credentials got the gentler "not recognised";
+     3. a wrong clock was offered "add anyway";
+     4. D3 changed the label but not what the endpoint can do. An unverified device's endpoints now lose the lock and trigger capabilities, and the cover on a door, so the Hub refuses those commands;
+     5. a lock or closure was not refused before being added.
+
+     Its nits were fixed too:
+     - the CHIP SDK's stricter chain rules: the PAI's path length exactly 0 and not self-issued, the DAC saying it is not a CA, a Matter id given twice refused, and a root of the right name with the wrong signature a failure;
+     - the fabric's own tag;
+     - rs-matter's session expiry;
+     - a wiped key copy;
+     - the refresh script listing the roots;
+     - the iteration bound tested.
+
+     Left as they are:
+     - the `verified` mark is a plain flag in the device's entry, which an installer editing `config.json` could set;
+     - expired certificates fail closed, where the CHIP SDK may only check dates at issuance ([Not verified](#not-verified)).
 
    **Left for later**:
    - revocation;
    - the Ask path's admin PIN and the other admins being told, which belong to the screens and the provider (step 3);
    - a bridge's parts counted as unverified (with the first bridge);
-   - the iteration bound exercised by a test (only the compile-time mark proves the patch is in).
+   - a fingerprint of the attested certificate kept with the mark.
 3. **The screens** (about 1 week, on the redesign): [the screens](#the-screens-still-to-build), through `new-devices.md`'s contract.
 4. **Sensors, covers, batteries** (about 1 week): contact, occupancy, temperature, humidity, power source, window covering; virtual devices for each.
 5. **Thread reachability** (a few days, with real hardware): the platform checks and their sentences; the Linux host settings in the headless hub's package.
@@ -493,6 +511,8 @@ Read on 2026-12-01. rs-matter is read from its repository at tag `v0.5.1` (commi
 - **Whether the MatterSupport extension, or the Matter framework without HomeKit, needs entitlements Apple must approve**, and whether the payload the system hands the extension is for a device already on the network with a window open (Apple's pages describe the methods, not the entitlements).
 - **Whether Google's Commissioning API needs a Google account or an approval**, and anything about devices without Play services: not stated on the pages read.
 - **Contact sensor semantics** (`StateValue` true = contact, closed): from the device library, not read in the spec's text.
+- **Dates in the attestation chain**: VESTA refuses a DAC, PAI or PAA outside its validity dates against the Hub's clock (fails closed). Whether the Core spec and the CHIP SDK check only that the DAC was issued within its issuer's validity, accepting a chain that has expired since, was not read; a genuine device whose intermediate has expired would be "didn't pass" here.
+- **Attestation of real devices**: only rs-matter's test credentials and the CHIP SDK's test certificates went through VESTA's check (step 2); no real device's DAC, PAI and declaration.
 - **Android's acceptance of Route Information Options** beyond Google's one sentence (8.1+), on real tablets and with which settings; Apple's own statement for macOS and iOS.
 - **How much rs-matter adds to the app's size** on its own: the proof's 2.4 MB includes its logger and regex engine.
 - **rs-matter against real devices**, against the CHIP SDK on this machine, and with mDNS on a real network: not run here (its nightly CI covers the CHIP SDK).

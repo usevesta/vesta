@@ -1105,20 +1105,11 @@ async fn handle<C: Crypto>(ctx: &Ctx<'_, C>, request: Request) {
             unverified,
             reply,
         } => {
-            let work =
-                crate::commission::commission(ctx, address, passcode, &roots, policy, &unverified);
-            // Within the device's fail-safe, the household's answer included.
-            let outcome = match select(
-                pin!(work),
-                pin!(Timer::after(MatterDuration::from_secs(
-                    crate::commission::COMMISSION_TIMEOUT_SECS
-                ))),
-            )
-            .await
-            {
-                Either::First(outcome) => outcome,
-                Either::Second(()) => Err(NotAdded::Controller(ControllerError::Timeout)),
-            };
+            // Each part has its own time, and the cleanup always runs
+            // (`commission.rs`): never cancelled from here.
+            let outcome =
+                crate::commission::commission(ctx, address, passcode, &roots, policy, &unverified)
+                    .await;
             let _ = reply.send(outcome);
         }
         Request::KnowAddress { .. } | Request::Stop => {}

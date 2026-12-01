@@ -83,7 +83,9 @@ pub trait DeviceDriver: Send + Sync {
     /// as a kind that guards access (door, gate, garage door, lock), whatever
     /// the config says. A brand-free fact, kept with the device for good.
     /// Drivers whose protocols have no such proof keep the default: what
-    /// their devices may become is the installer's choice, as before.
+    /// their devices may become is the installer's choice, as before. A
+    /// driver that wraps another must pass this on: the default is
+    /// "proved", so forgetting it turns the rule off.
     fn unverified(&self) -> bool {
         false
     }

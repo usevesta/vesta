@@ -12,8 +12,10 @@
 //!    session's attestation challenge;
 //! 3. the chain DAC → PAI → a PAA in [`Roots`], each signature (ECDSA P-256
 //!    with SHA-256), each name linking to the next, basic constraints (the
-//!    PAI a CA with a path length of at most 0, the DAC not a CA) and key
-//!    usage (the DAC signs, the PAI signs certificates);
+//!    PAI a CA with a path length of 0 and not self-issued, the DAC saying
+//!    it is not a CA) and key usage (the DAC signs, the PAI signs
+//!    certificates). A root of the PAI's issuer's name whose signature does
+//!    not hold is a failure; no root of that name, "not recognised";
 //! 4. the vendor ids in the PAI (and the PAA when it has one) match the
 //!    DAC's; the PAI's product id, when it has one, matches the DAC's;
 //! 5. the CD: signed by one of the CSA's keys, never its test key; never a
@@ -21,7 +23,8 @@
 //!    the device's own (Basic Information) and its certificates', and its
 //!    authorised PAA list when it has one (rs-matter's
 //!    `CertificationElements::verify` and `validate`);
-//! 6. the CSA's test vendor ids (`0xFFF1` to `0xFFF4`) refused;
+//! 6. the CSA's test vendor ids (`0xFFF1` to `0xFFF4`) refused, before a
+//!    chain can be called merely "not recognised";
 //! 7. the device's signature over its CSR ([`verify_nocsr`], when VESTA asks
 //!    for its operational key), by the same DAC key;
 //! 8. validity dates against the Hub's clock; a clock that is clearly wrong
@@ -323,21 +326,29 @@ fn check<C: Crypto>(
         .verify(&signed, &signature)
         .map_err(|_| Failure::Signature)?;
 
-    // 3: the chain, its usage and its dates.
+    // 3: the chain DAC -> PAI, and each one's place in it.
     let pai_key = public_key(&pai).map_err(|_| Failure::Certificate)?;
     verify_signed_by(&dac, &pai_key).map_err(|_| Failure::Chain)?;
     if name(&dac, true)? != name(&pai, false)? {
         return Err(Failure::Chain);
     }
     links(&dac, &pai)?;
-    let dac_constraints = basic_constraints(&dac).map_err(|_| Failure::Usage)?;
-    if dac_constraints.is_some_and(|c| c.ca) {
+    // A PAI issued by a root, never by itself (a root standing in for one).
+    if name(&pai, true)? == name(&pai, false)? {
+        return Err(Failure::Chain);
+    }
+    // The DAC says it is not a CA; the PAI says it is one whose path length
+    // is 0, as the CHIP SDK requires.
+    let dac_constraints = basic_constraints(&dac)
+        .map_err(|_| Failure::Usage)?
+        .ok_or(Failure::Usage)?;
+    if dac_constraints.ca {
         return Err(Failure::Usage);
     }
     let pai_constraints = basic_constraints(&pai)
         .map_err(|_| Failure::Usage)?
         .ok_or(Failure::Usage)?;
-    if !pai_constraints.ca || pai_constraints.path_len_constraint.is_some_and(|n| n > 0) {
+    if !pai_constraints.ca || pai_constraints.path_len_constraint != Some(0) {
         return Err(Failure::Usage);
     }
     if !key_usage(&dac)?.contains(KeyUsages::DigitalSignature)
@@ -345,20 +356,8 @@ fn check<C: Crypto>(
     {
         return Err(Failure::Usage);
     }
-    let issuer = name(&pai, true)?;
-    let Some(root) = roots
-        .roots
-        .iter()
-        .find(|root| root.subject == issuer && verify_signed_by(&pai, &root.key).is_ok())
-    else {
-        return Ok(None);
-    };
-    links(&pai, &root.certificate)?;
-    for certificate in [&dac, &pai, &root.certificate] {
-        within_dates(certificate, now)?;
-    }
 
-    // 4: the vendor and product ids along the chain.
+    // 4: the vendor and product ids of the DAC and the PAI.
     let dac_vid = matter_id(&dac, OID_MATTER_VID)
         .map_err(|_| Failure::Ids)?
         .ok_or(Failure::Ids)?;
@@ -369,31 +368,57 @@ fn check<C: Crypto>(
         .map_err(|_| Failure::Ids)?
         .ok_or(Failure::Ids)?;
     let pai_pid = matter_id(&pai, OID_MATTER_PID).map_err(|_| Failure::Ids)?;
-    if pai_vid != dac_vid
-        || root.vendor_id.is_some_and(|vid| vid != dac_vid)
-        || pai_pid.is_some_and(|pid| pid != dac_pid)
-    {
+    if pai_vid != dac_vid || pai_pid.is_some_and(|pid| pid != dac_pid) {
         return Err(Failure::Ids);
     }
 
-    // 6: test vendor ids.
+    // 6: test vendor ids, before anything can call it merely unknown.
     if !test_ok
-        && [evidence.vendor_id, dac_vid]
+        && [evidence.vendor_id, dac_vid, pai_vid]
             .iter()
             .any(|vid| TEST_VENDOR_IDS.contains(vid))
     {
         return Err(Failure::TestMaterial);
     }
 
-    // 5: the certification declaration.
+    // 5: the certification declaration: signed by one of the CSA's keys
+    // (never its test key on a real home), not a development one.
     let declaration =
         CertificationElements::verify(&crypto, cd.0, test_ok).map_err(|_| Failure::Declaration)?;
     if declaration.certification_type == CertificationType::DevelopmentAndTest && !test_ok {
         return Err(Failure::TestMaterial);
     }
-    let mut paa_skid = [0u8; 20];
+
+    // 3: the root. A root of that name whose signature does not hold is a
+    // forgery, not an unknown maker.
+    let issuer = name(&pai, true)?;
+    let named: Vec<&Root> = roots
+        .roots
+        .iter()
+        .filter(|root| root.subject == issuer)
+        .collect();
+    let Some(root) = named
+        .iter()
+        .find(|root| verify_signed_by(&pai, &root.key).is_ok())
+    else {
+        return if named.is_empty() {
+            Ok(None)
+        } else {
+            Err(Failure::Chain)
+        };
+    };
+    links(&pai, &root.certificate)?;
+    if root.vendor_id.is_some_and(|vid| vid != dac_vid) {
+        return Err(Failure::Ids);
+    }
+    for certificate in [&dac, &pai, &root.certificate] {
+        within_dates(certificate, now)?;
+    }
+
+    // 5: the declaration against the device and its chain.
     // A root without a 20-byte key id leaves zeros: a declaration that
     // names its authorised roots then fails, never passes.
+    let mut paa_skid = [0u8; 20];
     if let Some(key_id) = &root.key_id
         && key_id.len() == paa_skid.len()
     {
@@ -542,10 +567,12 @@ fn matter_id(
     oid: ObjectIdentifier,
 ) -> Result<Option<u16>, &'static str> {
     let subject = certificate.tbs_certificate().subject();
-    for attribute in subject.iter() {
-        if attribute.oid == oid {
-            return hex_id(&text(&attribute.value)?).map(Some);
+    let mut given = subject.iter().filter(|attribute| attribute.oid == oid);
+    if let Some(attribute) = given.next() {
+        if given.next().is_some() {
+            return Err("a Matter id given twice");
         }
+        return hex_id(&text(&attribute.value)?).map(Some);
     }
     let marker = if oid == OID_MATTER_VID {
         "Mvid:"
@@ -707,9 +734,18 @@ mod tests {
         assert_eq!(Roots::production().len(), pem);
     }
 
+    /// Test credentials are a failure, never the gentler "not recognised",
+    /// even where no shipped root matches.
     #[test]
-    fn a_device_from_a_maker_vesta_does_not_ship_is_not_recognised() {
-        let verdict = Case::genuine().verify(&Roots::production(), Policy::Production);
+    fn test_credentials_are_never_merely_unknown() {
+        let failure = failed(Case::genuine().verify(&Roots::production(), Policy::Production));
+        assert_eq!(failure, Failure::TestMaterial);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_chain_to_a_root_vesta_does_not_ship_is_not_recognised() {
+        let verdict = Case::genuine().verify(&Roots::default(), Policy::TestDevices);
         assert!(matches!(verdict, Verdict::NotRecognised), "{verdict:?}");
     }
 

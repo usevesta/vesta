@@ -60,7 +60,9 @@ and 2 of its plan.
 
      Revocation is not checked yet.
   4. A device that is not verified is refused, or the household is asked (`Unverified::Ask`, a
-     minute, no answer is no). One added anyway is marked for good.
+     minute, no answer is no). One added anyway is marked for good. Never asked: a wrong clock
+     (fix the time), and a lock or closure (refused, from the device types it gives over PASE).
+     Each half of the first phase has 30 s; whatever ends it disarms the fail-safe.
   5. Its CSR, signed by the attested key, and its certificate from the home's intermediate.
   6. The home's root, then its certificate, naming **the panels' CASE Authenticated Tag** as its
      administrator.
@@ -102,6 +104,8 @@ and 2 of its plan.
   - A tampered signature, a replayed challenge, a wrong nonce, the intermediate in the device's
     place, a wrong clock, broken elements and a wrong CSR signature: each fails.
   - Every shipped root loads.
+  - A pretend device asking PASE for 4 billion PBKDF iterations is refused at once, and the same
+    answer with 1,000 is taken (`tests/virtual_light.rs`).
   - Ids in both forms (a CHIP SDK test DAC of the older form).
 - `tests/virtual_light.rs` (feature `test-support`, loopback only, no mDNS) uses a virtual
   white-tone light: rs-matter's own On/Off, Level Control and Color Control handlers
@@ -137,7 +141,7 @@ These need real devices or later steps:
 - Devices whose address changes: there is no mDNS lookup until step 3.
 - A real device's attestation: only rs-matter's test credentials and one CHIP SDK test certificate
   went through the check. Revocation is not checked.
-- The PBKDF iteration bound is not exercised by a test; the compile-time mark only proves the
-  patched copy is the one built.
+- Expired certificates fail closed; whether the CHIP SDK checks dates only at issuance was not
+  checked.
 - The Keystore sealing of the fabric's keys on Android: the seam is here; the adapter comes when
   the app starts the controller (step 3).
