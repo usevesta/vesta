@@ -40,8 +40,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use vesta_core::pairing::{
-    AwayState, LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink, PhoneRole,
-    PhoneStream,
+    AwayState, LentRadio, LinkError, LinkEvent, PairingGrant, PairingTicket, Phone, PhoneLink,
+    PhoneRole, PhoneStream,
 };
 
 use crate::away::RelayList;
@@ -58,7 +58,7 @@ use crate::store::{
 };
 use crate::window::{Moment, OpenError, OsSecrets, Pairing, Presented, WindowView};
 use crate::wire::{
-    ALPN_API, ALPN_PAIR, LinkInfo, MAX_REQUEST_BYTES, PairRequest, PairResponse, close,
+    ALPN_API, ALPN_PAIR, ALPN_RADIO, LinkInfo, MAX_REQUEST_BYTES, PairRequest, PairResponse, close,
 };
 pub use invites::{
     CancelReason, Invitation, InvitationEvent, InvitationState, Invite, InviteError, LetInOutcome,
@@ -96,6 +96,8 @@ const MAX_CONNS_PER_PHONE: usize = 4;
 const MAX_STREAMS_PER_CONN: u32 = 16;
 /// API streams waiting for the Hub to serve them.
 const STREAM_BACKLOG: usize = 64;
+/// Lent radios waiting for the Hub (one flow at a time takes one).
+const RADIO_BACKLOG: usize = 4;
 /// How often the window and guests' end times are checked without anyone
 /// asking.
 const TICK: Duration = Duration::from_millis(500);
@@ -284,6 +286,9 @@ struct State {
     pairing: Pairing<EndpointId>,
     /// Open `vesta/api/1` connections per phone key.
     conns: HashMap<EndpointId, Vec<(usize, Connection)>>,
+    /// The `vesta/radio/1` connection of each phone lending its radio: one
+    /// per phone (a new one replaces it), closed with the others.
+    lending: HashMap<EndpointId, (usize, Connection)>,
     /// Guests whose end was already announced.
     ended: HashSet<EndpointId>,
     /// Keys removed in this run. The gate checks this first, so a removal
@@ -304,6 +309,8 @@ struct Shared {
     home_name: Mutex<String>,
     pair_timeout: Duration,
     streams: mpsc::Sender<PhoneStream>,
+    /// Radios admin phones lend, for the Hub to bind to their flows.
+    radios: mpsc::Sender<LentRadio>,
     /// Given to every phone that joins; never logged.
     lookup: LookupSecret,
     guests: GuestReach,
@@ -598,6 +605,9 @@ impl Shared {
         for (_, conn) in state.conns.remove(key).unwrap_or_default() {
             conn.close(VarInt::from_u32(close::REMOVED), b"");
         }
+        if let Some((_, conn)) = state.lending.remove(key) {
+            conn.close(VarInt::from_u32(close::REMOVED), b"");
+        }
     }
 }
 
@@ -652,10 +662,31 @@ impl EndpointHooks for Gate {
                 return reject(close::HOME_ONLY);
             }
             AfterHandshakeOutcome::Accept
+        } else if conn.alpn() == ALPN_RADIO
+            && let Some(phone) = Shared::admitted(&mut state, &remote, now)
+        {
+            match may_lend(self.home_endpoint, phone.role, from_home_network(conn)) {
+                Ok(()) => AfterHandshakeOutcome::Accept,
+                Err(code) => reject(code),
+            }
         } else {
             reject(close::NOT_PAIRED)
         }
     }
+}
+
+/// Whether a phone may lend its radio (`vesta/radio/1`): only on the
+/// home's endpoint, only on a direct path on the home network (the Wi-Fi
+/// password crosses it, so never a relay, even encrypted), and only an
+/// admin's phone. Where it comes from is checked first, as for pairing.
+fn may_lend(home_endpoint: bool, role: PhoneRole, from_home_network: bool) -> Result<(), u32> {
+    if !(home_endpoint && from_home_network) {
+        return Err(close::HOME_ONLY);
+    }
+    if role != PhoneRole::Admin {
+        return Err(close::NOT_ADMIN);
+    }
+    Ok(())
 }
 
 /// Admin over member over guest.
@@ -806,6 +837,7 @@ pub struct LinkHost {
     /// in [`LinkOptions::bind`].
     everywhere: bool,
     streams: Mutex<Option<mpsc::Receiver<PhoneStream>>>,
+    radios: Mutex<Option<mpsc::Receiver<LentRadio>>>,
     /// The home's announcement on the home network, while there is one.
     announcement: Mutex<Option<Arc<dyn Announcement>>>,
     tasks: Vec<JoinHandle<()>>,
@@ -1279,11 +1311,13 @@ impl LinkHost {
         let (events, _) = broadcast::channel(LINK_EVENTS_BUFFERED);
         let (invite_events, _) = broadcast::channel(64);
         let (streams_tx, streams_rx) = mpsc::channel(STREAM_BACKLOG);
+        let (radios_tx, radios_rx) = mpsc::channel(RADIO_BACKLOG);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 store,
                 pairing: Pairing::new(),
                 conns: HashMap::new(),
+                lending: HashMap::new(),
                 ended: HashSet::new(),
                 denied: HashSet::new(),
                 flush_failed: false,
@@ -1294,6 +1328,7 @@ impl LinkHost {
             home_name: Mutex::new(home_name),
             pair_timeout,
             streams: streams_tx,
+            radios: radios_tx,
             lookup,
             guests,
             relayed: RwLock::new(HashMap::new()),
@@ -1323,7 +1358,11 @@ impl LinkHost {
                 .secret_key(secret_key.clone())
                 .relay_mode(RelayMode::Disabled)
                 .clear_address_lookup()
-                .alpns(vec![ALPN_PAIR.to_vec(), ALPN_API.to_vec()])
+                .alpns(vec![
+                    ALPN_PAIR.to_vec(),
+                    ALPN_API.to_vec(),
+                    ALPN_RADIO.to_vec(),
+                ])
                 .transport_config(
                     QuicTransportConfig::builder()
                         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONN))
@@ -1387,6 +1426,7 @@ impl LinkHost {
             pairing_domain,
             everywhere,
             streams: Mutex::new(Some(streams_rx)),
+            radios: Mutex::new(Some(radios_rx)),
             announcement: Mutex::new(announcement),
             tasks,
         };
@@ -1951,6 +1991,13 @@ impl PhoneLink for LinkHost {
     fn take_streams(&self) -> Option<mpsc::Receiver<PhoneStream>> {
         self.api_streams()
     }
+
+    fn take_radios(&self) -> Option<mpsc::Receiver<LentRadio>> {
+        self.radios
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 async fn accept_loop(
@@ -2013,6 +2060,14 @@ async fn accept_loop(
             if conn.alpn() == ALPN_PAIR {
                 serve_pair(&shared, &conn).await;
                 drop(slot);
+            } else if conn.alpn() == ALPN_RADIO {
+                drop(slot);
+                // The gate already refuses it on the endpoint for away.
+                if registry.is_none() {
+                    serve_radio(&shared, conn).await;
+                } else {
+                    conn.close(VarInt::from_u32(close::HOME_ONLY), b"");
+                }
             } else {
                 // A paired phone's connection is long-lived: it does not
                 // count as pending.
@@ -2091,6 +2146,44 @@ async fn serve_pair(shared: &Shared, conn: &Connection) {
     match tokio::time::timeout(shared.pair_timeout, exchange).await {
         Ok(Some(())) => conn.close(VarInt::from_u32(close::DONE), b""),
         _ => conn.close(VarInt::from_u32(close::BAD_REQUEST), b""),
+    }
+}
+
+/// A phone lending its radio to one flow of the home (`radio::home`).
+async fn serve_radio(shared: &Shared, conn: Connection) {
+    let remote = conn.remote_id();
+    let conn_id = conn.stable_id();
+    let phone_id = {
+        let now = shared.clock.now();
+        let mut state = shared.lock();
+        // The gate checked this a moment ago; the phone may have been
+        // removed or demoted in between.
+        let Some(phone) = Shared::admitted(&mut state, &remote, now) else {
+            conn.close(VarInt::from_u32(close::NOT_PAIRED), b"");
+            return;
+        };
+        if phone.role != PhoneRole::Admin {
+            conn.close(VarInt::from_u32(close::NOT_ADMIN), b"");
+            return;
+        }
+        // One lending per phone: a new one (the phone came back after a
+        // blip) replaces the old.
+        if let Some((_, old)) = state.lending.insert(remote, (conn_id, conn.clone())) {
+            old.close(VarInt::from_u32(close::DONE), b"");
+        }
+        phone.id
+    };
+    // Cut off as soon as no path is on the home network any more.
+    let at_home = tokio::spawn(keep_at_home(conn.clone(), shared.own.clone()));
+    crate::radio::home::serve(&conn, phone_id, &shared.radios).await;
+    at_home.abort();
+    let mut state = shared.lock();
+    if state
+        .lending
+        .get(&remote)
+        .is_some_and(|(id, _)| *id == conn_id)
+    {
+        state.lending.remove(&remote);
     }
 }
 
@@ -2485,6 +2578,25 @@ mod tests {
         assert_eq!(may_pair(true, true), Ok(()));
         assert_eq!(PairRefusal::NotDirect.code(), close::NOT_DIRECT);
         assert_eq!(PairRefusal::WindowClosed.code(), close::WINDOW_CLOSED);
+    }
+
+    /// A radio is lent only on the home's endpoint, on a direct path on the
+    /// home network, by an admin's phone; where it comes from is said
+    /// before who may.
+    #[test]
+    fn only_an_admin_at_home_lends_a_radio() {
+        assert_eq!(may_lend(true, PhoneRole::Admin, true), Ok(()));
+        for role in [PhoneRole::Member, PhoneRole::Guest] {
+            assert_eq!(may_lend(true, role, true), Err(close::NOT_ADMIN));
+        }
+        for role in [PhoneRole::Admin, PhoneRole::Member, PhoneRole::Guest] {
+            assert_eq!(may_lend(false, role, true), Err(close::HOME_ONLY), "away");
+            assert_eq!(
+                may_lend(true, role, false),
+                Err(close::HOME_ONLY),
+                "relayed"
+            );
+        }
     }
 
     /// The hook's address rule: at least one path, every one an IP address

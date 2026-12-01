@@ -23,7 +23,7 @@ use super::{GuestReach, LinkHost, LinkOptions};
 use crate::away::RelayList;
 use crate::payload::{PairingPayload, PairingSecret};
 use crate::wire::{
-    ALPN_API, ALPN_PAIR, LinkInfo, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close,
+    ALPN_API, ALPN_PAIR, ALPN_RADIO, LinkInfo, MAX_RESPONSE_BYTES, PairRequest, PairResponse, close,
 };
 
 /// How long a sender waits for any answer before calling it none. The
@@ -538,6 +538,45 @@ async fn pairing_through_the_relay_never_works() {
     stranger.close().await;
     known.close().await;
     newcomer.close().await;
+    home.stop().await;
+}
+
+/// A radio is lent only at home: an admin's phone through the relay never
+/// gets a radio connection (the endpoint for away does not offer the
+/// protocol), while the same phone at home does, and a member at home is
+/// told it is not an admin.
+#[tokio::test]
+async fn a_radio_is_never_lent_through_the_relay() {
+    let (relays, relay, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let home = Home::start(&relays, GuestReach::Anywhere).await;
+    let admin = home.add(PhoneRole::Admin).await;
+    let member = home.add(PhoneRole::Member).await;
+
+    let away = relay_and_ip(admin.clone(), &relays).await;
+    let got = dial(&away, home.through(&relay), ALPN_RADIO).await;
+    assert!(
+        matches!(
+            got,
+            Dialled::Failed(_) | Dialled::NoAnswer | Dialled::Refused(_)
+        ),
+        "{got:?}"
+    );
+    assert!(!matches!(got, Dialled::Open(_)));
+
+    let here = at_home_endpoint(admin).await;
+    let got = dial(&here, home.at_home(), ALPN_RADIO).await;
+    assert!(matches!(got, Dialled::Open(_)), "{got:?}");
+
+    let not_admin = at_home_endpoint(member).await;
+    let got = dial(&not_admin, home.at_home(), ALPN_RADIO).await;
+    assert!(
+        matches!(got, Dialled::Refused(code) if code == u64::from(close::NOT_ADMIN)),
+        "{got:?}"
+    );
+
+    away.close().await;
+    here.close().await;
+    not_admin.close().await;
     home.stop().await;
 }
 
