@@ -1,7 +1,10 @@
 //! The device's password never reaches the log: not when it is right, not
-//! when it is wrong, not when the panel's search asks for it. Alone in its
-//! own test binary, so that every log line of every task is captured (a
-//! scoped subscriber misses lines when other tests run beside it).
+//! when it is wrong, not when the panel's search asks for it. Nor does a
+//! Bluetooth sensor's encryption key, even from a device that shows it
+//! (the documentation says none does), and it never reaches the sensor's
+//! entry. Alone in its own test binary, so that every log line of every
+//! task is captured (a scoped subscriber misses lines when other tests run
+//! beside it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,11 +18,14 @@ use vesta_core::{
     AccountProvider, AvailabilityChange, BusEvent, Command, DeviceDriver, DeviceId, EndpointId,
     EventSink, OnOffCommand, async_trait,
 };
+use vesta_driver_shelly::blu::{BluAddr, BluConfig, BluDriver, Hearing, Part};
 use vesta_driver_shelly::discovery::{Finder, Heard};
-use vesta_driver_shelly::mock::{MockDevice, MockShelly};
+use vesta_driver_shelly::mock::{DOOR, MockDevice, MockShelly};
 use vesta_driver_shelly::{Component, Password, ShellyConfig, ShellyDevices, ShellyDriver};
 
 const SECRET: &str = "hunter2-SECRET";
+/// A sensor's AES key, as 32 hex digits ("BTHomeDevice" settings, `key`).
+const KEY: &str = "feedfacefeedfacefeedfacefeedface";
 
 /// A writer that keeps what the log says.
 #[derive(Clone, Default)]
@@ -43,6 +49,49 @@ impl Finder for Fixed {
     async fn find(&self, _within: Duration) -> Vec<Heard> {
         self.0.clone()
     }
+}
+
+/// A protected device that hears the door, and the door's own driver.
+async fn hear_the_door(mock: &MockShelly) {
+    let mut config = ShellyConfig::new(mock.host(), vec![Component::Switch { id: 0, power: true }]);
+    config.device_id = Some(mock.id());
+    config.password = Some(Password::new(SECRET));
+    config.rediscover = false;
+    config.request_timeout_ms = 500;
+    let hearing = Hearing::new();
+    let gateway = Arc::new(ShellyDriver::with_hearing(config, Arc::clone(&hearing)).unwrap());
+    let door = Arc::new(
+        BluDriver::new(
+            BluConfig {
+                addr: BluAddr::parse(DOOR).unwrap(),
+                model: Some(2),
+                parts: vec![Part::Contact, Part::Battery],
+                max_silence_s: None,
+            },
+            hearing,
+        )
+        .unwrap(),
+    );
+    let (tx, _gateway_events) = mpsc::channel(64);
+    let sink = EventSink::new(DeviceId::new("gateway").unwrap(), tx);
+    let looping = Arc::clone(&gateway);
+    let gateway_task = tokio::spawn(async move { looping.run(sink).await });
+    let (tx, mut events) = mpsc::channel(64);
+    let sink = EventSink::new(DeviceId::new("door").unwrap(), tx);
+    let looping = Arc::clone(&door);
+    let door_task = tokio::spawn(async move { looping.run(sink).await });
+    loop {
+        let event = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(event, BusEvent::State(_)) {
+            break;
+        }
+    }
+    tracing::info!(?door, "the door is heard");
+    gateway_task.abort();
+    door_task.abort();
 }
 
 async fn run_for_a_while(mock: &MockShelly, password: Option<&str>) {
@@ -127,12 +176,54 @@ async fn the_password_is_never_logged() {
     let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
     tracing::info!(?entries, ?found, "what was added");
 
+    // A protected device that hears an encrypted sensor, and shows its key.
+    let gateway = MockShelly::start(
+        MockDevice::gateway()
+            .with_password(SECRET)
+            .with_shown_key(DOOR, KEY),
+    )
+    .await
+    .unwrap();
+    hear_the_door(&gateway).await;
+    let shelly = ShellyDevices::with_finder(Arc::new(Fixed(vec![Heard {
+        ip: std::net::Ipv4Addr::LOCALHOST,
+        port: gateway.addr().port(),
+    }])))
+    .with_waits(Duration::from_millis(10), Duration::from_millis(500));
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    let mut step = flow.step().await;
+    while matches!(step, FlowStep::Working { .. }) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        step = flow.step().await;
+    }
+    assert!(matches!(step, FlowStep::Ask { .. }), "{step:?}");
+    flow.answer(SECRET).await.unwrap();
+    let FlowStep::Review { found } = flow.step().await else {
+        panic!("expected the list");
+    };
+    let door = found
+        .iter()
+        .find(|thing| thing.name == "Front door")
+        .expect("the door is offered");
+    let entries = flow.finish(std::slice::from_ref(&door.id)).await.unwrap();
+    assert_eq!(entries.len(), 2, "the door and the device that hears it");
+    tracing::info!(?entries, ?found, "the sensor was added");
+    let written = serde_json::to_string(&entries).unwrap();
+    assert!(!written.contains(KEY), "{written}");
+    assert!(
+        written.contains(SECRET),
+        "the device's own entry keeps its password"
+    );
+
     let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     for expected in [
         "the Shelly device answers",
         "did not accept the password",
         "has a password and none is set",
         "what was added",
+        "the Bluetooth sensor is heard",
+        "the door is heard",
+        "the sensor was added",
     ] {
         assert!(
             log.contains(expected),
@@ -140,4 +231,5 @@ async fn the_password_is_never_logged() {
         );
     }
     assert!(!log.contains("SECRET"), "{log}");
+    assert!(!log.contains("feedface"), "{log}");
 }

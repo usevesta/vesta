@@ -2,7 +2,8 @@
 
 Payloads from the examples of Shelly's Gen2+ API documentation
 (<https://shelly-api-docs.shelly.cloud/gen2/>), with the device ids, MAC
-addresses and IP addresses replaced by placeholders. Everything else is as
+addresses, Bluetooth addresses (`00:00:5e:00:53:xx`, the range RFC 7042
+sets aside for documentation) and IP addresses replaced by placeholders. Everything else is as
 documented, including what looks odd (an error list on a meter, a negative
 phase power).
 
@@ -19,3 +20,8 @@ phase power).
 | `em1data-status.json` | EM1Data, "EM1Data.GetStatus example" |
 | `pm1-status.json` | PM1, "PM1.GetStatus example" |
 | `notify-status.json` | Notifications, "NotifyStatus", example 1 |
+| `getcomponents-bthome.json` | Shelly, "Shelly.GetComponents example" (a BLU sensor's battery among other components) |
+| `bthomedevice-config.json` | Dynamic Components → BTHome → BTHomeDevice, "BTHomeDevice.GetConfig example" |
+| `bthomedevice-status.json` | Dynamic Components → BTHome → BTHomeDevice, "BTHomeDevice.GetStatus example" |
+| `bthomesensor-config.json` | Dynamic Components → BTHome → BTHomeSensor, "BTHomeSensor.GetConfig example" (a door, object 45) |
+| `bthomesensor-status.json` | Dynamic Components → BTHome → BTHomeSensor, "BTHomeSensor.GetStatus example" |

@@ -1,0 +1,12 @@
+{
+  "id": 200,
+  "rssi": -58,
+  "battery": 100,
+  "packet_id": 173,
+  "last_updated_ts": 1776351991,
+  "key": false,
+  "paired": true,
+  "rpc": false,
+  "rsv": -1,
+  "fw_ver": "v1.0.21"
+}

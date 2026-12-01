@@ -1,9 +1,11 @@
 # vesta-driver-shelly
 
 VESTA driver for **Shelly** devices of the current generations (**Gen2 and later**: Plus, Pro,
-Gen3, Gen4), over their local RPC API. It is the only crate in VESTA that knows the brand: the Hub
-and the wall panel see plain endpoints (`switch`, `light`, `window_covering`, `meter`) with
-standard capabilities (see `docs/architecture/capabilities.md`).
+Gen3, Gen4), over their local RPC API, and for the **Shelly BLU** battery sensors (door/window,
+motion, temperature and humidity) that those devices hear over Bluetooth: [no other hub to
+buy](#battery-sensors-shelly-blu). It is the only crate in VESTA that knows the brand: the Hub
+and the wall panel see plain endpoints (`switch`, `light`, `window_covering`, `meter`, `sensor`)
+with standard capabilities (see `docs/architecture/capabilities.md`).
 
 Everything runs on the home network: no Shelly account, no cloud, no internet. The household adds
 its devices from the wall panel (Settings → "Connect an app" → **Shelly**), which finds them on
@@ -27,6 +29,7 @@ feature). Config key: `"driver": "shelly"`.
 | `em` | Pro 3EM (three-phase profile), 3EM Gen3 | `meter` (`grid`) | total power of the three phases, energy taken and returned | — |
 | `em1` | Pro EM, EM Gen3, Pro 3EM (single-phase profile) | `meter`, one per channel (`grid` for channel 0, `load` for the others) | power, voltage, current, energy taken and returned | — |
 | `pm1` | Plus PM Mini | `meter` (`load`) | power, voltage, current | — |
+| `bthomedevice` + `bthomesensor` | a Shelly BLU sensor heard by a Pro, Gen3 or Gen4 device | `sensor`, a thing of its own ([below](#battery-sensors-shelly-blu)) | open or closed, movement, temperature, humidity, battery | — |
 
 A device with one part has one endpoint, `main` (a plug, a dimmer); otherwise each part is
 `<type>_<id>` (`switch_0` … `switch_3` on a Pro 4PM; `switch_0`, `em1_0`, `em1_1` on a Pro EM).
@@ -36,9 +39,12 @@ Meter roles are defaults: where a clamp sits is the installer's to say (`endpoin
 model has no phases, and three `grid` meters would read as three connections to the grid.
 
 Not shown yet (listed as "not supported yet" when found): colour and white-tone lights (`cct`,
-`rgb`, `rgbw`), sensors (`temperature`, `humidity`, battery devices that sleep), inputs and
-buttons, BLU gateways. Gen1 devices speak another API and are not looked for. Inputs, scripts,
-schedules, webhooks and the device's own settings are out of scope.
+`rgb`, `rgbw`), Wi-Fi sensors (`temperature`, `humidity`, battery devices that sleep), inputs and
+buttons, BLU buttons and remotes (their presses), a BLU sensor's light level and tilt (no
+capability yet: [what it would take](../../../docs/architecture/capabilities.md#not-modelled-yet-button-presses-light-and-tilt)),
+the BLU TRV and the BLU Gateway Gen3 (its own `BluTrv` components). Gen1 devices speak another
+API and are not looked for. Inputs, scripts, schedules, webhooks and the device's own settings are
+out of scope.
 
 ## Adding devices from the panel
 
@@ -137,6 +143,7 @@ settings, reboots, updates, calibrates or resets counters.
 | `Shelly.GetDeviceInfo` | identify a device (finding it, following it to a new address) |
 | `Shelly.GetStatus` | read it (push channel and polling) |
 | `Shelly.GetConfig` | read the names of a device and its parts, once, when it is found |
+| `Shelly.GetComponents { offset, include: ["config"], dynamic_only: true }` | which Bluetooth sensor each `bthomedevice` / `bthomesensor` component is: when a device that hears sensors is found, when its driver starts, and again only when its settings change (`sys.cfg_rev`) or an unknown one appears (at most once a minute) |
 | `Switch.Set { id, on }`, `Switch.Toggle { id }` | on, off, toggle |
 | `Light.Set { id, on?, brightness?, transition_duration? }`, `Light.Toggle { id }` | on, off, toggle, brightness |
 | `Cover.Open { id }`, `Cover.Close { id }`, `Cover.Stop { id }` | open, close, stop |
@@ -144,7 +151,8 @@ settings, reboots, updates, calibrates or resets counters.
 
 Never sent: `*.SetConfig` (so no power limits, no auto-off, no input modes), `Cover.Calibrate`,
 `*.ResetCounters`, `Shelly.SetAuth`, `Shelly.Reboot`, `Shelly.Update`, `Shelly.FactoryReset`,
-scripts, schedules, webhooks. The device's protections (overpower, overtemperature, the cover's
+scripts, schedules, webhooks, and nothing of `BTHome.*`, `BTHomeDevice.*`, `BTHomeSensor.*`,
+`BTHomeControl.*` or `BLE.*` (no sensor is added, removed, renamed or given a key by VESTA). The device's protections (overpower, overtemperature, the cover's
 obstruction and safety-switch handling) keep working as they do without VESTA (AGENTS.md rule 7),
 and so do its buttons, wall switches and app.
 
@@ -182,6 +190,232 @@ The documentation's units are VESTA's: W, V, A, Wh, brightness and cover positio
   stays, nothing is made up.
 - A cover that is `calibrating` has no known motion and publishes nothing until it is done.
 
+## Battery sensors (Shelly BLU)
+
+Shelly's BLU sensors run for a year or more on a coin cell and speak Bluetooth (the open
+[BTHome](https://bthome.io/) format). A Shelly device of the current generations that is
+already behind a switch in the home can listen for them and keep what they last said, readable
+over the same local API this driver already uses. So a home with one such Shelly device has
+door, window, movement and temperature sensors with nothing else to buy or plug in.
+
+### Which Shelly devices hear them
+
+"BTHome components" are "Available only for Gen 2 Pro\*, Gen 3, Gen 4" (the BTHome page; its
+note continues "in Matter mode", read here as "also in Matter mode"), and each device's page in
+the documentation lists them or not:
+
+| Hears BLU sensors | Does not |
+|---|---|
+| **Pro** (Pro 1, Pro 1PM, Pro 2PM, Pro 4PM, Pro Dimmer, Pro 3EM, Pro EM, …) | **Plus** (Plus 1, Plus 1PM, Plus 2PM, Plus Plug S, Plus PM Mini, …): no "BTHome components" on their pages |
+| **Gen3** (1 Gen3, 1PM Gen3, 2PM Gen3, 1 Mini Gen3, 1PM Mini Gen3, PM Mini Gen3, Plug S Gen3, Dimmer Gen3, …) | the Shelly BLU Gateway (Gen2) and the BLU Gateway Gen3: their pages list a `BluGw` (and `BluTrv`) component, not BTHome components |
+| **Gen4** (1 Gen4, 1PM Gen4, 1PM Mini Gen4, 2PM Gen4, Dimmer Gen4, …) | battery-powered Shelly devices ("Observer is not applicable for battery-operated devices") |
+
+Since firmware 1.5.0 listening is automatic (no "Bluetooth observer" to switch on); Bluetooth must
+be on (`BTHome.GetStatus` reports `bluetooth_disabled` otherwise). Range is "30m in direct
+visibility" (BLU documentation, "Welcome").
+
+### What the household gets
+
+Each sensor is **a thing of its own** in the home (its own name, room and "not responding"), not
+a part of the Shelly device that hears it. Its one endpoint is `main`, type `sensor`:
+
+| Sensor | Model (short name) | Shows | Not shown |
+|---|---|---|---|
+| Door/Window | SBDW-002C, SBDW-103C (ZB) | `contact` (open, closed), `battery` | tilt (`rotation`), light (`illuminance`, `light level`), its button |
+| Motion | SBMO-003Z, SBMO-103Z (ZB) | `occupancy` (movement, none), `battery`; `occupancy.detected` when movement starts | light, its button |
+| H&T | SBHT-003C, SBHT-203C (ZB) | `temperature`, `humidity`, `battery` | its button |
+| Button | SBBT-002C | — listed as "not supported yet": only presses and a battery | presses ([no capability yet](../../../docs/architecture/capabilities.md#not-modelled-yet-button-presses-light-and-tilt)) |
+
+The BTHome objects behind them (`src/blu/mod.rs`): window `0x2D`, door `0x1A`, opening `0x11` →
+`contact` (`1`/`true` is open); motion `0x21`, occupancy `0x23` → `occupancy`; temperature `0x02`,
+`0x45` → `temperature`; humidity `0x03`, `0x2E` → `humidity`; battery `0x01`, and the device's own
+`battery` → `battery`, **low at 20 % or less** (as for robot vacuums, `capabilities.md`).
+
+### Adding them from the panel
+
+The same search as for Shelly devices: every device found that hears sensors (its status has
+`bthomedevice` components) is asked which they are (`Shelly.GetComponents`), and each sensor is
+listed next to the devices, **once**, even when two devices hear it. A device already in the home
+is asked too (its status), so sensors bought later show up, but only at the address the home has
+for it and only when it answers with its own id: its saved password is never used on something
+that merely claims its id elsewhere on the network.
+
+- Its name is the one given in the Shelly app, else its model's ("Shelly BLU DoorWindow"); the
+  household can change it like any other.
+- **ready**, **already here** (its address is in the home, shown with the home's name for it), or
+  **not supported yet** (nothing but a battery to show, as a button).
+- A sensor is heard through a Shelly device of the home. When the household chooses a sensor and
+  no device that hears it is in the home yet, **the first device that hears it is added with it**
+  (the result counts both). See [decision 2](#decisions-for-the-owner).
+
+Its entry holds the sensor's address and what it reports, never a key:
+
+```json
+{
+  "id": "front_door",
+  "name": "Front door",
+  "room": "hall",
+  "driver": "shelly",
+  "config": { "blu": { "addr": "00:00:5e:00:53:01", "model": 2, "parts": ["contact", "battery"] } }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `blu.addr` | (required) | Its Bluetooth address (lowercase). Every Shelly device of the home that hears it is listened to. |
+| `blu.model` | — | Its Shelly BLU model id (`attrs.model_id`): how long it may stay silent depends on it. |
+| `blu.parts` | (required) | What it reports: `contact`, `occupancy`, `temperature`, `humidity`, `battery` (at most 5). |
+| `blu.max_silence_s` | from the model | Seconds without a word before it shows as not responding, 60–86400. |
+
+Anything else (a `key`, a `host`) is refused.
+
+### How it reads them
+
+- **Through the device's own driver, on its channel.** The `bthomedevice:<id>` (one per sensor:
+  `battery`, `last_updated_ts`, `errors`) and `bthomesensor:<id>` (one per value: `value`,
+  `last_updated_ts`) components come with the device's status (`Shelly.GetStatus`, "the status of
+  all the components") and its `NotifyStatus`, so a door opening shows at once. Which sensor and
+  which value each one is (`addr`, `obj_id`, `idx`) is read with `Shelly.GetComponents`, once,
+  and again only when the device's settings change (within twice the request timeout in all, and
+  only from the device with its own id). Until it is read again after a change, the device tells
+  nothing about its sensors: a sensor swapped for another in the Shelly app never gets the other
+  one's values. No connection of its own: one channel per Shelly device, whatever the number of
+  sensors (a device allows six).
+- **Shared by the home.** Every Shelly entry of the home is built by one factory
+  (`vesta_driver_shelly::factory`) that holds a `blu::Hearing`: devices tell it what they hear,
+  each sensor's driver (`blu::BluDriver`) asks it for its own address.
+- **Time.** A device stamps each packet with its own clock. The difference between its clock and
+  the hub's comes with every full status (`sys.unixtime`), so "when was it heard" is right even
+  when the two disagree. A device that does not know the time (`sys.unixtime: null`, as without
+  internet), or a stamp more than two minutes ahead of the hub's clock, cannot be dated: a reading
+  then counts only from the moment VESTA sees its stamp change, never from before (a door is not
+  shown at all until it is next heard).
+
+### Responding, and not
+
+A sensor that only speaks when something happens cannot be asked how it is. VESTA's answer:
+
+- **Responding** while at least one Shelly device that answers knows the sensor, can read it,
+  and heard it within its longest documented silence, **twice over plus ten minutes** (only
+  such devices count, so one that stopped hearing it cannot vouch for an old value while another
+  hears it):
+
+  | Model | Documented to speak at least | Not responding after |
+  |---|---|---|
+  | H&T (SBHT-003C), H&T ZB | "every 1 minute" | 12 min |
+  | Door/Window ZB (SBDW-103C) | its "Device-Id packet", every 60 minutes | 2 h 10 min |
+  | Motion ZB (SBMO-103Z) | its "Device-Id packet", every 120 minutes | 4 h 10 min |
+  | Door/Window, Motion, Button, unknown | its identification packet "at device power on / restart and every 6 hours" | 12 h 10 min |
+
+- **Not responding** otherwise: the Hub shows its last state as unavailable, never as current.
+  **A door nobody has heard from for too long is not shown as closed**, and one never heard (or
+  only heard by a device without a clock) is not shown at all. Between events a door/window
+  sensor *is* responding: it reports every change at once and is documented to speak at least
+  every 6 hours, so "closed, last heard 3 h ago" is what is known. How long is too long is
+  [decision 1](#decisions-for-the-owner); the installer can set it per sensor (`max_silence_s`).
+- **A device that cannot read it** (an encrypted sensor whose key is missing or wrong on the
+  device: `errors` holds `key_missing_or_bad`, `decrypt_failed`, `parse_failed` or
+  `unencrypted_data`) does not count; with no other device hearing it, the sensor is not
+  responding and the Hub's log says why, in plain words.
+- **Battery**: the device's `battery` for the sensor (percent), low at 20 % or less.
+
+### Two devices, one sensor
+
+One sensor, one thing: each device's readings go into the shared `Hearing` under the sensor's
+address, and each part shows **the newest reading** from any device that answers (by the hub's
+clock, after each device's clock is corrected). While one device still hears it, it stays
+responding. The documentation says nothing about two devices hearing the same sensor; each keeps
+its own components, and BTHome's packet id lets each one drop repeats.
+
+### A device that goes away
+
+What a device heard stops counting the moment it stops answering (three failed readings, as for
+its own parts) or is removed from the home: its sensors stay responding only through another
+device that hears them, otherwise they are not responding at once. It counts again when it
+answers.
+
+### Encrypted sensors
+
+A BLU sensor's data can be encrypted (AES-CCM, as BTHome specifies). The key is generated in the
+sensor when a 6-digit passkey is written to it, and is read **from the sensor, over Bluetooth, by
+Shelly's own app** ("The encryption key can be obtained by reading it from the device (pairing is
+required)"; "Ecryption can be easily done using the Shelly mobile applications"). The device that
+hears the sensor holds it in the sensor's settings (`BTHomeDevice` config `key`): "Can only be
+set, not displayed in `GetConfig` response". So:
+
+- **VESTA never needs the key to read a sensor**: the device decrypts. VESTA never asks for it,
+  never stores it, never logs it; a sensor's entry cannot hold one (it is refused), and the
+  settings read from the device keep only the address, object, index, name and model, so even a
+  device that showed a key would not have it copied (a test proves it with a pretend device that
+  does: `tests/password_never_logged.rs`).
+- A sensor that must be encrypted is encrypted in Shelly's app, and its key given to the device
+  there.
+
+### Adding a new sensor to a device from the panel (designed, not built)
+
+**It can be done without Shelly's app, over the device's local API**, for an unencrypted sensor:
+
+1. `BTHome.StartDeviceDiscovery { duration }` starts an active scan; the device sends a
+   `device_discovered` event for each sensor it hears (`addr`, `local_name` such as `SBBT-002C`,
+   `rssi`, `encrypted`, `shelly_mfdata.model_id`), then `discovery_done`. Events come only over
+   the WebSocket ("notifications cannot be received over HTTP").
+2. `BTHome.AddDevice { config: { addr, name, key? } }` adds the sensor (`bthomedevice:<id>`).
+3. `BTHomeDevice.GetKnownObjects { id }` lists the values it has sent (`obj_id`, `idx`,
+   `component` or `null`); a `new_objects` event says when more appear.
+4. `BTHome.AddSensor { config: { addr, obj_id, idx, name } }` for each value VESTA shows (window,
+   motion, temperature, humidity; the battery comes with the sensor).
+
+What the household would do, in plain words: *"Add a sensor" → "Press the sensor's button for
+a moment so it sends a signal" (a door sensor: open and close the door) → the list of sensors
+heard nearby, the strongest first → choose one, name it, choose its room → done.* What it needs
+before it can be built:
+
+- **The closed list grows by four writing requests** (`BTHome.StartDeviceDiscovery`,
+  `BTHome.AddDevice`, `BTHome.AddSensor`, and `BTHome.DeleteDevice` to undo a half-done add), the
+  first requests VESTA would ever send that change a Shelly device's settings: [decision
+  3](#decisions-for-the-owner).
+- The account flow listens to the device's WebSocket for the discovery events (today it only uses
+  HTTP), with the device's password when it has one.
+- **An encrypted sensor still needs Shelly's app**, to set its passkey and read its key; VESTA
+  would then have to ask the household for a 32-digit hex key, the one secret it never handles
+  today. Recommended: VESTA adds only unencrypted sensors and says so.
+- Only devices of the home that hear Bluetooth (Pro, Gen3, Gen4) are offered for it.
+
+It is not built: it is the larger half (a new WebSocket flow, partial failures, a policy change),
+it cannot be checked without a device, and the reading half is useful on its own (sensors paired
+in Shelly's app, today's way). **Until it is, pairing a BLU sensor with a device takes Shelly's
+app or the device's own web page, once per sensor** — a real cost for "no app, no account": the
+Shelly app can pair over Bluetooth from the phone without a Shelly cloud account (unverified,
+below), but it is one more app for the installer.
+
+### Decisions for the owner
+
+1. **How long a sensor may stay silent** before it shows as not responding (table above):
+   twice its documented longest silence plus ten minutes, so 12 h 10 min for a door/window sensor
+   without beacon mode. Shorter catches a dead sensor sooner but makes healthy ones flicker; a
+   household that cares about a door can turn on the sensor's "beacon mode" in Shelly's app and
+   the installer can then set `max_silence_s` to minutes. *Recommended: as built.*
+2. **Adding a sensor brings the device that hears it** when none is in the home: the list shows
+   them side by side, and choosing only the door adds the door and the device (the count says 2).
+   The other way would be to offer the sensor only once its device is chosen or in the home.
+   The cost: something on the home network that pretends to be a Shelly device hearing a real
+   sensor would come along unticked (as it could be ticked by mistake today). *Recommended: as
+   built (the persona does not know what a gateway is); the list of what was added could name the
+   device that came along, when the screens are built.*
+3. **Writing to a device to pair sensors from the panel** (above): four new requests in the
+   closed list that change a device's settings. *Recommended: yes, for unencrypted sensors only,
+   in its own pull request, with a reviewer.*
+4. **Low battery at 20 %**, the threshold already used for robot vacuums. Coin cells drop fast at
+   the end; Shelly does not document a threshold. *Recommended: as built.*
+5. **Button presses, light level and tilt**: not shown until `vesta-core` has a capability for
+   them ([`capabilities.md`](../../../docs/architecture/capabilities.md#not-modelled-yet-button-presses-light-and-tilt)).
+6. **"Last heard" after a restart**: the Hub's `last_seen` is when the driver last published,
+   which right after the Hub starts is the start time, not when the sensor last spoke.
+   Responding and not responding are right regardless (the driver dates every reading); the
+   words "Last heard 3 h ago" need a small `vesta-core` addition so a driver can say when its
+   device was last heard ([`capabilities.md`](../../../docs/architecture/capabilities.md#sensors-on-screen-to-build)).
+   *Recommended: add it with the sensor's tile.*
+
 ## Sources
 
 Shelly's Gen2+ API documentation, <https://shelly-api-docs.shelly.cloud/gen2/>, read in November
@@ -198,13 +432,38 @@ Shelly's Gen2+ API documentation, <https://shelly-api-docs.shelly.cloud/gen2/>, 
 | ComponentsAndServices → Switch, Light, Cover | the methods sent and the status fields read (`output`, `apower`, `voltage`, `current`, `brightness`, `state`, `current_pos`, `pos_control`); the note that `aenergy` includes returned energy |
 | ComponentsAndServices → EM, EMData, EM1, EM1Data, PM1 | meter status fields and their units |
 | Devices → Shelly Pro EM, Shelly Pro 3EM | which components those devices have (and the Pro 3EM's two profiles) |
+| Dynamic Components; Dynamic Components → BTHome | ids 200–299, listing them with `Shelly.GetComponents`; "Available only for Gen 2 Pro\*, Gen 3, Gen 4"; listening automatic since 1.5.0; `BTHome.AddDevice`, `AddSensor`, `StartDeviceDiscovery` (`device_discovered`, `discovery_done`), `GetObjectInfos`, `GetStatus` errors (`bluetooth_disabled`, encryption counter); button sensors replaced by `BTHomeDevice` events since 1.6.0 |
+| Dynamic Components → BTHome → BTHomeDevice | config (`addr`, `name`, `key` "can only be set, not displayed"), status (`battery`, `last_updated_ts`, `packet_id`, `paired`, `errors`), attributes (`model_id`, `model_idname`), `GetKnownObjects`, button and rotation events |
+| Dynamic Components → BTHome → BTHomeSensor | config (`addr`, `obj_id`, `idx`), status (`value`, `last_updated_ts`), `value_change` / `state_change` |
+| Dynamic Components → BTHome → BTHomeControl | BLU buttons mapped to a device's outputs on the device itself (not used; it keeps working without VESTA) |
+| ComponentsAndServices → Shelly → `Shelly.GetComponents` | `offset`, `include`, `keys`, `dynamic_only`; `components`, `cfg_rev`, `offset`, `total`; its example |
+| ComponentsAndServices → BLE | `BLE.StartPairing` is phones bonding with the device itself (not sensors); the observer obsolete since 1.5.0; scan manager; time beacons to BLU devices |
+| Devices → Gen2, Gen3, Gen4 pages (e.g. Shelly 1 PM Mini Gen3, Shelly 1PM Gen4, Shelly Pro 1PM, Shelly Plus 1PM, Shelly BLU Gateway Gen3) | which devices list "BTHome components" |
+
+Shelly's BLU documentation, <https://shelly-api-docs.shelly.cloud/docs-ble/>, read in December
+2026:
+
+| Page | Used for |
+|---|---|
+| Welcome | BTHome, "30m in direct visibility" |
+| Common features | pairing with the sensor (hold the button 10 s; up to 4 peers), the identification packet "every 6 hours", the model ids table, beacon mode |
+| Encryption | AES-CCM; the key generated in the sensor, read from it after pairing; passkey |
+| Devices → BLU → Door Window, Motion, H&T, Button | each one's "BTHome sensor data objects", when it speaks |
+| Devices → BLU ZB → Door/Window ZB, Motion ZB, H&T ZB | their Bluetooth device ids, beacon and "Device-Id packet" periods |
+
+The BTHome format, <https://bthome.io/format/>: object ids, types and factors (window `0x2D`,
+door `0x1A`, opening `0x11`, motion `0x21`, occupancy `0x23`, temperature `0x02`/`0x45`, humidity
+`0x03`/`0x2E`, battery `0x01`, illuminance `0x05`, light level `0x64`, rotation `0x3F`, button
+`0x3A`), and the packet id for repeats.
 
 The fixtures in `fixtures/` are that documentation's examples with placeholder ids and addresses
 (`fixtures/README.md` says which example each one is).
 
 Where the documentation is inconsistent or silent, the choice is written down where it is made:
 the per-method examples show answers under `params`, the protocol page under `result` (both are
-read); the sign of power and whether `aenergy` survives a restart are not documented (see above).
+read); the sign of power and whether `aenergy` survives a restart are not documented (see above);
+the `BTHomeDevice` and `BTHomeSensor` status tables say `last_update_ts`, their examples
+`last_updated_ts` (both are read).
 
 ## Unverified without real hardware
 
@@ -232,6 +491,31 @@ A first real device must confirm:
    (`docs/architecture/android-hub.md`), so a search should hear the devices; it has not been
    tried on a tablet.
 
+BLU sensors (all of it is built from the documentation; nothing was tried on a real device):
+
+8. **`Shelly.GetStatus` holds the `bthomedevice` and `bthomesensor` components**, and a
+   `NotifyStatus` comes for each new packet. The Shelly page says GetStatus gives "the status of
+   all the components"; the Dynamic Components page says a *list* of them needs
+   `Shelly.GetComponents`; no example shows one in GetStatus. If a real device leaves them out,
+   no sensor ever shows as responding (never a wrong state) and the fix is to read their status
+   with `Shelly.GetComponents { include: ["status"] }` on the same schedule.
+9. **Values come scaled** (temperature in °C as `21.5`, not `215`), binary values as `true` /
+   `false` (the `BTHomeSensor.GetStatus` example) or `0` / `1`; `battery` in percent.
+10. **Which values Shelly's app adds as `bthomesensor`** when it pairs a sensor (all it sends, or
+    only some): a value without a component is not shown.
+11. **`attrs.model_id`** carries the model ids of the BLU table (0x0002 for the Door/Window), and
+    the ZB models' "Shelly Bluetooth Device Id" is the same number space.
+12. **`sys.unixtime`** is `null` on a device that has no time, and `last_updated_ts` is on the
+    same clock as `sys.unixtime`.
+13. **`sys.cfg_rev`** goes up when a sensor is added or removed in the Shelly app (so VESTA
+    reads which sensor is which again).
+14. **The silences**: that a door/window sensor without beacon mode is heard at least every
+    6 hours through a device (its identification packet), in a real home with walls.
+15. **Two devices hearing one sensor**, each with its own components and stamps.
+16. **Pairing without a Shelly account**: that Shelly's app pairs a sensor with a device over
+    Bluetooth without signing in, and the device's web page can do it too.
+17. **Encrypted sensors**: the `errors` a device reports with a missing or wrong key.
+
 ## Tests
 
 All against pretend devices on loopback (`src/mock.rs`): they answer `POST /rpc` and the WebSocket
@@ -248,8 +532,21 @@ back, and change state by themselves.
   command's request; read-only; meters; another device at the address; following a device to a
   new address; the panel's search (statuses, entries, a password asked only when needed, nothing
   found).
+- `src/blu/mod.rs`, `src/blu/hearing.rs`: BTHome objects to capabilities from the BLU pages'
+  tables, readings, entries; which sensor each component is from the documentation's
+  `Shelly.GetComponents`, `BTHomeDevice` and `BTHomeSensor` examples (`fixtures/`); the device's
+  clock against the hub's, a device without a clock, a sensor it cannot read; two devices, the
+  newest wins; reading the settings again only when needed.
+- `src/tests.rs`, Bluetooth sensors: a door and a motion sensor heard through a pretend device
+  (states pushed at once, `occupancy.detected`, a low battery, no commands, no channel of their
+  own, the closed list); not responding while the device does not answer, and when it is removed;
+  one sensor heard by two devices (one with its clock an hour ahead); a sensor silent for too
+  long, never shown when too old; a device without a clock; a sensor its device cannot read; the
+  panel's search (each sensor once, a button not offered, the device brought along, a sensor
+  already here, a device already here).
 - `tests/password_never_logged.rs` (feature `mock`): the whole log, captured, never holds the
-  password.
+  password, nor a sensor's encryption key, even from a device that shows it; the key never
+  reaches the sensor's entry.
 - `tests/mdns.rs`: real multicast DNS (on a port of its own) in one process with a long-lived
   daemon standing in for the home's own announcement: searches find the device (and leave out a
   Gen1 one), two at once each run their own daemon, and the home's announcement outlives them.
@@ -258,6 +555,10 @@ back, and change state by themselves.
   session API, switched over the WebSocket, its power shown, its entry saved; then kept in a scene,
   renamed and moved to a room (still switched, settings kept), switched by the scene, and removed:
   its push connection closes and the device is asked nothing more.
+- `crates/vesta-drivers/tests/shelly_blu_hub.rs`: a real Hub, a pretend device that hears a door
+  and a motion sensor found, the door added (its device comes along), heard closed, then seen
+  opening over the WebSocket; its entry saved without a key; nothing a client received says how
+  it is reached.
 
 ## Trying it without hardware
 
@@ -268,4 +569,10 @@ cargo run -p vesta-driver-shelly --features mock --example mock_shelly -- --kind
 starts a pretend device on `127.0.0.1` and announces it on the **loopback interface only**, so a
 hub on the same machine (`vesta-hubd --config …`) finds it from the panel and nothing else on the
 home network hears of it. Kinds: `plug`, `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`,
-`pmmini`, `sensor`; `--password` protects it.
+`pmmini`, `sensor`, `gateway`; `--password` protects it.
+
+**Sensors without buying anything**: `--kind gateway` is a 1PM Mini Gen3 that hears a door/window
+sensor ("Front door") and a motion sensor ("Hallway motion"). With a hub running a home folder
+(`cargo run -p vesta-hubd -- --home <DIR> --ui web/dist`), Settings → "Connect an app" →
+**Shelly** lists the device and both sensors; add them, then type in the example's terminal:
+`door` (opens, then closes, the door), `motion`, `still`, `quit`.

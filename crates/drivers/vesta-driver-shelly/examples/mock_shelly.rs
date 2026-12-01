@@ -9,18 +9,22 @@
 //! It answers on `127.0.0.1` only and announces itself (`_shelly._tcp`)
 //! **on the loopback interface only**, so a hub on the same machine finds
 //! it and nothing else on the home network hears of it. Kinds: `plug`,
-//! `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`, `pmmini`, `sensor`.
-//! Stop it with Ctrl-C.
+//! `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`, `pmmini`, `sensor`,
+//! and `gateway`: a relay that hears two Bluetooth sensors, a door and a
+//! motion sensor. Type `door`, `motion` or `still` and Enter (and `quit`)
+//! to make them speak. Stop it with Ctrl-C.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
-use vesta_driver_shelly::mock::{MockDevice, MockShelly};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use vesta_driver_shelly::mock::{DOOR, MOTION, MockDevice, MockShelly};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: mock_shelly [--kind plug|pro4pm|dimmer|shutter|pro3em|proem|pmmini|sensor] \
+        "usage: mock_shelly [--kind plug|pro4pm|dimmer|shutter|pro3em|proem|pmmini|sensor|gateway] \
          [--name NAME] [--port PORT] [--password PASSWORD] [--no-announce]"
     );
     std::process::exit(2)
@@ -58,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proem" => MockDevice::pro_em(),
         "pmmini" => MockDevice::pm_mini(),
         "sensor" => MockDevice::sensor(),
+        "gateway" => MockDevice::gateway(),
         _ => usage(),
     };
     if let Some(name) = &name {
@@ -97,7 +102,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    tokio::signal::ctrl_c().await?;
+    if kind == "gateway" {
+        println!(
+            "it hears a door ({DOOR}) and a motion sensor ({MOTION}): type `door` (open/close), `motion`, `still` or `quit`"
+        );
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        let mut open = false;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line?.as_deref().map(str::trim) {
+                    Some("door") => {
+                        open = !open;
+                        mock.hear(DOOR, &[(45, json!(open))]);
+                        println!("the door is {}", if open { "open" } else { "closed" });
+                    }
+                    Some("motion") => {
+                        mock.hear(MOTION, &[(33, json!(true))]);
+                        println!("motion");
+                    }
+                    Some("still") => {
+                        mock.hear(MOTION, &[(33, json!(false))]);
+                        println!("no motion");
+                    }
+                    Some("quit") | None => break,
+                    Some(_) => println!("door, motion, still or quit"),
+                },
+                _ = tokio::signal::ctrl_c() => break,
+            }
+        }
+    } else {
+        tokio::signal::ctrl_c().await?;
+    }
     if let Some(daemon) = daemon {
         let _ = daemon.shutdown();
     }

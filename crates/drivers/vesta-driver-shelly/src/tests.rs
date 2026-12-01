@@ -18,8 +18,9 @@ use vesta_core::{
 };
 
 use super::*;
+use crate::blu::{BluAddr, BluConfig, Part};
 use crate::discovery::Heard;
-use crate::mock::{MockDevice, MockShelly};
+use crate::mock::{BUTTON, DOOR, MOTION, MockDevice, MockShelly};
 
 fn quick() -> Timing {
     Timing {
@@ -63,21 +64,30 @@ fn config_for(mock: &MockShelly, components: Vec<Component>) -> ShellyConfig {
 const PLUG: [Component; 1] = [Component::Switch { id: 0, power: true }];
 
 /// A running driver and what it publishes.
-struct Running {
-    driver: Arc<ShellyDriver>,
+struct Running<D = ShellyDriver> {
+    driver: Arc<D>,
     events: mpsc::Receiver<BusEvent>,
     task: JoinHandle<Result<(), DriverError>>,
 }
 
-impl Drop for Running {
+impl<D> Drop for Running<D> {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
 fn start(config: ShellyConfig, finder: Arc<dyn Finder>) -> Running {
+    start_hearing(config, finder, Hearing::new())
+}
+
+/// A device that tells `hearing` what it hears from Bluetooth sensors.
+fn start_hearing(config: ShellyConfig, finder: Arc<dyn Finder>, hearing: Arc<Hearing>) -> Running {
     let timing = quick();
-    let driver = Arc::new(ShellyDriver::build(config, timing, finder).unwrap());
+    let driver = Arc::new(ShellyDriver::build(config, timing, finder, hearing).unwrap());
+    running(driver)
+}
+
+fn running<D: DeviceDriver + 'static>(driver: Arc<D>) -> Running<D> {
     let (tx, events) = mpsc::channel(256);
     let sink = EventSink::new(DeviceId::new("test_device").unwrap(), tx);
     let looping = Arc::clone(&driver);
@@ -93,7 +103,7 @@ fn nothing_heard() -> Arc<dyn Finder> {
     Arc::new(Fixed(Vec::new()))
 }
 
-impl Running {
+impl<D: DeviceDriver> Running<D> {
     async fn next(&mut self) -> BusEvent {
         timeout(Duration::from_secs(5), self.events.recv())
             .await
@@ -813,7 +823,9 @@ async fn finds_devices_and_hands_over_their_entries() {
         ],
         "sorted by name; the one already here under the home's name"
     );
-    // Only "who are you" for a device already here.
+    // Only "who are you" for a device already here that answers at
+    // another address than the home's for it (its saved password is never
+    // used there).
     assert_eq!(known.methods(), ["Shelly.GetDeviceInfo"]);
 
     let chosen: Vec<String> = found
@@ -987,4 +999,386 @@ async fn nothing_found_says_so() {
             reason: AccountFailure::NothingFound
         }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Bluetooth sensors heard through a device
+// ---------------------------------------------------------------------------
+
+/// A sensor's driver, hearing through `hearing`, silent for at most
+/// `silence`.
+fn sensor(
+    addr: &str,
+    parts: &[Part],
+    hearing: &Arc<Hearing>,
+    silence: Duration,
+) -> Running<BluDriver> {
+    let config = BluConfig {
+        addr: BluAddr::parse(addr).unwrap(),
+        model: None,
+        parts: parts.to_vec(),
+        max_silence_s: None,
+    };
+    let driver = BluDriver::new(config, Arc::clone(hearing))
+        .unwrap()
+        .with_silence(silence);
+    running(Arc::new(driver))
+}
+
+const LONG: Duration = Duration::from_secs(600);
+
+fn contact(open: bool) -> CapabilityState {
+    vesta_core::ContactState { open }.into()
+}
+
+fn occupied(occupied: bool) -> CapabilityState {
+    vesta_core::OccupancyState { occupied }.into()
+}
+
+fn battery(percent: u8) -> CapabilityState {
+    vesta_core::BatteryState {
+        percent: Percent::new(percent).unwrap(),
+        low: percent <= 20,
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn sensors_heard_through_a_device_are_things_of_their_own() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact, Part::Battery], &hearing, LONG);
+    let mut motion = sensor(MOTION, &[Part::Occupancy, Part::Battery], &hearing, LONG);
+
+    // One endpoint each, a sensor, with what it reports.
+    let endpoints = door.driver.describe().endpoints;
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].id, "main");
+    assert_eq!(endpoints[0].endpoint_type, EndpointType::Sensor);
+    let capabilities = &endpoints[0].capabilities;
+    assert!(capabilities.contact.is_some() && capabilities.battery.is_some());
+    assert!(capabilities.occupancy.is_none() && capabilities.on_off.is_none());
+
+    gateway.online(true).await;
+    door.online(true).await;
+    door.state("main", contact(false)).await;
+    door.state("main", battery(95)).await;
+    motion.online(true).await;
+    motion.state("main", occupied(false)).await;
+    motion.state("main", battery(88)).await;
+
+    // The door opens: shown at once (pushed by the device).
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.state("main", contact(true)).await;
+    // Someone walks by: the state, and the event a screen can wake on.
+    mock.hear(MOTION, &[(33, json!(true))]);
+    motion.state("main", occupied(true)).await;
+    let event = motion
+        .until(|event| matches!(event, BusEvent::Event(_)))
+        .await;
+    let BusEvent::Event(event) = event else {
+        unreachable!();
+    };
+    assert_eq!(event.event, vesta_core::EventKind::OccupancyDetected);
+    assert_eq!(event.target.to_string(), "test_device/main");
+    // Its battery runs low.
+    mock.hear(DOOR, &[(1, json!(15)), (45, json!(false))]);
+    door.state("main", contact(false)).await;
+    door.state("main", battery(15)).await;
+
+    // Sensors take no commands.
+    assert!(matches!(
+        door.run("main", Command::OnOff(OnOffCommand::On)).await,
+        Err(DriverError::Unsupported)
+    ));
+    // The device's own relay still works, on the same channel.
+    gateway
+        .run("main", Command::OnOff(OnOffCommand::On))
+        .await
+        .unwrap();
+    gateway.state("main", on(true)).await;
+    assert_eq!(mock.open_channels(), 1, "no channel of their own");
+    // Which sensor is which was read once (two pages), and nothing outside
+    // the closed list was ever sent.
+    let methods = mock.methods();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|m| *m == "Shelly.GetComponents")
+            .count(),
+        2,
+        "{methods:?}"
+    );
+    for method in &methods {
+        assert!(rpc::Request::METHODS.contains(&method.as_str()), "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_sensor_is_not_responding_while_no_device_that_hears_it_answers() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    door.online(true).await;
+    door.state("main", contact(false)).await;
+
+    mock.set_away(true);
+    gateway.online(false).await;
+    door.online(false).await;
+    mock.set_away(false);
+    gateway.online(true).await;
+    door.online(true).await;
+    // Shown again once back.
+    door.state("main", contact(false)).await;
+
+    // Removed from the home: what it heard no longer counts.
+    drop(gateway);
+    door.online(false).await;
+}
+
+#[tokio::test]
+async fn one_sensor_heard_by_two_devices_is_one_thing() {
+    let first = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    // The second one's clock is an hour ahead: what it says is still put
+    // in order.
+    let second = MockShelly::start(
+        MockDevice::gateway()
+            .with_id("shelly1pmminig3-000000000002")
+            .with_clock(Some(3_600.0)),
+    )
+    .await
+    .unwrap();
+    let hearing = Hearing::new();
+    let mut a = start_hearing(
+        config_for(&first, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut b = start_hearing(
+        config_for(&second, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    a.online(true).await;
+    b.online(true).await;
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    door.online(true).await;
+    door.state("main", contact(false)).await;
+
+    // Only the first hears the door open: the newest wins.
+    first.hear(DOOR, &[(45, json!(true))]);
+    door.state("main", contact(true)).await;
+    // Then only the second hears it close (on its own clock).
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    second.hear(DOOR, &[(45, json!(false))]);
+    door.state("main", contact(false)).await;
+    let view = hearing.view(&BluAddr::parse(DOOR).unwrap(), crate::blu::unix_now(), LONG);
+    assert_eq!(view.gateways, 2);
+
+    // One goes away: the other still hears it.
+    first.set_away(true);
+    a.online(false).await;
+    second.hear(DOOR, &[(45, json!(true))]);
+    door.state("main", contact(true)).await;
+    // Both gone: not responding.
+    second.set_away(true);
+    b.online(false).await;
+    door.online(false).await;
+}
+
+#[tokio::test]
+async fn a_sensor_not_heard_for_too_long_is_not_responding() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    gateway.online(true).await;
+    // Last heard a minute ago, and it may only stay silent for 2 s: never
+    // shown, not even as it was.
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(door.events.try_recv().is_err(), "shown though too old");
+    // It speaks, is shown, then goes quiet for too long.
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.online(true).await;
+    door.state("main", contact(true)).await;
+    door.online(false).await;
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.online(true).await;
+    door.state("main", contact(true)).await;
+}
+
+#[tokio::test]
+async fn a_device_without_a_clock_shows_only_what_it_hears_while_watched() {
+    let mock = MockShelly::start(MockDevice::gateway().with_clock(None))
+        .await
+        .unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    gateway.online(true).await;
+    // What it heard before cannot be dated: nothing is shown yet.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(door.events.try_recv().is_err(), "shown before it was heard");
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.online(true).await;
+    door.state("main", contact(true)).await;
+}
+
+#[tokio::test]
+async fn a_sensor_its_device_cannot_read_is_not_responding() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let _gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    door.online(true).await;
+    // An encrypted sensor whose key is missing or wrong on the device.
+    mock.blu_errors(DOOR, &["decrypt_failed"]);
+    door.online(false).await;
+    mock.blu_errors(DOOR, &[]);
+    door.online(true).await;
+}
+
+#[tokio::test]
+async fn finds_sensors_heard_by_devices() {
+    let first = MockShelly::start(MockDevice::gateway().with_button())
+        .await
+        .unwrap();
+    let second = MockShelly::start(MockDevice::gateway().with_id("shelly1pmminig3-000000000002"))
+        .await
+        .unwrap();
+    let shelly = provider(&[&first, &second]);
+    let mut flow = shelly.begin(Vec::new()).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let shown: Vec<(&str, EndpointType, FoundStatus)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.kind, thing.status))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Front door", EndpointType::Sensor, FoundStatus::Ready),
+            ("Hallway motion", EndpointType::Sensor, FoundStatus::Ready),
+            // A button only has presses and a battery: not offered.
+            (
+                "Shelly BLU Button1",
+                EndpointType::Sensor,
+                FoundStatus::Unsupported
+            ),
+            ("Shelly Mini1PMG3", EndpointType::Switch, FoundStatus::Ready),
+            ("Shelly Mini1PMG3", EndpointType::Switch, FoundStatus::Ready),
+        ],
+        "each sensor once, though both devices hear it"
+    );
+    // Choosing the door brings a device that hears it.
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
+    let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids, ["front_door", "shelly_mini1pmg3"]);
+    let door = &entries[0];
+    assert_eq!(door.name, "Front door");
+    assert_eq!(door.driver, "shelly");
+    assert_eq!(
+        door.config,
+        json!({ "blu": { "addr": DOOR, "model": 2, "parts": ["contact", "battery"] } }),
+        "its address and what it reports: rotation has no capability"
+    );
+    assert_eq!(
+        entry(&entries[1]).device_id.as_deref(),
+        Some(first.id().as_str())
+    );
+    // Every entry builds a working driver through the factory.
+    let build = crate::factory();
+    for entry in &entries {
+        let driver = build(&entry.config, &DriverContext::in_memory()).unwrap();
+        assert_eq!(driver.describe().endpoints.len(), 1);
+    }
+
+    // With the device in the home already, the sensor comes alone; a
+    // sensor already here is listed under its name in the home.
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
+            "config": { "host": first.host(), "device_id": first.id(),
+                        "components": [{ "type": "switch", "id": 0, "power": true }] }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "office_motion", "name": "Office motion", "driver": "shelly",
+            "config": { "blu": { "addr": MOTION, "parts": ["occupancy"] } }
+        }))
+        .unwrap(),
+    ];
+    let mut flow = provider(&[&first]).begin(home).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    let shown: Vec<(&str, FoundStatus)> = found
+        .iter()
+        .map(|thing| (thing.name.as_str(), thing.status))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Front door", FoundStatus::Ready),
+            ("Hall switch", FoundStatus::AlreadyAdded),
+            ("Office motion", FoundStatus::AlreadyAdded),
+            ("Shelly BLU Button1", FoundStatus::Unsupported),
+        ]
+    );
+    let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "front_door");
+
+    // Something else claiming a home device's id at another address is
+    // never asked anything with the home's password.
+    let impostor = MockShelly::start(MockDevice::gateway().with_id("shelly1pmminig3-000000000009"))
+        .await
+        .unwrap();
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
+            "config": { "host": "192.0.2.40", "device_id": impostor.id(),
+                        "password": "saved-password",
+                        "components": [{ "type": "switch", "id": 0, "power": true }] }
+        }))
+        .unwrap(),
+    ];
+    let mut flow = provider(&[&impostor]).begin(home).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    assert_eq!(found.len(), 1, "only the device, already here: {found:?}");
+    assert_eq!(impostor.methods(), ["Shelly.GetDeviceInfo"]);
+    // Nothing was written to any device while looking.
+    for mock in [&first, &second] {
+        assert!(
+            mock.methods().iter().all(|m| m.starts_with("Shelly.Get")),
+            "{:?}",
+            mock.methods()
+        );
+    }
+    let _ = BUTTON;
 }

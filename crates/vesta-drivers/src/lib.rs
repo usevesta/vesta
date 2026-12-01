@@ -8,7 +8,7 @@
 //! | `sim` | `sim` (default) | `vesta-driver-sim` |
 //! | `v2c` | `v2c` | `vesta-driver-v2c` (V2C Trydan EV chargers) |
 //! | `tuya` | `tuya` | `vesta-driver-tuya` (Tuya devices, local protocol 3.3–3.5) |
-//! | `shelly` | `shelly` | `vesta-driver-shelly` (Shelly devices, Gen2 and later: relays, plugs, dimmers, covers, energy meters; local RPC API) |
+//! | `shelly` | `shelly` | `vesta-driver-shelly` (Shelly devices, Gen2 and later: relays, plugs, dimmers, covers, energy meters, and the Shelly BLU sensors they hear; local RPC API) |
 //!
 //! The Hub asks a [`Registry`] to build one driver per configured device and
 //! never learns which crate it came from. Each factory gets the device's
@@ -277,12 +277,10 @@ impl Registry {
                     as Arc<dyn DeviceDriver>,
             )
         });
+        // One factory for every Shelly entry: the Bluetooth sensors are
+        // heard through the Shelly devices it builds.
         #[cfg(feature = "shelly")]
-        registry.register(vesta_driver_shelly::DRIVER, |config, context| {
-            Ok(Arc::new(vesta_driver_shelly::ShellyDriver::from_config(
-                config, context,
-            )?) as Arc<dyn DeviceDriver>)
-        });
+        registry.register(vesta_driver_shelly::DRIVER, vesta_driver_shelly::factory());
         registry
     }
 
@@ -524,6 +522,34 @@ mod tests {
             panic!("an unknown part must be refused");
         };
         assert!(!message.contains("SECRET"), "{message}");
+
+        // A Bluetooth sensor heard through a Shelly device: one endpoint.
+        let door = registry
+            .build(
+                &device(
+                    "shelly",
+                    json!({ "blu": { "addr": "00:00:5e:00:53:01", "model": 2,
+                                     "parts": ["contact", "battery"] } }),
+                ),
+                &ctx(),
+            )
+            .unwrap();
+        let endpoints = door.describe().endpoints;
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].endpoint_type, vesta_core::EndpointType::Sensor);
+        assert!(endpoints[0].capabilities.contact.is_some());
+        assert!(
+            registry
+                .build(
+                    &device(
+                        "shelly",
+                        json!({ "blu": { "addr": "00:00:5e:00:53:01", "parts": ["button"] } }),
+                    ),
+                    &ctx(),
+                )
+                .is_err(),
+            "a part VESTA does not show is refused"
+        );
     }
 
     /// Finding Shelly devices needs no registration: offered whenever the
