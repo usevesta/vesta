@@ -7,9 +7,7 @@
 
 use jiff::Timestamp;
 use vesta_link::away::RelayList;
-use vesta_link::payload::{
-    DEFAULT_PAIRING_DOMAIN, InvitationPayload, PairingSecret, PayloadError, read_link,
-};
+use vesta_link::payload::{InvitationPayload, PairingSecret, PayloadError, read_link};
 
 #[test]
 fn loopback_relays_only_once_a_test_uses_the_relay_for_tests() {
@@ -20,8 +18,7 @@ fn loopback_relays_only_once_a_test_uses_the_relay_for_tests() {
             ends_at: Timestamp::from_second(1_800_000_000).unwrap(),
             relays: RelayList::parse(relays.iter().map(String::as_str)).unwrap(),
         }
-        .to_link(DEFAULT_PAIRING_DOMAIN)
-        .unwrap()
+        .to_link()
     };
     let loopback = link(&["https://127.0.0.1:4433".to_owned()]);
     assert!(matches!(read_link(&loopback), Err(PayloadError::Malformed)));

@@ -68,5 +68,5 @@ Goal: a real home controlled from a wall tablet and phones on the same network.
 ## Costs for Maintainers
 End users pay nothing. Maintainers should expect:
 - Apple Developer Program (yearly fee) to distribute the iOS/iPadOS app.
-- Optionally, a domain for pairing universal links (a GitHub Pages subdomain also works).
+- The project's domain, `usevesta.org` (registered 2026-12-01): the pairing links' host, `pair.usevesta.org`, whose static page and verification files open the app (`docs/architecture/pairing.md`, "QR payload"). It is fixed in the code: a link on any other host, a GitHub Pages one included, is not VESTA's.
 - Google's developer verification requirements for Android apps distributed outside Play — to be reviewed before the first Android release.
