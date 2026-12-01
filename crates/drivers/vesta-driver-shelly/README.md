@@ -385,12 +385,18 @@ The pieces:
      address seen over Bluetooth, with no password and `provision: confirmed` (a set-up just done).
      An existing device is never taken for it.
 
-  **What a guessing impostor still has.** It does not know the count or "Now". Each try passes for
-  it at most 1 time in 16: a quarter for the count, and a quarter at most for a first flip inside
-  the 2 s after a "Now" it cannot see. Over three tries, that is about 18 %. Before that, it must also:
+  **What a guessing impostor still has, with the switch or button check.** It does not know the
+  count or "Now". Each try passes for it at most 1 time in 16: a quarter for the count, and a quarter
+  at most for a first flip inside the 2 s after a "Now" it cannot see. Over three tries, that is
+  about 18 %. Before that, it must also:
   - be the one chosen;
   - hang together with its own advertisement;
-  - be the only one claiming its address, both when chosen and just before the password.
+  - be the only one claiming its address, and its address's last two bytes, both when chosen and
+    just before the password.
+
+  **The label check** (meters) holds only while the real device advertises its address nearby. An
+  impostor then cannot claim the same last two bytes without both being refused. A device that
+  advertises no address gets no label check.
 
   A prepared relay of the real device passes all of this, as `new-devices.md` says. A stronger check
   (a "Now" for each flip) is a decision for the owner.
@@ -405,7 +411,9 @@ items 31 to 36, and `new-devices.md`'s "Unverified"). Its Bluetooth half runs on
 
 - Its questions go to the terminal, and its answers go to stdout. Each command below sends stdout to
   a file and still shows every question.
-- The Wi-Fi password is read with echo off, never printed, and wiped after use.
+- The Wi-Fi password is read from the terminal with echo off, a byte at a time, into room that is
+  wiped. It is never printed. If the probe cannot turn echo off, it does not ask.
+- If you stop the probe with Ctrl-C while it asks, type `stty echo` to see your typing again.
 
 1. Switch the new device's power on (it waits about 15 minutes). Stand next to it with the Mac.
 2. Run `cargo run -p vesta-driver-shelly --example shelly_probe -- scan > scan.txt`.
@@ -892,6 +900,16 @@ Pairing from the panel (built from the documentation's BTHome pages and examples
     learns it.
 36. **How joining shows**: the states of `WiFi.GetStatus` in order, how long `got ip` takes, how a
     wrong password shows (here: no `got ip` within 30 s), and how WPA3 networks are listed (`auth`).
+37. **Which address the advertisement carries.**
+    - The flow requires it to be the address the device reports.
+    - If it is the Bluetooth address instead (on an ESP32 often the Wi-Fi address plus 2), or the
+      same bytes in reverse, every real device stops with "VESTA can't use this one yet".
+    - The probe's `read` prints both.
+38. **How long one reading takes through a phone.** The first flip must come within 2 s of "Now".
+    A flip is timed from when its reading was asked, but the phone's delay in showing "Now" and a
+    person's reaction are not measured. The probe's `watch` shows how readings follow flips.
+39. **Whether the label's last four characters are those of the address** the device reports
+    (`new-devices.md`, item 12).
 
 ## Tests
 

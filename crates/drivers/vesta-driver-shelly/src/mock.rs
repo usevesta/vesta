@@ -358,6 +358,21 @@ impl MockDevice {
         device
     }
 
+    /// A pretend meter of its own address that ends like this one's (all
+    /// the label shows): a consistent id and address, advertised, louder.
+    #[must_use]
+    pub fn sharing_the_label(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            let tail = [fresh.mac[4], fresh.mac[5]];
+            fresh.mac = [0xAA, 0xBB, 0xCC, 0xDD, tail[0], tail[1]];
+            fresh.rssi = -40;
+            let suffix: String = fresh.mac.iter().map(|b| format!("{b:02x}")).collect();
+            let model = self.id.split('-').next().unwrap_or("shelly").to_owned();
+            self.id = format!("{model}-{suffix}");
+        }
+        self
+    }
+
     /// A twin: another device that copies this one's id and address, and
     /// leaves the address out of its advertisement so nothing over the air
     /// says two claim it. Louder than the real one.

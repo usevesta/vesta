@@ -205,10 +205,10 @@ What a factory-fresh device of each model really holds (a script or a key a mode
 
 ### Before the password: is the person looking at this device?
 Anything can advertise itself as a new Shelly, and the one thing a pretend one cannot do is see the person's hand on the real device. So before the Wi-Fi password is sent, the driver asks for something physical that only the real device sees, in a way a pretend device cannot guess ([decision 6](#9-decisions-for-the-owner)):
-- **A device with a switch input** (1PM, 1 Mini, 2PM, dimmers): "When the screen says Now, flip the wall switch you wired to it {{count}} times." The flow picks `{{count}}` (2 to 4) and the moment of "Now" (a few seconds later) at random. It reads the input's own status (`Input.GetStatus`, or the output that follows it) a few times a second from the moment it connects, the same way before and after "Now", so nothing on the radio tells a pretend device when "Now" is. It passes only with no change before "Now" and exactly `{{count}}` flips within 15 s after it.
+- **A device with a switch input** (1PM, 1 Mini, 2PM, dimmers): "When the screen says Now, flip the wall switch you wired to it {{count}} times." The flow picks `{{count}}` (2 to 5) and the moment of "Now" (anywhere from 3 to 11 s on) at random. It reads the input's own status (`Input.GetStatus`, or the output that follows it) four times a second from the moment it connects until a fixed end, the same way whatever it sees, and decides only then. So nothing on the radio tells a pretend device when "Now" was or whether its count was right. It passes only with no change before "Now", the first flip within 2 s of it, and exactly `{{count}}` flips within 15 s after it. (Changed from 2 to 4 flips "a few seconds later" by the review of step 4a.)
 - **A plug:** the same with its button.
 - **At most three tries per flow**; then "That wasn't it", and nothing is sent.
-- **A device with neither input nor button** (a meter): the person types the last four characters of the code on its label, which the flow compares with the id it read. Never a yes/no question showing the expected characters, which anyone would answer "yes". Whether Shelly's labels carry the id or the MAC is not verified.
+- **A device with neither input nor button** (a meter): the person types the last four characters of the code on its label, which the flow compares with the address the device reported. That address must be the one its advertisement carries, and no other advertisement nearby may claim the same last two bytes. The label is not a secret (the device advertises its address); those two rules are what the check rests on. Never a yes/no question showing the expected characters, which anyone would answer "yes". Whether Shelly's labels carry the id or the MAC is not verified.
 - **Never by switching it from VESTA.** The driver could switch the relay and ask "did it click?", but a relay may drive something other than a lamp (a pump, a door opener), and the device's wiring is the installer's. Watching the person's own action needs no write.
 - **Two devices claiming the same id or address nearby:** nothing is sent; "Two things nearby say they are this one".
 
@@ -533,12 +533,20 @@ It is **not offered**: no provider list has it. It hands over the entry the way 
   - **For the owner:** a stronger form, a "Now" for each flip (three, each with its own 2 s window), would bring it to 1 in 64 per try or less, at the cost of a slower check.
 - **The label check is chosen by the device's model**, never by what a device reports having. It holds only because its id, its reported address and its advertisement must agree, and no other advertisement may claim that address, both when it is chosen and by a fresh scan just before the password. The label is not a secret.
 - **Finding it on the home network** takes only a device answering with the id and address seen over Bluetooth, no password, and `provision: confirmed`. It looks at the address it reported if that is private or link-local; this is not checked against the Hub's own subnet. It also looks among at most 16 announced devices at such addresses. A device already in the home is refused before anything is sent (4b will replace it instead).
+- **A second look at the fixes** found that a pretend meter could still pass the label check. It claimed an address of its own that ended like the real one's, which is all the label shows. Now:
+  - two advertisements sharing the last two bytes are both refused;
+  - the label check needs the address in the advertisement;
+  - a device whose advertised and reported addresses differ gets "VESTA can't use this one yet", not "two claim it", because whether a real device's advertisement carries the address it reports is not verified;
+  - a flip is timed from when its reading was asked.
+
+  **The 1 in 16 figure is for the switch and button check.** The label check holds only while the real device advertises its address nearby.
 - **The rest:**
-  - only the set-up list can be sent (`BleRpc::call` takes a `Setup`);
+  - only the set-up list can be sent (`BleRpc::call` takes a `Setup`), and never the protection of 4b over Bluetooth;
   - each request has 20 s in all;
   - the cloud is read back off before the password;
   - the device is let go on every stop;
   - the probe asks on the terminal with echo off and saves the certificate outside the repository.
+- **Still not checked from "As it left the factory":** its cloud server, its Bluetooth settings and an installed certificate. Their factory values come from the probe first.
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:

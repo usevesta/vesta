@@ -153,6 +153,13 @@ impl Setup<'_> {
         }
     }
 
+    /// Whether it may go over Bluetooth: everything but the protection of
+    /// step 4b, which goes over the home network only (`ha1` never crosses
+    /// the air).
+    pub fn over_bluetooth(&self) -> bool {
+        !matches!(self, Self::SetAuth { .. } | Self::ApOff | Self::BleRpcOff)
+    }
+
     /// Whether it changes the device.
     pub fn writes(&self) -> bool {
         matches!(
@@ -229,6 +236,27 @@ mod tests {
             Setup::ApOff => 18,
             Setup::BleRpcOff => 19,
         }
+    }
+
+    #[test]
+    fn the_protection_never_goes_over_the_air() {
+        let over_the_air: Vec<&str> = every()
+            .iter()
+            .filter(|setup| !setup.over_bluetooth())
+            .map(Setup::method)
+            .collect();
+        assert_eq!(
+            over_the_air,
+            ["Shelly.SetAuth", "WiFi.SetConfig", "BLE.SetConfig"]
+        );
+        assert!(!Setup::ApOff.over_bluetooth());
+        assert!(
+            Setup::WifiJoin {
+                ssid: "Home",
+                pass: None
+            }
+            .over_bluetooth()
+        );
     }
 
     #[test]

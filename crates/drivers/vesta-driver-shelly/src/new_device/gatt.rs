@@ -97,8 +97,12 @@ impl BleRpc {
         }
     }
 
-    /// Sends one request of the set-up list; the answer's `result`.
+    /// Sends one request of the set-up list that may go over Bluetooth
+    /// ([`Setup::over_bluetooth`]); the answer's `result`.
     pub async fn call(&mut self, setup: &Setup<'_>) -> Result<Value, BleError> {
+        if !setup.over_bluetooth() {
+            return Err(BleError::Radio(RadioError::Refused));
+        }
         self.request(setup.method(), &setup.params()).await
     }
 
@@ -444,6 +448,22 @@ mod tests {
             seen[0],
             ("Shelly.GetDeviceInfo".to_owned(), json!({ "ident": true }))
         );
+    }
+
+    #[tokio::test]
+    async fn the_protection_is_never_sent_over_the_air() {
+        let (mut rpc, seen) = connect(Wire::default(), 185);
+        let auth = Setup::SetAuth {
+            realm: "shellyplus1pm-00005e005310",
+            ha1: "ha1",
+        };
+        for setup in [auth, Setup::ApOff, Setup::BleRpcOff] {
+            assert_eq!(
+                rpc.call(&setup).await.err(),
+                Some(BleError::Radio(RadioError::Refused))
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

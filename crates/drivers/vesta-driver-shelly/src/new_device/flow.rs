@@ -346,6 +346,11 @@ fn on_home_network(ip: IpAddr, loopback_ok: bool) -> bool {
     }
 }
 
+/// Whether two addresses end alike: the part the label shows.
+fn same_tail(a: [u8; 6], b: [u8; 6]) -> bool {
+    a[4..] == b[4..]
+}
+
 /// The address an advertisement claims, if it carries Shelly's block.
 fn advertised_mac(advert: &Advert) -> Option<[u8; 6]> {
     advert
@@ -395,11 +400,13 @@ impl NewFlow {
                 claimed_twice: false,
             });
         }
-        // Two that claim the same address: neither is trusted.
-        let macs: Vec<Option<[u8; 6]>> = candidates.iter().map(|c| c.mac).collect();
+        // Two that claim the same address, or only its last two bytes (all
+        // the label shows): neither is trusted.
+        let macs: Vec<[u8; 6]> = candidates.iter().filter_map(|c| c.mac).collect();
         for candidate in &mut candidates {
-            candidate.claimed_twice = candidate.mac.is_some()
-                && macs.iter().filter(|mac| **mac == candidate.mac).count() > 1;
+            candidate.claimed_twice = candidate.mac.is_some_and(|mine| {
+                macs.iter().filter(|other| same_tail(**other, mine)).count() > 1
+            });
         }
         // Closest first, none left out: a real one in a metal box may be
         // faint while an impostor is loud.
@@ -471,11 +478,13 @@ impl NewFlow {
             let mut changes = Vec::new();
             let mut last = None;
             loop {
+                // When it was asked: the reading's way back through the
+                // phone is not the person's delay.
+                let at = Instant::now();
                 let reading = {
                     let mut rpc = rpc.lock().await;
                     near::sample(&mut rpc, watch).await.ok()?
                 };
-                let at = Instant::now();
                 if last.is_some() && reading != last {
                     changes.push(at);
                 }
@@ -588,12 +597,14 @@ async fn check(
             .await
             .map_err(lost_ble)?;
         let identity = Identity::read(&info).ok_or(AddProblem::NotSupported)?;
+        // Its id, its answer and its advertisement must agree. Whether a
+        // real device's advertisement carries the same address it reports
+        // is not verified: if not, it stops here, not as "two claim it".
         if !identity.consistent(chosen.mac) {
-            // Its answer and its advertisement disagree: not trusted.
-            return Err(AddProblem::TwoClaim);
+            return Err(AddProblem::NotSupported);
         }
         let mac = identity.mac_bytes().ok_or(AddProblem::NotSupported)?;
-        if chosen.others.contains(&mac) {
+        if chosen.others.iter().any(|other| same_tail(*other, mac)) {
             return Err(AddProblem::TwoClaim);
         }
         if chosen.in_home.contains(&identity.id) {
@@ -621,6 +632,11 @@ async fn check(
         }
         let watch =
             Watch::for_model(identity.app.as_deref(), &status).ok_or(AddProblem::NotSupported)?;
+        if watch == Watch::Label && chosen.mac.is_none() {
+            // The label proves something only against an address heard
+            // over the air: without one, a device could claim any.
+            return Err(AddProblem::NotSupported);
+        }
         let config = near::ask(&mut rpc, &Setup::GetConfig)
             .await
             .map_err(lost_ble)?;
@@ -693,36 +709,40 @@ async fn find(
             && !info.auth_en
             && matches!(info.provision.as_deref(), None | Some("confirmed"))
     };
-    let mut addresses = Vec::new();
+    let reach = |address: Address| {
+        let (http, fits) = (&http, &fits);
+        async move {
+            let (route, info) = account::meet(http, address, None, timing.request).await?;
+            if !fits(&info) {
+                return None;
+            }
+            let (status, settings, _) = account::read(&route, &info.id, None, timing.request)
+                .await
+                .ok()?;
+            Some(Reached {
+                route,
+                info,
+                status,
+                settings,
+            })
+        }
+    };
+    // Where it says it is, first: no need to listen when it is there.
     if on_home_network(reported, loopback_ok)
         && let IpAddr::V4(ip) = reported
+        && let Some(reached) = reach(Address::from_ip(ip, port)).await
     {
-        addresses.push(Address::from_ip(ip, port));
+        return Some(reached);
     }
     let announced = finder.find(timing.find).await;
-    addresses.extend(
-        announced
-            .into_iter()
-            .filter(|heard| on_home_network(IpAddr::V4(heard.ip), loopback_ok))
-            .take(MAX_ASKED)
-            .map(|heard| heard.address()),
-    );
-    for address in addresses {
-        let Some((route, info)) = account::meet(&http, address, None, timing.request).await else {
-            continue;
-        };
-        if !fits(&info) {
-            continue;
+    for heard in announced
+        .into_iter()
+        .filter(|heard| on_home_network(IpAddr::V4(heard.ip), loopback_ok))
+        .take(MAX_ASKED)
+    {
+        if let Some(reached) = reach(heard.address()).await {
+            return Some(reached);
         }
-        let (status, settings, _) = account::read(&route, &info.id, None, timing.request)
-            .await
-            .ok()?;
-        return Some(Reached {
-            route,
-            info,
-            status,
-            settings,
-        });
     }
     None
 }
@@ -745,9 +765,10 @@ async fn join(
     };
     match radio.scan(rescan).await {
         Ok(adverts) => {
-            let claimed = adverts
-                .iter()
-                .any(|other| other.id != advert && advertised_mac(other) == Some(mac));
+            let claimed = adverts.iter().any(|other| {
+                other.id != advert
+                    && advertised_mac(other).is_some_and(|theirs| same_tail(theirs, mac))
+            });
             if claimed {
                 return JoinEnd::TwoClaim;
             }

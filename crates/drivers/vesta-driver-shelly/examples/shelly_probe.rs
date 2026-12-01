@@ -364,10 +364,16 @@ mod air {
 
     /// Connects to the device whose address ends in `wanted`.
     async fn connect(wanted: &str) -> Result<(Peripheral, BleRpc), String> {
+        let (peripheral, rpc, _) = connect_to(wanted).await?;
+        Ok((peripheral, rpc))
+    }
+
+    /// [`connect`], and the address its advertisement gave.
+    async fn connect_to(wanted: &str) -> Result<(Peripheral, BleRpc, Option<[u8; 6]>), String> {
         let adapter = adapter().await?;
         let heard = heard(&adapter).await?;
         let wanted = wanted.to_ascii_uppercase();
-        let (peripheral, _) = heard
+        let (peripheral, heard_as) = heard
             .into_iter()
             .find(|(_, properties)| {
                 properties
@@ -409,7 +415,11 @@ mod air {
             mtu: usize::from(peripheral.mtu().saturating_sub(3)).max(20),
             peripheral: peripheral.clone(),
         };
-        Ok((peripheral, BleRpc::new(Box::new(link))))
+        let advertised = heard_as
+            .manufacturer_data
+            .get(&ALLTERCO)
+            .and_then(|data| ShellyAdvert::read(data).mac);
+        Ok((peripheral, BleRpc::new(Box::new(link)), advertised))
     }
 
     fn properties(flags: CharPropFlags) -> String {
@@ -424,7 +434,15 @@ mod air {
     }
 
     pub async fn read(tail: &str) -> Result<(), String> {
-        let (peripheral, mut rpc) = connect(tail).await?;
+        let (peripheral, mut rpc, advertised) = connect_to(tail).await?;
+        let info = ask(&mut rpc, &Setup::GetDeviceInfo).await;
+        let reported = info.get("mac").and_then(Value::as_str).unwrap_or("(none)");
+        let advertised =
+            advertised.map_or_else(|| "(no address block)".to_owned(), |mac| super::hex(&mac));
+        println!(
+            "\n== its address: advertised {advertised}, reported {reported}; the same: {}",
+            advertised.eq_ignore_ascii_case(reported)
+        );
         let config = ask(&mut rpc, &Setup::GetConfig).await;
         println!(
             "\n== the request's length went to {}",
@@ -541,37 +559,60 @@ mod air {
     }
 
     /// One line typed on the terminal itself (not stdin, which may be a
-    /// file), without echo when `hidden`; wiped when dropped.
+    /// file), read a byte at a time into room set aside first, so nothing
+    /// typed is left in a buffer that is not wiped. `hidden`: without echo,
+    /// or not at all.
     fn line(hidden: bool) -> Result<zeroize::Zeroizing<String>, String> {
-        use std::io::BufRead;
-        let tty = std::fs::OpenOptions::new()
+        use std::io::Read;
+        let mut tty = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
             .map_err(|e| format!("no terminal to ask on: {e}"))?;
-        let stty = |arg: &str| {
-            tty.try_clone().ok().and_then(|input| {
-                std::process::Command::new("stty")
-                    .arg(arg)
-                    .stdin(input)
-                    .status()
-                    .ok()
-            })
+        let stty = |tty: &std::fs::File, arg: &str| {
+            tty.try_clone()
+                .ok()
+                .and_then(|input| {
+                    std::process::Command::new("stty")
+                        .arg(arg)
+                        .stdin(input)
+                        .status()
+                        .ok()
+                })
+                .is_some_and(|status| status.success())
         };
-        if hidden {
-            stty("-echo");
+        if hidden && !stty(&tty, "-echo") {
+            return Err("could not hide what is typed: nothing asked".to_owned());
         }
-        let mut typed = zeroize::Zeroizing::new(String::new());
-        let read = std::io::BufReader::new(&tty).read_line(&mut typed);
         if hidden {
-            stty("echo");
+            eprintln!(
+                "(if you stop it with Ctrl-C now, type `stty echo` to see your typing again)"
+            );
+        }
+        let mut typed = zeroize::Zeroizing::new(Vec::with_capacity(256));
+        let mut byte = [0u8; 1];
+        let read = loop {
+            match tty.read(&mut byte) {
+                Ok(0) => break Ok(()),
+                Ok(_) if byte[0] == b'\n' => break Ok(()),
+                Ok(_) if typed.len() < 256 => typed.push(byte[0]),
+                Ok(_) => {}
+                Err(error) => break Err(error.to_string()),
+            }
+        };
+        zeroize::Zeroize::zeroize(&mut byte);
+        if hidden {
+            stty(&tty, "echo");
             eprintln!();
         }
-        read.map_err(|e| e.to_string())?;
-        while typed.ends_with(['\r', '\n']) {
+        read?;
+        while typed.last() == Some(&b'\r') {
             typed.pop();
         }
-        Ok(typed)
+        let text = std::str::from_utf8(&typed).map_err(|_| "not text".to_owned())?;
+        let mut line = zeroize::Zeroizing::new(String::with_capacity(typed.len()));
+        line.push_str(text);
+        Ok(line)
     }
 
     fn secret() -> Result<zeroize::Zeroizing<String>, String> {

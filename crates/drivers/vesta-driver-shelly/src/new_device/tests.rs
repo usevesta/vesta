@@ -365,6 +365,32 @@ async fn a_meter_is_checked_by_the_code_on_its_label() {
 }
 
 #[tokio::test]
+async fn a_pretend_meter_cannot_pass_the_label_check() {
+    // One whose address ends like the real one's: both refused, neither
+    // connected to.
+    let real = fresh(MockDevice::fresh_pm_mini(HOME, RIGHT)).await;
+    let fake = fresh(MockDevice::fresh_pm_mini(HOME, RIGHT).sharing_the_label()).await;
+    let radio = Arc::new(PretendRadio::new(vec![Arc::clone(&real), fake]));
+    let mut flow = begin(Vec::new(), 1).await;
+    flow.attach_radio(radio.clone());
+    let pick = until(&mut flow, 10, |step| matches!(step, FlowStep::Pick { .. })).await;
+    let FlowStep::Pick { options, .. } = pick else {
+        unreachable!()
+    };
+    flow.pick(&options[0].id).await.unwrap();
+    assert_eq!(stopped(&flow.step().await), Some(AddProblem::TwoClaim));
+    assert_eq!(radio.connects(), 0);
+
+    // One that says nothing of its address over the air: no label check.
+    let hidden = fresh(MockDevice::fresh_pm_mini(HOME, RIGHT).as_twin()).await;
+    let mut flow = begin(Vec::new(), 1).await;
+    flow.attach_radio(Arc::new(PretendRadio::new(vec![Arc::clone(&hidden)])));
+    let step = until(&mut flow, 10, |step| stopped(step).is_some()).await;
+    assert_eq!(stopped(&step), Some(AddProblem::NotSupported));
+    assert!(writes(&hidden).is_empty());
+}
+
+#[tokio::test]
 async fn a_changed_device_is_told_nothing() {
     for what in ["mqtt", "script", "sta1", "default_config"] {
         let mock = fresh(MockDevice::fresh_1pm(HOME, RIGHT).changed(what)).await;
