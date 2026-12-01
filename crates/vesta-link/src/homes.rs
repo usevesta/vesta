@@ -204,7 +204,13 @@ impl StoredHome {
                 addrs: self.addrs.clone(),
                 lookup: self.lookup.clone(),
                 relays: self.relays.as_ref().map(|relays| {
-                    RelayList::received(relays, crate::client::on_loopback(&self.addrs))
+                    // A relay on loopback only from a home on loopback, or
+                    // where tests use iroh's relay for tests (an invited
+                    // home has no address to tell).
+                    RelayList::received(
+                        relays,
+                        crate::client::on_loopback(&self.addrs) || crate::loopback_relays_ok(),
+                    )
                 }),
             },
             name: self.name.clone(),

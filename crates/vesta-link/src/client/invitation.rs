@@ -38,7 +38,7 @@ use super::{
 use crate::RandomError;
 use crate::away::RelayList;
 use crate::invite::{self, Number, VALUE_LEN};
-use crate::payload::{InvitationPayload, LOOPBACK_RELAYS_IN_LINKS, PayloadError};
+use crate::payload::{InvitationPayload, PayloadError};
 use crate::wire::{
     ALPN_INVITE, Bytes, DoorAnswer, Request, close, invite as frame, read_frame, write_frame,
 };
@@ -182,7 +182,7 @@ impl Claim {
         RelayList::parse(self.relays.iter().map(String::as_str))
             .ok()
             .filter(|relays| {
-                RelayList::from_bytes_on(&relays.to_bytes(), LOOPBACK_RELAYS_IN_LINKS).is_ok()
+                RelayList::from_bytes_on(&relays.to_bytes(), crate::loopback_relays_ok()).is_ok()
             })
             .unwrap_or_default()
     }
@@ -394,7 +394,7 @@ pub async fn status(
                     expires_at: guest_until,
                     addrs: Vec::new(),
                     lookup: Some(lookup),
-                    relays: Some(RelayList::received(&relays, LOOPBACK_RELAYS_IN_LINKS)),
+                    relays: Some(RelayList::received(&relays, crate::loopback_relays_ok())),
                 },
                 key: key.clone(),
             })))
@@ -508,19 +508,21 @@ pub(crate) async fn endpoint(
     relays: &RelayList,
     options: &ClientOptions,
 ) -> Result<Endpoint, String> {
-    let map = relays.relay_map();
     #[cfg(test)]
-    let map = options.test_relays.clone().unwrap_or(map);
+    let test = crate::relays_for_tests(options.test_relays.as_ref());
     #[cfg(not(test))]
-    let _ = options;
+    let test = {
+        let _ = options;
+        crate::relays_for_tests(None)
+    };
+    let map = test.clone().unwrap_or_else(|| relays.relay_map());
     let system = iroh::dns::DnsResolver::builder()
         .with_system_defaults()
         .with_fallback_mode(iroh::dns::FallbackMode::Never)
         .build();
     let mut report = NetReportConfig::default();
     report.captive_portal_check = false;
-    #[allow(unused_mut)]
-    let mut builder = Endpoint::builder(presets::Minimal)
+    let builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(RelayMode::Custom(map))
         .dns_resolver(iroh::dns::DnsResolver::custom(GlobalOnly(system)))
@@ -533,9 +535,8 @@ pub(crate) async fn endpoint(
                 .max_concurrent_uni_streams(VarInt::from_u32(0))
                 .build(),
         );
-    #[cfg(test)]
-    if options.test_relays.is_some() {
-        builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
-    }
-    builder.bind().await.map_err(|err| err.to_string())
+    crate::trusting_test_relay(builder, test.is_some())
+        .bind()
+        .await
+        .map_err(|err| err.to_string())
 }

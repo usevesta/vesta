@@ -448,9 +448,11 @@ impl InviteCtl {
         relays: &RelayList,
         door: Arc<Door>,
     ) -> Result<Endpoint, String> {
-        let map = relays.relay_map();
         #[cfg(test)]
-        let map = self.test_relays.clone().unwrap_or(map);
+        let test = crate::relays_for_tests(self.test_relays.as_ref());
+        #[cfg(not(test))]
+        let test = crate::relays_for_tests(None);
+        let map = test.clone().unwrap_or_else(|| relays.relay_map());
         // The system's resolver only, never the public resolvers iroh falls
         // back on by default.
         let dns = iroh::dns::DnsResolver::builder()
@@ -481,12 +483,7 @@ impl InviteCtl {
                 shared: self.shared.clone(),
                 door,
             });
-        #[cfg(test)]
-        let builder = if self.test_relays.is_some() {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
+        let builder = crate::trusting_test_relay(builder, test.is_some());
         builder.bind().await.map_err(|err| err.to_string())
     }
 }

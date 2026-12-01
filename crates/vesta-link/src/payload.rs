@@ -36,11 +36,6 @@ use crate::away::RelayList;
 pub const PAYLOAD_VERSION: u8 = 1;
 /// The payload version of an invitation.
 pub const INVITATION_VERSION: u8 = 2;
-/// Whether a link may name a relay on this device's loopback: only in this
-/// crate's own unit tests, where iroh's relay for tests is on 127.0.0.1.
-/// Every other build, the apps' and the tests outside the crate included,
-/// refuses it like any relay inside a network.
-pub(crate) const LOOPBACK_RELAYS_IN_LINKS: bool = cfg!(test);
 /// Where the QR code's link points by default: a static page of the project
 /// that only explains how to install VESTA (`pairing.md`, "QR payload").
 pub const DEFAULT_PAIRING_DOMAIN: &str = "pair.usevesta.com";
@@ -359,7 +354,9 @@ impl InvitationPayload {
         }
         let ends_at =
             Timestamp::from_second(i64::from(minutes) * 60).map_err(|_| PayloadError::Malformed)?;
-        let relays = RelayList::from_bytes_on(rest, LOOPBACK_RELAYS_IN_LINKS)
+        // A relay on loopback: only where tests use iroh's relay for tests
+        // (`crate::loopback_relays_ok`); every other build refuses it.
+        let relays = RelayList::from_bytes_on(rest, crate::loopback_relays_ok())
             .map_err(|_| PayloadError::Malformed)?;
         if relays.is_empty() {
             return Err(PayloadError::Malformed);

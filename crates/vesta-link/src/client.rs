@@ -453,9 +453,11 @@ pub(crate) async fn away_endpoint(
     relays: &RelayList,
     options: &ClientOptions,
 ) -> Result<Endpoint, String> {
-    let map = relays.relay_map();
     #[cfg(test)]
-    let map = options.test_relays.clone().unwrap_or(map);
+    let test = crate::relays_for_tests(options.test_relays.as_ref());
+    #[cfg(not(test))]
+    let test = crate::relays_for_tests(None);
+    let map = test.clone().unwrap_or_else(|| relays.relay_map());
     let system = iroh::dns::DnsResolver::builder()
         .with_system_defaults()
         .with_fallback_mode(iroh::dns::FallbackMode::Never)
@@ -474,10 +476,7 @@ pub(crate) async fn away_endpoint(
                 .max_concurrent_uni_streams(VarInt::from_u32(2))
                 .build(),
         );
-    #[cfg(test)]
-    if options.test_relays.is_some() {
-        builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
-    }
+    builder = crate::trusting_test_relay(builder, test.is_some());
     if let Some(addr) = options.bind {
         builder = builder
             .clear_ip_transports()

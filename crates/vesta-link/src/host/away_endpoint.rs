@@ -247,9 +247,11 @@ impl AwayCtl {
 
     /// The away endpoint: the home's key, the relays, use only.
     async fn endpoint(&self, relays: &RelayList) -> Result<Endpoint, LinkHostError> {
-        let map = relays.relay_map();
         #[cfg(test)]
-        let map = self.test_relays.clone().unwrap_or(map);
+        let test = crate::relays_for_tests(self.test_relays.as_ref());
+        #[cfg(not(test))]
+        let test = crate::relays_for_tests(None);
+        let map = test.clone().unwrap_or_else(|| relays.relay_map());
         // The system's resolver only: never the public resolvers iroh falls
         // back on by default.
         let dns = iroh::dns::DnsResolver::builder()
@@ -280,12 +282,7 @@ impl AwayCtl {
                 shared: self.shared.clone(),
                 home_endpoint: false,
             });
-        #[cfg(test)]
-        let builder = if self.test_relays.is_some() {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
+        let builder = crate::trusting_test_relay(builder, test.is_some());
         // Any free port: address discovery with the relays maps this one,
         // never the home endpoint's. Bound like the home endpoint when that
         // one was bound to one address on purpose (tests, examples).
