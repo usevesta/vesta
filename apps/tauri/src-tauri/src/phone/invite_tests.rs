@@ -234,44 +234,17 @@ async fn join(phone: &Phone, id: &str) -> String {
     }
 }
 
-/// Every log line of the process's thread, at every level.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
-
 /// The whole story: arrived (nothing sent), "Open", "Join", the number
 /// typed at the home, let in, the home kept, and then the home as usual
 /// through its relay. Nothing of the invitation is logged at any level or
 /// kept on the phone but what the design keeps.
 #[tokio::test]
 async fn joined_after_the_number_and_then_the_home_as_usual() {
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(captured.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // Everything logged anywhere in this test binary from now on, at every
+    // level (the phone tests' one global subscriber).
+    let captured = super::tests::captured_log();
     let home = TestHome::start().await;
     let phone = TestPhone::start().await;
-    // Other tests' threads with no subscriber: every log line counts here too.
-    tracing::callsite::rebuild_interest_cache();
 
     let made = home.invite(PhoneRole::Member).await;
     // From the system (Android's intent, a development build's terminal):
@@ -392,7 +365,7 @@ async fn joined_after_the_number_and_then_the_home_as_usual() {
     phone.stop().await;
     home.stop().await;
 
-    let logged = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let logged = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
     assert!(logged.len() > 1000, "the log was captured");
     assert!(!logged.contains(fragment), "the link was logged");
     for secret in vesta_link::testing::secret_forms(&made.link) {

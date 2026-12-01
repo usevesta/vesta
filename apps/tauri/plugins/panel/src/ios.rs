@@ -99,6 +99,12 @@ impl<R: Runtime> Panel<R> {
         self.0.run_mobile_plugin("setKeepScreenOn", On { on })
     }
 
+    /// Two brief vibrations, as the doorbell's notice shows on a phone
+    /// with VESTA on screen.
+    pub fn vibrate(&self) -> Result<(), PluginInvokeError> {
+        self.0.run_mobile_plugin("vibrate", ())
+    }
+
     /// What is set up now, without a prompt; or why no check can be made.
     pub fn biometry_state(&self) -> Result<BiometryState, NotConfirmed> {
         self.0

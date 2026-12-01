@@ -301,6 +301,7 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         "allow-phone-confirm-command",
         "allow-phone-tie-status",
         "allow-phone-tie",
+        "allow-phone-vibrate",
     ];
     let own_scanner = [
         "allow-phone-camera",
@@ -331,9 +332,9 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     assert_eq!(android, expected);
     // iOS: the system's scanner only, as before.
     let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
-    assert_eq!(&ios[..8], common);
-    assert_eq!(&ios[8..12], invitations);
-    assert_eq!(ios.len(), 17);
+    assert_eq!(&ios[..9], common);
+    assert_eq!(&ios[9..13], invitations);
+    assert_eq!(ios.len(), 18);
     for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");
@@ -513,8 +514,9 @@ impl CodeReader for FakeReader {
     }
 }
 
-/// Everything logged anywhere in this test binary, from the first call on.
-fn captured_log() -> &'static Arc<Mutex<Vec<u8>>> {
+/// Everything logged anywhere in this test binary, from the first call on
+/// (also `invite_tests.rs`'s: one global subscriber per binary).
+pub(super) fn captured_log() -> &'static Arc<Mutex<Vec<u8>>> {
     static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     LOG.get_or_init(|| {
         let log = Arc::new(Mutex::new(Vec::new()));

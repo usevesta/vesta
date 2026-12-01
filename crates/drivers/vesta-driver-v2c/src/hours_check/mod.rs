@@ -250,17 +250,96 @@ pub(crate) struct Timing {
     pub second: Duration,
     /// Each cloud request (as the driver).
     pub cloud_timeout: Duration,
+    /// What it waits with and measures time by.
+    pub clock: Clock,
 }
 
 impl Timing {
     pub(crate) const REAL: Self = Self {
         second: Duration::from_secs(1),
         cloud_timeout: Duration::from_secs(5),
+        clock: Clock::Tokio,
     };
 
     pub(crate) fn seconds(self, seconds: u64) -> Duration {
         self.second
             .saturating_mul(u32::try_from(seconds).unwrap_or(u32::MAX))
+    }
+}
+
+/// The clock the tool waits with and measures time by: tokio's; in tests
+/// also one that moves only when the tool waits ([`TestClock`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Clock {
+    Tokio,
+    #[cfg(test)]
+    Test(&'static TestClock),
+}
+
+impl Clock {
+    pub(crate) fn now(self) -> Instant {
+        match self {
+            Self::Tokio => Instant::now(),
+            #[cfg(test)]
+            Self::Test(clock) => clock.now(),
+        }
+    }
+
+    /// Time since `since`.
+    pub(crate) fn since(self, since: Instant) -> Duration {
+        self.now().saturating_duration_since(since)
+    }
+
+    async fn sleep_until(self, until: Instant) {
+        match self {
+            Self::Tokio => tokio::time::sleep_until(until).await,
+            #[cfg(test)]
+            Self::Test(clock) => {
+                clock.advance_to(until);
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+/// A clock for tests that moves only when the tool waits, straight to the
+/// end of the wait, and never while a request is on its way: what the tool
+/// measures (when a read happened, how long after a write) no longer
+/// depends on how long the machine takes to answer or to wake it. A mock
+/// that shares it (`CloudState::clock`) lags by the same time. Not tokio's
+/// paused time: that also moves while the tool waits for an answer from a
+/// mock on loopback, to the next timer due, a request's timeout included.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TestClock {
+    start: Instant,
+    gone: std::sync::Mutex<Duration>,
+}
+
+#[cfg(test)]
+impl TestClock {
+    /// One for a whole test (it lives as long as the test binary).
+    pub(crate) fn new() -> &'static Self {
+        Box::leak(Box::new(Self {
+            start: Instant::now(),
+            gone: std::sync::Mutex::default(),
+        }))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        self.start
+            + *self
+                .gone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn advance_to(&self, until: Instant) {
+        let mut gone = self
+            .gone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *gone = (*gone).max(until.saturating_duration_since(self.start));
     }
 }
 
@@ -697,7 +776,7 @@ impl Session<'_> {
             return false;
         }
         tokio::select! {
-            () = tokio::time::sleep_until(until) => true,
+            () = self.timing.clock.sleep_until(until) => true,
             () = self.stop.pressed() => false,
         }
     }

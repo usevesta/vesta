@@ -29,6 +29,7 @@ fn main() {
         "phone_camera_settings",
         "phone_scan",
         "phone_scan_cancel",
+        "phone_vibrate",
         "phone_invitation_paste",
         "phone_invitation_open",
         "phone_invitation_join",

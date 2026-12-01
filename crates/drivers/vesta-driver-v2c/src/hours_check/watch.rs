@@ -85,7 +85,7 @@ impl Session<'_> {
             }
             reads += 1;
             let result = self.read_reported().await;
-            let when = words::wait(since.elapsed(), second);
+            let when = words::wait(self.timing.clock.since(since), second);
             match result {
                 Err(trouble) if trouble.is_final() => {
                     self.out
@@ -121,7 +121,7 @@ impl Session<'_> {
                                 "    · {when}: {}. Reading again to make sure it stays…",
                                 words::timers(&timers)
                             ));
-                            first = Some((timers.clone(), since.elapsed(), reads));
+                            first = Some((timers.clone(), self.timing.clock.since(since), reads));
                         }
                         Some((before, after, read)) if before == timers => {
                             self.out.say(format!("    · {when}: the same."));
@@ -207,7 +207,7 @@ impl Session<'_> {
             self.out.say("Stopped. Nothing was written.");
             return Outcome::Stopped;
         }
-        let since = Instant::now();
+        let since = self.timing.clock.now();
         let second = self.timing.second;
         for read in 1..=times {
             if !self
@@ -221,7 +221,7 @@ impl Session<'_> {
                 return Outcome::Stopped;
             }
             let result = self.read_reported().await;
-            let when = words::wait(since.elapsed(), second);
+            let when = words::wait(self.timing.clock.since(since), second);
             match result {
                 Ok(seen) => match seen.timers {
                     Some(timers) if timers != before => {

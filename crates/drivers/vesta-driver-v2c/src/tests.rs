@@ -150,12 +150,29 @@ fn charger_ep() -> EndpointId {
     EndpointId::new("charger").unwrap()
 }
 
-/// A port nobody listens on.
+/// A port nobody listens on, so connecting is refused at once, and that no
+/// test's mock charger can be given. Mocks bind `127.0.0.1:0`, so the
+/// system picks their ports from its range for that (from 32768 on Linux,
+/// 49152 on macOS); this picks one below it, free when chosen. A port the
+/// system picked and freed again could be handed to another test's mock
+/// starting meanwhile (tests run in parallel), which then answered at the
+/// "dead" address: `does_not_look_elsewhere_without_knowing_the_charger`
+/// failed now and then.
 pub(crate) async fn dead_host() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr.to_string()
+    const FIRST: usize = 20_000;
+    const SPAN: usize = 10_000;
+    // Another test run on this machine at the same time starts elsewhere.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let offset = std::process::id() as usize;
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(FIRST + (offset + n) % SPAN).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr.to_string();
+        }
+    }
+    panic!("no free port below the system's range for 127.0.0.1:0");
 }
 
 // ---------------------------------------------------------------------------
@@ -892,6 +909,19 @@ pub(crate) struct CloudState {
     /// Changes accepted but not shown yet, and when they show.
     pending: Mutex<Vec<Pending>>,
     pub wrap: Mutex<Wrap>,
+    /// The clock `lag_ms` is measured by: tokio's unless a test gives the
+    /// hours check's ([`crate::hours_check::TestClock`]), so the lag and
+    /// the tool's reads run on the same time.
+    pub clock: Mutex<Option<&'static crate::hours_check::TestClock>>,
+}
+
+impl CloudState {
+    fn now(&self) -> tokio::time::Instant {
+        match *self.clock.lock().unwrap() {
+            Some(clock) => clock.now(),
+            None => tokio::time::Instant::now(),
+        }
+    }
 }
 
 pub(crate) struct CloudMock {
@@ -1042,7 +1072,7 @@ async fn cloud_handler(
                     .pending
                     .lock()
                     .unwrap()
-                    .push((tokio::time::Instant::now() + lag, changes));
+                    .push((state.now() + lag, changes));
             }
             (limits, "Command executed successfully").into_response()
         }
@@ -1078,7 +1108,7 @@ async fn cloud_handler(
 
 /// Shows the accepted writes whose time has come.
 fn apply_due(state: &CloudState) {
-    let now = tokio::time::Instant::now();
+    let now = state.now();
     let mut pending = state.pending.lock().unwrap();
     let mut reported = state.reported.lock().unwrap();
     pending.retain(|(at, changes)| {
