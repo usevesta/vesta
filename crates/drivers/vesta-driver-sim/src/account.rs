@@ -137,6 +137,7 @@ impl AccountProvider for DemoApp {
                 "Made-up lights, plugs and blinds, to try this out",
                 "Luces, enchufes y persianas de prueba, para ver cómo funciona",
             ),
+            way: None,
         }
     }
 

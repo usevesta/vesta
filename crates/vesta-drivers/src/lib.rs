@@ -191,6 +191,10 @@ impl AccountProvider for OwnDevicesOnly {
         self.app.info()
     }
 
+    fn radio_filter(&self) -> Option<vesta_core::account::RadioFilter> {
+        self.app.radio_filter()
+    }
+
     async fn begin(
         &self,
         mut existing: Vec<DeviceConfig>,
@@ -204,15 +208,18 @@ impl AccountProvider for OwnDevicesOnly {
 /// (`vesta-hubd --dev`). Never offered by a real hub.
 #[cfg(feature = "sim")]
 pub fn demo_account_providers() -> Vec<Arc<dyn AccountProvider>> {
-    vec![own_devices_only(
-        "sim",
-        Arc::new(vesta_driver_sim::DemoApp::new()),
-    )]
+    vec![
+        own_devices_only("sim", Arc::new(vesta_driver_sim::DemoApp::new())),
+        own_devices_only("sim", Arc::new(vesta_driver_sim::DemoNewThing::new())),
+    ]
 }
 
 /// The made-up app itself, for tests that need other waits.
 #[cfg(feature = "sim")]
 pub use vesta_driver_sim::DemoApp;
+/// The made-up device out of its box, for tests that need other waits.
+#[cfg(feature = "sim")]
+pub use vesta_driver_sim::DemoNewThing;
 
 /// Builds a driver from a device's driver-specific `config` object and
 /// what the Hub hands it for that device.
@@ -619,6 +626,7 @@ mod tests {
                 id: "recorder".to_owned(),
                 name: "Recorder".to_owned(),
                 summary: vesta_core::LocalizedText::new("Test", "Prueba"),
+                way: None,
             }
         }
 
@@ -654,13 +662,14 @@ mod tests {
     #[test]
     fn the_demo_app_is_separate_from_the_real_ones() {
         let demo = demo_account_providers();
-        assert_eq!(demo.len(), 1);
-        assert_eq!(demo[0].info().id, DemoApp::ID);
+        let ids: Vec<String> = demo.iter().map(|provider| provider.info().id).collect();
+        assert_eq!(ids, [DemoApp::ID, DemoNewThing::ID]);
+        assert_eq!(demo[1].info().way(), vesta_core::account::AddWay::NewNearby);
         assert!(
             account_providers()
                 .iter()
-                .all(|provider| provider.info().id != DemoApp::ID),
-            "a real hub never offers the made-up app"
+                .all(|provider| !ids.contains(&provider.info().id)),
+            "a real hub never offers the made-up ones"
         );
     }
 

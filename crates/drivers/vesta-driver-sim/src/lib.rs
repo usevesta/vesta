@@ -49,9 +49,11 @@
 mod account;
 mod appliance;
 mod ev;
+mod new_thing;
 mod settings;
 
 pub use account::DemoApp;
+pub use new_thing::DemoNewThing;
 pub use settings::SimSettings;
 
 use std::cmp::Ordering;

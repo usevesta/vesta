@@ -8,7 +8,8 @@
 //! | `GET /api/v1/account-sessions/{id}` | `AccountSession` (asks the sign-in what to show now), or `404 gone` |
 //! | `POST /api/v1/account-sessions/{id}/answer` | `AccountSession`: an `ask` step with `error` if refused |
 //! | `POST /api/v1/account-sessions/{id}/skip` | `AccountSession`: the next step, going on without an answer the `ask` marked optional · `422 nothing_to_skip` |
-//! | `POST /api/v1/account-sessions/{id}/add` | `AccountSession`: `done { added }` or `failed`, or an `ask` about what was chosen |
+//! | `POST /api/v1/account-sessions/{id}/add` | `AccountSession`: `done { added }` (with `new_things`) or `failed`, or an `ask` about what was chosen |
+//! | `POST /api/v1/account-sessions/{id}/wifi` | `AccountSession`: the next step, after the home's Wi-Fi was given to a new device (`WifiAnswer`) · `422 not_asked`, `nothing_kept` · `403 not_confirmed`, `not_at_home` (before the body is read) |
 //! | `DELETE /api/v1/account-sessions/{id}` | `204` |
 //!
 //! Admin-only (`403 not_allowed`). Other refusals: `422 invalid_request` (a
@@ -44,15 +45,34 @@
 //! - [`MAX_REFUSED_ANSWERS`] refused answers end a sign-in.
 //! - Apps that bring in real devices are only offered while the home's
 //!   config store is durable; made-up ones (development) always are.
+//!
+//! **Something new** (`docs/architecture/new-devices.md`): a provider whose
+//! way in is [`AddWay::NewNearby`], [`AddWay::Code`] or [`AddWay::Shared`]
+//! is started and answered only for the caller that started it (anyone
+//! else: `404 gone`), only on the home network (`403 not_at_home`; only
+//! cancelling is allowed from away), never by the panel
+//! (`403 use_a_phone`); one [`AddWay::NewNearby`] at a time per home
+//! (`409 one_at_a_time`; the same caller starting again replaces its own,
+//! and one a removed phone left frees the slot), for at most
+//! [`MAX_NEW_SESSION`]. The Wi-Fi step is the Hub's: the password a phone
+//! typed is kept in memory only, for that phone, once the device is in the
+//! home, for [`KEEP_WIFI`] after its last use, and used again only with the
+//! phone's own face or fingerprint check in the header its app's own code
+//! sets ([`CONFIRMED_BY_HEADER`]); it is never in an answer or a log. The
+//! Hub counts the passwords a flow takes: [`MAX_WIFI_TRIES`] that did not
+//! work end it. A flow's [`AccountFlow::saved`] work runs in a task of its
+//! own once its devices are saved, whatever happens to the session; a flow
+//! that ends or is dropped before that is told ([`AccountFlow::cancel`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::CACHE_CONTROL;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -62,13 +82,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, sleep_until, timeout};
+use vesta_core::LocalizedText;
+use vesta_core::account::{
+    AddProblem, AddWay, AddedDevice, MAX_WIFI_NAME_BYTES, MAX_WIFI_PASSWORD_CHARS, NewStep,
+    WifiAnswer, WifiCredentials, WifiPassword, WifiProblem,
+};
 use vesta_core::{
     ACCOUNT_SESSION_IDLE_SECS, AccountAnswer, AccountChoice, AccountFailure, AccountFlow,
     AccountProvider, AccountProviderInfo, AccountProviders, AccountSession, AccountStep, FlowStep,
     FoundStatus, MAX_ACCOUNT_ANSWER_CHARS, MAX_ACCOUNT_SESSIONS,
 };
+use vesta_core::{CONFIRMED_BY_HEADER, Confirmation};
 
-use crate::auth::{Identity, Role};
+use crate::auth::{Identity, IdentityKind, Role};
 use crate::qr;
 use crate::runtime::{AddError, Runtime};
 
@@ -83,6 +109,173 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(90);
 /// Refused answers a sign-in takes before it fails.
 const MAX_REFUSED_ANSWERS: u8 = 5;
+/// How long the Hub keeps a Wi-Fi password a phone typed, after its last
+/// use (`new-devices.md`, decision 3).
+pub(crate) const KEEP_WIFI: Duration = Duration::from_secs(60 * 60);
+/// A flow told it was dropped has this long to undo what it can.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Something new lasts at most this long, used or not: a device waits 15
+/// minutes to be set up, and one caller must not hold the home's one slot.
+const MAX_NEW_SESSION: Duration = Duration::from_secs(20 * 60);
+/// Work a flow leaves once its devices are saved ends within this.
+const AFTER_SAVING_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Failed joins before something new stops (`new-devices.md`): each wrong
+/// password crosses the air in the clear.
+const MAX_WIFI_TRIES: u8 = 3;
+
+/// Who started a sign-in: the Wi-Fi a phone typed is kept for that phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Starter {
+    Dev,
+    Panel,
+    Phone(String),
+}
+
+impl Starter {
+    fn of(identity: &Identity) -> Self {
+        match &identity.kind {
+            IdentityKind::Dev => Self::Dev,
+            IdentityKind::LocalPanel => Self::Panel,
+            IdentityKind::Phone { id, .. } => Self::Phone(id.clone()),
+        }
+    }
+}
+
+fn away(identity: &Identity) -> bool {
+    matches!(identity.kind, IdentityKind::Phone { away: true, .. })
+}
+
+/// A Wi-Fi password a phone typed, kept in memory for its next device.
+struct KeptWifi {
+    starter: Starter,
+    network: String,
+    password: WifiPassword,
+    /// Its last use, on the monotonic clock and on the wall clock: the
+    /// monotonic one stops while the machine sleeps, so either running out
+    /// ends it.
+    used: Instant,
+    used_at: std::time::SystemTime,
+}
+
+impl KeptWifi {
+    fn alive(&self, now: Instant, now_at: std::time::SystemTime) -> bool {
+        self.used + KEEP_WIFI > now
+            && now_at
+                .duration_since(self.used_at)
+                .map_or(true, |since| since < KEEP_WIFI)
+    }
+}
+
+/// The Wi-Fi passwords kept. Never written anywhere, never in an answer,
+/// wiped when dropped. While any is kept, a sweep each minute drops those
+/// whose hour is over on either clock, not only when next asked (the
+/// monotonic clock stops while the machine sleeps; the wall clock does not).
+#[derive(Default)]
+pub(crate) struct Kept {
+    list: Mutex<Vec<KeptWifi>>,
+    sweeping: AtomicBool,
+}
+
+/// How often kept passwords are looked at while any is kept.
+const SWEEP_KEPT: Duration = Duration::from_secs(60);
+
+impl Kept {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<KeptWifi>> {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let (now, now_at) = (Instant::now(), std::time::SystemTime::now());
+        list.retain(|kept| kept.alive(now, now_at));
+        list
+    }
+
+    /// Only a phone (and the development loop) keeps what it typed: the
+    /// panel and other screens type it every time.
+    const fn keeps(starter: &Starter) -> bool {
+        matches!(starter, Starter::Phone(_) | Starter::Dev)
+    }
+
+    /// Drops what ran out, even if nobody asks: one sweep a minute while
+    /// anything is kept.
+    fn expire_later(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err()
+            || self.sweeping.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let kept = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_KEPT).await;
+                let Some(kept) = kept.upgrade() else {
+                    return;
+                };
+                if kept.list().is_empty() {
+                    kept.sweeping.store(false, Ordering::Release);
+                    // Something kept in between: sweep on.
+                    if kept.list().is_empty() || kept.sweeping.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn keep(self: &Arc<Self>, starter: &Starter, network: &str, password: WifiPassword) {
+        if !Self::keeps(starter) {
+            return;
+        }
+        let mut list = self.list();
+        list.retain(|kept| !(kept.starter == *starter && kept.network == network));
+        list.push(KeptWifi {
+            starter: starter.clone(),
+            network: network.to_owned(),
+            password,
+            used: Instant::now(),
+            used_at: std::time::SystemTime::now(),
+        });
+        drop(list);
+        self.expire_later();
+    }
+
+    /// The password `starter` typed for `network`, if still kept; its use
+    /// counts as a new use.
+    fn take(self: &Arc<Self>, starter: &Starter, network: &str) -> Option<WifiPassword> {
+        let mut list = self.list();
+        let kept = list
+            .iter_mut()
+            .find(|kept| kept.starter == *starter && kept.network == network)?;
+        kept.used = Instant::now();
+        kept.used_at = std::time::SystemTime::now();
+        let password = kept.password.clone();
+        drop(list);
+        self.expire_later();
+        Some(password)
+    }
+
+    /// Which of `networks` `starter` has a password kept for.
+    fn which(&self, starter: &Starter, networks: &[Option<String>]) -> Option<String> {
+        if !Self::keeps(starter) {
+            return None;
+        }
+        let list = self.list();
+        list.iter()
+            .filter(|kept| kept.starter == *starter)
+            .find(|kept| networks.iter().flatten().any(|name| *name == kept.network))
+            .map(|kept| kept.network.clone())
+    }
+
+    fn forget(&self, starter: &Starter, network: &str) {
+        self.list()
+            .retain(|kept| !(kept.starter == *starter && kept.network == network));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
 
 /// The apps on offer and the sign-ins in progress.
 pub(crate) struct Accounts {
@@ -98,6 +291,13 @@ pub(crate) struct Accounts {
     /// them), so the second of two that found the same device finds it in
     /// the home already.
     adding: Arc<tokio::sync::Mutex<()>>,
+    /// Wi-Fi passwords phones typed, for their next device.
+    kept: Arc<Kept>,
+    /// Starting something new, one caller at a time, so two cannot both
+    /// find the slot free.
+    beginning: tokio::sync::Mutex<()>,
+    /// Work flows left once their devices were saved; ends with the Hub.
+    after: Arc<Mutex<tokio::task::JoinSet<()>>>,
 }
 
 #[derive(Default)]
@@ -111,6 +311,13 @@ struct Sessions {
 struct Session {
     id: String,
     provider: AccountProviderInfo,
+    starter: Starter,
+    /// Something new: at home only, for its starter only, for at most
+    /// [`MAX_NEW_SESSION`] from `started`.
+    at_home_only: bool,
+    started: Instant,
+    /// Not ended yet (finished, failed or stopped).
+    open: Arc<AtomicBool>,
     touched: Instant,
     /// Held for a whole request: a sign-in does one thing at a time.
     state: Arc<tokio::sync::Mutex<SignIn>>,
@@ -127,6 +334,19 @@ impl Drop for Session {
     }
 }
 
+impl Session {
+    /// When it is dropped if nothing happens: idle, or for something new
+    /// at most [`MAX_NEW_SESSION`] after it started.
+    fn ends(&self) -> Instant {
+        let idle = self.touched + IDLE;
+        if self.at_home_only {
+            idle.min(self.started + MAX_NEW_SESSION)
+        } else {
+            idle
+        }
+    }
+}
+
 enum SignIn {
     Open {
         flow: Box<dyn AccountFlow>,
@@ -137,10 +357,32 @@ enum SignIn {
         chosen: Option<Vec<String>>,
         /// Answers refused so far.
         refused: u8,
+        /// What the last step shown was, for what an answer means.
+        showing: Showing,
+        /// A password just typed for the device: kept for the next one
+        /// only once the device is in the home (it joined with it); a
+        /// "joining" step in between proves nothing yet.
+        pending: Option<(String, WifiPassword)>,
+        /// The network whose kept password was just used: forgotten if the
+        /// device could not join with it.
+        used_kept: Option<String>,
+        /// Joins that failed.
+        wifi_failures: u8,
+        /// The step of something new shown last, if it was one.
+        new_step: Option<NewStep>,
     },
     /// Finished or failed. The sign-in itself is gone; the panel can still
-    /// read how it ended.
-    Ended(AccountStep),
+    /// read how it ended (with the step of something new it stopped at),
+    /// and which things it added.
+    Ended(AccountStep, Option<Vec<String>>, Option<NewStep>),
+}
+
+/// The kind of step last shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Showing {
+    Other,
+    Pick,
+    Wifi,
 }
 
 /// What a request asks of a sign-in. No `Debug`: an answer may be a secret.
@@ -149,6 +391,9 @@ enum Ask {
     Answer(String),
     Skip,
     Add(Vec<String>),
+    /// The answer, and whether the phone's own face or fingerprint check
+    /// just passed (its app's header, never the page's).
+    Wifi(WifiAnswer, bool),
 }
 
 /// A request that changed nothing.
@@ -161,6 +406,13 @@ enum Refused {
     NothingToSkip,
     Busy,
     Unavailable,
+    NotAtHome,
+    OneAtATime,
+    NotAsked,
+    NothingKept,
+    NotConfirmed,
+    InvalidRequest,
+    UsePhone,
 }
 
 /// What a request needs besides the sign-in itself.
@@ -168,6 +420,9 @@ struct Work {
     runtime: Arc<Runtime>,
     adding: Arc<tokio::sync::Mutex<()>>,
     dropped: Arc<AtomicBool>,
+    kept: Arc<Kept>,
+    starter: Starter,
+    after: Arc<Mutex<tokio::task::JoinSet<()>>>,
 }
 
 impl Work {
@@ -184,6 +439,9 @@ impl Accounts {
             demo_providers: RwLock::new(Vec::new()),
             sessions: Mutex::new(Sessions::default()),
             adding: Arc::new(tokio::sync::Mutex::new(())),
+            kept: Arc::new(Kept::default()),
+            beginning: tokio::sync::Mutex::new(()),
+            after: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
         }
     }
 
@@ -239,32 +497,111 @@ impl Accounts {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts a sign-in with `provider_id` and answers its first step.
-    async fn begin(self: &Arc<Self>, provider_id: &str) -> Result<AccountSession, Refused> {
+    /// Starts a sign-in with `provider_id` for `identity` and answers its
+    /// first step.
+    async fn begin(
+        self: &Arc<Self>,
+        provider_id: &str,
+        identity: &Identity,
+    ) -> Result<AccountSession, Refused> {
         let provider = self
             .offered()
             .into_iter()
             .find(|provider| provider.info().id == provider_id)
             .ok_or(Refused::UnknownProvider)?;
+        let info = provider.info();
+        let starter = Starter::of(identity);
+        let at_home_only = info.way().at_home_only();
+        if at_home_only && away(identity) {
+            return Err(Refused::NotAtHome);
+        }
+        if at_home_only && starter == Starter::Panel {
+            // The panel starts none in the first version: it has no radio,
+            // and a session of its own would hold the home's one slot.
+            return Err(Refused::UsePhone);
+        }
+        // Something new, one caller at a time from the check to the new
+        // session being listed, so two cannot both find the slot free.
+        let mut beginning = if info.way() == AddWay::NewNearby {
+            let guard = self.beginning.lock().await;
+            // One at a time per home; the same caller starting again
+            // replaces its own.
+            let holders: Vec<(String, Starter)> = self
+                .sessions()
+                .list
+                .iter()
+                .filter(|session| session.provider.way() == AddWay::NewNearby && !ended(session))
+                .map(|session| (session.id.clone(), session.starter.clone()))
+                .collect();
+            let mut retired = Vec::new();
+            let mut other = false;
+            for (id, holder) in holders {
+                if holder == starter || !self.still_an_admin(&holder).await {
+                    // Its own, or one a removed phone left behind.
+                    retired.push(id);
+                } else {
+                    other = true;
+                }
+            }
+            let mut sessions = self.sessions();
+            if other {
+                return Err(Refused::OneAtATime);
+            }
+            let dropped = sessions.take(&retired);
+            drop(sessions);
+            retire(dropped);
+            Some(guard)
+        } else {
+            None
+        };
         let id = new_session_id()?;
-        let state = match provider.begin(self.runtime.device_configs()).await {
+        let begun = timeout(
+            ANSWER_TIMEOUT,
+            provider.begin(self.runtime.device_configs()),
+        )
+        .await;
+        let begun = begun.unwrap_or(Err(AccountFailure::Offline));
+        let state = match begun {
             Ok(flow) => SignIn::Open {
                 flow,
                 offered: Vec::new(),
                 chosen: None,
                 refused: 0,
+                showing: Showing::Other,
+                pending: None,
+                used_kept: None,
+                wifi_failures: 0,
+                new_step: None,
             },
-            Err(reason) => SignIn::Ended(AccountStep::Failed { reason }),
+            Err(reason) => SignIn::Ended(AccountStep::Failed { reason }, None, None),
         };
+        let open = matches!(state, SignIn::Open { .. });
         {
             let mut sessions = self.sessions();
-            sessions.prune();
+            let mut gone = sessions.prune();
             while sessions.list.len() >= MAX_ACCOUNT_SESSIONS {
-                sessions.list.remove(0);
+                // Making room never pushes out something new that is
+                // still going (it has the home's one slot).
+                let oldest = sessions
+                    .list
+                    .iter()
+                    .position(|session| !(session.at_home_only && !ended(session)));
+                let Some(oldest) = oldest else {
+                    drop(sessions);
+                    retire(gone);
+                    return Err(Refused::Busy);
+                };
+                gone.push(sessions.list.remove(oldest));
             }
+            // Listed: another caller now finds the slot taken.
+            drop(beginning.take());
             sessions.list.push(Session {
                 id: id.clone(),
-                provider: provider.info(),
+                provider: info,
+                starter,
+                at_home_only,
+                started: Instant::now(),
+                open: Arc::new(AtomicBool::new(open)),
                 touched: Instant::now(),
                 state: Arc::new(tokio::sync::Mutex::new(state)),
                 waiting: Arc::new(AtomicBool::new(false)),
@@ -274,29 +611,62 @@ impl Accounts {
                 sessions.reaping = true;
                 tokio::spawn(reap(Arc::downgrade(self)));
             }
+            drop(sessions);
+            retire(gone);
         }
-        self.ask(&id, Ask::Show).await
+        self.ask(&id, Ask::Show, identity).await
+    }
+
+    /// Whether whoever started a sign-in may still hold one: a phone still
+    /// listed as an admin of this home (removed or demoted, it frees the
+    /// slot it held). The panel and the development loop always.
+    async fn still_an_admin(&self, starter: &Starter) -> bool {
+        let Starter::Phone(id) = starter else {
+            return true;
+        };
+        let Some(link) = self.runtime.phone_link() else {
+            return true;
+        };
+        link.phone(id)
+            .await
+            .is_some_and(|phone| phone.role == vesta_core::pairing::PhoneRole::Admin)
     }
 
     /// Runs one request against a sign-in, after the request already
     /// running on it, if any. Only one may wait: more are refused
-    /// (`busy`) rather than queued without limit.
-    async fn ask(&self, id: &str, ask: Ask) -> Result<AccountSession, Refused> {
-        let (provider, state, waiting, dropped) = {
+    /// (`busy`) rather than queued without limit. Something new answers
+    /// only its starter, and only at home.
+    async fn ask(&self, id: &str, ask: Ask, caller: &Identity) -> Result<AccountSession, Refused> {
+        let (provider, starter, state, waiting, dropped, open) = {
             let mut sessions = self.sessions();
-            sessions.prune();
+            let gone = sessions.prune();
             let session = sessions
                 .list
                 .iter_mut()
-                .find(|session| bool::from(session.id.as_bytes().ct_eq(id.as_bytes())))
-                .ok_or(Refused::Gone)?;
-            session.touched = Instant::now();
-            (
-                session.provider.clone(),
-                Arc::clone(&session.state),
-                Arc::clone(&session.waiting),
-                Arc::clone(&session.dropped),
-            )
+                .find(|session| bool::from(session.id.as_bytes().ct_eq(id.as_bytes())));
+            let found = match session {
+                // Another caller holding its id: as if it did not exist
+                // (asked first, so nobody else learns where it is).
+                Some(session) if session.at_home_only && Starter::of(caller) != session.starter => {
+                    Err(Refused::Gone)
+                }
+                Some(session) if session.at_home_only && away(caller) => Err(Refused::NotAtHome),
+                Some(session) => {
+                    session.touched = Instant::now();
+                    Ok((
+                        session.provider.clone(),
+                        session.starter.clone(),
+                        Arc::clone(&session.state),
+                        Arc::clone(&session.waiting),
+                        Arc::clone(&session.dropped),
+                        Arc::clone(&session.open),
+                    ))
+                }
+                None => Err(Refused::Gone),
+            };
+            drop(sessions);
+            retire(gone);
+            found?
         };
         let running = match Arc::clone(&state).try_lock_owned() {
             Ok(guard) => Some(guard),
@@ -307,7 +677,11 @@ impl Accounts {
             runtime: Arc::clone(&self.runtime),
             adding: Arc::clone(&self.adding),
             dropped,
+            kept: Arc::clone(&self.kept),
+            starter,
+            after: Arc::clone(&self.after),
         };
+        let after_crash = (Arc::clone(&state), Arc::clone(&open));
         // In a task of its own: it runs to the end even if the panel goes
         // away, so devices are never saved without going live.
         let step = tokio::spawn(async move {
@@ -319,34 +693,114 @@ impl Accounts {
                     guard
                 }
             };
-            answer(&work, &mut state, ask).await
+            // Dropped while this request waited: nothing more reaches it.
+            if work.dropped() {
+                return Err(Refused::Gone);
+            }
+            let step = answer(&work, &mut state, ask).await?;
+            let (new_things, new_step) = match &*state {
+                SignIn::Ended(_, new_things, new_step) => {
+                    open.store(false, Ordering::Release);
+                    (new_things.clone(), new_step.clone())
+                }
+                SignIn::Open { new_step, .. } => (None, new_step.clone()),
+            };
+            Ok::<_, Refused>((step, new_things, new_step))
         })
         .await
         .map_err(|error| {
-            tracing::error!(%error, "a sign-in request failed");
+            // Never the error itself: a panic's message could quote what a
+            // flow held.
+            tracing::error!(panicked = error.is_panic(), "a sign-in request failed");
+            // The flow is in no known state: it ends, and frees its slot.
+            let (state, open) = after_crash;
+            open.store(false, Ordering::Release);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(tell_cancelled(state));
+            }
             Refused::Unavailable
         })??;
+        let (step, new_things, new_step) = step;
         Ok(AccountSession {
             id: id.to_owned(),
             provider,
             step,
+            new_things,
+            new_step,
         })
     }
 
-    /// Drops a sign-in (and what it learned). Unknown ids are fine.
-    fn cancel(&self, id: &str) {
-        self.sessions()
-            .list
-            .retain(|session| !bool::from(session.id.as_bytes().ct_eq(id.as_bytes())));
+    /// Drops a sign-in (and what it learned), telling its flow first, in a
+    /// task of its own so a caller that goes away cannot skip it. Unknown
+    /// ids, and something new asked by someone else, change nothing.
+    fn cancel(&self, id: &str, caller: &Identity) {
+        let gone = {
+            let mut sessions = self.sessions();
+            let ids: Vec<String> = sessions
+                .list
+                .iter()
+                .filter(|session| bool::from(session.id.as_bytes().ct_eq(id.as_bytes())))
+                .filter(|session| !session.at_home_only || Starter::of(caller) == session.starter)
+                .map(|session| session.id.clone())
+                .collect();
+            sessions.take(&ids)
+        };
+        retire(gone);
+    }
+}
+
+/// Whether a sign-in has ended.
+fn ended(session: &Session) -> bool {
+    !session.open.load(Ordering::Acquire)
+}
+
+/// Tells an open flow it was dropped before it handed anything over, so
+/// it can undo what it did on a device; then drops it.
+async fn tell_cancelled(state: Arc<tokio::sync::Mutex<SignIn>>) {
+    let mut state = state.lock_owned().await;
+    if let SignIn::Open { flow, .. } = &mut *state {
+        let _ = timeout(CANCEL_TIMEOUT, flow.cancel()).await;
+        // The flow, and what it learned, goes now.
+        *state = SignIn::Ended(failed(AccountFailure::Gone), None, None);
+    }
+}
+
+/// Drops sign-ins taken out of the list, telling their flows, in a task of
+/// its own (the caller may hold a lock).
+fn retire(gone: Vec<Session>) {
+    for session in gone {
+        let state = Arc::clone(&session.state);
+        drop(session);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(tell_cancelled(state));
+        }
     }
 }
 
 impl Sessions {
-    /// Drops idle sign-ins. Returns when the next one goes idle.
-    fn prune(&mut self) -> Option<Instant> {
+    /// Takes idle sign-ins, and something new past its time, out of the
+    /// list and returns them.
+    fn prune(&mut self) -> Vec<Session> {
         let now = Instant::now();
-        self.list.retain(|session| session.touched + IDLE > now);
-        self.list.iter().map(|session| session.touched + IDLE).min()
+        let (kept, gone): (Vec<Session>, Vec<Session>) = std::mem::take(&mut self.list)
+            .into_iter()
+            .partition(|session| session.ends() > now);
+        self.list = kept;
+        gone
+    }
+
+    /// When the next sign-in goes idle or runs out.
+    fn next_idle(&self) -> Option<Instant> {
+        self.list.iter().map(Session::ends).min()
+    }
+
+    /// Takes these sign-ins out of the list.
+    fn take(&mut self, ids: &[String]) -> Vec<Session> {
+        let (gone, kept): (Vec<Session>, Vec<Session>) = std::mem::take(&mut self.list)
+            .into_iter()
+            .partition(|session| ids.contains(&session.id));
+        self.list = kept;
+        gone
     }
 }
 
@@ -359,12 +813,16 @@ async fn reap(accounts: std::sync::Weak<Accounts>) {
                 return;
             };
             let mut sessions = accounts.sessions();
-            match sessions.prune() {
+            let gone = sessions.prune();
+            let next = sessions.next_idle();
+            if next.is_none() {
+                sessions.reaping = false;
+            }
+            drop(sessions);
+            retire(gone);
+            match next {
                 Some(next) => next,
-                None => {
-                    sessions.reaping = false;
-                    return;
-                }
+                None => return,
             }
         };
         sleep_until(next).await;
@@ -382,20 +840,26 @@ fn new_session_id() -> Result<String, Refused> {
 
 async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep, Refused> {
     match ask {
-        Ask::Show => Ok(show(state).await),
+        Ask::Show => Ok(show(work, state).await),
         Ask::Answer(value) => {
             let SignIn::Open {
                 flow,
                 refused: refusals,
+                showing,
                 ..
             } = state
             else {
-                return Ok(show(state).await);
+                return Ok(show(work, state).await);
             };
             let refused = if value.chars().count() > MAX_ACCOUNT_ANSWER_CHARS {
                 Some(AccountFailure::WrongAnswer)
             } else {
-                match timeout(ANSWER_TIMEOUT, flow.answer(&value)).await {
+                let answered = if *showing == Showing::Pick {
+                    timeout(ANSWER_TIMEOUT, flow.pick(&value)).await
+                } else {
+                    timeout(ANSWER_TIMEOUT, flow.answer(&value)).await
+                };
+                match answered {
                     Ok(Ok(())) => None,
                     Ok(Err(reason)) => Some(reason),
                     Err(_) => Some(AccountFailure::Offline),
@@ -406,7 +870,7 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
                 if *refusals >= MAX_REFUSED_ANSWERS {
                     // Enough guesses: the sign-in is over.
                     let step = failed(reason);
-                    *state = SignIn::Ended(step.clone());
+                    end(state, step.clone(), None).await;
                     return Ok(step);
                 }
             }
@@ -422,7 +886,7 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
                 // The answer a choice was waiting for: go on with it.
                 return proceed(work, state).await;
             }
-            let mut step = show(state).await;
+            let mut step = show(work, state).await;
             if let (Some(reason), AccountStep::Ask { error, .. }) = (refused, &mut step) {
                 error.get_or_insert(reason);
             }
@@ -430,7 +894,7 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
         }
         Ask::Skip => {
             let SignIn::Open { flow, .. } = state else {
-                return Ok(show(state).await);
+                return Ok(show(work, state).await);
             };
             match timeout(ANSWER_TIMEOUT, flow.skip()).await {
                 Ok(Ok(())) => {}
@@ -439,7 +903,7 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
                 Ok(Err(_)) => return Err(Refused::NothingToSkip),
                 Err(_) => {
                     let step = failed(AccountFailure::Offline);
-                    *state = SignIn::Ended(step.clone());
+                    end(state, step.clone(), None).await;
                     return Ok(step);
                 }
             }
@@ -452,14 +916,15 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
             ) {
                 return proceed(work, state).await;
             }
-            Ok(show(state).await)
+            Ok(show(work, state).await)
         }
+        Ask::Wifi(wifi, checked) => give_wifi(work, state, wifi, checked).await,
         Ask::Add(things) => {
             let SignIn::Open {
                 offered, chosen, ..
             } = state
             else {
-                return Ok(show(state).await);
+                return Ok(show(work, state).await);
             };
             if things.is_empty() {
                 return Err(Refused::NothingChosen);
@@ -473,6 +938,113 @@ async fn answer(work: &Work, state: &mut SignIn, ask: Ask) -> Result<AccountStep
     }
 }
 
+/// A Wi-Fi password: exactly as typed, at most [`MAX_WIFI_PASSWORD_CHARS`],
+/// nothing invisible that a person cannot have meant.
+fn valid_password(password: &str) -> bool {
+    !password.is_empty()
+        && password.chars().count() <= MAX_WIFI_PASSWORD_CHARS
+        && !password.chars().any(char::is_control)
+}
+
+fn valid_network(network: &str) -> bool {
+    !network.is_empty()
+        && network.len() <= MAX_WIFI_NAME_BYTES
+        && !network.chars().any(char::is_control)
+}
+
+/// The home's Wi-Fi for the device: typed, or the one this phone typed
+/// earlier (only with its own check). The password is kept for this phone
+/// once the flow takes it, and never answered back.
+async fn give_wifi(
+    work: &Work,
+    state: &mut SignIn,
+    wifi: WifiAnswer,
+    checked: bool,
+) -> Result<AccountStep, Refused> {
+    let SignIn::Open {
+        flow,
+        showing,
+        pending,
+        used_kept,
+        wifi_failures,
+        ..
+    } = state
+    else {
+        return Ok(show(work, state).await);
+    };
+    if *showing != Showing::Wifi {
+        return Err(Refused::NotAsked);
+    }
+    let WifiAnswer {
+        network,
+        password,
+        remembered,
+    } = wifi;
+    if !valid_network(&network)
+        || password
+            .as_ref()
+            .is_some_and(|password| !valid_password(password.expose()))
+        || (remembered && password.is_some())
+    {
+        return Err(Refused::InvalidRequest);
+    }
+    if remembered {
+        // Only a phone's own check opens what it typed earlier (its app's
+        // header, which the page cannot set); the panel and other screens
+        // type it every time.
+        match &work.starter {
+            Starter::Phone(_) if checked => {}
+            Starter::Dev => {}
+            Starter::Phone(_) | Starter::Panel => return Err(Refused::NotConfirmed),
+        }
+    }
+    // A password given before that never reached the hand-over, and that
+    // the flow never said failed: it did not work either. Counted here,
+    // whatever the flow reports, so no flow can take more than
+    // MAX_WIFI_TRIES passwords.
+    let unfinished = pending.take().is_some() | used_kept.is_some();
+    if let Some(network) = used_kept.take() {
+        work.kept.forget(&work.starter, &network);
+    }
+    if unfinished {
+        *wifi_failures = wifi_failures.saturating_add(1);
+    }
+    if *wifi_failures >= MAX_WIFI_TRIES {
+        return Ok(too_many_joins(state).await);
+    }
+    let password = if remembered {
+        let kept = work
+            .kept
+            .take(&work.starter, &network)
+            .ok_or(Refused::NothingKept)?;
+        *used_kept = Some(network.clone());
+        *pending = None;
+        Some(kept)
+    } else {
+        *used_kept = None;
+        // Kept for the next device only once the device joined with it.
+        *pending = password.clone().map(|password| (network.clone(), password));
+        password
+    };
+    let credentials = WifiCredentials { network, password };
+    match timeout(ANSWER_TIMEOUT, flow.wifi(credentials)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) | Err(_) => {
+            // Handed to the flow, so perhaps sent: a failed join, and a
+            // kept password that did not work is forgotten.
+            *pending = None;
+            if let Some(network) = used_kept.take() {
+                work.kept.forget(&work.starter, &network);
+            }
+            *wifi_failures = wifi_failures.saturating_add(1);
+            if *wifi_failures >= MAX_WIFI_TRIES {
+                return Ok(too_many_joins(state).await);
+            }
+        }
+    }
+    Ok(show(work, state).await)
+}
+
 /// Goes on with what the person chose: asks what the sign-in still wants to
 /// know about it, else hands it over.
 async fn proceed(work: &Work, state: &mut SignIn) -> Result<AccountStep, Refused> {
@@ -482,20 +1054,20 @@ async fn proceed(work: &Work, state: &mut SignIn) -> Result<AccountStep, Refused
         ..
     } = state
     else {
-        return Ok(show(state).await);
+        return Ok(show(work, state).await);
     };
     let things = things.clone();
     match timeout(ANSWER_TIMEOUT, flow.more_to_ask(&things)).await {
-        Ok(Ok(true)) => return Ok(show(state).await),
+        Ok(Ok(true)) => return Ok(show(work, state).await),
         Ok(Ok(false)) => {}
         Ok(Err(reason)) => {
             let step = failed(reason);
-            *state = SignIn::Ended(step.clone());
+            end(state, step.clone(), None).await;
             return Ok(step);
         }
         Err(_) => {
             let step = failed(AccountFailure::Offline);
-            *state = SignIn::Ended(step.clone());
+            end(state, step.clone(), None).await;
             return Ok(step);
         }
     }
@@ -509,29 +1081,59 @@ async fn hand_over(
     state: &mut SignIn,
     things: &[String],
 ) -> Result<AccountStep, Refused> {
-    let SignIn::Open { flow, .. } = state else {
-        return Ok(show(state).await);
+    let SignIn::Open { flow, pending, .. } = state else {
+        return Ok(show(work, state).await);
     };
     // One sign-in at a time from here to the end.
     let _adding = work.adding.lock().await;
     if work.dropped() {
-        *state = SignIn::Ended(failed(AccountFailure::Gone));
+        let _ = timeout(CANCEL_TIMEOUT, flow.cancel()).await;
+        *state = SignIn::Ended(failed(AccountFailure::Gone), None, None);
         return Err(Refused::Gone);
     }
     let finished = timeout(FINISH_TIMEOUT, flow.finish(things)).await;
     // Dropped while the app's service was answering: add nothing.
     if work.dropped() {
-        *state = SignIn::Ended(failed(AccountFailure::Gone));
+        let _ = timeout(CANCEL_TIMEOUT, flow.cancel()).await;
+        *state = SignIn::Ended(failed(AccountFailure::Gone), None, None);
         return Err(Refused::Gone);
     }
+    let mut new_things = None;
     let step = match finished {
         Err(_) => failed(AccountFailure::Offline),
         Ok(Err(reason)) => failed(reason),
         Ok(Ok(devices)) if devices.is_empty() => failed(AccountFailure::NothingFound),
-        Ok(Ok(devices)) => match work.runtime.add_devices(devices).await {
-            Ok(added) => AccountStep::Done {
-                added: u32::try_from(added).unwrap_or(u32::MAX),
-            },
+        Ok(Ok(devices)) => match work.runtime.add_devices_named(devices).await {
+            Ok(added) => {
+                let added: Vec<AddedDevice> = added
+                    .into_iter()
+                    .map(|(asked, id)| AddedDevice { asked, id })
+                    .collect();
+                // Saved: what the flow must still do runs to its end in a
+                // task of its own, whatever happens to this session.
+                if !added.is_empty()
+                    && let Some((network, password)) = pending.take()
+                {
+                    // The device joined with what was typed and is in the
+                    // home now: kept for this phone's next device.
+                    work.kept.keep(&work.starter, &network, password);
+                }
+                if !added.is_empty()
+                    && let Ok(Some(left)) = timeout(ANSWER_TIMEOUT, flow.saved(&added)).await
+                {
+                    let mut after = work.after.lock().unwrap_or_else(PoisonError::into_inner);
+                    while after.try_join_next().is_some() {}
+                    after.spawn(async move {
+                        if timeout(AFTER_SAVING_LIMIT, left.run()).await.is_err() {
+                            tracing::warn!("work left after saving new devices ran out of time");
+                        }
+                    });
+                }
+                new_things = Some(added.iter().map(|device| device.id.to_string()).collect());
+                AccountStep::Done {
+                    added: u32::try_from(added.len()).unwrap_or(u32::MAX),
+                }
+            }
             Err(AddError::Store(error)) => {
                 tracing::error!("could not save the new devices: {error:#}");
                 failed(AccountFailure::SaveFailed)
@@ -546,8 +1148,17 @@ async fn hand_over(
             }
         },
     };
-    // Either way the sign-in is over: drop it and what it learned.
-    *state = SignIn::Ended(step.clone());
+    // Either way the sign-in is over: drop it and what it learned. Nothing
+    // saved: the flow is told first, to undo what it can.
+    if new_things.is_none() {
+        end(state, step.clone(), None).await;
+        return Ok(step);
+    }
+    *state = SignIn::Ended(
+        step.clone(),
+        new_things.filter(|ids: &Vec<String>| !ids.is_empty()),
+        None,
+    );
     Ok(step)
 }
 
@@ -555,12 +1166,39 @@ const fn failed(reason: AccountFailure) -> AccountStep {
     AccountStep::Failed { reason }
 }
 
-/// Asks the sign-in what to show now. A sign-in that failed is dropped.
-async fn show(state: &mut SignIn) -> AccountStep {
-    let (flow, offered) = match state {
-        SignIn::Open { flow, offered, .. } => (flow, offered),
-        SignIn::Ended(step) => return step.clone(),
+/// The panel's words for a step of something new the Hub owns.
+fn wifi_title() -> LocalizedText {
+    LocalizedText::new("Which Wi-Fi should it use?", "¿Qué wifi debe usar?")
+}
+
+/// Asks the sign-in what to show now. A sign-in that failed or stopped is
+/// dropped. A step of something new is kept in the sign-in (it goes out as
+/// `new_step`) and answered as a step today's panel shows: `working` with
+/// the same title while it goes on, `failed` when it stopped.
+async fn show(work: &Work, state: &mut SignIn) -> AccountStep {
+    let (flow, offered, showing, pending, used_kept, wifi_failures, new_step) = match state {
+        SignIn::Open {
+            flow,
+            offered,
+            showing,
+            pending,
+            used_kept,
+            wifi_failures,
+            new_step,
+            ..
+        } => (
+            flow,
+            offered,
+            showing,
+            pending,
+            used_kept,
+            wifi_failures,
+            new_step,
+        ),
+        SignIn::Ended(step, ..) => return step.clone(),
     };
+    *showing = Showing::Other;
+    *new_step = None;
     let step = match timeout(STEP_TIMEOUT, flow.step()).await {
         Ok(FlowStep::Ask {
             title,
@@ -601,11 +1239,107 @@ async fn show(state: &mut SignIn) -> AccountStep {
             AccountStep::Review { found }
         }
         Ok(FlowStep::Failed { reason }) => failed(reason),
+        Ok(FlowStep::Nearby { title, help }) => {
+            *new_step = Some(NewStep::Nearby {
+                title: title.clone(),
+                help,
+            });
+            AccountStep::Working { title }
+        }
+        Ok(FlowStep::Pick {
+            title,
+            help,
+            options,
+        }) => {
+            *showing = Showing::Pick;
+            *new_step = Some(NewStep::Pick {
+                title: title.clone(),
+                help,
+                options,
+            });
+            AccountStep::Working { title }
+        }
+        Ok(FlowStep::Wait {
+            title,
+            help,
+            now_after,
+            skip,
+        }) => {
+            *new_step = Some(NewStep::Wait {
+                title: title.clone(),
+                help,
+                now_after_ms: now_after
+                    .map(|wait| u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)),
+                skip,
+            });
+            AccountStep::Working { title }
+        }
+        Ok(FlowStep::Wifi { networks, error }) => {
+            *showing = Showing::Wifi;
+            if let Some(problem) = error {
+                // A join that failed: what was just typed is never kept,
+                // and a kept password that failed is forgotten (not when
+                // the device only hears that network faintly).
+                let tried = pending.take().is_some() | used_kept.is_some();
+                if let Some(network) = used_kept.take()
+                    && problem != WifiProblem::TooFar
+                {
+                    work.kept.forget(&work.starter, &network);
+                }
+                if tried {
+                    *wifi_failures = wifi_failures.saturating_add(1);
+                }
+            }
+            if *wifi_failures >= MAX_WIFI_TRIES {
+                // Each wrong password crossed the air in the clear: enough.
+                return too_many_joins(state).await;
+            }
+            let names: Vec<Option<String>> = networks
+                .iter()
+                .map(|network| network.name.clone())
+                .collect();
+            *new_step = Some(NewStep::Wifi {
+                remembered: work.kept.which(&work.starter, &names),
+                networks,
+                error,
+            });
+            AccountStep::Working {
+                title: wifi_title(),
+            }
+        }
+        Ok(FlowStep::Stopped { reason, help }) => {
+            let stopped = NewStep::Stopped { reason, help };
+            let step = failed(AccountFailure::Other);
+            end(state, step.clone(), Some(stopped)).await;
+            return step;
+        }
         Err(_) => failed(AccountFailure::Offline),
     };
     if matches!(step, AccountStep::Failed { .. }) {
-        *state = SignIn::Ended(step.clone());
+        end(state, step.clone(), None).await;
     }
+    step
+}
+
+/// Ends a sign-in that handed nothing over: its flow is told first
+/// ([`AccountFlow::cancel`], to undo what it can), then dropped with what
+/// it learned.
+async fn end(state: &mut SignIn, step: AccountStep, new_step: Option<NewStep>) {
+    if let SignIn::Open { flow, .. } = state {
+        let _ = timeout(CANCEL_TIMEOUT, flow.cancel()).await;
+    }
+    *state = SignIn::Ended(step, None, new_step);
+}
+
+/// Something new, stopped: the device could not join the Wi-Fi
+/// [`MAX_WIFI_TRIES`] times.
+async fn too_many_joins(state: &mut SignIn) -> AccountStep {
+    let stopped = NewStep::Stopped {
+        reason: AddProblem::WifiFailed,
+        help: Vec::new(),
+    };
+    let step = failed(AccountFailure::Other);
+    end(state, step.clone(), Some(stopped)).await;
     step
 }
 
@@ -624,6 +1358,10 @@ where
         .route("/api/v1/account-sessions/{id}/answer", post(give_answer))
         .route("/api/v1/account-sessions/{id}/skip", post(skip))
         .route("/api/v1/account-sessions/{id}/add", post(add))
+        .route(
+            "/api/v1/account-sessions/{id}/wifi",
+            post(give_wifi_route).route_layer(middleware::from_fn(home_only)),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn(admin_only))
         .with_state(accounts)
@@ -654,6 +1392,13 @@ impl IntoResponse for Refused {
             Self::NothingToSkip => refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing_to_skip"),
             Self::Busy => refuse(StatusCode::CONFLICT, "busy"),
             Self::Unavailable => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            Self::NotAtHome => refuse(StatusCode::FORBIDDEN, "not_at_home"),
+            Self::OneAtATime => refuse(StatusCode::CONFLICT, "one_at_a_time"),
+            Self::NotAsked => refuse(StatusCode::UNPROCESSABLE_ENTITY, "not_asked"),
+            Self::NothingKept => refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing_kept"),
+            Self::NotConfirmed => refuse(StatusCode::FORBIDDEN, "not_confirmed"),
+            Self::InvalidRequest => refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+            Self::UsePhone => refuse(StatusCode::FORBIDDEN, "use_a_phone"),
         }
     }
 }
@@ -683,42 +1428,94 @@ async fn list(State(accounts): State<Arc<Accounts>>) -> Response {
     (no_store(), Json(accounts.providers())).into_response()
 }
 
-async fn begin(State(accounts): State<Arc<Accounts>>, Path(provider): Path<String>) -> Response {
-    respond(accounts.begin(&provider).await)
+async fn begin(
+    State(accounts): State<Arc<Accounts>>,
+    Path(provider): Path<String>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    respond(accounts.begin(&provider, &identity).await)
 }
 
-async fn session(State(accounts): State<Arc<Accounts>>, Path(id): Path<String>) -> Response {
-    respond(accounts.ask(&id, Ask::Show).await)
+async fn session(
+    State(accounts): State<Arc<Accounts>>,
+    Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    respond(accounts.ask(&id, Ask::Show, &identity).await)
 }
 
 async fn give_answer(
     State(accounts): State<Arc<Accounts>>,
     Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
     body: Result<Json<AccountAnswer>, JsonRejection>,
 ) -> Response {
     let Ok(Json(AccountAnswer { value })) = body else {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
     };
-    respond(accounts.ask(&id, Ask::Answer(value)).await)
+    respond(accounts.ask(&id, Ask::Answer(value), &identity).await)
 }
 
-async fn skip(State(accounts): State<Arc<Accounts>>, Path(id): Path<String>) -> Response {
-    respond(accounts.ask(&id, Ask::Skip).await)
+async fn skip(
+    State(accounts): State<Arc<Accounts>>,
+    Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    respond(accounts.ask(&id, Ask::Skip, &identity).await)
 }
 
 async fn add(
     State(accounts): State<Arc<Accounts>>,
     Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
     body: Result<Json<AccountChoice>, JsonRejection>,
 ) -> Response {
     let Ok(Json(AccountChoice { things })) = body else {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
     };
-    respond(accounts.ask(&id, Ask::Add(things)).await)
+    respond(accounts.ask(&id, Ask::Add(things), &identity).await)
 }
 
-async fn cancel(State(accounts): State<Arc<Accounts>>, Path(id): Path<String>) -> StatusCode {
-    accounts.cancel(&id);
+/// The home's Wi-Fi for a new device. From away it is refused before the
+/// body is read ([`home_only`]); a phone's app must not send it from away
+/// at all, since by then it has crossed a relay (encrypted).
+async fn give_wifi_route(
+    State(accounts): State<Arc<Accounts>>,
+    Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    body: Result<Json<WifiAnswer>, JsonRejection>,
+) -> Response {
+    let Ok(Json(wifi)) = body else {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+    };
+    // The phone's own face or fingerprint check: set by its app's own code
+    // after the prompt, stripped by its proxy from anything the page sends.
+    let checked = matches!(identity.kind, IdentityKind::Phone { .. })
+        && headers
+            .get(CONFIRMED_BY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(Confirmation::from_header)
+            == Some(Confirmation::PhoneBiometrics);
+    respond(accounts.ask(&id, Ask::Wifi(wifi, checked), &identity).await)
+}
+
+/// Refuses a phone from away before anything of the request is read.
+async fn home_only(request: Request, next: Next) -> Response {
+    let away = request.extensions().get::<Identity>().is_some_and(away);
+    if away {
+        Refused::NotAtHome.into_response()
+    } else {
+        next.run(request).await
+    }
+}
+
+async fn cancel(
+    State(accounts): State<Arc<Accounts>>,
+    Path(id): Path<String>,
+    Extension(identity): Extension<Identity>,
+) -> StatusCode {
+    accounts.cancel(&id, &identity);
     StatusCode::NO_CONTENT
 }
 
@@ -778,6 +1575,8 @@ mod tests {
             ("GET", "/api/v1/account-sessions/x"),
             ("POST", "/api/v1/account-sessions/x/answer"),
             ("POST", "/api/v1/account-sessions/x/add"),
+            ("POST", "/api/v1/account-sessions/x/skip"),
+            ("POST", "/api/v1/account-sessions/x/wifi"),
             ("DELETE", "/api/v1/account-sessions/x"),
         ];
         for role in [Some(Role::Member), Some(Role::Guest), None] {
@@ -813,12 +1612,12 @@ mod tests {
         let accounts = accounts(&mut tasks);
         let mut ids = Vec::new();
         for _ in 0..=MAX_ACCOUNT_SESSIONS {
-            ids.push(accounts.begin("demo_app").await.unwrap().id);
+            ids.push(accounts.begin("demo_app", &Identity::DEV).await.unwrap().id);
             tokio::time::advance(Duration::from_secs(1)).await;
         }
         assert_eq!(accounts.sessions().list.len(), MAX_ACCOUNT_SESSIONS);
         assert_eq!(
-            accounts.ask(&ids[0], Ask::Show).await.err(),
+            accounts.ask(&ids[0], Ask::Show, &Identity::DEV).await.err(),
             Some(Refused::Gone),
             "the oldest made room"
         );
@@ -827,11 +1626,17 @@ mod tests {
         // Using one keeps it; the rest go idle and are dropped without
         // anyone asking for them.
         tokio::time::advance(IDLE - Duration::from_secs(30)).await;
-        accounts.ask(&ids[1], Ask::Show).await.unwrap();
+        accounts
+            .ask(&ids[1], Ask::Show, &Identity::DEV)
+            .await
+            .unwrap();
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::task::yield_now().await;
         assert_eq!(accounts.sessions().list.len(), 1);
-        accounts.ask(&ids[1], Ask::Show).await.unwrap();
+        accounts
+            .ask(&ids[1], Ask::Show, &Identity::DEV)
+            .await
+            .unwrap();
 
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -840,21 +1645,1029 @@ mod tests {
         assert!(!sessions.reaping);
     }
 
+    // -----------------------------------------------------------------------
+    // Something new
+    // -----------------------------------------------------------------------
+
+    use std::sync::atomic::AtomicUsize;
+
+    use vesta_core::account::{AfterSaving, FoundThing, SeenNetwork, Signal, WifiSecurity};
+    use vesta_core::pairing::{Phone, PhoneLink, PhoneRole};
+    use vesta_core::{DeviceConfig, EndpointType, LocalizedText};
+    use vesta_drivers::DemoNewThing;
+
+    use crate::memory_link::MemoryLink;
+
+    fn phone(id: &str, away: bool) -> Identity {
+        Identity {
+            kind: IdentityKind::Phone {
+                id: id.to_owned(),
+                away,
+            },
+            role: Role::Admin,
+        }
+    }
+
+    fn new_thing(accounts: &Accounts) {
+        accounts.set_demo_providers(vec![Arc::new(DemoNewThing::with_waits(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ))]);
+    }
+
+    fn answer_wifi(password: Option<&str>, remembered: bool) -> WifiAnswer {
+        WifiAnswer {
+            network: DemoNewThing::HOME_WIFI.to_owned(),
+            password: password.map(|password| WifiPassword::new(password.to_owned())),
+            remembered,
+        }
+    }
+
+    /// The Wi-Fi typed (`checked`: the phone's own check passed).
+    fn wifi(password: Option<&str>, remembered: bool, checked: bool) -> Ask {
+        Ask::Wifi(answer_wifi(password, remembered), checked)
+    }
+
+    /// Walks a session to the Wi-Fi step.
+    async fn to_wifi(accounts: &Arc<Accounts>, identity: &Identity) -> AccountSession {
+        let session = accounts.begin(DemoNewThing::ID, identity).await.unwrap();
+        assert!(matches!(session.step, AccountStep::Working { .. }));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let picked = accounts
+            .ask(&session.id, Ask::Show, identity)
+            .await
+            .unwrap();
+        let Some(NewStep::Pick { options, .. }) = picked.new_step else {
+            panic!("expected the choice: {:?}", picked.new_step);
+        };
+        assert!(
+            matches!(picked.step, AccountStep::Working { .. }),
+            "today's panel waits"
+        );
+        accounts
+            .ask(&session.id, Ask::Answer(options[0].id.clone()), identity)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        accounts
+            .ask(&session.id, Ask::Show, identity)
+            .await
+            .unwrap()
+    }
+
+    /// Walks a session from the Wi-Fi step to `done`.
+    async fn to_done(accounts: &Arc<Accounts>, id: &str, identity: &Identity) -> AccountSession {
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let review = accounts.ask(id, Ask::Show, identity).await.unwrap();
+        let AccountStep::Review { found } = review.step else {
+            panic!("expected the one it set up: {:?}", review.step);
+        };
+        accounts
+            .ask(id, Ask::Add(vec![found[0].id.clone()]), identity)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn something_new_is_walked_to_done_and_names_what_it_added() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let me = phone("phone-1", false);
+        let session = to_wifi(&accounts, &me).await;
+        let Some(NewStep::Wifi {
+            networks,
+            remembered,
+            error,
+        }) = &session.new_step
+        else {
+            panic!("expected the Wi-Fi: {:?}", session.new_step);
+        };
+        assert_eq!(networks.len(), 4);
+        assert_eq!((remembered, error), (&None, &None));
+        let id = session.id;
+
+        // A wrong password does not join, and is not kept.
+        let wrong = accounts
+            .ask(
+                &id,
+                wifi(Some(DemoNewThing::WRONG_PASSWORD), false, false),
+                &me,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            wrong.new_step,
+            Some(NewStep::Wifi {
+                error: Some(WifiProblem::CouldNotJoin),
+                remembered: None,
+                ..
+            })
+        ));
+        assert_eq!(accounts.kept.len(), 0, "the wrong one was never kept");
+        let joining = accounts
+            .ask(&id, wifi(Some(" right password "), false, false), &me)
+            .await
+            .unwrap();
+        assert!(matches!(joining.step, AccountStep::Working { .. }));
+        assert_eq!(joining.new_step, None);
+        // No longer the Wi-Fi step: another answer for it is refused.
+        assert_eq!(
+            accounts
+                .ask(&id, wifi(Some("again"), false, false), &me)
+                .await
+                .err(),
+            Some(Refused::NotAsked)
+        );
+        let done = to_done(&accounts, &id, &me).await;
+        assert_eq!(done.step, AccountStep::Done { added: 1 });
+        assert_eq!(done.new_things, Some(vec!["demo_light".to_owned()]));
+        assert_eq!(
+            accounts.ask(&id, Ask::Show, &me).await.unwrap().new_things,
+            Some(vec!["demo_light".to_owned()])
+        );
+        assert_eq!(accounts.kept.len(), 1, "kept once it joined with it");
+
+        // The next device: offered again to this phone, used only with its
+        // own check (its app's header, never the page's body).
+        let next = to_wifi(&accounts, &me).await;
+        assert!(matches!(
+            &next.new_step,
+            Some(NewStep::Wifi { remembered: Some(network), .. }) if network == DemoNewThing::HOME_WIFI
+        ));
+        assert_eq!(
+            accounts
+                .ask(&next.id, wifi(None, true, false), &me)
+                .await
+                .err(),
+            Some(Refused::NotConfirmed)
+        );
+        // A password and "the one kept" at once: which one is meant?
+        assert_eq!(
+            accounts
+                .ask(&next.id, wifi(Some("x"), true, true), &me)
+                .await
+                .err(),
+            Some(Refused::InvalidRequest)
+        );
+        let used = accounts
+            .ask(&next.id, wifi(None, true, true), &me)
+            .await
+            .unwrap();
+        assert!(
+            matches!(used.step, AccountStep::Working { .. }),
+            "{:?}",
+            used.step
+        );
+        assert_eq!(used.new_step, None, "joining");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_password_is_for_its_phone_and_an_hour() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let one = phone("phone-1", false);
+        let first = to_wifi(&accounts, &one).await;
+        accounts
+            .ask(&first.id, wifi(Some("right password"), false, false), &one)
+            .await
+            .unwrap();
+        to_done(&accounts, &first.id, &one).await;
+        assert_eq!(accounts.kept.len(), 1);
+
+        // Another phone: nothing kept for it, nothing offered.
+        let two = phone("phone-2", false);
+        let other = to_wifi(&accounts, &two).await;
+        assert!(matches!(
+            other.new_step,
+            Some(NewStep::Wifi {
+                remembered: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            accounts
+                .ask(&other.id, wifi(None, true, true), &two)
+                .await
+                .err(),
+            Some(Refused::NothingKept)
+        );
+        accounts.cancel(&other.id, &two);
+
+        // An hour after its last use it is gone, by a timer, even if nobody
+        // asks.
+        tokio::time::advance(KEEP_WIFI + Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(accounts.kept.len(), 0, "wiped on time");
+        let later = to_wifi(&accounts, &one).await;
+        assert!(matches!(
+            later.new_step,
+            Some(NewStep::Wifi {
+                remembered: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            accounts
+                .ask(&later.id, wifi(None, true, true), &one)
+                .await
+                .err(),
+            Some(Refused::NothingKept)
+        );
+
+        // The panel and other screens type it every time: never kept.
+        let kept = Arc::new(Kept::default());
+        kept.keep(
+            &Starter::Panel,
+            "Home Wi-Fi",
+            WifiPassword::new("x".to_owned()),
+        );
+        assert_eq!(kept.len(), 0);
+        assert_eq!(
+            kept.which(&Starter::Panel, &[Some("Home Wi-Fi".to_owned())]),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_failed_joins_stop_it_and_nothing_is_kept() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let me = phone("phone-1", false);
+        let session = to_wifi(&accounts, &me).await;
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(
+                accounts
+                    .ask(
+                        &session.id,
+                        wifi(Some(DemoNewThing::WRONG_PASSWORD), false, false),
+                        &me,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let last = last.unwrap();
+        assert!(matches!(
+            last.new_step,
+            Some(NewStep::Stopped {
+                reason: AddProblem::WifiFailed,
+                ..
+            })
+        ));
+        assert_eq!(accounts.kept.len(), 0, "a wrong one is never kept");
+        let next = to_wifi(&accounts, &me).await;
+        assert!(matches!(
+            next.new_step,
+            Some(NewStep::Wifi {
+                remembered: None,
+                ..
+            })
+        ));
+    }
+
+    /// A device that says it is joining, then (if it `reports`) that it
+    /// could not, and never gives up by itself. Counts the passwords it was
+    /// given and whether it was told it ended.
+    #[derive(Default)]
+    struct NeverJoins {
+        reports: bool,
+        begin_wait: Duration,
+        panics: bool,
+        given: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+    }
+
+    impl NeverJoins {
+        fn reporting() -> Self {
+            Self {
+                reports: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    struct NeverJoinsFlow {
+        reports: bool,
+        panics: bool,
+        given: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        joining: bool,
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountProvider for NeverJoins {
+        fn info(&self) -> AccountProviderInfo {
+            AccountProviderInfo {
+                id: "never_joins".to_owned(),
+                name: "Never joins".to_owned(),
+                summary: LocalizedText::new("Test", "Prueba"),
+                way: Some(AddWay::NewNearby),
+            }
+        }
+
+        async fn begin(
+            &self,
+            _existing: Vec<DeviceConfig>,
+        ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+            tokio::time::sleep(self.begin_wait).await;
+            Ok(Box::new(NeverJoinsFlow {
+                reports: self.reports,
+                panics: self.panics,
+                given: Arc::clone(&self.given),
+                cancelled: Arc::clone(&self.cancelled),
+                joining: false,
+            }))
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountFlow for NeverJoinsFlow {
+        async fn step(&mut self) -> FlowStep {
+            assert!(!self.panics, "a flow with a bug");
+            if std::mem::take(&mut self.joining) {
+                return FlowStep::Working {
+                    title: LocalizedText::new("Joining", "Conectando"),
+                };
+            }
+            FlowStep::Wifi {
+                networks: vec![SeenNetwork {
+                    name: Some(DemoNewThing::HOME_WIFI.to_owned()),
+                    signal: Signal::Good,
+                    security: WifiSecurity::Protected,
+                }],
+                error: (self.reports && self.given.load(Ordering::SeqCst) > 0)
+                    .then_some(WifiProblem::CouldNotJoin),
+            }
+        }
+
+        async fn answer(&mut self, _value: &str) -> Result<(), AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+
+        async fn wifi(&mut self, _credentials: WifiCredentials) -> Result<(), AccountFailure> {
+            self.given.fetch_add(1, Ordering::SeqCst);
+            self.joining = true;
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            _chosen: &[String],
+        ) -> Result<Vec<DeviceConfig>, AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+
+        async fn cancel(&mut self) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hub_stops_a_flow_after_three_failed_joins() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        let provider = NeverJoins::reporting();
+        let (given, cancelled) = (Arc::clone(&provider.given), Arc::clone(&provider.cancelled));
+        accounts.set_demo_providers(vec![Arc::new(provider)]);
+        let me = phone("phone-1", false);
+        let session = accounts.begin("never_joins", &me).await.unwrap();
+        for attempt in 1..=3 {
+            let joining = accounts
+                .ask(
+                    &session.id,
+                    wifi(Some(&format!("try {attempt}")), false, false),
+                    &me,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(joining.step, AccountStep::Working { .. }));
+            assert_eq!(accounts.kept.len(), 0, "joining proves nothing yet");
+            let step = accounts.ask(&session.id, Ask::Show, &me).await.unwrap();
+            if attempt < 3 {
+                assert!(matches!(step.new_step, Some(NewStep::Wifi { .. })));
+            } else {
+                assert!(matches!(
+                    step.new_step,
+                    Some(NewStep::Stopped {
+                        reason: AddProblem::WifiFailed,
+                        ..
+                    })
+                ));
+            }
+        }
+        // Ended: another password reaches nothing, the answer says how it
+        // ended.
+        let after = accounts
+            .ask(&session.id, wifi(Some("fourth"), false, false), &me)
+            .await
+            .unwrap();
+        assert!(matches!(
+            after.new_step,
+            Some(NewStep::Stopped {
+                reason: AddProblem::WifiFailed,
+                ..
+            })
+        ));
+        assert_eq!(accounts.kept.len(), 0);
+        assert_eq!(given.load(Ordering::SeqCst), 3);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1, "the flow was told");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_never_says_a_join_failed_gets_three_passwords_all_the_same() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        let provider = NeverJoins::default();
+        let (given, cancelled) = (Arc::clone(&provider.given), Arc::clone(&provider.cancelled));
+        accounts.set_demo_providers(vec![Arc::new(provider)]);
+        let me = phone("phone-1", false);
+        let session = accounts.begin("never_joins", &me).await.unwrap();
+        let mut last = None;
+        for attempt in 1..=4 {
+            last = Some(
+                accounts
+                    .ask(
+                        &session.id,
+                        wifi(Some(&format!("try {attempt}")), false, false),
+                        &me,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            // Joining, then the Wi-Fi again with no word of a failure.
+            let again = accounts.ask(&session.id, Ask::Show, &me).await.unwrap();
+            if attempt < 4 {
+                assert!(matches!(
+                    again.new_step,
+                    Some(NewStep::Wifi { error: None, .. })
+                ));
+            }
+        }
+        assert!(matches!(
+            last.unwrap().new_step,
+            Some(NewStep::Stopped {
+                reason: AddProblem::WifiFailed,
+                ..
+            })
+        ));
+        assert_eq!(
+            given.load(Ordering::SeqCst),
+            3,
+            "the fourth never reached it"
+        );
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(accounts.kept.len(), 0);
+    }
+
+    #[test]
+    fn a_kept_password_runs_out_on_either_clock() {
+        let (now, now_at) = (Instant::now(), std::time::SystemTime::now());
+        let kept = |used_at| KeptWifi {
+            starter: Starter::Dev,
+            network: "Home Wi-Fi".to_owned(),
+            password: WifiPassword::new("x".to_owned()),
+            used: now,
+            used_at,
+        };
+        let fresh = kept(now_at);
+        assert!(fresh.alive(now, now_at));
+        assert!(!fresh.alive(now + KEEP_WIFI, now_at), "the monotonic hour");
+        // The machine slept: its monotonic clock stood still, the wall's
+        // did not.
+        assert!(!fresh.alive(now, now_at + KEEP_WIFI));
+        let slept = kept(now_at.checked_sub(KEEP_WIFI * 2).unwrap());
+        assert!(!slept.alive(now, now_at));
+        // A wall clock set back proves nothing either way: the monotonic
+        // one decides.
+        assert!(fresh.alive(now, now_at.checked_sub(Duration::from_secs(60)).unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_with_a_bug_ends_and_frees_the_slot() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        accounts.set_demo_providers(vec![Arc::new(NeverJoins {
+            panics: true,
+            ..NeverJoins::default()
+        })]);
+        assert_eq!(
+            accounts
+                .begin("never_joins", &phone("phone-1", false))
+                .await
+                .err(),
+            Some(Refused::Unavailable)
+        );
+        accounts.set_demo_providers(vec![Arc::new(NeverJoins::default())]);
+        accounts
+            .begin("never_joins", &phone("phone-2", false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_removed_from_the_home_frees_the_slot_it_held() {
+        let mut tasks = JoinSet::new();
+        let admin = |id: &str| Phone {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            role: PhoneRole::Admin,
+            added_at: vesta_core::Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            last_seen_at: None,
+            connected: true,
+            invited_by: None,
+            let_in_by: None,
+        };
+        let link = MemoryLink::with_phones(vec![admin("phone-1"), admin("phone-2")]);
+        let options = HubOptions {
+            phone_link: Some(Arc::new(link.clone())),
+            ..HubOptions::default()
+        };
+        let runtime = Runtime::start(
+            &HubConfig::from_json(HOME).unwrap(),
+            &Registry::builtin(),
+            &options,
+            &mut tasks,
+        );
+        let accounts = Arc::new(Accounts::new(runtime));
+        new_thing(&accounts);
+        accounts
+            .begin(DemoNewThing::ID, &phone("phone-1", false))
+            .await
+            .unwrap();
+        let two = phone("phone-2", false);
+        assert_eq!(
+            accounts.begin(DemoNewThing::ID, &two).await.err(),
+            Some(Refused::OneAtATime)
+        );
+        link.remove_phone("phone-1").await.unwrap();
+        accounts.begin(DemoNewThing::ID, &two).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn something_new_is_at_home_only_for_its_starter_and_one_at_a_time() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let (one, two) = (phone("phone-1", false), phone("phone-2", false));
+        assert_eq!(
+            accounts
+                .begin(DemoNewThing::ID, &phone("phone-1", true))
+                .await
+                .err(),
+            Some(Refused::NotAtHome)
+        );
+        assert_eq!(
+            accounts
+                .begin(DemoNewThing::ID, &Identity::LOCAL_PANEL)
+                .await
+                .err(),
+            Some(Refused::UsePhone),
+            "the panel starts none"
+        );
+        let first = accounts.begin(DemoNewThing::ID, &one).await.unwrap();
+        // The same phone, from away: refused; another caller holding its
+        // id: as if it did not exist.
+        assert_eq!(
+            accounts
+                .ask(&first.id, Ask::Show, &phone("phone-1", true))
+                .await
+                .err(),
+            Some(Refused::NotAtHome)
+        );
+        for other in [&two, &Identity::LOCAL_PANEL, &Identity::DEV] {
+            assert_eq!(
+                accounts.ask(&first.id, Ask::Show, other).await.err(),
+                Some(Refused::Gone)
+            );
+            accounts.cancel(&first.id, other);
+        }
+        accounts.ask(&first.id, Ask::Show, &one).await.unwrap();
+
+        assert_eq!(
+            accounts.begin(DemoNewThing::ID, &two).await.err(),
+            Some(Refused::OneAtATime)
+        );
+        // Room made for other sign-ins never pushes it out.
+        accounts.set_demo_providers(vec![
+            Arc::new(DemoNewThing::with_waits(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )),
+            Arc::new(vesta_drivers::DemoApp::new()),
+        ]);
+        for _ in 0..MAX_ACCOUNT_SESSIONS {
+            accounts.begin("demo_app", &two).await.unwrap();
+        }
+        accounts.ask(&first.id, Ask::Show, &one).await.unwrap();
+        assert_eq!(
+            accounts.begin(DemoNewThing::ID, &two).await.err(),
+            Some(Refused::OneAtATime)
+        );
+        // The same phone starting again replaces its own.
+        let again = accounts.begin(DemoNewThing::ID, &one).await.unwrap();
+        assert_eq!(
+            accounts.ask(&first.id, Ask::Show, &one).await.err(),
+            Some(Refused::Gone)
+        );
+        // Kept looking at for longer than a device waits: it runs out.
+        for _ in 0..21 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let _ = accounts.ask(&again.id, Ask::Show, &one).await;
+        }
+        assert_eq!(
+            accounts.ask(&again.id, Ask::Show, &one).await.err(),
+            Some(Refused::Gone)
+        );
+        accounts.begin(DemoNewThing::ID, &two).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_phones_starting_at_once_get_one_slot() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        // Its service takes a moment to answer: both would find the slot
+        // free if nothing kept the second waiting.
+        accounts.set_demo_providers(vec![Arc::new(NeverJoins {
+            begin_wait: Duration::from_secs(1),
+            ..NeverJoins::default()
+        })]);
+        let (one, two) = (phone("phone-1", false), phone("phone-2", false));
+        let (a, b) = tokio::join!(
+            accounts.begin("never_joins", &one),
+            accounts.begin("never_joins", &two)
+        );
+        assert_eq!(
+            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "{:?} {:?}",
+            a.err(),
+            b.err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_one_blocks_nobody() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let one = phone("phone-1", false);
+        let session = accounts.begin(DemoNewThing::ID, &one).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        accounts.ask(&session.id, Ask::Show, &one).await.unwrap();
+        let stopped = accounts
+            .ask(&session.id, Ask::Answer("demo_new_plug".to_owned()), &one)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stopped.new_step,
+            Some(NewStep::Stopped {
+                reason: AddProblem::AlreadySetUp,
+                ..
+            })
+        ));
+        assert!(
+            matches!(stopped.step, AccountStep::Failed { .. }),
+            "today's panel says it failed"
+        );
+        accounts
+            .begin(DemoNewThing::ID, &phone("phone-2", false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_wifi_from_away_is_refused_before_its_body_is_read() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let router: Router = routes(Arc::clone(&accounts)).layer(Extension(phone("phone-1", true)));
+        // A body that never ends: answered at once all the same.
+        let (_sender, body) =
+            tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+        let stream = tokio_stream_from(body);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/account-sessions/x/wifi")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), router.oneshot(request))
+            .await
+            .expect("answered without reading the body")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A stream of a channel's items (no extra crate for it).
+    fn tokio_stream_from(
+        mut receiver: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+        futures_util::stream::poll_fn(move |cx| receiver.poll_recv(cx))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wifi_password_is_in_no_answer_and_no_log() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        new_thing(&accounts);
+        let me = phone("phone-1", false);
+        let session = to_wifi(&accounts, &me).await;
+        let mut answers = vec![
+            accounts
+                .ask(&session.id, wifi(Some("hunter2-SECRET"), false, false), &me)
+                .await
+                .unwrap(),
+        ];
+        answers.push(to_done(&accounts, &session.id, &me).await);
+        let next = to_wifi(&accounts, &me).await;
+        answers.push(next.clone());
+        answers.push(
+            accounts
+                .ask(&next.id, wifi(None, true, true), &me)
+                .await
+                .unwrap(),
+        );
+        for answer in &answers {
+            let json = serde_json::to_string(answer).unwrap();
+            assert!(!json.contains("SECRET"), "{json}");
+        }
+        let typed = answer_wifi(Some("hunter2-SECRET"), false);
+        assert!(!format!("{typed:?}").contains("SECRET"));
+        let log = String::from_utf8(
+            captured
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+        .unwrap();
+        assert!(!log.contains("SECRET"), "{log}");
+        // Taken exactly as typed, within its limits.
+        assert!(valid_password(" spaces count "));
+        assert!(!valid_password(""));
+        assert!(!valid_password(&"x".repeat(65)));
+        assert!(!valid_password("tab\there"));
+        assert!(!valid_network(&"n".repeat(33)));
+    }
+
+    /// A provider whose flow hands over one simulated light at once,
+    /// leaves work after saving, and says when it is told it was dropped.
+    struct Leaves {
+        after: Arc<tokio::sync::Notify>,
+        finished: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        /// `finish` waits for this, when set; `finishing` counts its starts.
+        hold: Option<Arc<tokio::sync::Notify>>,
+        finishing: Arc<AtomicUsize>,
+    }
+
+    struct LeavesFlow {
+        after: Arc<tokio::sync::Notify>,
+        finished: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        hold: Option<Arc<tokio::sync::Notify>>,
+        finishing: Arc<AtomicUsize>,
+    }
+
+    struct Left {
+        after: Arc<tokio::sync::Notify>,
+        finished: Arc<AtomicUsize>,
+    }
+
+    #[vesta_core::async_trait]
+    impl AfterSaving for Left {
+        async fn run(self: Box<Self>) {
+            self.after.notified().await;
+            self.finished.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountProvider for Leaves {
+        fn info(&self) -> AccountProviderInfo {
+            AccountProviderInfo {
+                id: "leaves".to_owned(),
+                name: "Leaves".to_owned(),
+                summary: LocalizedText::new("Test", "Prueba"),
+                way: Some(AddWay::OnNetwork),
+            }
+        }
+
+        async fn begin(
+            &self,
+            _existing: Vec<DeviceConfig>,
+        ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+            Ok(Box::new(LeavesFlow {
+                after: Arc::clone(&self.after),
+                finished: Arc::clone(&self.finished),
+                cancelled: Arc::clone(&self.cancelled),
+                hold: self.hold.clone(),
+                finishing: Arc::clone(&self.finishing),
+            }))
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountFlow for LeavesFlow {
+        async fn step(&mut self) -> FlowStep {
+            FlowStep::Review {
+                found: vec![FoundThing {
+                    id: "lamp".to_owned(),
+                    name: "Lamp".to_owned(),
+                    kind: EndpointType::Light,
+                    status: FoundStatus::Ready,
+                    note: None,
+                }],
+            }
+        }
+
+        async fn answer(&mut self, _value: &str) -> Result<(), AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+
+        async fn finish(
+            &mut self,
+            _chosen: &[String],
+        ) -> Result<Vec<DeviceConfig>, AccountFailure> {
+            self.finishing.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = &self.hold {
+                hold.notified().await;
+            }
+            Ok(vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "lamp", "name": "Lamp", "driver": "sim",
+                    "config": { "model": "light", "seed": 42 }
+                }))
+                .unwrap(),
+            ])
+        }
+
+        async fn saved(&mut self, added: &[AddedDevice]) -> Option<Box<dyn AfterSaving>> {
+            assert_eq!(added.len(), 1);
+            Some(Box::new(Left {
+                after: Arc::clone(&self.after),
+                finished: Arc::clone(&self.finished),
+            }))
+        }
+
+        async fn cancel(&mut self) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn until(count: &AtomicUsize, wanted: usize) -> usize {
+        for _ in 0..200 {
+            if count.load(Ordering::SeqCst) >= wanted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        count.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn work_after_saving_outlives_its_session_and_a_dropped_flow_is_told() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        let leaves = Leaves {
+            after: Arc::new(tokio::sync::Notify::new()),
+            finished: Arc::new(AtomicUsize::new(0)),
+            cancelled: Arc::new(AtomicUsize::new(0)),
+            hold: None,
+            finishing: Arc::new(AtomicUsize::new(0)),
+        };
+        let (after, finished, cancelled) = (
+            Arc::clone(&leaves.after),
+            Arc::clone(&leaves.finished),
+            Arc::clone(&leaves.cancelled),
+        );
+        accounts.set_demo_providers(vec![Arc::new(leaves)]);
+        let me = Identity::DEV;
+        let session = accounts.begin("leaves", &me).await.unwrap();
+        let done = accounts
+            .ask(&session.id, Ask::Add(vec!["lamp".to_owned()]), &me)
+            .await
+            .unwrap();
+        assert_eq!(done.step, AccountStep::Done { added: 1 });
+        // The session goes at once; the work it left still finishes, and
+        // a flow that handed its devices over is not told it was dropped.
+        accounts.cancel(&session.id, &me);
+        after.notify_one();
+        assert_eq!(until(&finished, 1).await, 1);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+
+        // A flow dropped before it handed anything over is told: cancelled,
+        // and pushed out to make room for newer ones.
+        let open = accounts.begin("leaves", &me).await.unwrap();
+        accounts.cancel(&open.id, &me);
+        assert_eq!(until(&cancelled, 1).await, 1);
+        assert_eq!(
+            accounts.ask(&open.id, Ask::Show, &me).await.err(),
+            Some(Refused::Gone)
+        );
+        for _ in 0..=MAX_ACCOUNT_SESSIONS {
+            accounts.begin("leaves", &me).await.unwrap();
+        }
+        assert_eq!(until(&cancelled, 2).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_session_dropped_while_handing_over_adds_nothing_and_is_told() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let leaves = Leaves {
+            after: Arc::new(tokio::sync::Notify::new()),
+            finished: Arc::new(AtomicUsize::new(0)),
+            cancelled: Arc::new(AtomicUsize::new(0)),
+            hold: Some(Arc::clone(&hold)),
+            finishing: Arc::new(AtomicUsize::new(0)),
+        };
+        let (finishing, cancelled) = (Arc::clone(&leaves.finishing), Arc::clone(&leaves.cancelled));
+        accounts.set_demo_providers(vec![Arc::new(leaves)]);
+        let me = Identity::DEV;
+        let session = accounts.begin("leaves", &me).await.unwrap();
+        let adding = {
+            let (accounts, id) = (Arc::clone(&accounts), session.id.clone());
+            tokio::spawn(async move {
+                accounts
+                    .ask(&id, Ask::Add(vec!["lamp".to_owned()]), &Identity::DEV)
+                    .await
+            })
+        };
+        assert_eq!(
+            until(&finishing, 1).await,
+            1,
+            "the app's service is answering"
+        );
+        accounts.cancel(&session.id, &me);
+        hold.notify_one();
+        assert_eq!(adding.await.unwrap().err(), Some(Refused::Gone));
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1, "told once");
+        assert!(
+            accounts
+                .runtime
+                .device_configs()
+                .iter()
+                .all(|device| device.id.as_str() != "lamp"),
+            "nothing added"
+        );
+    }
+
     #[tokio::test]
     async fn cancelling_drops_the_sign_in() {
         let mut tasks = JoinSet::new();
         let accounts = accounts(&mut tasks);
-        let id = accounts.begin("demo_app").await.unwrap().id;
+        let id = accounts.begin("demo_app", &Identity::DEV).await.unwrap().id;
         let state = Arc::downgrade(&accounts.sessions().list[0].state);
-        accounts.cancel(&id);
-        accounts.cancel("unknown");
+        accounts.cancel(&id, &Identity::DEV);
+        accounts.cancel("unknown", &Identity::DEV);
+        for _ in 0..100 {
+            if state.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(state.upgrade().is_none(), "the sign-in itself is gone");
         assert_eq!(
-            accounts.ask(&id, Ask::Show).await.err(),
+            accounts.ask(&id, Ask::Show, &Identity::DEV).await.err(),
             Some(Refused::Gone)
         );
         assert_eq!(
-            accounts.begin("nope").await.err(),
+            accounts.begin("nope", &Identity::DEV).await.err(),
             Some(Refused::UnknownProvider)
         );
     }

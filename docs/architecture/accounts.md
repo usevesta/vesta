@@ -57,6 +57,14 @@ nothing). `add` then answers with that `ask` instead of `done`. Once it is answe
 when it offers that, the Hub asks the flow again and hands the choice over. Nothing is added
 before that; cancelling or leaving it idle adds nothing.
 
+## Something new
+The same seam adds a device out of its box ([`new-devices.md`](new-devices.md); built so far: the contract and a made-up provider, "Demo device", in `vesta-hubd --dev`):
+- **`way`** on each provider says how it adds things: `account` (absent), `on_network` (Shelly's search, V2C), `new_nearby`, and for Matter later `code` and `shared`. `new_nearby`, `code` and `shared` are started, and answered, only for the caller that started them (anyone else gets `404 gone`, as for an id that does not exist), only on the home network (`403 not_at_home` from away on every request of the session but cancelling it), and not by the panel (`403 use_a_phone`: it has no radio). One `new_nearby` at a time per home (`409 one_at_a_time`; the same caller starting again replaces its own, and one left by a phone that was removed or is no longer an admin frees the slot); it is never pushed out to make room for other sign-ins (with no room, `409 busy`), and lasts at most 20 minutes, used or not.
+- **`new_step`** on the session: a step only something new has (`nearby`, `pick`, `wait`, `wifi`, `stopped`), while `step` is one today's panel already shows (`working` with the same title; `failed` when it stopped). A `pick` is answered with `POST …/answer` (the option's id), a `wait` goes on by itself or with `POST …/skip`, a `wifi` with `POST …/wifi`.
+- **The Wi-Fi is the Hub's**: the password a phone typed is kept in memory only, for that phone, once the device it was typed for is in the home (a "joining" step proves nothing), for an hour after its last use on either clock (the monotonic one stops while the machine sleeps; a sweep each minute drops what ran out); never for the panel or another screen, which type it every time. It is reused only when the phone's app sends `remembered` itself after its own face or fingerprint check, with the `vesta-confirmed-by` header its own code sets and the page cannot (as for sensitive commands). A kept password that fails to join is forgotten. The Hub counts the passwords a flow takes, whatever the flow reports: one that failed, or that was followed by another before the device was saved, counts, and three end the flow (`stopped`, `wifi_failed`), since each wrong password crosses the air in the clear. Never in an answer or a log: `WifiPassword` is redacted, read straight from the request and zeroed when dropped (the request's raw bytes in the HTTP layer are not: best effort). A flow the Hub ends (too many answers or passwords, a step that failed or timed out, a crash) is told first (`cancel`), as one that is dropped.
+- **`new_things`** on the session, once it is done: the ids of what it added, for their names and rooms.
+- **The seam** adds `pick`, `wifi`, `attach_radio`/`radio_gone` (a radio lent by a phone, step 3), `saved` (work the Hub runs in a task of its own once the devices are saved, whatever happens to the session) and `cancel` (told before a flow that handed nothing over is dropped), all with defaults, and `AccountProvider::radio_filter`.
+
 ## The flow
 
 ```
@@ -87,6 +95,7 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `POST /api/v1/account-sessions/{id}/answer` | `{ "value": "…" }` | `AccountSession`: the next step, or the same `ask` with `error` if refused · `404 gone` |
 | `POST /api/v1/account-sessions/{id}/skip` | — | `AccountSession`: the next step, without an answer to an `ask` that offers it (`input.skip`; `AccountFlow::skip`) · `422 nothing_to_skip` · `404 gone` |
 | `POST /api/v1/account-sessions/{id}/add` | `{ "things": ["…"] }` | `AccountSession`: `done { added }` or `failed { reason }`, or an `ask` about what was chosen · `404 gone` |
+| `POST /api/v1/account-sessions/{id}/wifi` | `WifiAnswer` | Something new only: the home's Wi-Fi for the device ([above](#something-new)) · `403 not_at_home` (before the body is read), `not_confirmed` · `422 not_asked`, `nothing_kept`, `invalid_request` (also a password with `remembered`) |
 | `DELETE /api/v1/account-sessions/{id}` | — | `204`, also for an id that names nothing |
 
 | Refusal | When |
@@ -100,6 +109,9 @@ All under the Hub's local endpoint, behind its session layer. Answers are JSON w
 | `422 unknown_thing` | `add` with an id the last `review` did not offer as `ready`. |
 | `422 nothing_to_skip` | `skip` while the step offers no way to go on without an answer. |
 | `503 unavailable` | The Hub could not make a session id or run the request. |
+| `403 not_at_home` | Something new (`new_nearby`, `code`, `shared`), or any request of its session, asked by a phone from away. |
+| `403 use_a_phone` | Something new started by the panel itself. |
+| `409 one_at_a_time` | Another caller is already adding something new. |
 
 After any refusal the sign-in is as it was. A refused *answer* is not a refusal of the request:
 it comes back as `200` with the `ask` step and its `error`.
