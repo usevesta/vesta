@@ -131,6 +131,8 @@ pub struct Added {
     pub verified: bool,
     pub vendor_id: u16,
     pub product_id: u16,
+    /// The maker's name for the product, cleaned; `None` if it sent none.
+    pub product_name: Option<String>,
 }
 
 /// Why a device was not added.
@@ -190,6 +192,15 @@ async fn commission_over<C: Crypto>(
     // 2. Who it says it is.
     let vendor_id = on_pase()?.basic_information().vendor_id_read(0).await?;
     let product_id = on_pase()?.basic_information().product_id_read(0).await?;
+    // Its maker's name for it, as a first name the household then changes;
+    // whatever the device sends is cleaned (`clean_name`).
+    let product_name = on_pase()?
+        .basic_information()
+        .product_name_read_with(0, |name| name.ok().map(clean_name))
+        .await
+        .ok()
+        .flatten()
+        .flatten();
 
     // 3. The fail-safe.
     arm(ctx, pase, FAIL_SAFE_SECS).await?;
@@ -373,6 +384,7 @@ async fn commission_over<C: Crypto>(
         verified: genuine.is_some(),
         vendor_id,
         product_id,
+        product_name,
     })
 }
 
@@ -435,6 +447,23 @@ fn expire<C: Crypto>(ctx: &Ctx<'_, C>, pase: u32) {
     ctx.matter.with_state(|state| {
         state.sessions.remove_where(|session| session.id() == pase);
     });
+}
+
+/// A name a device sent: printable characters only, spaces collapsed, at
+/// most 32 characters (Basic Information's own limit); `None` if nothing is
+/// left.
+pub(crate) fn clean_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(32)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn tlv_error(error: impl std::fmt::Debug) -> NotAdded {

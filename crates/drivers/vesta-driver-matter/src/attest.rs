@@ -607,7 +607,7 @@ mod tests {
 
     use super::*;
 
-    const TEST_PAA: &[u8] = include_bytes!("../tests/support/data/Chip-Test-PAA-FFF1-Cert.der");
+    const TEST_PAA: &[u8] = include_bytes!("testing/data/Chip-Test-PAA-FFF1-Cert.der");
     /// The test device's Basic Information.
     const VID: u16 = 0xFFF1;
     const PID: u16 = 0x8001;
@@ -792,7 +792,7 @@ mod tests {
         // The CHIP SDK's test DAC in the older form: "Mvid:FFF2 Mpid:8003"
         // in its common name.
         let older = Certificate::from_der(include_bytes!(
-            "../tests/support/data/Chip-Test-DAC-FFF2-8003-0018-FB-Cert.der"
+            "testing/data/Chip-Test-DAC-FFF2-8003-0018-FB-Cert.der"
         ))
         .unwrap();
         assert_eq!(matter_id(&older, OID_MATTER_VID), Ok(Some(0xFFF2)));

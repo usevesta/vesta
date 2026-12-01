@@ -18,14 +18,20 @@ pub mod commission;
 pub mod config;
 pub mod controller;
 pub mod device;
+pub mod discover;
 pub(crate) mod fabric;
 pub mod mapping;
+pub mod provider;
 pub mod seal;
+#[cfg(feature = "test-support")]
+pub mod testing;
 
 pub use attest::{Failure, Policy, Roots, Verdict};
 pub use commission::{Added, NotAdded, Question, Unverified};
 pub use controller::{ControllerError, ControllerOptions, MatterController};
 pub use device::{MatterDevice, endpoints_from};
+pub use discover::{Finder, Mdns};
+pub use provider::SharedDevices;
 #[cfg(not(target_os = "android"))]
 pub use seal::Unsealed;
 pub use seal::{SealError, SecretSealer};

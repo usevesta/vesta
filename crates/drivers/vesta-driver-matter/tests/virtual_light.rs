@@ -12,13 +12,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod support;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use support::light::{PASSCODE, VirtualLight};
 use tokio::sync::mpsc;
 use vesta_core::bus::BusEvent;
 use vesta_core::capability::CapabilityState;
@@ -26,22 +23,15 @@ use vesta_core::command::{ColorTemperatureCommand, LevelCommand, OnOffCommand};
 use vesta_core::units::Percent;
 use vesta_core::{Command, DeviceDriver, DeviceId, EndpointId, EventSink};
 use vesta_driver_matter::config::MatterConfig;
+use vesta_driver_matter::testing::light::{PASSCODE, VirtualLight};
+use vesta_driver_matter::testing::test_roots;
 use vesta_driver_matter::{
-    ControllerOptions, MatterController, MatterDevice, NotAdded, Policy, Roots, Unsealed,
-    Unverified, Verdict, endpoints_from,
+    ControllerOptions, MatterController, MatterDevice, NotAdded, Policy, Unsealed, Unverified,
+    Verdict, endpoints_from,
 };
 
-/// The CHIP SDK's test root (`Chip-Test-PAA-FFF1-Cert.der`), which the
-/// light's test credentials chain to. Its key is not here.
-const TEST_PAA: &[u8] = include_bytes!("support/data/Chip-Test-PAA-FFF1-Cert.der");
 /// The panels' CASE Authenticated Tag as an access-control subject.
 const PANELS_SUBJECT: u64 = 0xFFFF_FFFD_5645_0001;
-
-fn test_roots() -> Roots {
-    let mut roots = Roots::default();
-    roots.add_der(TEST_PAA).unwrap();
-    roots
-}
 
 fn temp_home() -> PathBuf {
     let mut suffix = [0u8; 8];

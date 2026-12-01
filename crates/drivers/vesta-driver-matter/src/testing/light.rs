@@ -4,8 +4,6 @@
 //! cluster handlers, wired as rs-matter's examples wire them, with its test
 //! credentials (the CHIP SDK's example ones, no real device's).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
-
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::pin;
 use std::sync::Arc;

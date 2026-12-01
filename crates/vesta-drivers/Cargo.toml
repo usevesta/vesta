@@ -17,10 +17,10 @@ v2c = ["dep:vesta-driver-v2c"]
 tuya = ["dep:vesta-driver-tuya"]
 # Shelly devices, Gen2 and later (local RPC API), found on the home network.
 shelly = ["dep:vesta-driver-shelly"]
-# Matter devices, any brand (the Hub as a Matter controller). Registered only
-# with the home's controller (`Registry::register_matter`), which the apps do
-# not start yet: no build a household uses can add a Matter device before
-# the attestation check (`matter.md`, steps 2 and 3).
+# Matter devices, any brand (the Hub as a Matter controller). Registered with
+# the home's controller (`Registry::register_matter`, `matter_provider`),
+# which an app starts only when built with its own `matter` feature
+# (`matter.md`, step 3).
 matter = ["dep:vesta-driver-matter"]
 
 [dependencies]
@@ -45,6 +45,9 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 vesta-driver-shelly = { workspace = true, features = ["mock"] }
 # The same for a V2C charger (tests/v2c_hub.rs): its pretend charger.
 vesta-driver-v2c = { workspace = true, features = ["mock"] }
+# A Matter light shared "from another app", added through the Hub's session
+# API and switched (tests/matter_hub.rs): the driver's virtual light.
+vesta-driver-matter = { path = "../drivers/vesta-driver-matter", features = ["test-support"] }
 vesta-hub.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
@@ -73,6 +76,10 @@ required-features = ["shelly"]
 [[test]]
 name = "v2c_hub"
 required-features = ["v2c"]
+
+[[test]]
+name = "matter_hub"
+required-features = ["matter"]
 
 # Alone in its own process: it captures the log of every task.
 [[test]]

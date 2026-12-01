@@ -8104,6 +8104,7 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "getrandom 0.3.4",
+ "mdns-sd",
  "p256",
  "pinned-init",
  "rand 0.10.4",

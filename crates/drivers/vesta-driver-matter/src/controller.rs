@@ -71,7 +71,7 @@ use rs_matter::tlv::Nullable;
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::mdns::{DottedName, MdnsRemoteService};
-use rs_matter::transport::network::{IpAddr, MatterRemoteService, NoNetwork};
+use rs_matter::transport::network::{MatterRemoteService, NoNetwork};
 use rs_matter::utils::futures::{Coalesce, Either, select, select4};
 use rs_matter::utils::init::InPlaceInit;
 use rs_matter::utils::storage::String as MatterString;
@@ -103,20 +103,26 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct ControllerOptions {
     pub bind: SocketAddr,
+    /// Look devices up on the home network (mDNS) when the address they
+    /// were added on does not answer.
+    pub mdns: bool,
 }
 
 impl ControllerOptions {
-    /// Every interface, any free port, IPv6 and IPv4: a home's Hub.
+    /// Every interface, any free port, IPv6 and IPv4, devices looked up on
+    /// the home network: a home's Hub.
     pub fn home_network() -> Self {
         Self {
             bind: SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+            mdns: true,
         }
     }
 
-    /// Loopback only: tests, with virtual devices.
+    /// Loopback only, nothing looked up: tests, with virtual devices.
     pub fn loopback() -> Self {
         Self {
             bind: SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), 0),
+            mdns: false,
         }
     }
 }
@@ -867,7 +873,13 @@ fn run_once(
         matter.run(&crypto, &socket, receive, NoNetwork),
         responder.run::<4, 4>(),
         im.run(),
-        resolve_by_known_address(&matter, addresses),
+        resolve(
+            &matter,
+            addresses,
+            options
+                .mdns
+                .then_some(&crate::discover::Mdns as &dyn crate::discover::Finder),
+        ),
     )
     .coalesce();
     let outcome = futures_lite::future::block_on(async {
@@ -1015,38 +1027,81 @@ fn install_fabric<C: Crypto>(
     Ok(fab_idx)
 }
 
-/// Answers the stack's "where is this node?" from the addresses the driver
-/// knows.
-async fn resolve_by_known_address(
+/// How long a device is looked up on the home network.
+const LOOKUP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Answers the stack's "where is this node?": at once from the address the
+/// driver knows, and, with `finder`, from the home network too (the address
+/// it answers at now replaces the known one for the next try).
+async fn resolve(
     matter: &Matter<'_>,
     addresses: &RefCell<HashMap<u64, SocketAddr>>,
+    finder: Option<&dyn crate::discover::Finder>,
 ) -> Result<(), MatterError> {
     let responder = matter.transport().mdns_responder();
+    let mut lookups = FuturesUnordered::new();
     loop {
-        let service = responder.wait_resolve_request().await;
-        let MatterRemoteService::Operational { node_id, .. } = &service else {
-            continue;
+        let request = if lookups.is_empty() {
+            Either::First(responder.wait_resolve_request().await)
+        } else {
+            match select(pin!(responder.wait_resolve_request()), lookups.next()).await {
+                Either::First(service) => Either::First(service),
+                Either::Second(Some(found)) => Either::Second(found),
+                Either::Second(None) => continue,
+            }
         };
-        let Some(address) = addresses.borrow().get(node_id).copied() else {
-            continue;
-        };
-        let mut name = MatterString::<128>::new();
-        service.instance_name(&mut name);
-        let scope_id = match address {
-            SocketAddr::V6(v6) => v6.scope_id(),
-            SocketAddr::V4(_) => 0,
-        };
-        matter.transport().try_deposit_mdns_resolve(
-            &MdnsRemoteService {
-                instance_name: DottedName(name.as_str()),
-                port: Some(address.port()),
-                addrs: core::iter::once::<IpAddr>(address.ip()),
-                txt: core::iter::empty(),
-                scope_id,
-            },
-            &[],
-        );
+        match request {
+            Either::First(service) => {
+                let MatterRemoteService::Operational { node_id, .. } = &service else {
+                    continue;
+                };
+                let node_id = *node_id;
+                let mut name = MatterString::<128>::new();
+                service.instance_name(&mut name);
+                if let Some(address) = addresses.borrow().get(&node_id).copied() {
+                    deposit(matter, name.as_str(), &[address]);
+                }
+                if let Some(finder) = finder {
+                    let instance = name.as_str().to_owned();
+                    lookups.push(async move {
+                        let found = finder.operational(&instance, LOOKUP).await;
+                        (node_id, instance, found)
+                    });
+                }
+            }
+            Either::Second((node_id, instance, found)) => {
+                let Some(first) = found.first().copied() else {
+                    continue;
+                };
+                addresses.borrow_mut().insert(node_id, first);
+                deposit(matter, &instance, &found);
+            }
+        }
     }
+}
+
+/// Hands the stack where `instance` answers (one interface's addresses).
+fn deposit(matter: &Matter<'_>, instance: &str, found: &[SocketAddr]) {
+    let Some(first) = found.first() else {
+        return;
+    };
+    let scope_id = match first {
+        SocketAddr::V6(v6) => v6.scope_id(),
+        SocketAddr::V4(_) => 0,
+    };
+    matter.transport().try_deposit_mdns_resolve(
+        &MdnsRemoteService {
+            instance_name: DottedName(instance),
+            port: Some(first.port()),
+            addrs: found
+                .iter()
+                .filter(|a| a.port() == first.port())
+                .map(|a| a.ip()),
+            txt: core::iter::empty(),
+            scope_id,
+        },
+        &[],
+    );
 }
 
 /// Runs the requests, several at a time, until told to stop.

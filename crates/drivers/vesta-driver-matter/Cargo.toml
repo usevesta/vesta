@@ -25,6 +25,7 @@ async-channel = "2"
 async-io = "2"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-128"] }
+mdns-sd.workspace = true
 futures-lite = "2"
 futures-util = { workspace = true, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
@@ -42,7 +43,7 @@ serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 vesta-core.workspace = true
 
