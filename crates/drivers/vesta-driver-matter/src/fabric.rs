@@ -289,8 +289,6 @@ impl FabricStore {
     }
 
     /// A node id for a new device, never given before (saved first).
-    // Used to add a device: only `test-support` until attestation (step 2).
-    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub fn next_node_id(&self, fabric: &mut Fabric) -> Result<u64, FabricError> {
         let id = fabric.next_node_id;
         fabric.next_node_id = id.checked_add(1).ok_or(FabricError::Damaged)?;

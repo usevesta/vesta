@@ -136,7 +136,7 @@ impl Runtime {
                     continue;
                 }
             };
-            devices.push(assemble(device_config, driver.describe()));
+            devices.push(assemble_from(device_config, driver.as_ref()));
             drivers.insert(device_config.id.clone(), driver);
         }
         tracing::info!(devices = devices.len(), "device runtime starting");
@@ -249,7 +249,7 @@ impl Runtime {
                 .registry
                 .build(config, &context)
                 .map_err(AddError::Build)?;
-            built.push((assemble(config, driver.describe()), driver));
+            built.push((assemble_from(config, driver.as_ref()), driver));
         }
 
         let store = Arc::clone(&*self.store.read().unwrap_or_else(PoisonError::into_inner));
@@ -391,7 +391,7 @@ impl Runtime {
             .map_err(ChangeError::Store)?;
 
         // Saved: from here on nothing can fail and nothing awaits.
-        let presented = assemble(&next, reported);
+        let presented = assemble_from(&next, driver.as_ref());
         let device = {
             let mut devices = self.write();
             let Some(device) = devices.iter_mut().find(|device| &device.id == id) else {
@@ -639,7 +639,7 @@ impl Runtime {
         {
             let mut devices = self.write();
             if let Some(device) = devices.iter_mut().find(|device| &device.id == id) {
-                let mut fresh = assemble(&next, driver.describe());
+                let mut fresh = assemble_from(&next, driver.as_ref());
                 // It answered a moment ago; its readings come with the
                 // first one of the new loop.
                 fresh.online = device.online;
@@ -1623,6 +1623,39 @@ fn splice_devices(text: &str, entries: &[String]) -> Option<String> {
     Some(spliced)
 }
 
+/// [`assemble`] from the driver itself: a device that could not prove who
+/// made it ([`DeviceDriver::unverified`]) never shows an endpoint as a kind
+/// that guards access, whatever its config says (`matter.md`, D3).
+fn assemble_from(config: &DeviceConfig, driver: &dyn DeviceDriver) -> vesta_core::Device {
+    let descriptor = driver.describe();
+    let reported: Vec<(vesta_core::EndpointId, vesta_core::EndpointType)> = descriptor
+        .endpoints
+        .iter()
+        .map(|endpoint| (endpoint.id.clone(), endpoint.endpoint_type))
+        .collect();
+    let mut device = assemble(config, descriptor);
+    if driver.unverified() {
+        for endpoint in &mut device.endpoints {
+            if !endpoint.endpoint_type.guards_access() {
+                continue;
+            }
+            let fallback = reported
+                .iter()
+                .find(|(id, _)| id == &endpoint.id)
+                .map(|(_, kind)| *kind)
+                .filter(|kind| !kind.guards_access())
+                .unwrap_or(vesta_core::EndpointType::Switch);
+            tracing::warn!(
+                device = %config.id,
+                endpoint = %endpoint.id,
+                "a device that could not prove who made it is never a door, gate or lock"
+            );
+            endpoint.endpoint_type = fallback;
+        }
+    }
+    device
+}
+
 /// Combines the driver's description with the device's config: id, name,
 /// room and presentation overrides. Devices start offline until their
 /// driver reports otherwise.
@@ -1720,6 +1753,55 @@ mod tests {
 
     fn config(value: serde_json::Value) -> DeviceConfig {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// A driver whose device could not prove who made it.
+    struct Unproven;
+
+    #[vesta_core::async_trait]
+    impl DeviceDriver for Unproven {
+        fn describe(&self) -> DeviceDescriptor {
+            DeviceDescriptor {
+                endpoints: vec![
+                    endpoint("relay", EndpointType::Switch),
+                    endpoint("strike", EndpointType::Lock),
+                ],
+            }
+        }
+
+        async fn execute(
+            &self,
+            _endpoint: &EndpointId,
+            _cmd: vesta_core::Command,
+        ) -> Result<(), DriverError> {
+            Err(DriverError::Unsupported)
+        }
+
+        async fn run(&self, _sink: EventSink) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn unverified(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_device_that_could_not_prove_its_maker_never_guards_a_door() {
+        let device = assemble_from(
+            &config(json!({
+                "id": "relay_box",
+                "name": "Relay box",
+                "driver": "anything",
+                "config": {},
+                "endpoints": { "relay": { "type": "garage_door" } }
+            })),
+            &Unproven,
+        );
+        let kinds: Vec<EndpointType> = device.endpoints.iter().map(|e| e.endpoint_type).collect();
+        // The installer's door is refused (back to what the driver says),
+        // and so is a lock the driver itself reports.
+        assert_eq!(kinds, [EndpointType::Switch, EndpointType::Switch]);
     }
 
     #[test]

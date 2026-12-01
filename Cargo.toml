@@ -185,3 +185,5 @@ opt-level = 3
 # (`apps/tauri/src-tauri/tests/patched_ndk_context.rs`).
 [patch.crates-io]
 ndk-context = { path = "vendor/ndk-context" }
+# PASE's PBKDF iteration count bounded (vendor/rs-matter-sc/README.md).
+rs-matter-sc = { path = "vendor/rs-matter-sc" }

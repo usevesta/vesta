@@ -13,6 +13,8 @@
 //! them (`test-support`).
 #![forbid(unsafe_code)]
 
+pub mod attest;
+pub mod commission;
 pub mod config;
 pub mod controller;
 pub mod device;
@@ -20,6 +22,8 @@ pub(crate) mod fabric;
 pub mod mapping;
 pub mod seal;
 
+pub use attest::{Failure, Policy, Roots, Verdict};
+pub use commission::{Added, NotAdded, Question, Unverified};
 pub use controller::{ControllerError, ControllerOptions, MatterController};
 pub use device::{MatterDevice, endpoints_from};
 #[cfg(not(target_os = "android"))]

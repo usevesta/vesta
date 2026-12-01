@@ -76,6 +76,17 @@ pub trait DeviceDriver: Send + Sync {
     /// Driver loop (polling or push subscription). Publishes state, events
     /// and availability through `sink`. Returns when the sink closes.
     async fn run(&self, sink: EventSink) -> Result<(), DriverError>;
+
+    /// The device could not prove who made it, where its protocol lets a
+    /// device prove it (a Matter device that failed or skipped attestation
+    /// and was added anyway). The Hub then never shows any of its endpoints
+    /// as a kind that guards access (door, gate, garage door, lock), whatever
+    /// the config says. A brand-free fact, kept with the device for good.
+    /// Drivers whose protocols have no such proof keep the default: what
+    /// their devices may become is the installer's choice, as before.
+    fn unverified(&self) -> bool {
+        false
+    }
 }
 
 /// Errors raised by drivers. Details stay on the Hub: clients only receive

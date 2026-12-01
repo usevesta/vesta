@@ -1,9 +1,14 @@
-//! The Matter driver against a virtual white-tone light, all on loopback:
-//! added to the home's fabric (without attestation: `test-support`), its
-//! descriptor read into a device entry, switched, dimmed and toned through
-//! the `DeviceDriver` with the state coming back through the subscription,
-//! the controller restarted from the same folder (same fabric, same device),
-//! and VESTA taken off the device.
+//! The Matter driver against a virtual white-tone light, all on loopback.
+//!
+//! - Adding it: refused against the roots a real home trusts (its
+//!   credentials are the CHIP SDK's test ones), with nothing left on it;
+//!   added once the household says "add anyway", marked unverified; and
+//!   verified against the CHIP SDK's test root (`test-support`), the panels'
+//!   tag as its administrator.
+//! - Its descriptor read into a device entry, switched, dimmed and toned
+//!   through the `DeviceDriver` with the state coming back through the
+//!   subscription, the controller restarted from the same folder (same
+//!   fabric, same device), and VESTA taken off the device.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -22,8 +27,21 @@ use vesta_core::units::Percent;
 use vesta_core::{Command, DeviceDriver, DeviceId, EndpointId, EventSink};
 use vesta_driver_matter::config::MatterConfig;
 use vesta_driver_matter::{
-    ControllerOptions, MatterController, MatterDevice, Unsealed, endpoints_from,
+    ControllerOptions, MatterController, MatterDevice, NotAdded, Policy, Roots, Unsealed,
+    Unverified, Verdict, endpoints_from,
 };
+
+/// The CHIP SDK's test root (`Chip-Test-PAA-FFF1-Cert.der`), which the
+/// light's test credentials chain to. Its key is not here.
+const TEST_PAA: &[u8] = include_bytes!("support/data/Chip-Test-PAA-FFF1-Cert.der");
+/// The panels' CASE Authenticated Tag as an access-control subject.
+const PANELS_SUBJECT: u64 = 0xFFFF_FFFD_5645_0001;
+
+fn test_roots() -> Roots {
+    let mut roots = Roots::default();
+    roots.add_der(TEST_PAA).unwrap();
+    roots
+}
 
 fn temp_home() -> PathBuf {
     let mut suffix = [0u8; 8];
@@ -86,25 +104,91 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     let controller =
         MatterController::start(&home, Arc::new(Unsealed), ControllerOptions::loopback()).unwrap();
 
-    // Added to the home's fabric, then described.
-    let added = controller
-        .commission_unverified(light.address, PASSCODE)
+    // Against the roots a real home trusts: not recognised, refused, and
+    // nothing left on the light.
+    let refused = controller
+        .commission(light.address, PASSCODE, Unverified::Refuse)
+        .await;
+    assert!(
+        matches!(refused, Err(NotAdded::NotVerified(Verdict::NotRecognised))),
+        "{refused:?}"
+    );
+    assert_eq!(light.fabrics(), 0);
+
+    // The household is asked; "no" refuses, as above.
+    let (questions, mut asked) = mpsc::unbounded_channel();
+    let answering = tokio::spawn(async move {
+        let question: vesta_driver_matter::Question = asked.recv().await.unwrap();
+        assert!(matches!(question.verdict, Verdict::NotRecognised));
+        question.answer.send(false).unwrap();
+    });
+    let refused = controller
+        .commission(light.address, PASSCODE, Unverified::Ask(questions))
+        .await;
+    answering.await.unwrap();
+    assert!(
+        matches!(refused, Err(NotAdded::NotVerified(_))),
+        "{refused:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(light.fabrics(), 0);
+
+    // "Add anyway" (another light): added, marked unverified for good.
+    let other = VirtualLight::start();
+    let (questions, mut asked) = mpsc::unbounded_channel();
+    let answering = tokio::spawn(async move {
+        let question: vesta_driver_matter::Question = asked.recv().await.unwrap();
+        question.answer.send(true).unwrap();
+    });
+    let anyway = controller
+        .commission(other.address, PASSCODE, Unverified::Ask(questions))
         .await
         .unwrap();
+    answering.await.unwrap();
+    assert!(!anyway.verified);
+    assert_eq!(other.fabrics(), 1);
+    drop(other);
+
+    // Verified against the CHIP SDK's test root, the panels as its admin.
+    let added = controller
+        .commission_with(
+            light.address,
+            PASSCODE,
+            test_roots(),
+            Policy::TestDevices,
+            Unverified::Refuse,
+        )
+        .await
+        .unwrap();
+    assert!(added.verified);
+    assert_eq!((added.vendor_id, added.product_id), (0xFFF1, 0x8001));
     assert!(added.fabric_index >= 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !light.admins().contains(&PANELS_SUBJECT) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the panels' tag administers the light");
+    assert!(
+        !light.admins().contains(&controller.controller_node_id()),
+        "{:x?}",
+        light.admins()
+    );
     let described = controller.describe(added.node_id).await.unwrap();
     let endpoints = endpoints_from(&described);
     assert_eq!(endpoints.len(), 1, "{described:?}");
     let entry = serde_json::to_value(MatterConfig {
         node_id: added.node_id,
         fabric_index: added.fabric_index,
-        verified: false,
+        verified: added.verified,
         address: Some(added.address),
         endpoints,
     })
     .unwrap();
     let config = MatterConfig::from_value(&entry).unwrap();
     let main = &config.endpoints[0];
+    assert!(config.verified);
     assert!(main.on_off && main.level);
     let range = main.color_temperature.expect("white tone");
     assert_eq!((range.min_kelvin, range.max_kelvin), (2000, 6536));
