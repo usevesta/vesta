@@ -34,4 +34,9 @@ dependencies {
     // activity-result callbacks. Tauri's library uses them but does not
     // export them; the app already ships this exact version.
     implementation("androidx.appcompat:appcompat:1.7.1")
+    // KeySeal.kt, which seals the phone's keys and the wall tablet's own key
+    // alike: compiled against here, not brought in (the app ships the phone
+    // plugin in every build, the wall tablet's included). `compileOnly`
+    // also leaves the order in which the plugins' manifests merge as it is.
+    compileOnly(project(":tauri-plugin-vesta-phone"))
 }
