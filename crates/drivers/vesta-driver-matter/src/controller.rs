@@ -79,6 +79,8 @@ use rs_matter::utils::timers::{Duration as MatterDuration, Timer};
 use rs_matter::{BasicCommData, DevCommData, Matter, root_endpoint};
 use tokio::sync::oneshot;
 
+use crate::attest::{Policy, Roots};
+use crate::commission::{Added, NotAdded, Unverified};
 use crate::fabric::{Fabric, FabricError, FabricStore};
 use crate::mapping::{COLOR_FEATURE_COLOR_TEMPERATURE, attr, cluster};
 use crate::seal::SecretSealer;
@@ -254,15 +256,6 @@ pub struct Described {
     pub mireds_range: Option<(u16, u16)>,
 }
 
-/// A device just added to the home's fabric.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Commissioned {
-    pub node_id: u64,
-    /// The index the device gave the home's fabric.
-    pub fabric_index: u8,
-    pub address: SocketAddr,
-}
-
 type Reply<T> = oneshot::Sender<Result<T, ControllerError>>;
 
 enum Request {
@@ -290,11 +283,13 @@ enum Request {
         node_id: u64,
         reply: Reply<()>,
     },
-    #[cfg(feature = "test-support")]
-    CommissionUnverified {
+    Commission {
         address: SocketAddr,
         passcode: u32,
-        reply: Reply<Commissioned>,
+        roots: Arc<Roots>,
+        policy: Policy,
+        unverified: Unverified,
+        reply: oneshot::Sender<Result<Added, NotAdded>>,
     },
     Stop,
 }
@@ -419,21 +414,64 @@ impl MatterController {
         self.ask(|reply| Request::Remove { node_id, reply }).await
     }
 
-    /// Adds the device at `address` to the home's fabric **without checking
-    /// that it is genuine**. Tests with virtual devices only: attestation is
-    /// step 2 of the plan, and no build a household uses has this.
-    #[cfg(feature = "test-support")]
-    pub async fn commission_unverified(
+    /// Adds the device at `address` to the home's fabric with its
+    /// `passcode`, checked against the roots shipped with this version
+    /// ([`crate::commission`]). `unverified` says what to do with a device
+    /// that is not verified (D3).
+    pub async fn commission(
         &self,
         address: SocketAddr,
         passcode: u32,
-    ) -> Result<Commissioned, ControllerError> {
-        self.ask(|reply| Request::CommissionUnverified {
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        self.commission_against(
             address,
             passcode,
-            reply,
-        })
+            production_roots(),
+            Policy::Production,
+            unverified,
+        )
         .await
+    }
+
+    /// [`Self::commission`] against other roots and policy: tests with
+    /// virtual devices (the CHIP SDK's test root, [`Policy::TestDevices`]).
+    #[cfg(feature = "test-support")]
+    pub async fn commission_with(
+        &self,
+        address: SocketAddr,
+        passcode: u32,
+        roots: Roots,
+        policy: Policy,
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        self.commission_against(address, passcode, Arc::new(roots), policy, unverified)
+            .await
+    }
+
+    async fn commission_against(
+        &self,
+        address: SocketAddr,
+        passcode: u32,
+        roots: Arc<Roots>,
+        policy: Policy,
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        let (reply, answer) = oneshot::channel();
+        self.requests
+            .send(Request::Commission {
+                address,
+                passcode,
+                roots,
+                policy,
+                unverified,
+                reply,
+            })
+            .await
+            .map_err(|_| NotAdded::Controller(ControllerError::Stopped))?;
+        answer
+            .await
+            .map_err(|_| NotAdded::Controller(ControllerError::Interrupted))?
     }
 
     /// Stops the controller and waits for its thread.
@@ -496,6 +534,18 @@ impl rs_matter::attest::DeviceAttestation for NoAttestation {
     fn dac_priv_key(&self) -> CanonPkcSecretKeyRef<'_> {
         CanonPkcSecretKeyRef::new(self.key)
     }
+}
+
+/// The roots shipped with this version, read once.
+fn production_roots() -> Arc<Roots> {
+    static ROOTS: OnceLock<Arc<Roots>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let roots = Roots::production();
+            tracing::info!(roots = roots.len(), "the makers' roots VESTA trusts");
+            Arc::new(roots)
+        })
+        .clone()
 }
 
 /// A random key for the stack's "singleton" slot (the attestation key of a
@@ -663,10 +713,7 @@ pub(crate) struct Ctx<'a, C: Crypto> {
     pub(crate) matter: &'a Matter<'a>,
     pub(crate) crypto: &'a C,
     pub(crate) fab_idx: NonZeroU8,
-    // Adding a device (only `test-support` until attestation, step 2).
-    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) store: &'a FabricStore,
-    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) fabric: &'a RefCell<Fabric>,
     pub(crate) addresses: &'a RefCell<HashMap<u64, SocketAddr>>,
     routes: &'a Routes,
@@ -1050,13 +1097,20 @@ async fn handle<C: Crypto>(ctx: &Ctx<'_, C>, request: Request) {
         Request::Remove { node_id, reply } => {
             let _ = reply.send(timed(run_remove(ctx, node_id)).await);
         }
-        #[cfg(feature = "test-support")]
-        Request::CommissionUnverified {
+        Request::Commission {
             address,
             passcode,
+            roots,
+            policy,
+            unverified,
             reply,
         } => {
-            let _ = reply.send(run_commission_unverified(ctx, address, passcode).await);
+            // Each part has its own time, and the cleanup always runs
+            // (`commission.rs`): never cancelled from here.
+            let outcome =
+                crate::commission::commission(ctx, address, passcode, &roots, policy, &unverified)
+                    .await;
+            let _ = reply.send(outcome);
         }
         Request::KnowAddress { .. } | Request::Stop => {}
     }
@@ -1314,64 +1368,6 @@ async fn run_remove<C: Crypto>(ctx: &Ctx<'_, C>, node_id: u64) -> Result<(), Con
         return Err(ControllerError::Refused(format!("{status:?}")));
     }
     Ok(())
-}
-
-#[cfg(feature = "test-support")]
-async fn run_commission_unverified<C: Crypto>(
-    ctx: &Ctx<'_, C>,
-    address: SocketAddr,
-    passcode: u32,
-) -> Result<Commissioned, ControllerError> {
-    use rs_matter::cert::r#gen::VALID_FOREVER;
-    use rs_matter::cert::{MAX_CERT_TLV_AND_ASN1_LEN, MAX_CERT_TLV_LEN};
-    use rs_matter::onboard::noc::NocGenerator;
-    use rs_matter::onboard::{CommissionOptions, Commissioner};
-    use rs_matter::transport::network::Address;
-
-    let node_id = {
-        let mut fabric = ctx.fabric.borrow_mut();
-        ctx.store.next_node_id(&mut fabric)?
-    };
-    ctx.addresses.borrow_mut().insert(node_id, address);
-    let (icac_key, rcac, icac) = {
-        let fabric = ctx.fabric.borrow();
-        (
-            *fabric.icac_key.bytes(),
-            fabric.rcac.clone(),
-            fabric.icac.clone(),
-        )
-    };
-    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut nocs = NocGenerator::create(
-        CanonPkcSecretKeyRef::new(&icac_key),
-        &rcac,
-        &icac,
-        &mut noc_buf,
-    )?;
-    let mut scratch = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner =
-        Commissioner::new(ctx.matter, ctx.crypto, ctx.fab_idx, &mut nocs, &mut scratch);
-    let options = CommissionOptions {
-        // No attestation: tests with virtual devices only (`test-support`).
-        allow_test_attestation: true,
-        ..CommissionOptions::default()
-    };
-    let phase1 = commissioner
-        .commission(
-            Address::Udp(address),
-            passcode,
-            &options,
-            node_id,
-            VALID_FOREVER,
-            &(),
-        )
-        .await?;
-    commissioner.complete_via_case(&phase1, &()).await?;
-    Ok(Commissioned {
-        node_id,
-        fabric_index: phase1.fabric_index.get(),
-        address,
-    })
 }
 
 #[cfg(test)]

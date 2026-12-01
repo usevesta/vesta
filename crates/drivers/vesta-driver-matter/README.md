@@ -2,12 +2,11 @@
 
 Matter devices, any brand: the Hub as a Matter **controller** with a fabric of its own, on
 [rs-matter](https://github.com/project-chip/rs-matter) 0.5.1 (pure Rust, `rustcrypto`). The design
-is [`docs/architecture/matter.md`](../../../docs/architecture/matter.md); this crate is step 1 of
-its plan.
+is [`docs/architecture/matter.md`](../../../docs/architecture/matter.md); this crate is steps 1
+and 2 of its plan.
 
-**No build a household uses can add a Matter device yet.** Adding one needs the attestation check
-(step 2) and the way in from the panel (step 3). Until then only tests add devices, without
-checking them (the `test-support` feature, never in an app).
+**No build a household uses can add a Matter device yet:** the way in from the panel is step 3.
+`MatterController::commission` is ready for it, and checks that a device is genuine first.
 
 ## What it does
 - **The home's fabric** (`fabric.rs`): made the first time it is needed, kept in the home's folder
@@ -43,6 +42,36 @@ checking them (the `test-support` feature, never in an app).
   - **Finding a device:** the stack asks where a node is, and the controller answers with the
     address the driver knows (its config, or where it was added). Looking it up on the home
     network with mDNS is step 3.
+- **Adding a device** (`commission.rs`, `attest.rs`): VESTA's own first phase of commissioning, on
+  rs-matter's public API, then rs-matter's second phase over CASE.
+  1. PASE with the passcode. The PBKDF iteration count the device sends is bounded to the spec's
+     1,000 to 100,000 by a patched copy of `rs-matter-sc` (`vendor/rs-matter-sc`), so a host
+     answering in a device's place cannot hold the controller's thread.
+  2. The device's `VendorID` and `ProductID`, then `ArmFailSafe` (90 s).
+  3. **Is it genuine?** Decided before anything is installed or sent:
+     - the nonce;
+     - the attestation signature over the session's challenge;
+     - the chain DAC → PAI → one of the makers' roots shipped with the app (signatures, names, key
+       ids, constraints, key usage, dates);
+     - the vendor and product ids along the chain (as attributes, or the older `Mvid:`/`Mpid:` in
+       the common name);
+     - the CSA-signed certification declaration, matching the device's own ids;
+     - the CSA's test vendors and test keys refused.
+
+     Revocation is not checked yet.
+  4. A device that is not verified is refused, or the household is asked (`Unverified::Ask`, a
+     minute, no answer is no). One added anyway is marked for good. Never asked: a wrong clock
+     (fix the time), and a lock or closure (refused, from the device types it gives over PASE).
+     Each half of the first phase has 30 s; whatever ends it disarms the fail-safe.
+  5. Its CSR, signed by the attested key, and its certificate from the home's intermediate.
+  6. The home's root, then its certificate, naming **the panels' CASE Authenticated Tag** as its
+     administrator.
+  7. CASE and `CommissioningComplete`. Anything that fails before then disarms the fail-safe: the
+     device rolls back.
+
+  The roots are `paa/production-roots.pem`: 73 PAAs from the CHIP SDK's mirror of the CSA's ledger,
+  taken at the commit in `paa/SOURCE.md` and refreshed at release by `paa/refresh.sh`. Nothing is
+  asked of the ledger at run time.
 - **A device** (`device.rs`): a `DeviceDriver` built from its entry in `config.json` (`config.rs`:
   node id, the fabric index the device gave VESTA, whether it was verified, its last address and
   its endpoints; no secret).
@@ -50,6 +79,8 @@ checking them (the `test-support` feature, never in an app).
   - A device silent for longer than the subscription's maximum interval counts as offline, and is
     subscribed to again with backoff.
   - Commands are Matter invokes, confirmed by the reports that follow.
+  - **Unverified** (`DeviceDriver::unverified`): never a door, gate, garage door or lock. Its entry is
+    refused with such a type, and the Hub reverts any such type from the config.
 - **The mapping** (`mapping.rs`, `matter.md` section 8):
 
   | Matter | VESTA |
@@ -66,15 +97,29 @@ checking them (the `test-support` feature, never in an app).
 ## Tests
 - Unit tests: the conversions, the device entry, the endpoints from a descriptor, the fabric made
   once and kept, sealed keys never in the clear and never replaced.
+- Attestation (`attest.rs`): rs-matter's test device credentials, signed as the device signs them.
+  - Verified with the CHIP SDK's test root under the test policy.
+  - Test material refused under the real policy, even with its root; not recognised against the
+    shipped roots.
+  - A tampered signature, a replayed challenge, a wrong nonce, the intermediate in the device's
+    place, a wrong clock, broken elements and a wrong CSR signature: each fails.
+  - Every shipped root loads.
+  - A pretend device asking PASE for 4 billion PBKDF iterations is refused at once, and the same
+    answer with 1,000 is taken (`tests/virtual_light.rs`).
+  - Ids in both forms (a CHIP SDK test DAC of the older form).
 - `tests/virtual_light.rs` (feature `test-support`, loopback only, no mDNS) uses a virtual
   white-tone light: rs-matter's own On/Off, Level Control and Color Control handlers
-  (`tests/support/light.rs`). The test:
-  1. adds the light to the home's fabric;
-  2. reads its descriptor into a device entry;
-  3. switches, dims and tones it through the `DeviceDriver`, each state coming back through the
+  (`tests/support/light.rs`), and rs-matter's test attestation credentials. The test:
+  1. tries to add it against the shipped roots: not recognised, refused, nothing left on it. The
+     household asked, answering no: the same. Another light, the household answering yes: added,
+     marked unverified;
+  2. adds it, verified against the CHIP SDK's test root (`tests/support/data`), with the panels'
+     tag, not the Hub's node id, as its administrator;
+  3. reads its descriptor into a device entry;
+  4. switches, dims and tones it through the `DeviceDriver`, each state coming back through the
      subscription;
-  4. restarts the controller from the same folder (the same fabric reaches the same light);
-  5. takes VESTA off the light with `RemoveFabric`.
+  5. restarts the controller from the same folder (the same fabric reaches the same light);
+  6. takes VESTA off the light with `RemoveFabric`.
 
 ## Sources
 | Statement | Where |
@@ -82,6 +127,8 @@ checking them (the `test-support` feature, never in an app).
 | Commissioner, IM client, report handler, fabric API | rs-matter 0.5.1: `rs-matter-onboard/src/lib.rs`, `rs-matter-im-core/src/client.rs`, `rs-matter-im/src/report.rs` (`ReportDataHandler`, `InteractionModel::new_with_reports`), `rs-matter-node-core/src/fabric.rs` |
 | Cluster, attribute and device type ids | the Matter 1.6.1 data model in the CHIP SDK (`data_model/1.6.1`), and rs-matter's generated clients (`rs-matter-dm-clusters`) |
 | A subscription's later reports arrive on exchanges the device opens | `rs-matter-transport/src/proto/im.rs` (`SubscribePrimingChunk::complete`) |
+| The attestation and CSR signatures, the elements' and NOCSR's tags, the CAT subject form, the PBKDF bounds | Matter Core (the checks as `matter.md` section 7 lists them), and how the CHIP SDK and rs-matter's own device side build them (`rs-matter-node-core`, `credentials/test/attestation`) |
+| The roots | `paa/SOURCE.md` |
 
 ## Not verified
 These need real devices or later steps:
@@ -92,8 +139,9 @@ These need real devices or later steps:
 - Home networks on addresses that are public (a few ISPs and offices number their LAN from
   public ranges): their devices reach the stack only once their address is known.
 - Devices whose address changes: there is no mDNS lookup until step 3.
-- **The devices' administrator is the Hub's node id, not the panels' tag yet.** rs-matter's
-  commissioner writes `fabric.node_id()` as `CaseAdminSubject`. VESTA's own commissioning (step 2)
-  writes the tag (`matter.md`, section 6). No real device is added before then.
+- A real device's attestation: only rs-matter's test credentials and one CHIP SDK test certificate
+  went through the check. Revocation is not checked.
+- Expired certificates fail closed; whether the CHIP SDK checks dates only at issuance was not
+  checked.
 - The Keystore sealing of the fabric's keys on Android: the seam is here; the adapter comes when
   the app starts the controller (step 3).

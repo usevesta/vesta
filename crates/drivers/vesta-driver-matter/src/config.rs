@@ -80,6 +80,12 @@ impl MatterConfig {
                     "a Matter device lists an endpoint twice".to_owned(),
                 ));
             }
+            if !config.verified && endpoint.endpoint_type.guards_access() {
+                return Err(DriverError::InvalidConfig(
+                    "a Matter device that could not prove who made it is never a door, gate or lock"
+                        .to_owned(),
+                ));
+            }
             if let Some(range) = endpoint.color_temperature
                 && (range.min_kelvin == 0 || range.min_kelvin > range.max_kelvin)
             {
@@ -137,5 +143,12 @@ mod tests {
         inverted["endpoints"][0]["color_temperature"] =
             serde_json::json!({ "min_kelvin": 6500, "max_kelvin": 2000 });
         assert!(MatterConfig::from_value(&inverted).is_err());
+
+        // Never a door, gate or lock unless verified (D3).
+        let mut door = value.clone();
+        door["endpoints"][0]["type"] = serde_json::json!("garage_door");
+        assert!(MatterConfig::from_value(&door).is_err());
+        door["verified"] = serde_json::json!(true);
+        assert!(MatterConfig::from_value(&door).is_ok());
     }
 }

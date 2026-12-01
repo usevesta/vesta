@@ -193,6 +193,11 @@ impl DeviceDriver for MatterDevice {
             .map_err(driver_error)
     }
 
+    /// Added without proving who made it (D3): marked for good.
+    fn unverified(&self) -> bool {
+        !self.config.verified
+    }
+
     async fn run(&self, sink: EventSink) -> Result<(), DriverError> {
         if let Some(address) = self.config.address {
             self.controller
