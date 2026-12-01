@@ -23,6 +23,7 @@ use crate::tests::{
 const TIMING: Timing = Timing {
     second: Duration::from_millis(10),
     cloud_timeout: Duration::from_millis(500),
+    clock: Clock::Tokio,
 };
 
 /// The charger's ID and network name in the mocked reading.
@@ -236,8 +237,21 @@ async fn check_with(
     config: &str,
     cloud_base: &str,
     options: Options,
+    person: Person,
+    stop: Stop,
+) -> Ran {
+    check_timed(setup, config, cloud_base, options, person, stop, TIMING).await
+}
+
+/// [`check_with`], paced by `timing`.
+async fn check_timed(
+    setup: &Setup,
+    config: &str,
+    cloud_base: &str,
+    options: Options,
     mut person: Person,
     stop: Stop,
+    timing: Timing,
 ) -> Ran {
     let before = timers_now(&setup.cloud);
     let calls_before = setup.cloud.calls().len();
@@ -249,7 +263,7 @@ async fn check_with(
         &mut person,
         stop,
         cloud_base,
-        TIMING,
+        timing,
     )
     .await;
     let ran = Ran {
@@ -807,6 +821,29 @@ async fn experiment_with(setup: &Setup, wait_s: u64, person: Person) -> Ran {
     check(setup, experiment(wait_s), person).await
 }
 
+/// [`experiment_with`] on a [`TestClock`] that the cloud's copy lags by
+/// too (`lag_ms`): when each read happens and what it shows depend on the
+/// tool's plan and the lag alone, not on how quickly this machine answers
+/// a request or wakes the tool.
+async fn experiment_on_test_clock(setup: &Setup, wait_s: u64, person: Person) -> Ran {
+    let clock = TestClock::new();
+    *setup.cloud.state.clock.lock().unwrap() = Some(clock);
+    let timing = Timing {
+        clock: Clock::Test(clock),
+        ..TIMING
+    };
+    check_timed(
+        setup,
+        &setup.config,
+        &setup.cloud.base(),
+        experiment(wait_s),
+        person,
+        Stop::new(),
+        timing,
+    )
+    .await
+}
+
 fn timer_ids(setup: &Setup) -> Vec<String> {
     setup
         .cloud
@@ -900,12 +937,15 @@ async fn one_timer_set_and_timer_id_0_refused_stops_with_nothing_changed() {
     ran.assert_says("If it refused timerId 0, that points to 1/2 numbering");
 }
 
+/// On a test clock: on the machine's own, an answer or a wake-up 10 ms
+/// late (one "second" here) already moved the write to another read, or
+/// past the driver's 9 s (`experiment_on_test_clock`).
 #[tokio::test]
 async fn a_copy_that_lags_is_measured_and_what_it_means_for_the_driver_said() {
     let first = setup(timers(night(0), night(1))).await;
     // Each write shows 70 ms ("7 s") after it was accepted.
     first.cloud.state.lag_ms.store(70, Ordering::SeqCst);
-    let ran = experiment_with(&first, 120, Person::answering(&["change"])).await;
+    let ran = experiment_on_test_clock(&first, 120, Person::answering(&["change"])).await;
     assert_eq!(ran.report.outcome, Outcome::Done, "{}", ran.said.join("\n"));
     assert_eq!(ran.report.numbering, Some(Numbering::FromZero));
     ran.assert_says("The copy showed the write only at read 5");
@@ -917,7 +957,7 @@ async fn a_copy_that_lags_is_measured_and_what_it_means_for_the_driver_said() {
     // Later than that: the panel would say sent, not confirmed yet.
     let later = setup(timers(night(0), night(1))).await;
     later.cloud.state.lag_ms.store(120, Ordering::SeqCst);
-    let ran = experiment_with(&later, 120, Person::answering(&["change"])).await;
+    let ran = experiment_on_test_clock(&later, 120, Person::answering(&["change"])).await;
     assert_eq!(ran.report.outcome, Outcome::Done, "{}", ran.said.join("\n"));
     ran.assert_says("later than the driver reads its copy after saving (9 s)");
     ran.assert_says("the hours were sent and not confirmed yet, not that the save failed");
