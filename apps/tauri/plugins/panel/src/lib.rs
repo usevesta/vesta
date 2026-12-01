@@ -19,6 +19,9 @@
 //! - What the panel's settings offer: the notice's permission, Android's
 //!   battery exemption, and "Open VESTA when this tablet starts" (VESTA as
 //!   the tablet's Home screen, `HomeScreen.kt`).
+//! - The phone's vibration as the doorbell's notice shows with VESTA on
+//!   screen ([`Panel::vibrate`], `Vibration.kt`): marked as a
+//!   notification's, so the phone's settings for those apply.
 //! - Events for the shell ([`PanelEvent`]): an activity came to the
 //!   foreground (the shell reopens the panel window if Android destroyed
 //!   it), or Android stopped the home's service.
@@ -38,10 +41,12 @@
 //!   same check, and that state without a prompt (`Panel::biometry_state`):
 //!   the app ties the check to what was set up when the phone joined each
 //!   home. Tauri's biometric plugin cannot read that state.
+//! - The phone's vibration as the doorbell's notice shows with VESTA on
+//!   screen ([`Panel::vibrate`]).
 //!
 //! The page never calls this plugin: it declares no commands, so no
-//! capability can grant them. The app's kiosk commands and its hub call it
-//! from Rust. Other platforms get an empty plugin.
+//! capability can grant them. The app's kiosk commands, its phone commands
+//! and its hub call it from Rust. Other platforms get an empty plugin.
 
 use tauri::Runtime;
 use tauri::plugin::{Builder, TauriPlugin};
@@ -240,6 +245,13 @@ mod android {
         /// out as usual (the plugin keeps it on for a panel otherwise).
         pub fn use_on_phone(&self) -> Result<(), PluginInvokeError> {
             self.0.run_mobile_plugin("useOnPhone", ())
+        }
+
+        /// Two short vibrations, as the doorbell's notice shows on a phone
+        /// with VESTA on screen; the phone's settings for a notification's
+        /// vibration apply (`Vibration.kt`).
+        pub fn vibrate(&self) -> Result<(), PluginInvokeError> {
+            self.0.run_mobile_plugin("vibrate", ())
         }
 
         /// The hub has started: start the foreground service that keeps it

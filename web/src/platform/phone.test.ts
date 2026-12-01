@@ -273,6 +273,13 @@ describe('the phone’s own check before a sensitive command', () => {
     expect(await failing.tie('h1', null, 'x', 'Cancel')).toEqual({ outcome: 'failed' })
   })
 
+  it('asks the app for a vibration, and never fails where there is none', async () => {
+    const phone = fakeInvoke(() => null)
+    await shellPhone(phone.invoke).vibrate()
+    expect(phone.calls).toEqual([['phone_vibrate', undefined]])
+    await expect(shellPhone(fakeInvoke(() => refuse('not allowed')).invoke).vibrate()).resolves.toBeUndefined()
+  })
+
   it('reads the tie strictly: nothing it does not know shows a notice or counts as tied', () => {
     for (const state of ['tied', 'not_tied', 'changed', 'not_needed', 'unavailable'] as const) {
       expect(decodeTieState(state)).toBe(state)

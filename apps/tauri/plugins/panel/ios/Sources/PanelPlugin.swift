@@ -29,7 +29,21 @@
 // facts leave this file (which kinds of interface the path uses and has,
 // whether it is usable, whether it costs), never an address; Rust turns
 // them into the kind of network (`NetworkPath::class`).
+//
+// The phone's vibration as the doorbell's notice shows with VESTA on
+// screen (`web/src/phone/doorbell.ts`): `vibrate`, two brief vibrations.
+// Apple: `kSystemSoundID_Vibrate` with `AudioServicesPlayAlertSound`
+// invokes "a brief vibration" on an iPhone ("On the iPod touch, does
+// nothing"); Apple documents nothing more on which of the phone's settings
+// silence it. No sound: the phone's own alert sounds are not for apps
+// ("System-supplied alert sounds and system-supplied user-interface sound
+// effects are not available to your iOS application"), so a sound would be
+// one of VESTA's own, a choice for later. When the app
+// records sound some day (the doorbell's two-way audio), mind Apple's note
+// on that call: the device "does not vibrate if your app's audio session
+// is configured with the playAndRecord or record audio session category".
 
+import AudioToolbox
 import LocalAuthentication
 import Network
 import Tauri
@@ -206,6 +220,16 @@ class PanelPlugin: Plugin {
     } catch {
       Logger.error("cannot send the network path: \(error)")
     }
+  }
+
+  /// Two brief vibrations, a moment apart: a "ding-dong". Answers at once.
+  @objc public func vibrate(_ invoke: Invoke) throws {
+    AudioServicesPlayAlertSoundWithCompletion(kSystemSoundID_Vibrate) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        AudioServicesPlayAlertSound(kSystemSoundID_Vibrate)
+      }
+    }
+    invoke.resolve()
   }
 
   /// What is set up now, without a prompt: `{"stateHash": base64?,
