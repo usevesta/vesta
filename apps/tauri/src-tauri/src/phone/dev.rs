@@ -30,7 +30,7 @@ pub fn read_links<R: Runtime>(app: &AppHandle<R>) {
                 };
                 let phone = shell.phone().clone();
                 async_runtime::spawn(async move {
-                    phone.join(link).await;
+                    phone.receive(link).await;
                 });
             }
         });

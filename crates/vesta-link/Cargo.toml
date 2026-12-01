@@ -30,6 +30,10 @@ client = [
 # where multicast needs Apple's entitlement and Bonjour goes through the
 # system (an app there supplies its own `lookup::Finder`).
 mdns = ["dep:mdns-sd"]
+# Tests in other crates only (the app's phone tests against a real home and
+# an invitation's door): iroh's relay for tests, on loopback, once a test
+# asks for it (`testing`). A release build with it does not compile.
+test-relays = ["iroh/test-utils"]
 
 [dependencies]
 async-trait.workspace = true
@@ -111,6 +115,10 @@ required-features = ["hub", "client", "mdns"]
 [[test]]
 name = "away"
 required-features = ["hub", "client"]
+
+[[test]]
+name = "test_relays"
+required-features = ["test-relays"]
 
 [lints]
 workspace = true

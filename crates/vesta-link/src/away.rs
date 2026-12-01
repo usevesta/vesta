@@ -196,8 +196,7 @@ impl RelayList {
 
     /// [`RelayList::from_bytes`], with relays on this device's loopback
     /// accepted when `loopback_ok`: iroh's relay for tests is on
-    /// 127.0.0.1, and only this crate's own unit tests pass `true`
-    /// (`payload::LOOPBACK_RELAYS_IN_LINKS`).
+    /// 127.0.0.1, and only tests pass `true` (`crate::loopback_relays_ok`).
     pub(crate) fn from_bytes_on(bytes: &[u8], loopback_ok: bool) -> Result<Self, RelayListError> {
         let (&count, mut rest) = bytes.split_first().ok_or(RelayListError::Malformed)?;
         if usize::from(count) > MAX_RELAYS {

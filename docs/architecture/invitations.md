@@ -399,10 +399,102 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
    - **Tests:** `phone/tests.rs` against a real home and the test relay (joined after the number; every ending; nothing sent before "Open"; nothing logged, at every level); web unit tests; the Android emulator with the link sent as an intent (as for the code), against a home on this machine whose door uses the test relay.
    - **Before invitations ship:** the pairing domain is the project's, served with the policy as a header, with the page's text and its verification files. Without the files, "I have an invitation" is the way in.
    - **Needed** the owner's decision 6 (taken) and [`away-from-home.md`](away-from-home.md)'s pull request 3 (merged, #40).
+   - **As built, the phone's side without its screens** (the screens wait for the interface's redesign). Invitations stay off in every hub, so nothing a household can reach changes.
+     - **Where an invitation comes in.**
+       - **From the system**: Android's intent, through the phone plugin as for the code (the same `https://pair.usevesta.com/p#…` links, told apart by their version), or a development build's terminal (desktop) or file (iOS simulator). All go through `Phone::receive`: an invitation arrives, a code joins as before.
+       - **Pasted**: `phone_invitation_paste`, for "I have an invitation". It answers `arrived`, `not_vesta`, `damaged` (an invitation by its version that does not read, `payload::is_invitation`), `outdated` or `code`.
+       - **iOS**: no universal link yet (it needs the domain's verification file and an entitlement), so pasting is the way in there.
+       - `phone_join` (the page's scanner) is unchanged: its outcomes and their words are the screens' to extend.
+     - **Nothing goes out before "Open".** An invitation that arrives is only read, and waits in memory with its secret. These are refused before anything is sent:
+       - a link already here;
+       - a link this phone answered or is done with (`Homes::opened_before`);
+       - a link whose door is a home's key;
+       - a link already over.
+     - **The commands**, each also shown in the phone's view (`PhoneState.invitations`, absent when there are none: `{ id, step }`). The steps are `arrived`, `looking`, `offer`, `joining`, `waiting`, `let_in`, `not_let_in`, `used`, `broken`, `ended`, `unreachable`, `already_here`, `spent` and `not_kept` (`phone/state.rs`).
+       - `phone_invitation_open` ("Open", and "Try again" after the home could not be reached): makes this phone's key in memory (`client::invitation::new_key`) and looks. A home already here answers `already_here`.
+       - `phone_invitation_join` ("Join"):
+         1. keeps the key in the keystore under the door's id;
+         2. answers, with the claim kept in `homes.json` before this phone's value leaves;
+         3. drops the secret from memory.
+
+         A join that did not reach the door keeps the key for another try with the same key.
+       - `phone_invitation_dismiss` ("Not now", or OK on an ending). It never dismisses an answer that is waiting or under way. A key kept at a "Join" that never reached the door is let go (`Homes::drop_unanswered`, never once a claim is kept), so the same link can be answered later. One a run left behind (the app closed or killed after such a "Join") is let go at the next start (`Homes::drop_all_unanswered`).
+       - "Open" checks again what changed since the link arrived (a home with that key, the link answered meanwhile) before anything is sent. At most 8 invitations are held unanswered in memory; a flood of links drops the oldest never opened.
+     - **Waiting.** While VESTA is on screen (the page asked for the view in the last minute), the phone asks each waiting answer's door where it stands, one question at a time, each held by the door up to 25 s, at least 2 s apart. After a door does not answer, or a let-in this phone cannot keep yet, it waits 3 s, doubling up to 30 s.
+       - It shows the number as read out ("481 273").
+       - Let in: the home is kept with `Homes::add_invited` (never replacing a home here) and shown as `let_in`. The page then offers "Show {{home}}" with `phone_show`.
+       - Every other ending forgets the invitation and its key.
+     - **Never logged**: the link, its secret, the number or the exchange's values. Only what kind of thing happened.
+     - **Test seam** (`vesta-link` feature `test-relays`, `testing.rs`; a release build with it does not compile). The app's tests use iroh's relay for tests, on loopback. From the moment a test asks for it, in that process only, every endpoint of the link uses it and loopback relays are accepted; every dial to a door is counted where it starts (`testing::dials_to`). `invitation_link.rs` still pins the rule for every other build, the feature compiled in or not.
+     - **Tests** (`phone/invite_tests.rs`), against a real `LinkHost` whose doors and endpoint for away use that relay:
+       - joined after the number (a wrong one first), then the home as usual through its relay;
+       - nothing reached before "Open" (counted at the door's dial, and where the phone reaches out);
+       - a "Join" that never reached the door: tried again with the same key, let go by "Not now", and let go at the next start;
+       - two "Open" at once: one goes ahead;
+       - a let-in this phone cannot keep yet is asked again later, never in a loop;
+       - the secret never in `homes.json`, which forgets the answer once let in;
+       - the link, the secret and the number in no log line at any level;
+       - refused, three wrong numbers, ended by the home's clock, and used by another phone first;
+       - a damaged link, a newer one, something else, and a code;
+       - "Not now" letting the key go;
+       - a phone that already uses the home;
+       - a link done with.
+
+       The bridge the screens will use is `web/src/platform/invitations.ts`, with its test.
+     - **On the Android emulator** (the phone's debug APK; the link sent as an intent with `am start -a VIEW -d`):
+       - the invitation arrived and nothing was looked at or sent;
+       - the same link again added nothing;
+       - a damaged one said so;
+       - a code still went to the join;
+       - Android's own log shows the link only as `https://pair.usevesta.com/...`;
+       - the app's page, read over the WebView's debugging socket, saw the invitation in `phone_state` and "Not now" removed it.
+
+       "Open" was not tried there: the made-up link's relay is not one to contact. Joining end to end is in the tests above.
+     - **Its screens**, and what both steps' screens still leave, are in [The screens still to build](#the-screens-still-to-build).
 
 5. **`AGENTS.md` and the docs**, in the pull request that makes invitations usable by a household (decision 1 accepted them): rule 8 as in [section 6](#6-the-new-wording-of-rule-8), `pairing.md`'s goal and threat model rows as built. Not before, so that the rules and the code agree at every commit.
 
 6. **The real test, by the owner**: an admin's phone on mobile data invites a second phone, also on mobile data, through a real messenger. The run writes down: the second tap after installing; the number read over a call; the seconds from "Join" to the home's screens; the panel's banner; a second phone answering the same invitation; the invitation cancelled and the person's phone saying it cannot reach the home; a stolen-phone drill (the invited phone removed, the inviting phone removed, "Remove them too?").
+
+## The screens still to build
+The screens of steps 3 and 4 wait for the interface's redesign. Step 3's (the panel's and admins' phones') are built in pull request #56, which waits as a draft to take the new look. Step 4's (the invited phone's) are not built. The phone's side under them is in place ([step 4 as built](#8-the-implementation-plan)). This section is what building them needs, so that it is a short job on the new design.
+
+### The invited phone (step 4)
+Every screen reads its invitation from the phone's view, `PhoneState.invitations`. Each entry is `{ id, step }`, newest last, and the field is absent when there are none. The screens call `web/src/platform/invitations.ts` (`shellInvitations(invoke)`: `paste`, `open`, `join`, `dismiss`), and `phone_show` (`web/src/platform/phone.ts`) for "Show {{name}}". The sentences are section 1's, except those marked **(proposed)**: new words for steps section 1 does not cover, waiting for the owner.
+
+| Where / step | What it shows (en) | (es) | Calls |
+|---|---|---|---|
+| First screen and "Add another home": the way in | Button "I have an invitation" | "Tengo una invitación" | opens the paste screen |
+| Paste screen | Field to paste into, button "Open" ((proposed) label "Paste the invitation here" / "Pega aquí la invitación") | | `paste(text)`; keep nothing |
+| paste → `arrived` | go to that invitation | | |
+| paste → `not_vesta` | (proposed) "This is not a VESTA invitation" | (proposed) "Esto no es una invitación de VESTA" | |
+| paste → `damaged` | "This invitation is damaged. Ask for it to be sent again." | "Esta invitación está dañada. Pide que te la vuelvan a enviar." | |
+| paste → `outdated` | "Something needs an update" (as today) | como hoy | |
+| paste → `code` | (a wall panel's code) | | `phone.join(text)`, as the scanner |
+| `arrived` | "You have an invitation to use a home with VESTA. Open it?" "Open" / "Not now" | "Tienes una invitación para usar una casa con VESTA. ¿Abrirla?" "Abrir" / "Ahora no" | `open(id)` / `dismiss(id)` |
+| `looking`, `joining` | "One moment…" | "Un momento…" | |
+| `offer {home, role, guest_until?}` | "Join {{home}}?"; "You're invited as someone who lives there." or "You're invited as a guest, until {{when}}." "Join" / "Not now" | "¿Unirte a {{home}}?"; "Te invitan como alguien de casa." o "Te invitan como invitado, hasta {{when}}." "Unirme" / "Ahora no" | `join(id)` / `dismiss(id)` |
+| `waiting {home, number?, unreachable}` | "Waiting to be let in". "Call the person who invited you and read them this number:" **number** (as given, "481 273"). "You can close VESTA. It checks again when you open it." Without `number`: "One moment…" in its place. With `unreachable`: also "Can't reach the home that invited you right now". "This phone keeps trying…" | "Esperando a que te dejen entrar". "Llama a quien te invitó y léele este número:" … "Puedes cerrar VESTA. Lo vuelve a comprobar al abrirlo." | none: the shell asks while VESTA is on screen; no "Not now" here (refused) |
+| `let_in {home, name}` | "{{name}} is ready", then "Show {{name}}" (as today) | "{{name}} ya está en este móvil", "Ver {{name}}" | `phone_show(home)`, then `dismiss(id)` |
+| `not_let_in {home}` | "{{home}} didn't let this phone in". "Ask the person who invited you to send a new invitation." OK | "{{home}} no ha dejado entrar a este móvil". "Pide a quien te invitó que te envíe otra invitación." | `dismiss(id)` |
+| `used` | "Someone else used this invitation". "Tell the person who invited you. They can send you a new one." | "Otra persona ha usado esta invitación". "Díselo a quien te invitó. Puede enviarte otra." | `dismiss(id)` |
+| `broken` | "This invitation didn't work". "Ask the person who invited you for a new one." | "Esta invitación no ha funcionado". "Pide a quien te invitó que te envíe otra." | `dismiss(id)` |
+| `ended {until}` | "This invitation has ended". "It worked until {{when}}. Ask for a new one." | "Esta invitación ha terminado". "Servía hasta {{when}}. Pide otra." | `dismiss(id)` |
+| `unreachable` (before or after "Join") | "Can't reach the home that invited you right now". "This phone keeps trying. The invitation may have been cancelled, or that home may have no internet right now." Buttons (proposed) "Try again" / "Not now" | "Ahora mismo no se puede conectar con la casa que te invitó". "Este móvil lo sigue intentando. Puede que hayan cancelado la invitación o que esa casa no tenga internet ahora." (proposed) "Reintentar" / "Ahora no" | `open(id)` (one "Try again" for both) / `dismiss(id)` |
+| `already_here {home}` | "This phone already uses {{home}}". "This invitation is for someone else. If you made it, send it to them." | "Este móvil ya usa {{home}}". "Esta invitación es para otra persona. Si la has hecho tú, envíasela." | `dismiss(id)` |
+| `spent` | (proposed) "This phone has already opened this invitation". "Ask for a new one if you still need it." | (proposed) "Este móvil ya abrió esta invitación". "Pide otra si aún la necesitas." | `dismiss(id)` |
+| `not_kept` | (proposed) "This phone couldn't keep the invitation". "Try again" / "Not now" | (proposed) "Este móvil no ha podido guardar la invitación". "Reintentar" / "Ahora no" | `join(id)` / `dismiss(id)` |
+
+- `{{home}}` can be empty when the home sent no usable name. The page then uses its own word, as for homes today.
+- `{{when}}` comes from the shell in RFC 3339 and is shown in the person's language.
+- With several invitations, show first the newest that is not `waiting`, and the waiting ones as a list.
+- "Not now" on a `waiting` invitation is refused by the shell: nobody stops waiting from the phone.
+
+### What both steps' screens still leave
+- **Step 3: Android's share sheet.** Android's WebView has no `navigator.share`, so the Android app offers "Copy" only. The fix is `ACTION_SEND` through the phone plugin: a plugin command, plus the line in `web/src/lib/share.ts` (in #56) that uses it where there is no `navigator.share`.
+- **An invitation scanned with the camera.** Today `phone_join` says "Something needs an update": `client::prepare` reads a version 2 link as one from a newer app. The screens give `JoinOutcome` a case for it, with its words, and hand the link to the invitation, as `Phone::receive` already does for links from the system. Until then, pasting covers it.
+- **iOS universal links.** An invitation opened from a message reaches the app on iOS only once the pairing domain serves Apple's association file and the app has the Associated Domains entitlement. Until then "I have an invitation" is the way in on iOS.
+- **The proposed sentences** above, and the sentences step 3 added (listed in #56's notes for step 3 as built), need the owner's eye before they ship.
 
 ## Decisions taken by the owner (2026-11-30)
 The owner read the six decisions below and answered: **all as recommended.** They are recorded here with their costs left as they were put to him, in the order they blocked the work.
@@ -517,6 +609,19 @@ It found weaknesses, all answered with a test:
 | 5 | **"Remove them too?" stopped at a save that failed**, and could not be retried (the phone was gone already) | A removal not yet saved has still happened: it goes on, and answers `save_failed` at the end |
 | 6 | **The panel would take a phone let in from away for the one scanning its code** (`PhoneAdded`) | A let-in is announced as the invitation's own event and a plain "the list changed", never `PhoneAdded` |
 | — | Smaller: a clock jump wiped notices; an unreadable file would be overwritten; the dev route had nothing to answer under `--dev`; the simulated link did not check the inviting phone; the headless hub's panel is a phone | Kept kinds the panel has not seen survive a clock jump; an unreadable file is left alone; `--dev`'s simulated phones turn invitations on; the simulated link checks the inviter; the headless case is stated above for the owner |
+
+## Adversarial review of step 4's code
+A separate reviewer had the design, `AGENTS.md`, the diff and the tests, and was told to make the phone send something before "Open", leak the secret, the number or the claim's values, send two values for one invitation, let a door make the phone lose or replace a home or key, and leak the test seam into real builds. It found no second value for an invitation (the claim is kept before the value leaves, and nothing retries after it), no secret in a log, the page or `homes.json`, nothing sent before "Open", and the seam off in every app build, release builds refusing it. It found these, each answered with a test that fails when the answer is undone:
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | **A door's "let in" could overwrite this phone's key for another invitation**: the home's key is a name the door chooses, and `add_invited` checked it against homes, not against the invitations' keys | `add_invited` checks, saves the key and keeps the home in one step under the file's locks, refusing a name an invitation holds or a key the keystore holds unaccounted for (both guards tested) |
+| 2 | **The follower could ask a door in a loop** (233 times in 5 s) when a let-in could not be kept, or a door answered at once every time | At least 2 s between questions; a let-in not kept yet backs off like a door that did not answer |
+| 3 | **A "Join" that never reached the door, then the app killed, burned the link** (`Spent`) and left the key | Let go at the next start (`Homes::drop_all_unanswered`): its door never got a value |
+| 4 | **Weak tests**: "nothing before Open" counted only the code's own calls; "Not now" after a failed "Join" never joined | The seam counts every dial to a door; a test joins a cancelled invitation, retries with the same key, lets go, and restarts |
+| 5 | Smaller: no re-check at "Open"; the door's name shown for a home already here; no bound on links held | Checked again at "Open"; this phone's own name for the home (anything else is "didn't work"); at most 8 held |
+
+**Found while answering it, in step 1's door:** a question held at the door while its invitation ended, or was cancelled, got "not yours", which the phone reads as "This invitation didn't work". The door now remembers the end while it holds a question: past it, "ended"; before it (a cancel), it closes without a word, as a cancelled door does. `every_way_of_not_being_let_in` holds a question through both (the cancel fails without the fix).
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-base 1.5.0, iroh-relay 1.5.0 and rustls 0.23.46, the versions in `Cargo.lock`, from the cargo registry. Statements already verified for [`away-from-home.md`](away-from-home.md) are cited there and not repeated. Nothing was sent to n0's relays or DNS service from this machine.

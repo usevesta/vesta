@@ -105,7 +105,7 @@ ts-rs.workspace = true
 # The phone's tests run a real home on loopback (`phone/tests.rs`), with a
 # guest whose time ends (both already in the workspace).
 jiff.workspace = true
-vesta-link = { workspace = true, features = ["client", "hub"] }
+vesta-link = { workspace = true, features = ["client", "hub", "test-relays"] }
 
 [lints]
 workspace = true

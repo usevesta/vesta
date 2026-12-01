@@ -309,14 +309,23 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
         "allow-phone-scan",
         "allow-phone-scan-cancel",
     ];
+    // Invitations, on every phone ("I have an invitation" needs no camera).
+    let invitations = [
+        "allow-phone-invitation-paste",
+        "allow-phone-invitation-open",
+        "allow-phone-invitation-join",
+        "allow-phone-invitation-dismiss",
+    ];
     // A computer: no camera at all.
-    assert_eq!(super::permissions_with(false, &[]), common);
+    let computer: Vec<&str> = common.iter().chain(&invitations).copied().collect();
+    assert_eq!(super::permissions_with(false, &[]), computer);
     // Android: the app's own scanner, and of the system's only a scan and
     // its cancel (the camera permission is the app's).
     let android = super::permissions_with(true, &super::ANDROID_SYSTEM_SCANNER);
     let expected: Vec<&str> = common
         .iter()
         .chain(&own_scanner)
+        .chain(&invitations)
         .copied()
         .chain(["barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"])
         .collect();
@@ -324,7 +333,8 @@ fn the_page_gets_the_phone_commands_and_nothing_else() {
     // iOS: the system's scanner only, as before.
     let ios = super::permissions_with(false, &super::IOS_SYSTEM_SCANNER);
     assert_eq!(&ios[..9], common);
-    assert_eq!(ios.len(), 14);
+    assert_eq!(&ios[9..13], invitations);
+    assert_eq!(ios.len(), 18);
     for permission in android.iter().chain(&ios) {
         assert!(!permission.contains("kiosk"), "{permission}");
         assert!(!permission.starts_with("core:"), "{permission}");
@@ -504,8 +514,9 @@ impl CodeReader for FakeReader {
     }
 }
 
-/// Everything logged anywhere in this test binary, from the first call on.
-fn captured_log() -> &'static Arc<Mutex<Vec<u8>>> {
+/// Everything logged anywhere in this test binary, from the first call on
+/// (also `invite_tests.rs`'s: one global subscriber per binary).
+pub(super) fn captured_log() -> &'static Arc<Mutex<Vec<u8>>> {
     static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     LOG.get_or_init(|| {
         let log = Arc::new(Mutex::new(Vec::new()));

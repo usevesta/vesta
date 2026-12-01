@@ -41,6 +41,93 @@ pub struct PhoneState {
     /// The connection to the home on screen goes through one of its
     /// relays right now ("the long way").
     pub long_way: bool,
+    /// Invitations this phone was handed, newest last: one arrived or
+    /// being answered, one waiting to be let in, or how one ended until it
+    /// is dismissed (`invite.rs`). Absent: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invitations: Option<Vec<PhoneInvitation>>,
+}
+
+/// An invitation this phone was handed (`invitations.md`, section 1, "The
+/// invited person").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+pub struct PhoneInvitation {
+    /// Opaque, for the invitation commands; never the door's key.
+    pub id: String,
+    pub step: InvitationStep,
+}
+
+/// Where an invitation stands, in the words the page uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export_to = "phone-shell/", optional_fields)
+)]
+pub enum InvitationStep {
+    /// "You have an invitation to use a home with VESTA. Open it?":
+    /// nothing has been sent anywhere.
+    Arrived,
+    /// "One moment…": asking what it is for (nothing is used up).
+    Looking,
+    /// "Join {{home}}?", as someone who lives there or a guest until when.
+    Offer {
+        home: String,
+        role: PhoneRole,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        guest_until: Option<String>,
+    },
+    /// "One moment…" after "Join".
+    Joining,
+    /// "Waiting to be let in": the number to read out ("481 273"), once
+    /// the door gave it. `unreachable`: the last try did not reach the home
+    /// (the phone keeps trying while VESTA is on screen).
+    Waiting {
+        home: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        number: Option<String>,
+        unreachable: bool,
+    },
+    /// "{{name}} is ready", then "Show {{name}}" (`phone_show` with `home`).
+    LetIn { home: String, name: String },
+    /// "{{home}} didn't let this phone in".
+    NotLetIn { home: String },
+    /// "Someone else used this invitation".
+    Used,
+    /// "This invitation didn't work": never answered again.
+    Broken,
+    /// "This invitation has ended". `until`: when it ended (RFC 3339).
+    Ended { until: String },
+    /// "Can't reach the home that invited you right now" (before it was
+    /// answered: opening or joining again may work).
+    Unreachable,
+    /// "This phone already uses {{home}}".
+    AlreadyHere { home: String },
+    /// This phone opened that invitation before (answered, or done with).
+    Spent,
+    /// "This phone could not keep the invitation" (its key or its answer
+    /// could not be kept): nothing was sent for it.
+    NotKept,
+}
+
+/// What became of an invitation handed over by the person ("I have an
+/// invitation", pasted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export_to = "phone-shell/"))]
+pub enum Arrival {
+    /// In [`PhoneState::invitations`] under `id` (already there if it was).
+    Arrived { id: String },
+    /// "This is not a VESTA invitation".
+    NotVesta,
+    /// "This invitation is damaged. Ask for it to be sent again."
+    Damaged,
+    /// "Something needs an update": made by a newer VESTA.
+    Outdated,
+    /// A code from a wall panel, not an invitation: `phone_join` takes it.
+    Code,
 }
 
 /// How the page reads the code on the wall panel with the camera
@@ -302,6 +389,7 @@ pub fn view(
         camera,
         dev_join,
         long_way: long_way && link == LinkState::Connected,
+        invitations: None,
     }
 }
 
@@ -547,6 +635,9 @@ mod tests {
         Reach::export(&cfg)?;
         JoinStatus::export(&cfg)?;
         JoinOutcome::export(&cfg)?;
+        PhoneInvitation::export(&cfg)?;
+        InvitationStep::export(&cfg)?;
+        Arrival::export(&cfg)?;
         super::super::confirm::ConfirmOutcome::export(&cfg)?;
         super::super::confirm::TieState::export(&cfg)?;
         super::super::confirm::TieOutcome::export(&cfg)?;
@@ -566,13 +657,16 @@ mod tests {
         assert_eq!(
             modules,
             [
+                "Arrival",
                 "Camera",
                 "CameraAccess",
                 "ConfirmOutcome",
                 "HomeLink",
+                "InvitationStep",
                 "JoinOutcome",
                 "JoinStatus",
                 "PhoneHome",
+                "PhoneInvitation",
                 "PhoneState",
                 "Reach",
                 "Scan",

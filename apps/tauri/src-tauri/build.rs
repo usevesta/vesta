@@ -30,6 +30,10 @@ fn main() {
         "phone_scan",
         "phone_scan_cancel",
         "phone_vibrate",
+        "phone_invitation_paste",
+        "phone_invitation_open",
+        "phone_invitation_join",
+        "phone_invitation_dismiss",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .unwrap_or_else(|error| panic!("tauri-build failed: {error:#}"));

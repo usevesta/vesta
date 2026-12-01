@@ -62,7 +62,7 @@ pub fn watch_for_links<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                         };
                         let phone = shell.phone().clone();
                         async_runtime::spawn(async move {
-                            phone.join(link).await;
+                            phone.receive(link).await;
                         });
                     }
                     Ok(None) => {}

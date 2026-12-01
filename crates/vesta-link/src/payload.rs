@@ -36,11 +36,6 @@ use crate::away::RelayList;
 pub const PAYLOAD_VERSION: u8 = 1;
 /// The payload version of an invitation.
 pub const INVITATION_VERSION: u8 = 2;
-/// Whether a link may name a relay on this device's loopback: only in this
-/// crate's own unit tests, where iroh's relay for tests is on 127.0.0.1.
-/// Every other build, the apps' and the tests outside the crate included,
-/// refuses it like any relay inside a network.
-pub(crate) const LOOPBACK_RELAYS_IN_LINKS: bool = cfg!(test);
 /// Where the QR code's link points by default: a static page of the project
 /// that only explains how to install VESTA (`pairing.md`, "QR payload").
 pub const DEFAULT_PAIRING_DOMAIN: &str = "pair.usevesta.com";
@@ -244,6 +239,13 @@ pub fn read_link(link: &str) -> Result<Scanned, PayloadError> {
     }
 }
 
+/// Whether `link` is an invitation by its version, damaged or not: an app
+/// says "This invitation is damaged" rather than "not a VESTA code" for
+/// one that does not read. Reads nothing else.
+pub fn is_invitation(link: &str) -> bool {
+    matches!(fragment_of(link), Ok((INVITATION_VERSION, _)))
+}
+
 /// The fragment of `https://<host>/p#<fragment>` and the version its first
 /// byte holds, read before its length: a link of a later version is "made
 /// by a newer version" whatever its length.
@@ -359,7 +361,9 @@ impl InvitationPayload {
         }
         let ends_at =
             Timestamp::from_second(i64::from(minutes) * 60).map_err(|_| PayloadError::Malformed)?;
-        let relays = RelayList::from_bytes_on(rest, LOOPBACK_RELAYS_IN_LINKS)
+        // A relay on loopback: only where tests use iroh's relay for tests
+        // (`crate::loopback_relays_ok`); every other build refuses it.
+        let relays = RelayList::from_bytes_on(rest, crate::loopback_relays_ok())
             .map_err(|_| PayloadError::Malformed)?;
         if relays.is_empty() {
             return Err(PayloadError::Malformed);
@@ -714,10 +718,15 @@ mod tests {
         assert_eq!(read.ends_at, original.ends_at);
         assert_eq!(read.relays, original.relays);
         assert!(matches!(read_link(&link).unwrap(), Scanned::Invitation(_)));
+        assert!(is_invitation(&link));
+        // Damaged after its version: still an invitation by its version.
+        assert!(is_invitation(&format!("{}A", &link[..link.len() - 4])));
         let code = payload(&["192.168.1.20:4433"])
             .to_link("example.org")
             .unwrap();
         assert!(matches!(read_link(&code).unwrap(), Scanned::Code(_)));
+        assert!(!is_invitation(&code));
+        assert!(!is_invitation("https://example.org/"));
         assert_eq!(
             InvitationPayload::from_link(&code).unwrap_err(),
             PayloadError::NotAnInvitation

@@ -449,9 +449,11 @@ impl InviteCtl {
         relays: &RelayList,
         door: Arc<Door>,
     ) -> Result<Endpoint, String> {
-        let map = relays.relay_map();
         #[cfg(test)]
-        let map = self.test_relays.clone().unwrap_or(map);
+        let test = crate::relays_for_tests(self.test_relays.as_ref());
+        #[cfg(not(test))]
+        let test = crate::relays_for_tests(None);
+        let map = test.clone().unwrap_or_else(|| relays.relay_map());
         // The system's resolver only, never the public resolvers iroh falls
         // back on by default.
         let dns = iroh::dns::DnsResolver::builder()
@@ -482,12 +484,7 @@ impl InviteCtl {
                 shared: self.shared.clone(),
                 door,
             });
-        #[cfg(test)]
-        let builder = if self.test_relays.is_some() {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
+        let builder = crate::trusting_test_relay(builder, test.is_some());
         builder.bind().await.map_err(|err| err.to_string())
     }
 }
@@ -785,6 +782,11 @@ async fn status(
                 conn.close(VarInt::from_u32(close::BAD_REQUEST), b"");
                 return;
             }
+            StatusNow::Gone => {
+                // Cancelled: the door says nothing more.
+                conn.close(VarInt::from_u32(close::DONE), b"");
+                return;
+            }
             StatusNow::Waiting(value) => DoorAnswer::Waiting { value: *value },
             StatusNow::LetIn { role, guest_until } => {
                 // Only while it is still one of the home's phones: one
@@ -845,12 +847,34 @@ async fn status(
 async fn hold(shared: &Shared, door: &Door, remote: &EndpointId) -> StatusNow {
     let mut changes = shared.invite_changes.subscribe();
     let until = Instant::now() + STATUS_HOLD;
+    // While this phone waits: when it stops waiting. The invitation may be
+    // swept away while the question is held; its phone then hears "ended"
+    // if its time is over, and nothing (a cancel) otherwise.
+    let mut ends: Option<(jiff::Timestamp, Duration)> = None;
     loop {
         let now = shared.clock.now();
         let mono = shared.clock.monotonic();
-        let status = shared.lock().invites.status(&door.id, remote, now, mono);
-        if !matches!(status, StatusNow::Waiting(_)) {
-            return status;
+        let status = {
+            let mut state = shared.lock();
+            let status = state.invites.status(&door.id, remote, now, mono);
+            if matches!(status, StatusNow::Waiting(_)) {
+                ends = state.invites.ends(&door.id);
+            }
+            status
+        };
+        match (&status, ends) {
+            (StatusNow::Waiting(_), _) => {}
+            (StatusNow::NotYours, Some((at, mono_end))) => {
+                // By the book's clocks: its wall clock never earlier than a
+                // time already seen, as for every end.
+                let now = shared.lock().invites.observe(now);
+                return if now >= at || mono >= mono_end {
+                    StatusNow::Ended
+                } else {
+                    StatusNow::Gone
+                };
+            }
+            _ => return status,
         }
         match tokio::time::timeout_at(until, changes.changed()).await {
             Ok(Ok(())) => {}

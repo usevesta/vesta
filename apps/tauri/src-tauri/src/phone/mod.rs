@@ -37,6 +37,7 @@ pub mod confirm;
 mod dev;
 #[cfg(any(all(target_os = "ios", debug_assertions), test))]
 mod dev_ios;
+mod invite;
 #[cfg(target_os = "ios")]
 mod ios;
 mod keys;
@@ -63,10 +64,10 @@ use vesta_link::proxy::{LinkState, PhoneProxy, ProxyError, ProxyOptions};
 
 use crate::panel::{self, Panel};
 use scan::CodeReader;
-use state::{Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
+use state::{Arrival, Camera, CameraAccess, Handles, JoinOutcome, JoinStatus, PhoneState, Scan};
 
 /// The phone commands; each gets an `allow-…` permission from `build.rs`.
-pub const COMMANDS: [&str; 13] = [
+pub const COMMANDS: [&str; 17] = [
     "phone_state",
     "phone_join",
     "phone_show",
@@ -80,6 +81,10 @@ pub const COMMANDS: [&str; 13] = [
     "phone_camera_settings",
     "phone_scan",
     "phone_scan_cancel",
+    "phone_invitation_paste",
+    "phone_invitation_open",
+    "phone_invitation_join",
+    "phone_invitation_dismiss",
 ];
 
 /// The app's own scanner's commands (`scan.rs`): granted only where it
@@ -182,10 +187,20 @@ pub struct Phone {
     view: watch::Sender<PhoneState>,
     /// The app's own scanner (`scan.rs`).
     scans: scan::Scans,
+    /// Invitations this phone was handed (`invite.rs`).
+    invitations: invite::Invitations,
 }
 
 impl Phone {
     pub fn new(proxy: PhoneProxy, settings: Settings) -> Arc<Self> {
+        // A "Join" that a run left before reaching the door (closed or
+        // killed meanwhile): its key is let go, so the link can be
+        // answered again (`invite.rs`).
+        match proxy.homes().drop_all_unanswered() {
+            Ok(0) => {}
+            Ok(_) => tracing::info!("let go of keys kept for invitations never answered"),
+            Err(error) => tracing::warn!("could not tidy keys kept for invitations: {error}"),
+        }
         let handles = Handles::default();
         let initial = state::view(
             &handles,
@@ -205,6 +220,7 @@ impl Phone {
             joining: tokio::sync::Mutex::new(()),
             view: watch::channel(initial).0,
             scans: scan::Scans::default(),
+            invitations: invite::Invitations::default(),
         });
         phone.refresh();
         phone
@@ -213,6 +229,8 @@ impl Phone {
     /// Keeps the view up to date while the phone lives (call it inside the
     /// async runtime).
     pub fn follow(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        // The answers to invitations waiting to be let in, alongside.
+        drop(tokio::spawn(invite::follow(Arc::downgrade(self))));
         let phone = Arc::downgrade(self);
         let mut status = self.proxy.status();
         tokio::spawn(async move {
@@ -256,6 +274,8 @@ impl Phone {
             self.settings.camera,
             self.settings.dev_join,
         );
+        let invitations = self.invitations.views();
+        next.invitations = (!invitations.is_empty()).then_some(invitations);
         self.view.send_if_modified(|current| {
             next.version = current.version;
             if *current == next {
@@ -276,6 +296,8 @@ impl Phone {
     /// The view once its version is no longer `after` (at once without
     /// one), or after `timeout` anyway.
     pub async fn wait(&self, after: Option<u64>, timeout: Duration) -> PhoneState {
+        // Asked by the page: VESTA is on screen.
+        self.invitations.page_seen();
         let mut view = self.view.subscribe();
         if let Some(after) = after
             && view.borrow_and_update().version == after
@@ -297,6 +319,26 @@ impl Phone {
             outcome: outcome.clone(),
         });
         outcome
+    }
+
+    /// A link from the system (Android's intent when a message or the
+    /// camera app opens it) or a development build's terminal or file: an
+    /// invitation arrives and waits for "Open" (nothing is sent), a code
+    /// joins its home.
+    #[cfg_attr(
+        not(any(debug_assertions, target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub async fn receive(&self, link: String) {
+        if vesta_link::payload::is_invitation(link.trim()) {
+            let arrival = self.arrive(&link);
+            drop(link);
+            if !matches!(arrival, Arrival::Arrived { .. }) {
+                tracing::info!(?arrival, "an invitation from the system did not read");
+            }
+            return;
+        }
+        self.join(link).await;
     }
 
     /// The home lists a phone as soon as it accepts it, and a phone cannot
@@ -852,6 +894,45 @@ pub async fn phone_tie<R: Runtime>(
     Ok(outcome)
 }
 
+/// `phone_invitation_paste`: "I have an invitation", pasted by the person.
+/// Only read: nothing is sent before "Open". The page keeps nothing.
+#[tauri::command]
+pub fn phone_invitation_paste(
+    shell: State<'_, PhoneShell>,
+    link: String,
+) -> Result<Arrival, PhoneError> {
+    Ok(shell.phone.arrive(&link))
+}
+
+/// `phone_invitation_open`: "Open" (or again after it could not reach the
+/// home): asks what the invitation is for. The view says how it went.
+#[tauri::command]
+pub async fn phone_invitation_open(
+    shell: State<'_, PhoneShell>,
+    id: String,
+) -> Result<(), PhoneError> {
+    shell.phone.open_invitation(&id).await
+}
+
+/// `phone_invitation_join`: "Join" (or again after it could not reach the
+/// home): keeps this phone's key and answers. The view shows the number.
+#[tauri::command]
+pub async fn phone_invitation_join(
+    shell: State<'_, PhoneShell>,
+    id: String,
+) -> Result<(), PhoneError> {
+    shell.phone.join_invitation(&id).await
+}
+
+/// `phone_invitation_dismiss`: "Not now", or the page showed how it ended.
+#[tauri::command]
+pub async fn phone_invitation_dismiss(
+    shell: State<'_, PhoneShell>,
+    id: String,
+) -> Result<(), PhoneError> {
+    shell.phone.dismiss_invitation(&id).await
+}
+
 /// `phone_vibrate`: two short vibrations as the doorbell's notice shows with
 /// VESTA on screen (`web/src/phone/doorbell.ts`), through the panel
 /// plugin: on Android the phone's settings for a notification's vibration
@@ -884,5 +965,7 @@ pub fn phone_dismiss(shell: State<'_, PhoneShell>) -> Result<(), PhoneError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod invite_tests;
 #[cfg(test)]
 mod tests;

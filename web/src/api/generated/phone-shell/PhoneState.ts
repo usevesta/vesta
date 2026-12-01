@@ -3,6 +3,7 @@ import type { Camera } from "./Camera";
 import type { HomeLink } from "./HomeLink";
 import type { JoinStatus } from "./JoinStatus";
 import type { PhoneHome } from "./PhoneHome";
+import type { PhoneInvitation } from "./PhoneInvitation";
 
 /**
  * Everything the phone's screens need, with a version that changes
@@ -38,4 +39,10 @@ dev_join: boolean,
  * The connection to the home on screen goes through one of its
  * relays right now ("the long way").
  */
-long_way: boolean, };
+long_way: boolean, 
+/**
+ * Invitations this phone was handed, newest last: one arrived or
+ * being answered, one waiting to be let in, or how one ended until it
+ * is dismissed (`invite.rs`). Absent: none.
+ */
+invitations?: Array<PhoneInvitation>, };

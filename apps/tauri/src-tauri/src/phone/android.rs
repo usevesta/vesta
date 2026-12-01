@@ -134,7 +134,7 @@ fn take_link<R: Runtime>(app: &AppHandle<R>) {
             return;
         };
         let phone = shell.phone().clone();
-        phone.join(link).await;
+        phone.receive(link).await;
     });
 }
 

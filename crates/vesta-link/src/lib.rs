@@ -59,8 +59,56 @@ mod host;
 pub mod proxy;
 #[cfg(feature = "hub")]
 pub mod store;
+#[cfg(feature = "test-relays")]
+pub mod testing;
 #[cfg(feature = "hub")]
 pub mod window;
+
+#[cfg(all(feature = "test-relays", not(debug_assertions)))]
+compile_error!("`test-relays` is for tests: it trusts a relay's certificate without checking it");
+
+/// iroh's relay for tests instead of a link's or a home's relays, when
+/// this process uses one: this crate's own unit tests pass theirs (`own`,
+/// from their options); other crates' tests ask for one with
+/// `testing::relay` (feature `test-relays`). `None` everywhere else.
+#[cfg(any(feature = "hub", feature = "client"))]
+pub(crate) fn relays_for_tests(own: Option<&iroh::RelayMap>) -> Option<iroh::RelayMap> {
+    if let Some(map) = own {
+        return Some(map.clone());
+    }
+    #[cfg(feature = "test-relays")]
+    if let Some(map) = testing::in_use() {
+        return Some(map);
+    }
+    None
+}
+
+/// Whether a link, a kept invitation or a home may name a relay on this
+/// device's loopback: only in this crate's own unit tests, and in other
+/// crates' tests once they use the relay for tests (`testing::relay`).
+/// Every other build refuses it like any relay inside a network.
+pub(crate) fn loopback_relays_ok() -> bool {
+    #[cfg(feature = "test-relays")]
+    if testing::in_use().is_some() {
+        return true;
+    }
+    cfg!(test)
+}
+
+/// `builder`, trusting the relay for tests' self-signed certificate when
+/// `test` (see [`relays_for_tests`]).
+#[cfg(any(feature = "hub", feature = "client"))]
+pub(crate) fn trusting_test_relay(
+    builder: iroh::endpoint::Builder,
+    test: bool,
+) -> iroh::endpoint::Builder {
+    #[cfg(any(test, feature = "test-relays"))]
+    if test {
+        return builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
+    }
+    let _ = test;
+    builder
+}
 
 #[cfg(feature = "hub")]
 pub use host::{
