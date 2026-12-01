@@ -243,15 +243,11 @@ mod android {
         }
 
         /// The hub has started: start the foreground service that keeps it
-        /// running and shows its notice. Must be called while the panel is
-        /// in the foreground (Android 12+ refuses it from the background).
+        /// running and shows its notice (it finds the hub running, and
+        /// stops when the hub stops). Must be called while the panel is in
+        /// the foreground (Android 12+ refuses it from the background).
         pub fn start_home(&self) -> Result<(), PluginInvokeError> {
             self.0.run_mobile_plugin("startHome", ())
-        }
-
-        /// The hub has stopped: stop the service and drop its notice.
-        pub fn stop_home(&self) -> Result<(), PluginInvokeError> {
-            self.0.run_mobile_plugin("stopHome", ())
         }
 
         /// Calls `on_event` (on Android's main thread: keep it short) for
