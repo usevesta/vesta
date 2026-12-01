@@ -8106,6 +8106,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vesta-core",
+ "zeroize",
 ]
 
 [[package]]

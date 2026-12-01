@@ -63,6 +63,7 @@ mod http;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 mod model;
+pub mod new_device;
 mod push;
 mod rpc;
 #[cfg(test)]
