@@ -1,6 +1,6 @@
 # Adding something new: a device out of its box
 
-Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69) and step 2 (the contract and a made-up provider: [as built](#the-contract-as-built-step-2)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
+Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) and step 3 (the borrowed radio over the link: [as built](#the-borrowed-radio-as-built-step-3)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
 
 ## Why this needs a design
 - **Today the panel adds Shelly devices that are already on the home's Wi-Fi** ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md), "Adding devices from the panel"): it listens for them on the home network, asks a password only when one is set, and lists what it found. A device out of its box is not on the Wi-Fi. Getting it there is done today with Shelly's app or the device's own page, and that is the missing step.
@@ -430,6 +430,76 @@ What it leaves open for Matter's "shared from another app with its number" ([`ma
 - **Matter's outcomes** (`wrong_code`, `window_closed`, `device_full`, `cant_verify`, `refused_by_device`, `needs_thread_hub`) join `AddProblem` with its driver, and "Add anyway?" with the settings PIN becomes a `NewStep` with a PIN check in the Hub.
 - **Already there for it:** several things from one code (`new_things` is a list), named progress (`working` titles), rollback (`cancel`), Thread's credentials as a sibling of the Wi-Fi step (not built), and `subscribe` on the radio.
 
+### The borrowed radio as built (step 3)
+**Where it lives.** `vesta-link`'s `radio` module holds the protocol (`vesta/radio/1`) and both ends of it:
+- the home's end (`radio::home`, built with `hub`): the `NearbyRadio` a flow uses, speaking the protocol;
+- the phone's end (`radio::phone`, built with `client`, so iOS has it too): `lend()`, and the `Radio`/`RadioLink` traits the app implements over its Bluetooth plugin in step 5.
+
+The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It lives in the link instead, beside its other end. The Hub wraps it in one that checks the phone on every operation (`accounts/radio.rs`).
+
+`vesta-core` gains:
+- `LentRadio`: what the link hands the Hub.
+- `RadioLease`: the Hub keeps it for as long as the flow may use the radio, and dropping it closes the phone's connection.
+- `PhoneLink::take_radios`.
+- `GattUuid::is_standard`: assigned by the Bluetooth SIG, under the Base UUID.
+
+**The home's side.**
+- **Where it is offered.** Only the home's endpoint on the home network offers the protocol. The endpoint for away has only `vesta/api/1`, and its gate refuses the radio as well; a test tries it through the relay.
+- **The gate.** It asks for a paired phone with the admin role, and every path a direct one on the home network, as for pairing. A phone that fails gets `HOME_ONLY` or `NOT_ADMIN`, and both are checked again when the connection is served.
+- **One lending per phone.** A new one replaces the old. It is cut off when the phone leaves the home network, and closed when the phone is removed.
+- **Binding it to a flow.**
+  - The phone names the session in its `hello`, within 5 s.
+  - The Hub binds the radio only to an open session of something new, started by that phone, whose provider has a filter, comparing the id in constant time. Otherwise the phone hears `NOT_LENT`.
+  - The phone narrows to the provider's filter.
+  - Every operation the flow asks first checks that the phone is still an admin of the home and the session still there; otherwise it is `gone`.
+- **What the flow hears.**
+  - `attach_radio`, and `radio_gone` when the phone stops.
+  - When a newer radio replaces an older one, `radio_gone` comes first.
+  - The lending ends with the session, because its lease goes with the flow.
+
+**The phone's rules, in the link,** so every app inherits them:
+
+| Rule | How |
+|---|---|
+| Only at home, on a direct path | Home-network addresses only; an endpoint without relays; every path checked once connected (`NotAtHome` otherwise) |
+| Vendor devices only | The filter must name 1 to 8 manufacturer ids or vendor services, none of them standard. A filter naming a standard service ends the lending (`OUTSIDE_RULES`) |
+| Only what the filter names | A scan's answer carries only the filter's manufacturer data and services: at most 64 advertisements, strongest first, under ids of the lending's own, never the phone's handle for a device |
+| Short scans | At most 30 s, whatever the home asks |
+| One device at a time, never a standard one | Only one heard in this lending. A device offering any standard service but Generic Access, Generic Attribute and Device Information (a keyboard's `0x1812`, say) is let go at once |
+| Only the filter's characteristics | Only those the device offers in the filter's services, at most 512 bytes each way |
+| No pairing | There is no operation for it. The `Radio` trait requires the platform's code never to pair or bond, and to refuse instead of letting the system ask |
+| Bounded | At most 2,000 operations and 15 minutes, then the lending ends (`TooMany`, `TimeUp`). Shelly's framing takes several operations per request, so the design's "a few hundred" was too few |
+| Only while the person is in the flow | The app stops it (`Lending::stop`, or dropping it) when the person leaves the flow, locks the phone or switches apps (step 5) |
+| Never logged | Bytes travel as base64 and appear in no `Debug`; only kinds, sizes and outcomes are logged. Tests read both sides' logs |
+
+**Tests.**
+- `crates/vesta-link/tests/radio.rs`, on loopback, with a real home and phone and a pretend Bluetooth that passes on everything it hears:
+  - the rules on a real flow;
+  - the phone stopping;
+  - a flow the Hub does not take;
+  - a member's phone;
+  - a phone removed while lending.
+- The same file has a rogue home speaking the protocol by hand. It asks for:
+  - a standard service in the filter;
+  - a device never heard;
+  - a standard service of the device;
+  - 600 bytes;
+  - a link that is not the open one;
+  - a second device;
+  - too many operations;
+  - too long.
+- `host/gate_tests.rs`: the radio through the relay never gets in.
+- `vesta-hub`'s accounts tests:
+  - only the starter's own flow gets the radio, and other phones, members, unknown sessions and sessions that take no radio are refused;
+  - operations stop once the phone is removed;
+  - the flow hears the phone stop;
+  - the lending ends with the session.
+
+**Not yet:**
+- the app's side (`radio_lend`, `radio_stop`, the Bluetooth plugin: step 5);
+- a flow that uses the radio (Shelly's: step 4);
+- the wall tablet's own Bluetooth (later).
+
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
 - **The code.** A `code` provider's first step is an `ask` whose input is a new kind, `device_code`: on a phone the app's own scanner reads it (the one that reads the panel's code today), anywhere else it is typed (Matter's manual code is digits). It reaches the flow as an answer, redacted like every answer.
@@ -604,6 +674,9 @@ A first real device must confirm (step 0 asks most of it), and the driver's READ
 14. **The default input mode** of a new 1PM, which is what keeps the wall switch working without VESTA.
 15. **Range:** from a phone to a device inside a wall box, and from the device to the router, as `WiFi.Scan` reports it.
 16. **Phones:** that Android's `neverForLocation` does not hide Shelly's advertisements ("some BLE beacons are filtered"), that Android and iOS scan actively and deliver the scan response, and that older Android phones need location switched on to scan.
+17. **Which standard services a Shelly offers once connected.** The phone lets go of a device that offers any standard service but Generic Access, Generic Attribute and Device Information. If a model offers another (Battery, say), the list grows, with the probe's output as evidence.
+18. **Whether Shelly's RPC characteristics are encrypted during the set-up window.** If they are, Android shows its pairing prompt on the first read; the plugin must refuse that and not let the system pair.
+19. **How many radio operations one set-up takes** with the MTU each phone negotiates. 2,000 is an estimate from Shelly's framing.
 
 ## Sources: what was verified and where
 Read on 2026-12-01. Nothing was sent to any Shelly device or service; documentation was read on the web.
