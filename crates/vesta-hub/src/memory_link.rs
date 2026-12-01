@@ -48,6 +48,8 @@ const STREAMS_BUFFERED: usize = 64;
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 /// Invitations open at once, as on the real link.
 const MAX_INVITATIONS: usize = 4;
+/// Decided ones included, as the real link bounds the doors it keeps.
+const MAX_KEPT_INVITATIONS: usize = 2 * MAX_INVITATIONS;
 /// How long an invitation can be answered, then wait for an admin.
 const INVITATION_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wrong numbers before the phone that answered is not let in.
@@ -481,7 +483,18 @@ impl PhoneLink for MemoryLink {
                 return Err(LinkError::InvitationsUnavailable);
             }
             state.invitations.retain(|simulated| !simulated.over(now));
-            if state.invitations.len() >= MAX_INVITATIONS {
+            // As the real link: only those still waiting count.
+            let waiting = state
+                .invitations
+                .iter()
+                .filter(|simulated| {
+                    matches!(
+                        simulated.invitation.state,
+                        InvitationState::Open | InvitationState::Answered { .. }
+                    )
+                })
+                .count();
+            if waiting >= MAX_INVITATIONS || state.invitations.len() >= MAX_KEPT_INVITATIONS {
                 return Err(LinkError::TooManyInvitations);
             }
             state.next_invitation += 1;
@@ -936,6 +949,52 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(link.join("").unwrap().expires_at, None);
+    }
+
+    /// As the real link: only invitations still waiting count toward the 4,
+    /// and at most 8 are kept, decided ones included.
+    #[tokio::test]
+    async fn only_waiting_invitations_take_a_place_and_the_kept_ones_are_bounded() {
+        let link = MemoryLink::with_phones(Vec::new());
+        link.offer_away(true);
+        let ask = || InviteRequest {
+            name: "Sam".to_owned(),
+            role: PhoneRole::Member,
+            guest_until: None,
+            by: Inviter::Panel,
+        };
+        // Made, answered and refused, eight times: none takes a place.
+        for _ in 0..MAX_KEPT_INVITATIONS {
+            let made = link.invite(ask()).await.unwrap();
+            assert!(link.answer(&made.invitation.id).is_some());
+            link.refuse_invitation(&made.invitation.id, &Inviter::Panel)
+                .await
+                .unwrap();
+        }
+        // Eight kept: no room, though none is waiting.
+        assert_eq!(
+            link.invite(ask()).await.unwrap_err(),
+            LinkError::TooManyInvitations
+        );
+
+        let link = MemoryLink::with_phones(Vec::new());
+        link.offer_away(true);
+        let made = link.invite(ask()).await.unwrap();
+        let number = link.answer(&made.invitation.id).unwrap();
+        assert!(matches!(
+            link.let_in(&made.invitation.id, &number, &Inviter::Panel)
+                .await
+                .unwrap(),
+            LetInResult::LetIn { .. }
+        ));
+        // The one let in no longer counts: four more fit, the fifth does not.
+        for _ in 0..MAX_INVITATIONS {
+            link.invite(ask()).await.unwrap();
+        }
+        assert_eq!(
+            link.invite(ask()).await.unwrap_err(),
+            LinkError::TooManyInvitations
+        );
     }
 
     #[tokio::test]
