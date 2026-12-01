@@ -53,6 +53,7 @@ impl Running {
             BusEvent::Availability(AvailabilityChange {
                 device_id: DeviceId::new("sim_device").unwrap(),
                 online: true,
+                last_seen: None,
             })
         );
         for _ in 0..states {

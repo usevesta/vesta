@@ -172,6 +172,25 @@ impl EventSink {
         self.send(BusEvent::Availability(AvailabilityChange {
             device_id: self.device.clone(),
             online,
+            last_seen: None,
+        }))
+        .await
+    }
+
+    /// Reports whether the device is reachable and when it was last heard,
+    /// by the device's own account (a device that speaks only now and
+    /// then). From the first call on, the Hub's `last_seen` for the device
+    /// is only ever what the driver says here: call it again whenever the
+    /// device is heard anew.
+    pub async fn availability_heard(
+        &self,
+        online: bool,
+        last_seen: Timestamp,
+    ) -> Result<(), DriverError> {
+        self.send(BusEvent::Availability(AvailabilityChange {
+            device_id: self.device.clone(),
+            online,
+            last_seen: Some(last_seen),
         }))
         .await
     }
@@ -246,6 +265,7 @@ mod tests {
             Some(BusEvent::Availability(AvailabilityChange {
                 device_id: DeviceId::new("hall_relay").unwrap(),
                 online: true,
+                last_seen: None,
             }))
         );
         assert_eq!(

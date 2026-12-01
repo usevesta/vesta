@@ -352,6 +352,7 @@ A scene is a saved list of commands with a name ("Good night"). Activating it se
 
 ## Availability
 - Each device reports `online: bool` and `last_seen`. Offline devices keep their last state but widgets render as unavailable.
+- `last_seen` is when the Hub last heard from the device (its last state, event or "online"), unless its driver says when the device itself was last heard: a device that speaks only now and then, heard through another (a battery sensor), whose driver sends `availability` with `last_seen` (`EventSink::availability_heard`). From then on that device's `last_seen` is only what its driver says, kept while it is not responding, and every new value is sent to clients in an `availability` message.
 
 ## Sensors on screen (to build)
 
@@ -388,12 +389,12 @@ summary: "Closed · Battery 95%" / «Cerrada · Batería 95 %»; "Movement · Ba
 responding · Last heard 13 h ago" / «No responde · Última señal hace 13 h». Its kind (`sensor`)
 gives its icon.
 
-**"Last heard" needs one addition first.** `last_seen` is set by the Hub when a driver publishes,
-so right after the Hub starts it says "just now" for a sensor last heard hours ago (being shown
-as responding or not is right regardless: the driver dates each reading). A backwards-compatible
-addition fixes it: a driver may give the time its device was last heard (e.g. an optional
-`last_seen` on `availability`, or `EventSink::heard_at`), which the Hub stores instead of its own
-clock. Until then the tile should leave "last heard" out.
+**"Last heard" comes from `last_seen`.** A battery sensor's driver says when it was last heard
+(`availability` with `last_seen`, see *Availability*), so right after the Hub starts a door last
+heard 3 h ago shows "Last heard 3 h ago", not "just now". The tile reads the device's `last_seen`
+from the snapshot and keeps it current from each `availability` message (which also comes while
+the sensor is not responding); it counts "ago" from the screen's own clock, once a minute. No
+`last_seen` (never heard): no line.
 
 ## Pairing a new sensor on screen (to build)
 
@@ -441,7 +442,7 @@ is a decision:
   shown as "Tilted" / «Inclinada» when above a few degrees.
 
 ## WebSocket Messages (sketch)
-- Server → client: `snapshot` (`devices`: all devices), `state` (`target`, `capability`, `state`), `event`, `availability` (`device_id`, `online`), `command_result` (`request_id`, `ok`, `error` when not ok), `dashboard_changed` (`revision`).
+- Server → client: `snapshot` (`devices`: all devices), `state` (`target`, `capability`, `state`), `event`, `availability` (`device_id`, `online`, `last_seen?`: see *Availability*), `command_result` (`request_id`, `ok`, `error` when not ok), `dashboard_changed` (`revision`).
 - Client → server: `command`.
 - On connect, reconnect, or `RecvError::Lagged` on the Hub side, the client receives a fresh `snapshot`.
 - `state` always carries the capability's full state, e.g. a charger waiting for its charging hours:
@@ -457,6 +458,10 @@ is a decision:
 - `availability`:
   ```json
   { "type": "availability", "device_id": "living_room_fan", "online": false }
+  ```
+  or a battery sensor that stopped responding, with when it was last heard:
+  ```json
+  { "type": "availability", "device_id": "front_door", "online": false, "last_seen": "2026-12-01T03:15:00Z" }
   ```
 - `dashboard_changed` is sent to every session when the dashboard was saved (from any screen or phone). `revision` is the new `ETag` of `GET /api/v1/dashboard` without the quotes; screens that are not being edited reload the dashboard unless they already show that revision. A screen in edit mode keeps its draft, and saving it then fails with `412` (see *Dashboard Editing*). It is not part of the snapshot: clients load the dashboard over HTTP on every (re)connect.
   ```json
