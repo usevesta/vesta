@@ -88,7 +88,7 @@ https://<pairing domain>/p#<base64url(payload)>
   - `version` is `1`. A hint is `4 ‖ IPv4 (4 bytes) ‖ port (2 bytes, big endian)` or `6 ‖ IPv6 (16 bytes) ‖ port (2 bytes, big endian)`; at most 8 hints, home-network IPv4 addresses first. Decoding is strict: an unknown version or hint kind, a truncated or trailing byte, or port 0 is refused.
   - The payload is base64url without padding. The default pairing domain is `pair.usevesta.com` (`DEFAULT_PAIRING_DOMAIN`, configurable per hub). The phone does not check the domain: it is not a security boundary.
 - The part after `#` is never sent to a server, but scripts on the page could read it. So the page at the pairing domain is **static HTML with `Content-Security-Policy: script-src 'none'`**, and only explains how to install VESTA.
-- The domain is a project-controlled static site (a GitHub Pages subdomain works). It is a convenience for opening the app, not a dependency: the app can scan the QR itself.
+- The domain is a project-controlled static site, on a host that sends the policy as a header (GitHub Pages cannot; [`project-server.md`](project-server.md), section 1.2). It is a convenience for opening the app, not a dependency: the app can scan the QR itself.
 - Because S rotates while the screen is open, someone who leaves to install the app first can come back and scan again.
 
 ### Phones or computers without a camera, and people who aren't here
