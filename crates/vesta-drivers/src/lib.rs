@@ -634,13 +634,17 @@ mod tests {
     #[test]
     fn the_demo_app_is_separate_from_the_real_ones() {
         let demo = demo_account_providers();
-        assert_eq!(demo.len(), 1);
-        assert_eq!(demo[0].info().id, DemoApp::ID);
+        let ids: Vec<String> = demo.iter().map(|provider| provider.info().id).collect();
+        assert_eq!(ids, [DemoApp::ID, DemoNewThing::ID]);
+        assert_eq!(
+            demo[1].info().way(),
+            vesta_core::account::AddWay::NewNearby
+        );
         assert!(
             account_providers()
                 .iter()
-                .all(|provider| provider.info().id != DemoApp::ID),
-            "a real hub never offers the made-up app"
+                .all(|provider| !ids.contains(&provider.info().id)),
+            "a real hub never offers the made-up ones"
         );
     }
 
