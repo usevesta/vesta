@@ -23,13 +23,13 @@ describe('invitations on a phone', () => {
       return Promise.resolve(null)
     }) as unknown as Invoke
     const invitations = shellInvitations(invoke)
-    expect(await invitations.paste('https://pair.usevesta.com/p#Ag')).toEqual({ result: 'arrived', id: 'a1' })
+    expect(await invitations.paste('https://pair.usevesta.org/p#Ag')).toEqual({ result: 'arrived', id: 'a1' })
     expect(await invitations.open('a1')).toBe(true)
     expect(await invitations.join('a1')).toBe(false)
     expect(await invitations.dismiss('a1')).toBe(true)
     expect(JSON.stringify(calls)).toBe(
       JSON.stringify([
-        ['phone_invitation_paste', Object.fromEntries([['link', 'https://pair.usevesta.com/p#Ag']])],
+        ['phone_invitation_paste', Object.fromEntries([['link', 'https://pair.usevesta.org/p#Ag']])],
         ['phone_invitation_open', { id: 'a1' }],
         ['phone_invitation_join', { id: 'a1' }],
         ['phone_invitation_dismiss', { id: 'a1' }],

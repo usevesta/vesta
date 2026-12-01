@@ -198,7 +198,6 @@ pub(super) struct InviteCtl {
     /// The home's relays while it can be reached away from home (the
     /// setting, whether or not its endpoint for away runs right now).
     relays: Mutex<Option<RelayList>>,
-    pairing_domain: String,
     #[cfg(test)]
     pub(super) test_relays: Option<iroh::RelayMap>,
     #[cfg(test)]
@@ -212,12 +211,11 @@ struct Doors {
 }
 
 impl InviteCtl {
-    pub(super) fn new(shared: Arc<Shared>, pairing_domain: String) -> Self {
+    pub(super) fn new(shared: Arc<Shared>) -> Self {
         Self {
             shared,
             doors: tokio::sync::Mutex::new(Doors::default()),
             relays: Mutex::new(None),
-            pairing_domain,
             #[cfg(test)]
             test_relays: None,
             #[cfg(test)]
@@ -322,10 +320,11 @@ impl InviteCtl {
             ends_at,
             relays,
         };
-        let link = payload
-            .to_link(&self.pairing_domain)
-            .map_err(|_| InviteError::Unavailable)?;
-        Ok(MadeInvitation { id, link, ends_at })
+        Ok(MadeInvitation {
+            id,
+            link: payload.to_link(),
+            ends_at,
+        })
     }
 
     /// The grant checked and the name cleaned: a member or a guest for at

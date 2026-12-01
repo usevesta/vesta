@@ -301,7 +301,7 @@ pnpm tauri android build --debug --target aarch64 --apk      # without --feature
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 adb shell am start -n com.usevesta.app/.MainActivity
 # The link from the code, as the phone's camera app would hand it over (keep the quotes: `#`)
-adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.com/p#…' com.usevesta.app"
+adb shell "am start -a android.intent.action.VIEW -d 'https://pair.usevesta.org/p#…' com.usevesta.app"
 ```
 
 The app reads the code with the camera, after asking for it in plain words (and showing the way to
@@ -332,12 +332,15 @@ panel's screen dim, then bright, with a lamp or a window reflected in it; the pa
 theme with the room dark. Without the switch, the log says what the phone answered about Google's
 scanner (`the system's scanner state=Ready` reads with Google's; any other state with the app's own).
 
-**Opening the app from the phone's own camera** needs the pairing domain to vouch for the app; until
-then the link opens in the browser. For Android, `https://pair.usevesta.com/.well-known/assetlinks.json`
+**Opening the app from the phone's own camera** needs the pairing domain (`pair.usevesta.org`, the
+project's) to vouch for the app; nothing of VESTA's is served there yet, so the link opens in the browser, and
+scanning inside the app is the way in. For Android, `https://pair.usevesta.org/.well-known/assetlinks.json`
 must list `com.usevesta.app` with the SHA-256 fingerprint of the certificate the app is signed with
 (a release key; debug keys differ per machine); the app already asks Android to verify it
-(`autoVerify`). For iOS, `https://pair.usevesta.com/.well-known/apple-app-site-association` with the
-app's Team ID and bundle id, and the Associated Domains entitlement `applinks:pair.usevesta.com`.
+(`autoVerify`, so installing it makes Android ask that host for the file). For iOS,
+`https://pair.usevesta.org/.well-known/apple-app-site-association` with the app's Team ID and bundle
+id, and the Associated Domains entitlement `applinks:pair.usevesta.org`. The app reads links on no
+other host ([`docs/architecture/pairing.md`](docs/architecture/pairing.md), "QR payload").
 
 ### Android (the wall tablet)
 
@@ -628,9 +631,9 @@ Not on iOS yet, and what each needs:
   builds for iOS but stays off there. A home that comes back on the same address is found again
   (checked).
 - **Opening the app from the system camera.** Scanning the code with the Camera app needs the pairing
-  domain (`pair.usevesta.com`) to vouch for the app (Universal Links): an `apple-app-site-association`
+  domain (`pair.usevesta.org`) to vouch for the app (Universal Links): an `apple-app-site-association`
   file there with the team and bundle id, and the Associated Domains entitlement
-  (`applinks:pair.usevesta.com`), which also needs a profile for the app's own identifier. Until then
+  (`applinks:pair.usevesta.org`), which also needs a profile for the app's own identifier. Until then
   the Camera app opens the link in Safari, and only scanning in the app reads it.
 - **Landscape** is not verified: Xcode 27's simulator cannot be turned from the command line, and it
   has not been looked at on a phone.

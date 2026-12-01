@@ -38,7 +38,7 @@ class QrReaderTest {
 
         private val found = mutableListOf<String>()
 
-        /** `https://pair.usevesta.com/p#` and a payload shaped like `vesta-link`'s (`payload.rs`). */
+        /** `https://pair.usevesta.org/p#` and a payload shaped like `vesta-link`'s (`payload.rs`). */
         fun madeUpLink(seed: Long, v6: Boolean): String {
             val random = Random(seed)
             val payload = ByteBuffer.allocate(if (v6) 75 else 56)
@@ -50,7 +50,7 @@ class QrReaderTest {
                 payload.put(6).put(byteArrayOf(0x20, 0x01, 0x0d, 0xb8.toByte())).put(ByteArray(11)).put(0x10)
                 payload.putShort(4433) // [2001:db8::10]:4433
             }
-            return "https://pair.usevesta.com/p#" + Base64.getUrlEncoder().withoutPadding().encodeToString(payload.array())
+            return "https://pair.usevesta.org/p#" + Base64.getUrlEncoder().withoutPadding().encodeToString(payload.array())
         }
 
         /** How far from a 10-inch panel a module is [px] wide in the phone's 1920-pixel frames. */
