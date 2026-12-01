@@ -554,6 +554,26 @@ impl Accounts {
             retire(dropped);
             Some(guard)
         } else {
+            if at_home_only {
+                // Its own earlier one of the same way goes (the panel, left
+                // on another screen, would otherwise hold every slot).
+                // Retiring it cancels it: a device it added is released.
+                let mut sessions = self.sessions();
+                let own: Vec<String> = sessions
+                    .list
+                    .iter()
+                    .filter(|session| {
+                        session.at_home_only
+                            && session.starter == starter
+                            && session.provider.way() == info.way()
+                            && !ended(session)
+                    })
+                    .map(|session| session.id.clone())
+                    .collect();
+                let dropped = sessions.take(&own);
+                drop(sessions);
+                retire(dropped);
+            }
             None
         };
         let id = new_session_id()?;
@@ -2263,7 +2283,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         let accounts = accounts(&mut tasks);
         accounts.set_demo_providers(vec![Arc::new(SharedByNumber)]);
-        accounts
+        let first = accounts
             .begin("shared_by_number", &Identity::LOCAL_PANEL)
             .await
             .unwrap();
@@ -2271,6 +2291,22 @@ mod tests {
             .begin("shared_by_number", &phone("phone-1", false))
             .await
             .unwrap();
+        // The panel starting again replaces its own: it never holds every
+        // slot.
+        for _ in 0..MAX_ACCOUNT_SESSIONS {
+            accounts
+                .begin("shared_by_number", &Identity::LOCAL_PANEL)
+                .await
+                .unwrap();
+        }
+        assert_eq!(accounts.sessions().list.len(), 2);
+        assert!(
+            accounts
+                .ask(&first.id, Ask::Show, &Identity::LOCAL_PANEL)
+                .await
+                .is_err(),
+            "the panel's first one was replaced"
+        );
         assert_eq!(
             accounts
                 .begin("shared_by_number", &phone("phone-2", true))

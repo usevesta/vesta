@@ -16,7 +16,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use vesta_drivers::matter::{ControllerOptions, MatterController, SealError, SecretSealer};
+use vesta_drivers::matter::{
+    ControllerError, ControllerOptions, MatterController, SealError, SecretSealer,
+};
 use vesta_link::seal::{KeySealer, KeyStoreError};
 
 /// The fabric's keys sealed by the OS keystore, through the sealer of the
@@ -58,23 +60,41 @@ pub(crate) async fn start(
             return None;
         }
     };
-    let home = home.to_owned();
-    let started = tokio::task::spawn_blocking(move || {
-        MatterController::start(&home, sealer, ControllerOptions::home_network())
-    })
-    .await;
-    match started {
-        Ok(Ok(controller)) => {
-            tracing::info!("Matter devices can be added to this home");
-            Some(controller)
+    // A failure that may pass (the previous home's controller still
+    // stopping, the Keystore busy at boot) is tried again a few times,
+    // within seconds: the home itself does not wait longer.
+    for (attempt, wait) in [0u64, 1, 3].into_iter().enumerate() {
+        if wait > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
-        Ok(Err(error)) => {
-            tracing::error!(%error, "Matter devices are off in this home until this is fixed");
-            None
-        }
-        Err(error) => {
-            tracing::error!(%error, "Matter devices are off in this home until this is fixed");
-            None
+        let (home, sealer) = (home.to_owned(), Arc::clone(&sealer));
+        let started = tokio::task::spawn_blocking(move || {
+            MatterController::start(&home, sealer, ControllerOptions::home_network())
+        })
+        .await;
+        match started {
+            Ok(Ok(controller)) => {
+                tracing::info!("Matter devices can be added to this home");
+                return Some(controller);
+            }
+            Ok(Err(error)) if !lasting(&error) && attempt < 2 => {
+                tracing::warn!(%error, "Matter devices could not start yet; trying again");
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "Matter devices are off in this home until this is fixed");
+                return None;
+            }
+            Err(error) => {
+                tracing::error!(%error, "Matter devices are off in this home until this is fixed");
+                return None;
+            }
         }
     }
+    None
+}
+
+/// A failure that will not pass by trying again: a fabric key that will
+/// never open, or one that is missing.
+fn lasting(error: &ControllerError) -> bool {
+    error.is_lasting()
 }

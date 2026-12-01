@@ -136,6 +136,9 @@ pub enum ControllerError {
     /// The request was dropped while the stack started again: try again.
     #[error("the Matter controller was starting again")]
     Interrupted,
+    /// Another controller runs from the same home folder.
+    #[error("another Matter controller uses this home's folder")]
+    Busy,
     #[error("the device did not answer in time")]
     Timeout,
     #[error("the device refused ({0})")]
@@ -327,10 +330,16 @@ impl MatterController {
         let (requests, inbox) = async_channel::unbounded();
         let (ready, started) = std::sync::mpsc::channel();
         let store = FabricStore::new(home, sealer);
+        // One controller per home folder: two would hand out the same node
+        // ids. Held until the controller's thread ends.
+        let lock = lock_folder(store.dir())?;
         let thread = std::thread::Builder::new()
             .name("vesta-matter".to_owned())
             .stack_size(THREAD_STACK)
-            .spawn(move || run_thread(store, options, inbox, ready))
+            .spawn(move || {
+                let _lock = lock;
+                run_thread(store, options, inbox, ready);
+            })
             .map_err(|error| ControllerError::Matter(error.to_string()))?;
         let controller_node_id = match started.recv() {
             Ok(Ok(node_id)) => node_id,
@@ -539,6 +548,24 @@ impl rs_matter::attest::DeviceAttestation for NoAttestation {
     }
     fn dac_priv_key(&self) -> CanonPkcSecretKeyRef<'_> {
         CanonPkcSecretKeyRef::new(self.key)
+    }
+}
+
+/// Locks the home's `matter/` folder for this controller, or says another
+/// one holds it (`Busy`: try again once it has stopped).
+fn lock_folder(dir: &Path) -> Result<std::fs::File, ControllerError> {
+    crate::fabric::create_private_dir(dir)
+        .map_err(|error| ControllerError::Matter(error.to_string()))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .map_err(|error| ControllerError::Matter(error.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ControllerError::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(ControllerError::Matter(error.to_string())),
     }
 }
 
@@ -904,6 +931,16 @@ fn run_once(
 }
 
 impl ControllerError {
+    /// A start that will not succeed by trying again: one of the fabric's
+    /// keys will never open, or is missing. Nothing is made in its place.
+    pub fn is_lasting(&self) -> bool {
+        matches!(
+            self,
+            Self::Fabric(FabricError::Seal(crate::seal::SealError::Gone))
+                | Self::Fabric(FabricError::KeyMissing(_))
+        )
+    }
+
     /// For the start's answer: the error, without what cannot cross threads.
     fn clone_shallow(&self) -> Self {
         match self {
@@ -948,6 +985,7 @@ impl HomeOnly<'_> {
             return false;
         };
         is_home_network(from.ip())
+            || crate::discover::on_link(from.ip())
             || self
                 .known
                 .borrow()
@@ -1058,23 +1096,30 @@ async fn resolve(
                 let node_id = *node_id;
                 let mut name = MatterString::<128>::new();
                 service.instance_name(&mut name);
-                if let Some(address) = addresses.borrow().get(&node_id).copied() {
+                let known = addresses.borrow().get(&node_id).copied();
+                if let Some(address) = known {
                     deposit(matter, name.as_str(), &[address]);
                 }
                 if let Some(finder) = finder {
                     let instance = name.as_str().to_owned();
+                    let answered = known.is_some();
                     lookups.push(async move {
                         let found = finder.operational(&instance, LOOKUP).await;
-                        (node_id, instance, found)
+                        (node_id, instance, found, answered)
                     });
                 }
             }
-            Either::Second((node_id, instance, found)) => {
+            Either::Second((node_id, instance, found, answered)) => {
                 let Some(first) = found.first().copied() else {
                     continue;
                 };
+                // Used from the next try on. Handed to the stack only when
+                // nothing was: a late answer could otherwise be merged into
+                // another lookup the stack is waiting on.
                 addresses.borrow_mut().insert(node_id, first);
-                deposit(matter, &instance, &found);
+                if !answered {
+                    deposit(matter, &instance, &found);
+                }
             }
         }
     }
@@ -1093,9 +1138,16 @@ fn deposit(matter: &Matter<'_>, instance: &str, found: &[SocketAddr]) {
         &MdnsRemoteService {
             instance_name: DottedName(instance),
             port: Some(first.port()),
+            // One interface's addresses: those with the first one's scope.
             addrs: found
                 .iter()
-                .filter(|a| a.port() == first.port())
+                .filter(|a| {
+                    a.port() == first.port()
+                        && match a {
+                            SocketAddr::V6(v6) => v6.scope_id() == scope_id,
+                            SocketAddr::V4(_) => true,
+                        }
+                })
                 .map(|a| a.ip()),
             txt: core::iter::empty(),
             scope_id,

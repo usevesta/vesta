@@ -153,10 +153,20 @@ pub enum NotAdded {
     /// left on the device.
     #[error("the device was not added: {0:?}")]
     NotVerified(Verdict),
-    /// No session with the device: it did not take the passcode, or did not
-    /// answer (the panel: "check the number").
-    #[error("no session with the device: {0}")]
-    NoSession(ControllerError),
+    /// No session with the device. `answered`: it answered and the session
+    /// failed (the passcode, most likely: "check the number"); otherwise it
+    /// never answered.
+    #[error("no session with the device: {error}")]
+    NoSession {
+        answered: bool,
+        error: ControllerError,
+    },
+    /// The device has no room for one more fabric (`TableFull`).
+    #[error("the device has no room for another app")]
+    DeviceFull,
+    /// The home's fabric is on the device already (`FabricConflict`).
+    #[error("the device already has this home on it")]
+    AlreadyOnDevice,
     /// The Hub's clock is clearly wrong: nothing can be checked, and the
     /// household is told to fix the time, never offered "add anyway".
     #[error("the Hub's clock is wrong")]
@@ -185,17 +195,31 @@ pub(crate) async fn commission<C: Crypto>(
     unverified: &Unverified,
 ) -> Result<Added, NotAdded> {
     // 1. PASE.
-    let pase = within(Exchange::establish_pase(
-        ctx.matter,
-        ctx.crypto,
-        Address::Udp(address),
-        passcode,
-    ))
+    let pase = match select(
+        pin!(Exchange::establish_pase(
+            ctx.matter,
+            ctx.crypto,
+            Address::Udp(address),
+            passcode,
+        )),
+        pin!(Timer::after(MatterDuration::from_secs(STEP_SECS))),
+    )
     .await
-    .map_err(|error| match error {
-        NotAdded::Controller(error) => NotAdded::NoSession(error),
-        other => other,
-    })?;
+    {
+        Either::First(Ok(pase)) => pase,
+        Either::First(Err(error)) => {
+            return Err(NotAdded::NoSession {
+                answered: !error.is_peer_unresponsive(),
+                error: error.into(),
+            });
+        }
+        Either::Second(()) => {
+            return Err(NotAdded::NoSession {
+                answered: false,
+                error: ControllerError::Timeout,
+            });
+        }
+    };
     // 2 to 6, each half within its time. Whatever goes wrong, timing out
     // included, the device is rolled back and the session ends.
     let installed = match first_phase(ctx, pase, address, roots, policy, unverified).await {
@@ -518,7 +542,11 @@ async fn put<C: Crypto>(
     handle.complete().await?;
     if status != NodeOperationalCertStatusEnum::OK {
         // Told apart: a device with no room for another fabric says so.
-        return Err(ControllerError::Refused(format!("AddNOC: {status:?}")).into());
+        return Err(match status {
+            NodeOperationalCertStatusEnum::TableFull => NotAdded::DeviceFull,
+            NodeOperationalCertStatusEnum::FabricConflict => NotAdded::AlreadyOnDevice,
+            other => ControllerError::Refused(format!("AddNOC: {other:?}")).into(),
+        });
     }
     let fabric_index = index
         .and_then(NonZeroU8::new)
@@ -603,21 +631,19 @@ fn expire<C: Crypto>(ctx: &Ctx<'_, C>, pase: u32) {
     });
 }
 
-/// A name a device sent: printable characters only, spaces collapsed, at
-/// most 32 characters (Basic Information's own limit); `None` if nothing is
-/// left.
+/// A name a device sent, by the project's rule for names from devices
+/// (`vesta_core::clean_name`: no control or invisible characters, no text
+/// direction marks), spaces collapsed, at most 32 characters (Basic
+/// Information's own limit); `None` if nothing is left.
 pub(crate) fn clean_name(name: &str) -> Option<String> {
-    let cleaned: String = name
+    let spaced = name
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(32)
-        .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
+        .join(" ");
+    vesta_core::clean_name(&spaced, 32)
 }
 
 fn tlv_error(error: impl std::fmt::Debug) -> NotAdded {

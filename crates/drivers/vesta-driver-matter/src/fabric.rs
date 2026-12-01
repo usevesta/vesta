@@ -172,7 +172,6 @@ impl FabricStore {
         }
     }
 
-    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -370,7 +369,7 @@ fn generate<C: Crypto>(crypto: &C) -> Result<Fabric, FabricError> {
 }
 
 /// Creates `dir` (and its parents) for the owner only (0700 on unix).
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

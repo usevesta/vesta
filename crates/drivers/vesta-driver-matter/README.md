@@ -77,17 +77,17 @@ can be added from "Connect an app" with the number that app shows.
   from another app with its 11-digit number, the contract's `shared` way (at home only, on the
   panel or a phone).
   1. The number is asked for; its check digit catches a typo before anything is sent.
-  2. The home network is listened to (`discover.rs`, `_matterc._udp` with the number's short
-     discriminator).
+  2. The home network is listened to for the whole window (`discover.rs`, `_matterc._udp` with the
+     number's short discriminator): home addresses only, two per device, sixteen in all.
   3. Each device that answers is tried until one takes the number, then checked and added as
-     above. Every one refusing it means "wrong number".
+     above. "Wrong number" only when a device answered and none took it; five end the session.
   4. The device is listed with its maker's product name (cleaned) and handed to the Hub, `verified`
      kept in its entry.
 
-  What ends it is an `AddProblem` with the panel's words (device full, can't verify, failed the
-  check, a lock not verified, the clock wrong, refused by the device). A flow that ends before its
-  device was saved takes VESTA off it again (`cancel`). What the contract leaves for later is
-  listed in `matter.md`, step 3.
+  What ends it is an `AddProblem` with the panel's words (device full, already set up, can't
+  verify, failed the check, a lock not verified, the clock wrong, refused by the device, not
+  supported). A flow that ends before its device was saved, a failed save included, takes VESTA
+  off it again (`cancel`). What the contract leaves for later is listed in `matter.md`, step 3.
 - **Finding a device again** (`discover.rs`): the controller hands the stack the address it knows,
   and looks the device up on the home network too (`_matter._tcp`, its operational name). The
   address that answers is used from then on. Only a candidate: CASE decides.
@@ -166,6 +166,8 @@ These need real devices or later steps:
   public ranges): their devices reach the stack only once their address is known.
 - mDNS on a real home network: discovery is tested with known addresses only (no test talks to
   the network). Devices whose address changes are looked up, untested.
+- A device the Hub crashed on while it was listed keeps VESTA until removed in the other app (see
+  `matter.md`, step 3).
 - A real device's attestation: only rs-matter's test credentials and one CHIP SDK test certificate
   went through the check. Revocation is not checked.
 - Expired certificates fail closed; whether the CHIP SDK checks dates only at issuance was not

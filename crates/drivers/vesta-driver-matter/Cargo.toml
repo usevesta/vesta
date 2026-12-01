@@ -26,6 +26,8 @@ async-io = "2"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-128"] }
 mdns-sd.workspace = true
+# The Hub's own interfaces' prefixes (already in the build through mdns-sd).
+if-addrs = "0.15"
 futures-lite = "2"
 futures-util = { workspace = true, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }

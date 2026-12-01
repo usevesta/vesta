@@ -29,7 +29,8 @@ use async_trait::async_trait;
 use rs_matter::pairing::qr::QrPayload;
 use vesta_core::account::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
-    AccountProviderInfo, AddProblem, AddWay, FlowStep, FoundStatus, FoundThing, LocalizedText,
+    AccountProviderInfo, AddProblem, AddWay, AddedDevice, AfterSaving, FlowStep, FoundStatus,
+    FoundThing, LocalizedText,
 };
 use vesta_core::{DeviceConfig, DeviceId, EndpointType, RoomId};
 
@@ -47,6 +48,9 @@ const LOOKING: Duration = Duration::from_secs(6);
 const THE_DEVICE: &str = "device";
 /// The number with its separators ("3497-011-2332"), or the 21-digit form.
 const MAX_CODE_CHARS: u16 = 27;
+/// Numbers every device refused before the session ends, as the Hub ends
+/// one after as many refused answers.
+const MAX_WRONG_NUMBERS: u8 = 5;
 
 /// Adds a device shared from another app, by its number.
 pub struct SharedDevices {
@@ -116,6 +120,7 @@ impl AccountProvider for SharedDevices {
             taken: existing.iter().map(|d| d.id.as_str().to_owned()).collect(),
             phase: Phase::Asking(None),
             stage: Arc::new(AtomicU8::new(Stage::Looking as u8)),
+            wrong_numbers: 0,
         }))
     }
 }
@@ -147,9 +152,11 @@ enum Phase {
     Asking(Option<AccountFailure>),
     Working(tokio::task::JoinHandle<Outcome>),
     Review(Box<Found>),
+    /// Handed to the Hub, not yet saved: still taken off if the save fails.
+    Handed(u64),
     Failed(AccountFailure),
     Stopped(AddProblem),
-    /// Handed over: the home owns it now.
+    /// Saved: the home owns it now.
     Done,
 }
 
@@ -160,6 +167,7 @@ struct SharedFlow {
     taken: BTreeSet<String>,
     phase: Phase,
     stage: Arc<AtomicU8>,
+    wrong_numbers: u8,
 }
 
 impl SharedFlow {
@@ -195,7 +203,14 @@ impl AccountFlow for SharedFlow {
         {
             self.phase = match task.await {
                 Ok(Outcome::Added(found)) => Phase::Review(found),
-                Ok(Outcome::WrongNumber) => Phase::Asking(Some(AccountFailure::WrongAnswer)),
+                Ok(Outcome::WrongNumber) => {
+                    self.wrong_numbers += 1;
+                    if self.wrong_numbers >= MAX_WRONG_NUMBERS {
+                        Phase::Failed(AccountFailure::WrongAnswer)
+                    } else {
+                        Phase::Asking(Some(AccountFailure::WrongAnswer))
+                    }
+                }
                 Ok(Outcome::Failed(reason)) => Phase::Failed(reason),
                 Ok(Outcome::Stopped(problem)) => Phase::Stopped(problem),
                 Err(_) => Phase::Failed(AccountFailure::Other),
@@ -231,7 +246,7 @@ impl AccountFlow for SharedFlow {
                 reason: *problem,
                 help: help_for(*problem),
             },
-            Phase::Done => FlowStep::Failed {
+            Phase::Handed(_) | Phase::Done => FlowStep::Failed {
                 reason: AccountFailure::Gone,
             },
         }
@@ -287,8 +302,16 @@ impl AccountFlow for SharedFlow {
             "config": config,
         }))
         .map_err(|_| AccountFailure::SaveFailed)?;
-        self.phase = Phase::Done;
+        // Not the home's yet: if the Hub cannot save it, `cancel` takes
+        // VESTA off it.
+        self.phase = Phase::Handed(found.added.node_id);
         Ok(vec![entry])
+    }
+
+    /// Saved: the home owns it now, and nothing is taken off.
+    async fn saved(&mut self, _added: &[AddedDevice]) -> Option<Box<dyn AfterSaving>> {
+        self.phase = Phase::Done;
+        None
     }
 
     /// The flow ends before its device was saved: VESTA is taken off it.
@@ -296,6 +319,9 @@ impl AccountFlow for SharedFlow {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Review(found) => {
                 take_off(Arc::clone(&self.controller), found.added.node_id).await;
+            }
+            Phase::Handed(node_id) => {
+                take_off(Arc::clone(&self.controller), node_id).await;
             }
             Phase::Working(task) => {
                 // Still adding it: finished in a task of its own, then
@@ -332,6 +358,10 @@ fn help_for(problem: AddProblem) -> Vec<LocalizedText> {
             "For your safety, VESTA only adds door locks and openers it can confirm are genuine.",
             "Por tu seguridad, VESTA solo añade cerraduras y abridores que puede confirmar que son originales.",
         )],
+        AddProblem::AlreadySetUp => vec![text(
+            "VESTA is already set up on this device. If it isn't in your home, remove VESTA from it in the other app, then try again.",
+            "VESTA ya está configurado en este dispositivo. Si no está en tu casa, quita VESTA de él en la otra app y vuelve a intentarlo.",
+        )],
         AddProblem::WrongClock => vec![text(
             "VESTA can't check this device because this panel's date and time are wrong. Fix them in the tablet's settings and try again.",
             "VESTA no puede comprobar este dispositivo porque la fecha y la hora de esta pantalla están mal. Corrígelas en los ajustes de la tableta y vuelve a intentarlo.",
@@ -353,6 +383,9 @@ impl Drop for SharedFlow {
         match phase {
             Phase::Review(found) => {
                 runtime.spawn(take_off(controller, found.added.node_id));
+            }
+            Phase::Handed(node_id) => {
+                runtime.spawn(take_off(controller, node_id));
             }
             Phase::Working(task) => {
                 runtime.spawn(async move {
@@ -382,6 +415,9 @@ async fn add_first(
     if candidates.is_empty() {
         return Outcome::Failed(AccountFailure::NothingFound);
     }
+    // "Wrong number" only when a device answered and the session failed;
+    // when none answered, it was not found.
+    let mut answered = false;
     for address in candidates {
         // Stub (D3): refused until a step can ask for the settings PIN.
         let added = match trust {
@@ -413,11 +449,35 @@ async fn add_first(
                         return Outcome::Failed(AccountFailure::Other);
                     }
                 };
+                if endpoints.is_empty() {
+                    // Nothing this home can show: not kept a moment longer.
+                    tracing::info!("an added device has nothing this home can show yet");
+                    let _ = controller.remove(added.node_id).await;
+                    return Outcome::Stopped(AddProblem::NotSupported);
+                }
                 return Outcome::Added(Box::new(Found { added, endpoints }));
             }
             // Not this one (or not the number): the next.
-            Err(NotAdded::NoSession(error)) => {
+            Err(NotAdded::NoSession {
+                answered: true,
+                error,
+            }) => {
+                answered = true;
                 tracing::info!(%error, "a device that answered did not take the number");
+            }
+            Err(NotAdded::NoSession {
+                answered: false,
+                error,
+            }) => {
+                tracing::info!(%error, "a device that was heard did not answer");
+            }
+            Err(NotAdded::DeviceFull) => {
+                tracing::warn!("a device has no room for one more app");
+                return Outcome::Stopped(AddProblem::DeviceFull);
+            }
+            Err(NotAdded::AlreadyOnDevice) => {
+                tracing::warn!("a device already has this home on it");
+                return Outcome::Stopped(AddProblem::AlreadySetUp);
             }
             Err(NotAdded::NotVerified(verdict)) => {
                 tracing::warn!(
@@ -443,11 +503,7 @@ async fn add_first(
             }
             Err(NotAdded::Controller(ControllerError::Refused(why))) => {
                 tracing::warn!(why, "a device refused to be added");
-                return Outcome::Stopped(if why.contains("TableFull") {
-                    AddProblem::DeviceFull
-                } else {
-                    AddProblem::RefusedByDevice
-                });
+                return Outcome::Stopped(AddProblem::RefusedByDevice);
             }
             Err(NotAdded::Controller(error)) => {
                 tracing::warn!(%error, "a device could not be added");
@@ -455,7 +511,11 @@ async fn add_first(
             }
         }
     }
-    Outcome::WrongNumber
+    if answered {
+        Outcome::WrongNumber
+    } else {
+        Outcome::Failed(AccountFailure::NothingFound)
+    }
 }
 
 /// The device's first name: its maker's product name, else what it is.

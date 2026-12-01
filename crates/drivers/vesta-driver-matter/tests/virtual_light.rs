@@ -289,11 +289,13 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The flow behind "It's already in another app", without the Hub: a
-/// number that is well formed but not the light's is refused by the light
-/// and asked again; the right one lists it; leaving at the list releases it.
+/// The flow behind "It's already in another app", without the Hub: against
+/// the shipped roots the light stops as "didn't pass the check"; a number
+/// that is well formed but not the light's is refused by the light and
+/// asked again; the right one lists it; handed to a Hub that then fails to
+/// save it, it is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
+async fn a_shared_light_wrong_number_then_a_failed_save_is_released() {
     use rs_matter::BasicCommData;
     use rs_matter::dm::devices::test::TEST_BASIC_COMM;
     use rs_matter::pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
@@ -380,7 +382,11 @@ async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
     assert!(matches!(step, FlowStep::Review { .. }), "{step:?}");
     assert_eq!(light.fabrics(), 1);
 
-    // The person leaves: VESTA is taken off the light again.
+    // Handed to the Hub, whose save then fails: the Hub cancels the flow,
+    // and VESTA is taken off the light again.
+    let entries = flow.finish(&["device".to_owned()]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    flow.cancel().await;
     drop(flow);
     tokio::time::timeout(Duration::from_secs(10), async {
         while light.fabrics() != 0 {
@@ -499,7 +505,10 @@ async fn a_device_asking_for_billions_of_iterations_is_refused_at_once() {
     let tried = controller
         .commission(address, PASSCODE, Unverified::Refuse)
         .await;
-    assert!(matches!(tried, Err(NotAdded::NoSession(_))), "{tried:?}");
+    assert!(
+        matches!(tried, Err(NotAdded::NoSession { .. })),
+        "{tried:?}"
+    );
     assert!(heard.recv().unwrap(), "a well-formed answer is taken");
 
     // Billions: refused at once, and PASE goes no further.
@@ -511,7 +520,10 @@ async fn a_device_asking_for_billions_of_iterations_is_refused_at_once() {
     )
     .await
     .expect("refused, not after billions of iterations");
-    assert!(matches!(tried, Err(NotAdded::NoSession(_))), "{tried:?}");
+    assert!(
+        matches!(tried, Err(NotAdded::NoSession { .. })),
+        "{tried:?}"
+    );
     // The refusal itself is at once; the stack then resends its status
     // report to a device that never acknowledges it, for a few seconds.
     // Billions of iterations would take hours.
