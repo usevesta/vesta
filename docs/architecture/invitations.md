@@ -398,6 +398,53 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
    - **Tests:** `phone/tests.rs` against a real home and the test relay (joined after the number; every ending; nothing sent before "Open"; nothing logged, at every level); web unit tests; the Android emulator with the link sent as an intent (as for the code), against a home on this machine whose door uses the test relay.
    - **Before invitations ship:** the pairing domain is the project's, served with the policy as a header, with the page's text and its verification files. Without the files, "I have an invitation" is the way in.
    - **Needed** the owner's decision 6 (taken) and [`away-from-home.md`](away-from-home.md)'s pull request 3 (merged, #40).
+   - **As built, the phone's side without its screens** (the screens wait for the interface's redesign). Invitations stay off in every hub, so nothing a household can reach changes.
+     - **Where an invitation comes in.**
+       - **From the system**: Android's intent, through the phone plugin as for the code (the same `https://pair.usevesta.com/p#…` links, told apart by their version), or a development build's terminal (desktop) or file (iOS simulator). All go through `Phone::receive`: an invitation arrives, a code joins as before.
+       - **Pasted**: `phone_invitation_paste`, for "I have an invitation". It answers `arrived`, `not_vesta`, `damaged` (an invitation by its version that does not read, `payload::is_invitation`), `outdated` or `code`.
+       - **iOS**: no universal link yet (it needs the domain's verification file and an entitlement), so pasting is the way in there.
+       - `phone_join` (the page's scanner) is unchanged: its outcomes and their words are the screens' to extend.
+     - **Nothing goes out before "Open".** An invitation that arrives is only read, and waits in memory with its secret. These are refused before anything is sent:
+       - a link already here;
+       - a link this phone answered or is done with (`Homes::opened_before`);
+       - a link whose door is a home's key;
+       - a link already over.
+     - **The commands**, each also shown in the phone's view (`PhoneState.invitations`, absent when there are none: `{ id, step }`). The steps are `arrived`, `looking`, `offer`, `joining`, `waiting`, `let_in`, `not_let_in`, `used`, `broken`, `ended`, `unreachable`, `already_here`, `spent` and `not_kept` (`phone/state.rs`).
+       - `phone_invitation_open` ("Open", and "Try again" after the home could not be reached): makes this phone's key in memory (`client::invitation::new_key`) and looks. A home already here answers `already_here`.
+       - `phone_invitation_join` ("Join"):
+         1. keeps the key in the keystore under the door's id;
+         2. answers, with the claim kept in `homes.json` before this phone's value leaves;
+         3. drops the secret from memory.
+
+         A join that did not reach the door keeps the key for another try with the same key.
+       - `phone_invitation_dismiss` ("Not now", or OK on an ending). It never dismisses an answer that is waiting or under way. A key kept at a "Join" that never reached the door is let go (`Homes::drop_unanswered`, never once a claim is kept), so the same link can be answered later.
+     - **Waiting.** While VESTA is on screen (the page asked for the view in the last minute), the phone asks each waiting answer's door where it stands, one question at a time, each held by the door up to 25 s. After a door does not answer, it waits 3 s, doubling up to 30 s.
+       - It shows the number as read out ("481 273").
+       - Let in: the home is kept with `Homes::add_invited` (never replacing a home here) and shown as `let_in`. The page then offers "Show {{home}}" with `phone_show`.
+       - Every other ending forgets the invitation and its key.
+     - **Never logged**: the link, its secret, the number or the exchange's values. Only what kind of thing happened.
+     - **Test seam** (`vesta-link` feature `test-relays`, `testing.rs`; a release build with it does not compile). The app's tests use iroh's relay for tests, on loopback. From the moment a test asks for it, in that process only, every endpoint of the link uses it and loopback relays are accepted. `invitation_link.rs` still pins the rule for every other build, the feature compiled in or not.
+     - **Tests** (`phone/invite_tests.rs`), against a real `LinkHost` whose doors and endpoint for away use that relay:
+       - joined after the number (a wrong one first), then the home as usual through its relay;
+       - nothing reached before "Open" (counted where the phone reaches a door);
+       - the secret never in `homes.json`, which forgets the answer once let in;
+       - the link, the secret and the number in no log line at any level;
+       - refused, three wrong numbers, ended by the home's clock, and used by another phone first;
+       - a damaged link, a newer one, something else, and a code;
+       - "Not now" letting the key go;
+       - a phone that already uses the home;
+       - a link done with.
+
+       The bridge the screens will use is `web/src/platform/invitations.ts`, with its test.
+     - **On the Android emulator** (the phone's debug APK; the link sent as an intent with `am start -a VIEW -d`):
+       - the invitation arrived and nothing was looked at or sent;
+       - the same link again added nothing;
+       - a damaged one said so;
+       - a code still went to the join;
+       - Android's own log shows the link only as `https://pair.usevesta.com/...`;
+       - the app's page, read over the WebView's debugging socket, saw the invitation in `phone_state` and "Not now" removed it.
+
+       "Open" was not tried there: the made-up link's relay is not one to contact. Joining end to end is in the tests above.
 
 5. **`AGENTS.md` and the docs**, in the pull request that makes invitations usable by a household (decision 1 accepted them): rule 8 as in [section 6](#6-the-new-wording-of-rule-8), `pairing.md`'s goal and threat model rows as built. Not before, so that the rules and the code agree at every commit.
 
