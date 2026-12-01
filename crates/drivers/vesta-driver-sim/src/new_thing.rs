@@ -177,12 +177,14 @@ fn options() -> Vec<FoundThing> {
             name: "Demo light".to_owned(),
             kind: EndpointType::Light,
             status: FoundStatus::Ready,
+            note: None,
         },
         FoundThing {
             id: PLUG.to_owned(),
             name: "Demo plug".to_owned(),
             kind: EndpointType::Outlet,
             status: FoundStatus::Ready,
+            note: None,
         },
     ]
 }

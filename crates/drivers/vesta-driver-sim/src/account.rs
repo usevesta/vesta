@@ -191,6 +191,7 @@ impl DemoFlow {
                 name: thing.name.to_owned(),
                 kind: thing.kind,
                 status: self.status(thing),
+                note: None,
             })
             .collect()
     }

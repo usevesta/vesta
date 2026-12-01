@@ -25,3 +25,5 @@ phase power).
 | `bthomedevice-status.json` | Dynamic Components → BTHome → BTHomeDevice, "BTHomeDevice.GetStatus example" |
 | `bthomesensor-config.json` | Dynamic Components → BTHome → BTHomeSensor, "BTHomeSensor.GetConfig example" (a door, object 45) |
 | `bthomesensor-status.json` | Dynamic Components → BTHome → BTHomeSensor, "BTHomeSensor.GetStatus example" |
+| `bthome-device-discovered.json` | Dynamic Components → BTHome, "`device_discovered` example" |
+| `bthome-discovery-done.json` | Dynamic Components → BTHome, "`discovery_done` example" |

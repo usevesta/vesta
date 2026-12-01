@@ -1,6 +1,6 @@
 # Notifications to phones
 
-Status: **design, docs only; nothing built. Revised after an adversarial review ([findings](#adversarial-review)).** It follows `AGENTS.md` ("Push notifications: ntfy first (self-hostable). An APNs relay is a later concern") and the roadmap's v1.1 line. Statements about ntfy, UnifiedPush and Apple carry where they were verified ([Sources](#sources-what-was-verified-and-where)); nothing here rests on memory of them. The owner's decisions are [section 7](#7-decisions-for-the-owner); the plan is [section 8](#8-the-implementation-plan).
+Status: **design, docs only; nothing built. Revised after an adversarial review ([findings](#adversarial-review)), and again on 2026-12-01 for the project's own server ([`project-server.md`](project-server.md)): by the owner's direction, iPhones and Android phones with Google's services get notifications through the project's service (decision 1(c), now recommended), and Android phones without Google's services through ntfy as designed here (decisions 2 and 3, now for those phones only).** Where this document says iPhones get no notifications, or that every Android phone goes through ntfy, [`project-server.md`](project-server.md) replaces it; everything else here (the events, the words, the encryption and the home's signature, the home's queue, lives and limits) stands and is built on there. It follows `AGENTS.md` ("Push notifications: ntfy first (self-hostable). An APNs relay is a later concern") and the roadmap's v1.1 line. Statements about ntfy, UnifiedPush and Apple carry where they were verified ([Sources](#sources-what-was-verified-and-where)); nothing here rests on memory of them. The owner's decisions are [section 7](#7-decisions-for-the-owner); the plan is [section 8](#8-the-implementation-plan).
 
 ## Why now
 - **Invitations** ([`invitations.md`](invitations.md)) announce every addition, every answer and every refusal to every admin. Today that can only be the panel's banner and the list in `notices.json`, seen when someone looks.
@@ -161,7 +161,7 @@ There are three ways a message can reach an Android phone through ntfy:
 - **ntfy's iOS app subscribes by hand.** Its "add subscription" screen asks for a topic name, and for a self-hosted server its URL (`SubscriptionAddView.swift`). Its `Info.plist` declares no URL scheme, so no link can subscribe it, and nothing else can subscribe for the person. The person would see and type a topic: against the glossary and against "by itself".
 - **A self-hosted server reaches iPhones only through ntfy.sh.** ntfy: "iOS heavily restricts background processing, which sadly makes it impossible to implement instant push notifications without a central server". A self-hosted server sets `upstream-base-url`. Then, for every message, it sends ntfy.sh a `POST` to `<upstream>/<sha256 of the topic URL>` with an empty body and `X-Poll-ID: <message id>`. It sends it once, with a 10-second timeout and no retry (`server.go`, `forwardPollRequest`). ntfy.sh pushes "New message" to the iPhone. ntfy's notification extension then fetches the message from the self-hosted server (`/<topic>/json?poll=1&id=<id>`) and shows it; if that fails, it shows "New message" (`NotificationService.swift`). Without `upstream-base-url`, "delivery can take hours" (config docs). So even a household's own server depends on ntfy.sh for iPhones, and ntfy.sh learns the hashed topic and the timing.
 - **VESTA's app cannot poll instead.** Background refresh runs when iOS decides. ntfy's own experience: "iOS 'intelligently' decides when to run background tasks, NOT when you schedule / request them". A refresh asked every 15 minutes "was executed only once in the day" (`docs/TECHNICAL_LIMITATIONS.md`, ntfy-ios).
-- **What would "just work":** a push relay run by the project, holding the project's APNs key (never in this repository). Hubs hand it a per-phone token and an encrypted payload. VESTA's notification service extension decrypts it on the phone. Apple: a service extension can "Decrypt data sent in an encrypted format" when the payload has `mutable-content` 1, within "about 30 seconds". That is the roadmap's "APNs relay", now with a reason. It is decision 1(c), with its own design when chosen.
+- **What would "just work":** a push relay run by the project, holding the project's APNs key (never in this repository). Hubs hand it a per-phone token and an encrypted payload. VESTA's notification service extension decrypts it on the phone. Apple: a service extension can "Decrypt data sent in an encrypted format" when the payload has `mutable-content` 1, within "about 30 seconds". That is the roadmap's "APNs relay", now with a reason. It is decision 1(c), designed in [`project-server.md`](project-server.md).
 
 ### In one line each
 - **Android:** just works once ntfy is installed (or with VESTA's own connection), encrypted, with a permanent notification from whichever app holds the connection.
@@ -240,7 +240,7 @@ The same shape as [`away-from-home.md`](away-from-home.md), decision 5:
   - **What changes for Android:** the phone's ntfy app must use the same server. UnifiedPush registers with the push app's server, so a phone whose ntfy app points elsewhere is refused ([section 4](#sending)) and told so. A protected server needs a user and password typed into the ntfy app ([section 2](#the-address-one-per-phone-per-home)). That is the one place a household with its own server sees anything about it, and it needs words when chosen.
   - **What it gives back:** a server reachable at the home sees the phones only as the home sees them. A server on the home network still delivers to phones at home when the internet is down.
   - **What changes for iOS:** nothing until decision 1(c). Even then, an own ntfy server would not reach iPhones without ntfy.sh ([section 3](#ios)).
-- **A project-run push server** is possible later, as for the relay: the default moves in one place.
+- **A project-run push server** is now designed ([`project-server.md`](project-server.md)): the default moves in one place, to the project's service, and ntfy.sh stays the default for Android phones without Google's services.
 - **No test, example or development run contacts a real push server by default.** As with `VESTA_RELAYS`, a developer turns it on deliberately (`VESTA_PUSH=default` or `VESTA_PUSH=https://ntfy.example`). Tests run a pretend push server on loopback.
 
 ## 6. Threat model
@@ -263,8 +263,8 @@ The same shape as [`away-from-home.md`](away-from-home.md), decision 5:
 ## 7. Decisions for the owner
 In the order they block the work. Each has a recommendation and its cost.
 
-1. **iPhones.**
-   - (a) **No notifications on iPhones until the project runs its own push relay.** iPhones see the notices in VESTA when it opens, as today. Recommended now. Cost: an iPhone household gets no notifications in v1.1. The owner's own iPhone is one of them.
+1. **iPhones.** **Revised 2026-12-01: (c) is recommended now**, by the owner's direction ("a small server [...] for notifications"): iPhones and Android phones through the same server, designed in [`project-server.md`](project-server.md). The costs below stand; that document answers them (its section 3 and decisions D3, D5, D11).
+   - (a) **No notifications on iPhones until the project runs its own push relay.** iPhones see the notices in VESTA when it opens, as today. Recommended until 2026-12-01. Cost: an iPhone household gets no notifications in v1.1. The owner's own iPhone is one of them.
    - (b) **ntfy's iOS app with a topic shown once.** VESTA would show "Copy" and the person would paste it into ntfy. Cost:
      - it breaks the glossary and "by itself";
      - ntfy shows the text itself, so only the fixed sentence is safe;
@@ -280,15 +280,15 @@ In the order they block the work. Each has a recommendation and its cost.
      - an APNs or FCM token is per app per device, not per home, so the project's relay, Apple and Google could link homes that share a phone;
      - FCM puts Google back on the Android path.
 
-     Recommended as the next step after this one, with its own design.
-2. **Android, how the phone receives.**
+     **Recommended now** ([`project-server.md`](project-server.md)): the project's service, with FCM for Android phones that have Google's services.
+2. **Android, how the phone receives.** **Revised 2026-12-01:** an Android phone with Google's services receives through the project's service and FCM, as a data message that VESTA opens itself ([`project-server.md`](project-server.md), section 1.1), and needs no other app. The choice below is now **only for Android phones without Google's services**, where FCM cannot run.
    - (a) UnifiedPush through the ntfy app. Cost:
      - the person installs ntfy once, and ntfy shows its permanent notification;
      - the push server sees the phone's IP address all day, so when the person is at home;
      - one connection carries every home's topics, and those of the phone's other apps that use ntfy, so homes sharing a phone are linked there.
    - (b) VESTA keeps its own connection, one per home. Cost: VESTA shows a permanent notification of its own. The push server sees the phone's IP address all day, as in (a), but VESTA's connections do not show homes together.
-   - (c) **Both: (a) when a push app is installed, and otherwise offer (b) with a switch** ("Get notifications without another app: VESTA stays connected and shows a small notification all the time"). Recommended. Cost: two ways to build and test.
-3. **The default server: ntfy.sh, in one place, with a household's own ntfy server as a setting.** Recommended, the same shape as the relay. Cost:
+   - (c) **Both: (a) when a push app is installed, and otherwise offer (b) with a switch** ("Get notifications without another app: VESTA stays connected and shows a small notification all the time"). Recommended, for phones without Google's services. Cost: two ways to build and test.
+3. **The default server: ntfy.sh, in one place, with a household's own ntfy server as a setting.** Recommended, the same shape as the relay. **Revised 2026-12-01:** ntfy.sh is now the open service only for Android phones without Google's services; for every other phone the default is the project's service ([`project-server.md`](project-server.md), D3 and D12). Cost, for those phones:
    - ntfy.sh sees timing, IPs, when each person is at home, and which homes share a phone;
    - each phone's 250 messages a day are shared with strangers on the same mobile IPv4 address, and with its other apps that use ntfy;
    - no guarantee of service.
@@ -347,7 +347,7 @@ Small pull requests, each with its tests and no request to a real push server.
    - what happens with the phone off for an hour, and after ntfy is reinstalled;
    - the ntfy app's permanent notification and battery over a day.
 
-**Later, each with its own design:** the project's push relay (decision 1(c)), and the doorbell's notification (v2).
+**Later, each with its own design:** the project's push relay (decision 1(c), now [`project-server.md`](project-server.md), whose plan builds on step 1 here), and the doorbell's notification (v2).
 
 ## Adversarial review
 A separate reviewer attacked the first draft: read someone else's notifications, learn about a home from them, spam a home's phones, abuse the registration, and check the claims against ntfy's, UnifiedPush's and Apple's own documentation and source. It read the ntfy server, ntfy-android, the UnifiedPush Android connector and ntfy-ios, and sent nothing to any push service.

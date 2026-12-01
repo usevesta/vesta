@@ -518,6 +518,7 @@ fn review(mut home: Home, answered: Vec<(Address, Reading)>) -> Stage {
                     name,
                     kind: EndpointType::EvCharger,
                     status,
+                    note: None,
                 },
                 config,
             })

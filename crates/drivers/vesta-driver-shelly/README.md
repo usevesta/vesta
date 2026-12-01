@@ -9,7 +9,9 @@ with standard capabilities (see `docs/architecture/capabilities.md`).
 
 Everything runs on the home network: no Shelly account, no cloud, no internet. The household adds
 its devices from the wall panel (Settings → "Connect an app" → **Shelly**), which finds them on
-the home network.
+the home network. Devices that left the factory with firmware 2.0.0 or later answer only over
+**HTTPS**; the driver speaks it to them, to the key each one showed when it was added and to no
+other ([HTTPS](#https-factory-firmware-200-and-later)).
 
 Enabled with the `shelly` feature of `vesta-drivers` (on in `vesta-hubd` and in the app's `hub`
 feature). Config key: `"driver": "shelly"`.
@@ -53,7 +55,10 @@ out of scope.
 1. **"Looking for Shelly devices in your home…"** for about 5 s: it listens for devices announcing
    `_shelly._tcp` by multicast DNS, then asks each one who it is (`Shelly.GetDeviceInfo`, which
    answers without a password) and what it has (`Shelly.GetStatus`, `Shelly.GetConfig` for the
-   names given in the Shelly app). At most 64 devices, 8 at a time, 3 s per request.
+   names given in the Shelly app). At most 64 devices, 8 at a time, 3 s per request. A device
+   that answers plain HTTP with a redirect to HTTPS is met there instead: one handshake notes the
+   key it shows, and every request after it goes to that key only ([first
+   contact](#the-first-contact-trust-on-first-use)).
 2. **A password, only if needed.** When a device that is not in the home yet has a password, the
    panel asks for it once ("Some of them have a password"). It is tried on every such device and
    accepted when it opens at least one; devices with another password are left out this time, and
@@ -62,8 +67,9 @@ out of scope.
    with the home's name for it) or **not supported yet** (none of its parts is one this driver
    shows). Sorted by name. Devices that announce themselves but do not answer are not listed.
 4. The chosen ones become ordinary `config.json` entries: the parts the device reported, its id,
-   its address, its password if it has one, the names of its parts (devices with several), and
-   `outlet` as the type of a plug's relay. Ids come from the names (`desk_lamp`, `desk_lamp_2`, …).
+   its address, its password if it has one, for a device that asked for HTTPS its key and port
+   (`https`), the names of its parts (devices with several), and `outlet` as the type of a plug's
+   relay. Ids come from the names (`desk_lamp`, `desk_lamp_2`, …).
 
 The provider is registered in `vesta-drivers` behind `own_devices_only`, so it only ever sees the
 home's Shelly entries. The Hub offers it only where what is added is saved (`vesta-hubd --home` or
@@ -96,6 +102,7 @@ your things" step too (`docs/architecture/first-run.md`).
 | `host` | (required) | IPv4 address or host name, optionally `:port`. No scheme, no path. |
 | `device_id` | — | The device's own id (`shellyplus1pm-…`, in its app and in every answer). With it, only this device is ever controlled (a different one at the address is refused) and VESTA can follow it to a new address. Finding it from the panel always sets it. |
 | `password` | — | The device's password (user `admin`), when it has one. A secret, see below. |
+| `https` | — | The device asked for HTTPS when it was added: `{ "public_key_sha256": "<base64>", "port"?: 443 }`, the SHA-256 of its certificate's public key and its HTTPS port. With it, every request goes over HTTPS to that key only, never plain HTTP. Written by the panel's search; not a secret. See [HTTPS](#https-factory-firmware-200-and-later). |
 | `components` | (required) | The parts shown, as the device reported them when it was added: `{ "type": "switch" \| "light", "id", "power"? }`, `{ "type": "cover", "id", "position"?, "power"? }`, `{ "type": "em" \| "em1" \| "pm1", "id" }`. `power`: it measures power; `position`: the cover is calibrated. At most 16. |
 | `read_only` | `false` | Monitoring only: no switch, no brightness slider, no command is ever sent. Not allowed with a cover (its buttons cannot be hidden yet). |
 | `push` | `true` | Listen to the device's push channel. `false`: read it every `poll_interval_ms`. |
@@ -110,7 +117,8 @@ it was added; removing it from the home and finding it again picks up the change
 
 ## How it reads the device
 
-- **Push first.** The driver opens the device's WebSocket (`ws://<device>/rpc`), sends
+- **Push first.** The driver opens the device's WebSocket (`ws://<device>/rpc`, or
+  `wss://<device>/rpc` for a device with `https`), sends
   `Shelly.GetStatus` (the documented way to start receiving notifications: "at least one request
   frame with valid `src`"), and lays every `NotifyStatus` over the status it knows. Every 30 s it
   asks for the full status again on the same channel: that both corrects anything missed and
@@ -128,15 +136,21 @@ it was added; removing it from the home and finding it again picks up the change
   from a device with another id counts as a failure, and nothing is sent to it.
 - **A new address.** After a minute without answers (and at most every 10 minutes), the driver
   listens for `_shelly._tcp` announcements for 4 s, asks the devices heard who they are, and
-  follows its own (same `device_id`).
+  follows its own (same `device_id`). A device with `https` is asked over HTTPS to its key only:
+  something that claims its id with another key, or over plain HTTP, is not followed.
 
 One WebSocket per device, one HTTP request at a time per device. Shelly allows six simultaneous
 non-persistent RPC channels; VESTA uses one, and the device's own app and web page keep working.
 
 ## What it sends: a closed list
 
-`rpc::Request` is every request VESTA sends; a test asserts the list and that none of it writes
-settings, reboots, updates, calibrates or resets counters.
+`rpc::Request` is every request VESTA sends; a test asserts the list and that none of it
+reboots, updates, calibrates or resets counters. Only the four requests that pair a Bluetooth
+sensor change a device's own settings, and only the panel's pairing (`src/blu/pairing.rs`) builds
+them (the compiler enforces it, and a test reads every other source file of the crate). HTTPS
+changes how they travel, not what they are: the same requests, over HTTPS to devices with
+`https`. A redirect is never followed: it only tells that the device asks for HTTPS
+(`src/http.rs`).
 
 | Request | When |
 |---|---|
@@ -148,11 +162,17 @@ settings, reboots, updates, calibrates or resets counters.
 | `Light.Set { id, on?, brightness?, transition_duration? }`, `Light.Toggle { id }` | on, off, toggle, brightness |
 | `Cover.Open { id }`, `Cover.Close { id }`, `Cover.Stop { id }` | open, close, stop |
 | `Cover.GoToPosition { id, pos }` | a position, only on a calibrated cover |
+| `BTHome.StartDeviceDiscovery { duration }` | pairing: a device of the home looks for sensors nearby for 30 s, when the household asks to add one ("Connect an app" → "Shelly BLU") |
+| `BTHome.AddDevice { config: { addr } }` | pairing: the sensor the household chose, with the device that hears it best |
+| `BTHomeDevice.GetKnownObjects { id }` | pairing: which values the sensor has sent (reads only) |
+| `BTHome.AddSensor { config: { addr, obj_id, idx } }` | pairing: each value VESTA shows (open or closed, movement, temperature, humidity) |
+| `BTHome.DeleteDevice { id }` | pairing: undoes VESTA's own pairing that stopped before the sensor could report anything; never any other sensor |
 
 Never sent: `*.SetConfig` (so no power limits, no auto-off, no input modes), `Cover.Calibrate`,
 `*.ResetCounters`, `Shelly.SetAuth`, `Shelly.Reboot`, `Shelly.Update`, `Shelly.FactoryReset`,
-scripts, schedules, webhooks, and nothing of `BTHome.*`, `BTHomeDevice.*`, `BTHomeSensor.*`,
-`BTHomeControl.*` or `BLE.*` (no sensor is added, removed, renamed or given a key by VESTA). The device's protections (overpower, overtemperature, the cover's
+scripts, schedules, webhooks, nothing else of `BTHome.*`, `BTHomeDevice.*` or `BTHomeSensor.*`
+(no sensor is renamed, given a key, or removed unless VESTA's own pairing of it stopped halfway),
+and nothing of `BTHomeControl.*` or `BLE.*`. The device's protections (overpower, overtemperature, the cover's
 obstruction and safety-switch handling) keep working as they do without VESTA (AGENTS.md rule 7),
 and so do its buttons, wall switches and app.
 
@@ -169,8 +189,130 @@ more (the device slows down repeated wrong passwords). The computation is checke
 
 The password is the household's secret: it lives only in the Hub's `config.json` (owner-only,
 like every device secret), is printed as `<hidden>`, is never in an error or a log line (a test
-captures the whole log and looks for it), and never reaches a client (the API never shows driver
-config). What the person types in the panel is forgotten when the search ends.
+captures the whole log and looks for it, over plain HTTP and over HTTPS), and never reaches a
+client (the API never shows driver config). What the person types in the panel is forgotten when
+the search ends. For a device with `https` the proofs go over HTTPS to its key only, and a device
+of the home whose key changed is never sent a proof by the panel's search either.
+
+## HTTPS (factory firmware 2.0.0 and later)
+
+Shelly's documentation ("Sys" → "Enhanced Security", and "Setting up HTTPS on your Shelly
+device"):
+
+- "Devices shipped from factory with firmware 2.0.0+ come with HTTPS already enabled using
+  certificates issued by Shelly's internal PKI", with `enhanced_security` on, and it cannot be
+  turned off on them.
+- "The plain HTTP listener on port 80 continues to operate but will redirect all requests to
+  HTTPS when enhanced_security is enabled"; HTTPS is "available on port 443".
+- "Devices that were updated to firmware 2.0.0+ (but not originally shipped with it) do not have
+  factory-provisioned certificates and serve only plain HTTP by default."
+
+So a device bought new now may answer `POST /rpc` and the WebSocket on port 80 only with a
+redirect. Before this, the driver followed no redirect and spoke no HTTPS: such a device could not
+be found from the panel nor controlled.
+
+### What the driver does
+
+- **Plain HTTP stays as it was.** A device that answers plain HTTP is spoken to exactly as before.
+- **A redirect is never followed.** A `3xx` answer to plain HTTP means "this device asks for
+  HTTPS". Only the port of an `https://` `Location` is taken (443 when it names none, or when there
+  is no `Location`); the request never goes to a host a redirect names. A redirect to anything but
+  HTTPS is an error.
+- **Its key is pinned when it is added.** The panel's search meets such a device over HTTPS: a
+  first handshake notes the SHA-256 of the public key in its certificate (its
+  SubjectPublicKeyInfo, as RFC 7469's `pin-sha256`), and everything after that (who it is, what it
+  has, the password if it has one) goes to that key only. Its entry keeps the key and the port
+  (`https`).
+- **From then on, HTTPS to that key and nothing else.** Requests go to
+  `https://<host>[:port]/rpc`, the push channel to `wss://<host>[:port]/rpc`. The driver never
+  speaks plain HTTP to a device with `https` again, not even to ask who it is, and the panel's
+  search asks it over HTTPS to its key at the address the home has for it. (At an address where
+  the home has no pinned device, the search's first "who are you?" is plain HTTP: it cannot know
+  who is there.)
+- **A changed key is a refusal, never a new pin.** A device that shows another key (it was reset,
+  given a new certificate, or something else answers in its place) is treated as not responding,
+  is sent nothing, not even a password proof, and the log says what to do: "the device's secure
+  connection shows another key than the one noted when it was added, so it is not used: if it was
+  reset or given a new certificate on purpose, remove it from the home and add it again from the
+  panel". Adding it again is the only way to a new key. A certificate that cannot even be read
+  counts as another key. The panel's search, asking it over HTTPS to its key, gets nothing and
+  does not list it; the panel shows it only as not responding until the screens carry the
+  sentence below (a status of its own in the search's list would need a change to the panel's
+  types, left for the interface's redesign).
+- **A device that asks for HTTPS while its entry has no key** (an entry written by hand, or a
+  device that started redirecting after it was added) is refused the same way: the driver does
+  not trust the first key it meets at some later moment. The log says: "the device asks for a
+  secure connection and the home has no key noted for it: remove it from the home and add it
+  again from the panel". A refused device is not looked for at other addresses: it did answer
+  at its own, and something elsewhere claiming its id is not it.
+- **A device that redirects only some requests** still works. One that redirects `POST /rpc` is
+  met over HTTPS when it is added, and then uses HTTPS and its secure WebSocket. One that redirects
+  only the WebSocket's upgrade is added as a plain device and read every few seconds, without its
+  push channel.
+
+For later screens (none is built yet; the panel only shows the device as not responding), the
+sentences, in the glossary's words (`{{name}}` is what the household calls it):
+
+| When | English | Spanish |
+|---|---|---|
+| Its key changed | "{{name}} has changed, so VESTA no longer recognises it. If you reset it, remove it and add it again." | "{{name}} ha cambiado y VESTA ya no lo reconoce. Si lo has restablecido, quítalo y vuelve a añadirlo." |
+| It asks for HTTPS and its entry has no key | "{{name}} now asks for a safer connection. Remove it and add it again so VESTA can recognise it." | "{{name}} ahora pide una conexión más segura. Quítalo y vuelve a añadirlo para que VESTA lo reconozca." |
+
+### How the home knows it is its device
+
+The TLS library is the workspace's own: **rustls** with the **ring** provider (`reqwest`'s
+`rustls-no-provider` backend for requests, `tokio-rustls` for the push channel). No cryptography
+is written here and there is no `unsafe`. `src/tls.rs` replaces one check and only that one:
+
+- **Checked, on every connection, by rustls:** the handshake's signature against the public key of
+  the certificate the device sent (`rustls::crypto::verify_tls12_signature`,
+  `verify_tls13_signature`), so the device proves it holds the private key; TLS 1.3 and 1.2 alike
+  (a test shows a server that shows the right certificate but signs with another key is refused,
+  over both).
+- **Replaced by the pin:** the chain to a trusted authority and the name check. Shelly's internal
+  authority is not published, and a device on the home network has no name a public authority
+  could vouch for. Instead the certificate's public key must be the pinned one.
+- **Not checked:** the certificate's dates (a pinned key does not expire with them, and a device
+  may not know the time), issuer and names.
+
+**Where the pin lives:** in the device's entry in the Hub's `config.json` (`https`), written by
+the panel's search when the device is added, next to the address. It is not a secret (it opens
+nothing, it only recognises the device), but like all driver config it never leaves the Hub: the
+API shows nothing of it. The driver never writes it.
+
+### The first contact: trust on first use
+
+The key a device shows the first time is believed: that is **trust on first use**, and it happens
+in one place only, when the device is added from the panel.
+
+- **Against today's plain HTTP, it protects:** everything after the device was added. Someone on
+  the home network can no longer read what the home and the device say (the password's proofs, the
+  states, the commands), nor answer in the device's place (a different key is refused), nor make
+  the home follow a device that claims its id at another address.
+- **It does not protect:** the moment the device is added. Someone already on the home's Wi-Fi at
+  that moment, able to answer in the device's place (by taking its address, or sitting between the
+  Hub and it), could show their own key; the home would then pin their key and keep talking to
+  them. Nothing on the wire can tell, since Shelly's authority is not published. Plain HTTP had
+  that weakness at every moment; with the pin it is one moment, chosen by the person adding the
+  device.
+- **Two answering as one.** Something that announces itself at another address with the same id
+  (on plain HTTP it would always answer before a device that asks for HTTPS) is not a way in:
+  when two things answer the search as one device, neither is offered, and the log says so.
+- **Nor what was done to the device before:** a certificate planted on a device during its open
+  set-up window is the key it shows (`docs/architecture/new-devices.md`, "As it left the factory").
+
+### What firmware 2.0.0 and later changed besides
+
+From the documentation's changelog and its "Authentication" page, read on 2026-12-01:
+
+| Change | What the driver does |
+|---|---|
+| HTTPS by default and the redirect (2.0.0, factory devices only) | The above. |
+| "RFC 7616-compliant nonce management" (2.0.0): a nonce valid for an hour or 30 000 requests, the count strictly increasing, `stale=true` with a new nonce | Already so: the last nonce is reused with a count that goes up, one request at a time; a refusal (stale or not) brings one retry with the new challenge, never more. |
+| Brute-force protection (2.0.0): after 10 failures in 10 minutes, `429` and delays of 10 s up to 5 minutes | A `429` is "slowing down attempts"; the driver never retries a refused proof more than once, and keeps to its reading interval. |
+| A device id renamed on the 1PM Mini Gen3/Gen4 in 2.2.0, put back in 2.2.1 | An answer with another id is "a different device"; a device on 2.2.0 shows as not responding until 2.2.1. Nothing to change. |
+| "Reject cross-origin (CSRF) requests on the /rpc endpoint" (2.2.2, not released yet) | VESTA's requests carry no `Origin`; unaffected, to confirm once it ships. |
+| Secure provisioning (1.7.5), pairing for RPC over Bluetooth (2.0.0) | Set-up only, not this driver's (`docs/architecture/new-devices.md`). |
 
 ## Units and signs
 
@@ -318,6 +460,10 @@ A sensor that only speaks when something happens cannot be asked how it is. VEST
   `unencrypted_data`) does not count; with no other device hearing it, the sensor is not
   responding and the Hub's log says why, in plain words.
 - **Battery**: the device's `battery` for the sensor (percent), low at 20 % or less.
+- **Last heard**: each time a sensor is heard anew, and when it stops responding, its driver
+  tells the Hub when it was last heard (`EventSink::availability_heard`): the time a device heard
+  it, on that device's clock corrected to the hub's, not the time the Hub read the device. So
+  "Last heard 3 h ago" is right even just after the Hub starts, and stays on "Not responding".
 
 ### Two devices, one sensor
 
@@ -351,44 +497,68 @@ set, not displayed in `GetConfig` response". So:
 - A sensor that must be encrypted is encrypted in Shelly's app, and its key given to the device
   there.
 
-### Adding a new sensor to a device from the panel (designed, not built)
+### Pairing a new sensor from the panel
 
-**It can be done without Shelly's app, over the device's local API**, for an unencrypted sensor:
+**Decided by the owner on 2026-12-01 (decision 3): yes, for unencrypted sensors.** "Connect an
+app" → **"Shelly BLU"** (`blu::BluPairing`, `src/blu/pairing.rs`) pairs a new sensor with a Shelly
+device of the home, over the device's local API: no Shelly app, no account.
 
-1. `BTHome.StartDeviceDiscovery { duration }` starts an active scan; the device sends a
-   `device_discovered` event for each sensor it hears (`addr`, `local_name` such as `SBBT-002C`,
-   `rssi`, `encrypted`, `shelly_mfdata.model_id`), then `discovery_done`. Events come only over
-   the WebSocket ("notifications cannot be received over HTTP").
-2. `BTHome.AddDevice { config: { addr, name, key? } }` adds the sensor (`bthomedevice:<id>`).
-3. `BTHomeDevice.GetKnownObjects { id }` lists the values it has sent (`obj_id`, `idx`,
-   `component` or `null`); a `new_objects` event says when more appear.
-4. `BTHome.AddSensor { config: { addr, obj_id, idx, name } }` for each value VESTA shows (window,
-   motion, temperature, humidity; the battery comes with the sensor).
+1. **Looking.** Every Shelly device of the home that can listen (Pro, Gen3, Gen4; a Plus is never
+   asked) is asked who it is (without its password: a device answers that without one), which
+   sensors it already has (`Shelly.GetComponents`), and then to look for sensors nearby for 30 s:
+   `BTHome.StartDeviceDiscovery`, sent on a push channel of its own, because the
+   `device_discovered` events come only that way ("notifications cannot be received over HTTP").
+   That is one more of the device's six channels, for about 35 s. A device that asked for HTTPS
+   when it was added is looked and paired through over HTTPS and `wss://`, to its pinned key
+   only, like everything else VESTA sends it. The person presses the sensor's
+   button meanwhile (a door sensor: opens and closes the door). **Never asked**: a device set up
+   to be watched only (`read_only`) or read now and then (`"push": false`), one saved without its
+   own id, and one that answers with another id.
+2. **The list.** Each sensor heard, once, through the device that hears it best (`rssi`), the
+   strongest first (the one being pressed is usually nearest, a neighbour's last):
+   - **ready**: a known model (door/window, motion, H&T), unencrypted; or one already paired with
+     any device of the home that looked, but not in the home yet (it is then carried on with that
+     device, never paired with a second one);
+   - **already here**: its address is in the home (shown with the home's name for it);
+   - **not supported yet**, each with a sentence (`FoundThing.note`, English and Spanish) saying
+     why and what to do: **locked with a code** ("It is locked with a code. Pair it once with the
+     Shelly app, then find it here with “Shelly”."); a **button** ("VESTA cannot show its presses
+     yet"); a kind VESTA does not know.
+3. **Pairing what was chosen.** First, who answers at the device's address, again: minutes may
+   have passed, and nothing is written unless it is still the device chosen; every answer while
+   pairing must carry that device's id. Then `BTHome.AddDevice` on that device (the id it reports
+   for the new sensor must be a new one, 200–299); then which values the sensor
+   has sent (`BTHomeDevice.GetKnownObjects`, asked again for up to 10 s while it has said nothing,
+   else the values its model is documented to send); then `BTHome.AddSensor` for each value VESTA
+   shows. Its entry is the same as when it is found with "Shelly" (`{ "blu": … }`), and the
+   device's own driver hears it from then on (its settings changed: it reads which sensor is
+   which again within 2 s, and at once the first time).
 
-What the household would do, in plain words: *"Add a sensor" → "Press the sensor's button for
-a moment so it sends a signal" (a door sensor: open and close the door) → the list of sensors
-heard nearby, the strongest first → choose one, name it, choose its room → done.* What it needs
-before it can be built:
+**Never a sensor nobody can see.** A pairing that stops halfway is undone when nothing of it
+reports yet: `BTHome.DeleteDevice`, only for a sensor this pairing added, and only after the
+device confirms that component is the chosen sensor's (it reads which sensor is which first). If
+that fails too (the device stopped answering), the sensor stays paired and **pairing it again
+carries it on**: it is listed as ready, nothing is added twice, only its missing values are. A
+sensor already paired with a device (in the Shelly app, or by a pairing that stopped) is never
+removed. Each pairing runs as a task of its own, so one that has started always ends, undo
+included, even if the Hub stops waiting (it waits 90 s); the add starts no new pairing after 60 s,
+and the ones left are added by doing it again.
 
-- **The closed list grows by four writing requests** (`BTHome.StartDeviceDiscovery`,
-  `BTHome.AddDevice`, `BTHome.AddSensor`, and `BTHome.DeleteDevice` to undo a half-done add), the
-  first requests VESTA would ever send that change a Shelly device's settings: [decision
-  3](#decisions-for-the-owner).
-- The account flow listens to the device's WebSocket for the discovery events (today it only uses
-  HTTP), with the device's password when it has one.
-- **An encrypted sensor still needs Shelly's app**, to set its passkey and read its key; VESTA
-  would then have to ask the household for a 32-digit hex key, the one secret it never handles
-  today. Recommended: VESTA adds only unencrypted sensors and says so.
-- Only devices of the home that hear Bluetooth (Pro, Gen3, Gen4) are offered for it.
+**Only the pairing can send these.** The four requests carry a token (`blu::pairing::Pairs`) only
+that module can make, so the compiler keeps the rest of the crate (the device's own driver, the
+search) from ever sending them; a test also reads every other source file to catch one named by
+mistake.
 
-It is not built: it is the larger half (a new WebSocket flow, partial failures, a policy change),
-it cannot be checked without a device, and the reading half is useful on its own (sensors paired
-in Shelly's app, today's way). **Until it is, pairing a BLU sensor with a device takes Shelly's
-app or the device's own web page, once per sensor** — a real cost for "no app, no account": the
-Shelly app can pair over Bluetooth from the phone without a Shelly cloud account (unverified,
-below), but it is one more app for the installer.
+**Encrypted sensors are never paired here.** The device needs the sensor's key, which only
+Shelly's app can read from the sensor; VESTA never asks for it, keeps it or logs it. Such a
+sensor is paired once with the Shelly app, then found with "Shelly" like any other.
+
+What the panel's flow will need on the new design (each state, its sentences in English and
+Spanish): [`capabilities.md`](../../../docs/architecture/capabilities.md#pairing-a-new-sensor-on-screen-to-build).
 
 ### Decisions for the owner
+
+**Decided by the owner on 2026-12-01, as recommended** (all six).
 
 1. **How long a sensor may stay silent** before it shows as not responding (table above):
    twice its documented longest silence plus ten minutes, so 12 h 10 min for a door/window sensor
@@ -404,7 +574,8 @@ below), but it is one more app for the installer.
    device that came along, when the screens are built.*
 3. **Writing to a device to pair sensors from the panel** (above): four new requests in the
    closed list that change a device's settings. *Recommended: yes, for unencrypted sensors only,
-   in its own pull request, with a reviewer.*
+   in its own pull request, with a reviewer.* Built: [pairing a new sensor from the
+   panel](#pairing-a-new-sensor-from-the-panel).
 4. **Low battery at 20 %**, the threshold already used for robot vacuums. Coin cells drop fast at
    the end; Shelly does not document a threshold. *Recommended: as built.*
 5. **Button presses, light level and tilt**: not shown until `vesta-core` has a capability for
@@ -414,7 +585,7 @@ below), but it is one more app for the installer.
    Responding and not responding are right regardless (the driver dates every reading); the
    words "Last heard 3 h ago" need a small `vesta-core` addition so a driver can say when its
    device was last heard ([`capabilities.md`](../../../docs/architecture/capabilities.md#sensors-on-screen-to-build)).
-   *Recommended: add it with the sensor's tile.*
+   *Recommended: add it with the sensor's tile.* Decided: yes; it is the next pull request.
 
 ## Sources
 
@@ -426,7 +597,10 @@ Shelly's Gen2+ API documentation, <https://shelly-api-docs.shelly.cloud/gen2/>, 
 | General → RPC Protocol | frames: request, response, notification |
 | General → RPC Channels | `POST /rpc`, the WebSocket at `/rpc`, "limited to 6" channels, no keep-alive over HTTP |
 | General → Notifications | `NotifyStatus` (lay over a known status, keys sent as `null` are gone), `NotifyFullStatus`, `NotifyEvent` |
-| General → Authentication | digest with SHA-256, the HTTP and WebSocket challenges, `ha2` per transport, nonce reuse, brute-force protection |
+| General → Authentication | digest with SHA-256, the HTTP and WebSocket challenges, `ha2` per transport, nonce reuse ("Nonce Handling (Firmware 2.0.0+)"), brute-force protection |
+| ComponentsAndServices → Sys → Enhanced Security | HTTPS by default on devices from the factory with 2.0.0+, certificates from "Shelly's internal PKI", the redirect, `enhanced_security` permanent on them (read on 2026-12-01) |
+| General → Setting up HTTPS on your Shelly device | port 443, "redirect all requests to HTTPS", devices updated to 2.0.0 serve plain HTTP, a mismatched certificate and key fall back to plain HTTP, removing a user's certificate restores the factory one (read on 2026-12-01) |
+| Changelog | 2.0.0's "Security" list (nonces, brute force, the redirect), 2.2.0/2.2.1 (the renamed ids), 2.2.2-beta (CSRF on `/rpc`) (read on 2026-12-01) |
 | General → mDNS | `_shelly._tcp`, `gen=2`/`gen=3` in TXT |
 | ComponentsAndServices → Shelly | `Shelly.GetDeviceInfo` (`id`, `gen`, `app`, `auth_en`), `Shelly.GetStatus`, `Shelly.GetConfig` |
 | ComponentsAndServices → Switch, Light, Cover | the methods sent and the status fields read (`output`, `apower`, `voltage`, `current`, `brightness`, `state`, `current_pos`, `pos_control`); the note that `aenergy` includes returned energy |
@@ -516,6 +690,50 @@ BLU sensors (all of it is built from the documentation; nothing was tried on a r
     Bluetooth without signing in, and the device's web page can do it too.
 17. **Encrypted sensors**: the `errors` a device reports with a missing or wrong key.
 
+HTTPS (all of it is built from the documentation; nothing was tried on a device from the factory
+with 2.0.0):
+
+18. **What a device answers to plain HTTP**: the status of the redirect for `POST /rpc` and for
+    the WebSocket's upgrade (`GET /rpc`), and its `Location` (`https://<ip>/rpc`? the root? a
+    port?). The driver works with any `3xx` and either form, and the pretend device gives both
+    (`301` to `/rpc`, `308` to `/`); a device that answered something else (a `400`, an HTML
+    page) would not be recognised as asking for HTTPS.
+19. **Whether it redirects every request**: the documentation says "all requests"; if the
+    WebSocket is not redirected, push still works over plain HTTP for a device added plain.
+20. **Which port `_shelly._tcp` announces** on such a device (80 is assumed; a device that
+    announced 443 would not be met by the search).
+21. **Its certificate**: that rustls can read it (it accepts version 3 certificates only and
+    refuses unknown critical extensions; one it cannot read makes the device impossible to add,
+    with a line in the log) and its key type: rustls with ring verifies ECDSA P-256 and P-384,
+    Ed25519, and RSA of 2048 to 8192 bits, not P-521, which Shelly's HTTPS page lists among the
+    curves a user's own certificate may use. Also the TLS versions it speaks (1.2 at least), and
+    whether its key stays the same across a firmware update and after a factory reset (a key that
+    changes with an update would make the device show as changed and need adding again).
+22. **How long a handshake takes** on the device: every request is a new connection (the devices
+    keep none alive), resumed when the device allows it; a command must still finish within the
+    Hub's 5 s.
+23. **`wss://` with digest**: that the WebSocket's `auth` object works the same over TLS.
+
+Pairing from the panel (built from the documentation's BTHome pages and examples only):
+
+24. **The discovery's events reach the channel that asked**: `BTHome.StartDeviceDiscovery` sent
+    on a WebSocket, its `device_discovered` and `discovery_done` events as `NotifyEvent` frames on
+    that WebSocket, and a protected device signing that channel in like any other.
+25. **`encrypted` in `device_discovered`** tells a locked sensor apart (a sensor that does not
+    say is treated as locked), and `shelly_mfdata.model_id` carries the BLU table's ids.
+26. **`BTHomeDevice.GetKnownObjects` right after `BTHome.AddDevice`**: whether the values the
+    sensor sent during the look are already known, or only after its next packet (VESTA asks again
+    for 10 s, then adds the values its model is documented to send).
+27. **`BTHome.AddSensor` for a value not known yet** is accepted, and the value appears when the
+    sensor next sends it.
+28. **`BTHome.DeleteDevice`** also removes the device's `bthomesensor` components, or leaves them
+    (VESTA only deletes a device none of whose values it has added).
+29. **A sensor heard by a device it is not paired with**: that `device_discovered` lists sensors
+    already paired with another device of the home (VESTA then carries on with the one it is
+    paired with).
+30. **Looking does not disturb the device**: its own relay and the sensors it already hears keep
+    working during the 30 s active scan.
+
 ## Tests
 
 All against pretend devices on loopback (`src/mock.rs`): they answer `POST /rpc` and the WebSocket
@@ -526,6 +744,23 @@ back, and change state by themselves.
 - `src/config.rs`, `src/digest.rs`, `src/rpc.rs`, `src/model.rs`: parsing and validation, the RFC
   7616 vector and the documented challenges, the closed list and the documented frames, every
   component's mapping from the documentation's examples.
+- `src/tls.rs`: the pin is the SHA-256 of the public key (the same for another certificate with
+  the same key, another for another key), read back as written; a redirect gives only a port; a
+  first contact notes the key and later only that key is taken (`KeyChanged` otherwise); a server
+  that shows the pinned certificate but signs with another key is refused at first contact and
+  later, over TLS 1.3 and over TLS 1.2 only.
+- `src/tests.rs`, HTTPS, against a pretend device from the factory with 2.0.0 (its own key, the
+  redirect): reached only over HTTPS and its secure WebSocket, also after a restart, never a plain
+  request; a changed key refused and never pinned again (with and without push), nothing sent to
+  it; a device that asks for HTTPS without a key in its entry refused, nothing sent over HTTPS;
+  followed to a new address by its key, not to something claiming its id with another key or over
+  plain HTTP; a password over HTTPS and its secure WebSocket; Bluetooth sensors heard through it;
+  the panel's search finding a plain device and two that redirect (each kind of redirect) and
+  pinning their keys; a protected one opened by its password; devices that redirect only `POST
+  /rpc` or only the WebSocket; a device of the home asked by the search over HTTPS to its key, never
+  plain, and, when its key changed, not asked anything nor listed; two things answering as one
+  device, neither offered; an entry without a key not followed to something on plain HTTP that
+  claims its id.
 - `src/tests.rs`: a plug switched and its power shown; a button press pushed; the push channel
   dropping and coming back; polling without it; a device going away and coming back (with and
   without push); a protected device (with an expired nonce), a wrong and a missing password; every
@@ -545,8 +780,10 @@ back, and change state by themselves.
   panel's search (each sensor once, a button not offered, the device brought along, a sensor
   already here, a device already here).
 - `tests/password_never_logged.rs` (feature `mock`): the whole log, captured, never holds the
-  password, nor a sensor's encryption key, even from a device that shows it; the key never
-  reaches the sensor's entry.
+  password (over plain HTTP and over HTTPS, found by the search and running), nor a sensor's
+  encryption key, even from a device that shows it; the key never reaches the sensor's entry; a
+  changed key and a device asking for HTTPS without a key are said in the log in the words above;
+  and pairing a sensor through a protected device logs neither.
 - `tests/mdns.rs`: real multicast DNS (on a port of its own) in one process with a long-lived
   daemon standing in for the home's own announcement: searches find the device (and leave out a
   Gen1 one), two at once each run their own daemon, and the home's announcement outlives them.
@@ -555,10 +792,27 @@ back, and change state by themselves.
   session API, switched over the WebSocket, its power shown, its entry saved; then kept in a scene,
   renamed and moved to a room (still switched, settings kept), switched by the scene, and removed:
   its push connection closes and the device is asked nothing more.
+- `crates/vesta-drivers/tests/shelly_https_hub.rs`: a real Hub, a pretend device from the factory
+  with 2.0.0 found, added through the session API with its key and port saved in its entry,
+  switched over the WebSocket over HTTPS only; nothing a client received holds its key, `https` or
+  its config.
 - `crates/vesta-drivers/tests/shelly_blu_hub.rs`: a real Hub, a pretend device that hears a door
   and a motion sensor found, the door added (its device comes along), heard closed, then seen
   opening over the WebSocket; its entry saved without a key; nothing a client received says how
-  it is reached.
+  it is reached. And pairing through the Hub's session API: a device already in the home looks,
+  the locked door is listed with its sentence, the new H&T is paired, added, and its temperature
+  seen over the WebSocket.
+- `src/blu/pairing.rs`, `src/rpc.rs`: the documentation's `device_discovered` and
+  `discovery_done` examples, `added` and `GetKnownObjects` answers, which devices can listen, the
+  four pairing requests' frames, and that no file but the pairing builds them.
+- `src/tests.rs`, pairing: through a protected device (the H&T paired with its two values, the
+  locked door never, only the closed list sent, then heard by the device's own driver); a pairing
+  undone when its values cannot be added, left paired when it cannot even be undone, and carried
+  on the next time without a second add; a sensor that has not spoken yet getting its documented
+  values; nothing in the home that can listen (a Plus plug is never asked to look); a device
+  watched only, read now and then, or saved without its id never asked; another device at the
+  address never written to; a sensor carried on with the device it is paired with; pairing
+  through a device that asked for HTTPS (nothing plain).
 
 ## Trying it without hardware
 
@@ -569,10 +823,17 @@ cargo run -p vesta-driver-shelly --features mock --example mock_shelly -- --kind
 starts a pretend device on `127.0.0.1` and announces it on the **loopback interface only**, so a
 hub on the same machine (`vesta-hubd --config …`) finds it from the panel and nothing else on the
 home network hears of it. Kinds: `plug`, `pro4pm`, `dimmer`, `shutter`, `pro3em`, `proem`,
-`pmmini`, `sensor`, `gateway`; `--password` protects it.
+`pmmini`, `sensor`, `gateway`; `--password` protects it; `--https` makes it a device from the
+factory with firmware 2.0.0 or later (HTTPS with a key of its own on a second port, plain HTTP
+redirected there), which the panel's search pins.
 
 **Sensors without buying anything**: `--kind gateway` is a 1PM Mini Gen3 that hears a door/window
-sensor ("Front door") and a motion sensor ("Hallway motion"). With a hub running a home folder
-(`cargo run -p vesta-hubd -- --home <DIR> --ui web/dist`), Settings → "Connect an app" →
-**Shelly** lists the device and both sensors; add them, then type in the example's terminal:
-`door` (opens, then closes, the door), `motion`, `still`, `quit`.
+sensor ("Front door") and a motion sensor ("Hallway motion"), and has two more nearby that are not
+paired yet: an H&T, and a door sensor locked with a code.
+
+1. With a hub running a home folder (`cargo run -p vesta-hubd -- --home <DIR> --ui web/dist`),
+   Settings → "Connect an app" → **Shelly** lists the device and its two sensors; add them, then
+   type in the example's terminal `door` (opens, then closes, the door), `motion` or `still`.
+2. Then "Connect an app" → **Shelly BLU** looks for new sensors through that device: the H&T can
+   be paired (type `ht` to make it speak once it is), the locked door says why it cannot. `quit`
+   stops the example.

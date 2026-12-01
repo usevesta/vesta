@@ -352,6 +352,7 @@ A scene is a saved list of commands with a name ("Good night"). Activating it se
 
 ## Availability
 - Each device reports `online: bool` and `last_seen`. Offline devices keep their last state but widgets render as unavailable.
+- `last_seen` is when the Hub last heard from the device (its last state, event or "online"), unless its driver says when the device itself was last heard: a device that speaks only now and then, heard through another (a battery sensor), whose driver sends `availability` with `last_seen` (`EventSink::availability_heard`). From then on that device's `last_seen` is only what its driver says, kept while it is not responding, and every new value is sent to clients in an `availability` message.
 
 ## Sensors on screen (to build)
 
@@ -388,12 +389,34 @@ summary: "Closed · Battery 95%" / «Cerrada · Batería 95 %»; "Movement · Ba
 responding · Last heard 13 h ago" / «No responde · Última señal hace 13 h». Its kind (`sensor`)
 gives its icon.
 
-**"Last heard" needs one addition first.** `last_seen` is set by the Hub when a driver publishes,
-so right after the Hub starts it says "just now" for a sensor last heard hours ago (being shown
-as responding or not is right regardless: the driver dates each reading). A backwards-compatible
-addition fixes it: a driver may give the time its device was last heard (e.g. an optional
-`last_seen` on `availability`, or `EventSink::heard_at`), which the Hub stores instead of its own
-clock. Until then the tile should leave "last heard" out.
+**"Last heard" comes from `last_seen`.** A battery sensor's driver says when it was last heard
+(`availability` with `last_seen`, see *Availability*), so right after the Hub starts a door last
+heard 3 h ago shows "Last heard 3 h ago", not "just now". The tile reads the device's `last_seen`
+from the snapshot and keeps it current from each `availability` message (which also comes while
+the sensor is not responding); it counts "ago" from the screen's own clock, once a minute. No
+`last_seen` (never heard): no line.
+
+## Pairing a new sensor on screen (to build)
+
+A battery sensor that is not paired with any device of the home yet can be paired from the panel
+through an app whose flow does it (the Shelly driver's "Shelly BLU", its README). It runs on the
+existing "Connect an app" seam (`AccountStep`), so today's generic screens can already drive it;
+the new design should give it its own way in and these states:
+
+| State | What the panel shows (en) | (es) | Calls |
+|---|---|---|---|
+| Way in | "Add a sensor" (and, under it, the app's summary) | «Añadir un sensor» | `GET /api/v1/accounts` (the app's `id`, `name`, `summary`) |
+| Looking (`working`, about 35 s) | the app's title as is: "Press your sensor's button now (a door sensor: open and close the door). Listening near your Shelly devices…", a 30-second countdown, "Cancel" | «Pulsa ahora el botón de tu sensor (uno de puerta: abre y cierra la puerta). Escuchando cerca de tus dispositivos Shelly…», «Cancelar» | `POST /api/v1/accounts/{id}/sessions`, then `GET /api/v1/account-sessions/{session}` every second or two |
+| The list (`review`) | each sensor heard, the strongest signal first (the app's order: keep it): its name, the sensor icon; ready ones can be chosen; the others greyed, with their **`note`** under the name ("It is locked with a code. Pair it once with the Shelly app, then find it here with “Shelly”.", "A button: VESTA cannot show its presses yet.", "VESTA does not know this kind of sensor yet."); "Add" | the `note` in Spanish as given; «Añadir» | `POST /api/v1/account-sessions/{session}/add` with the chosen ids |
+| Pairing (the add, up to about 15 s per sensor) | "Pairing…" | «Emparejando…» | the same request, still running |
+| Done | "{{name}} is in your home." (several: "{{n}} sensors are in your home."), then its tile | «{{name}} ya está en tu casa.» («{{n}} sensores ya están en tu casa.») | the Hub sends a fresh `snapshot` |
+| Done, some not (`added` is less than the number chosen) | "{{n}} of {{m}} are in your home. Add the others again: it carries on where it stopped." | «{{n}} de {{m}} ya están en tu casa. Vuelve a añadir los demás: sigue donde se quedó.» | the same |
+| Nothing heard (`failed`, `nothing_found`) | "No new sensor was heard. Press its button again, close to a device of your home that can listen, and try again." | «No se ha oído ningún sensor nuevo. Pulsa otra vez su botón, cerca de un dispositivo de tu casa que pueda escuchar, y vuelve a intentarlo.» | — |
+| Could not pair (`failed`, `other`) | "It could not be paired. Try again: it carries on where it stopped." | «No se ha podido emparejar. Vuelve a intentarlo: sigue donde se quedó.» | — |
+
+`FoundThing.note` (optional, `LocalizedText`) is the app's sentence about one thing it found, when
+the person can do something about it; plain words, never an address or a key. The list shows it
+for any app that gives one.
 
 ## Not modelled yet: button presses, light and tilt
 
@@ -419,7 +442,7 @@ is a decision:
   shown as "Tilted" / «Inclinada» when above a few degrees.
 
 ## WebSocket Messages (sketch)
-- Server → client: `snapshot` (`devices`: all devices), `state` (`target`, `capability`, `state`), `event`, `availability` (`device_id`, `online`), `command_result` (`request_id`, `ok`, `error` when not ok), `dashboard_changed` (`revision`).
+- Server → client: `snapshot` (`devices`: all devices), `state` (`target`, `capability`, `state`), `event`, `availability` (`device_id`, `online`, `last_seen?`: see *Availability*), `command_result` (`request_id`, `ok`, `error` when not ok), `dashboard_changed` (`revision`).
 - Client → server: `command`.
 - On connect, reconnect, or `RecvError::Lagged` on the Hub side, the client receives a fresh `snapshot`.
 - `state` always carries the capability's full state, e.g. a charger waiting for its charging hours:
@@ -435,6 +458,10 @@ is a decision:
 - `availability`:
   ```json
   { "type": "availability", "device_id": "living_room_fan", "online": false }
+  ```
+  or a battery sensor that stopped responding, with when it was last heard:
+  ```json
+  { "type": "availability", "device_id": "front_door", "online": false, "last_seen": "2026-12-01T03:15:00Z" }
   ```
 - `dashboard_changed` is sent to every session when the dashboard was saved (from any screen or phone). `revision` is the new `ETag` of `GET /api/v1/dashboard` without the quotes; screens that are not being edited reload the dashboard unless they already show that revision. A screen in edit mode keeps its draft, and saving it then fails with `412` (see *Dashboard Editing*). It is not part of the snapshot: clients load the dashboard over HTTP on every (re)connect.
   ```json

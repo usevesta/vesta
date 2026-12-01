@@ -11,6 +11,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -27,6 +28,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.usevesta.phone.KeySeal
 
 @InvokeArg
 class KeepScreenOnArgs {
@@ -41,6 +43,11 @@ class OpenOnStartArgs {
 @InvokeArg
 class LoadPanelArgs {
     lateinit var url: String
+}
+
+@InvokeArg
+class HubKeyArgs {
+    lateinit var key: String
 }
 
 @TauriPlugin(
@@ -387,4 +394,46 @@ class PanelPlugin(private val activity: Activity) : Plugin(activity) {
     private fun appDetails(): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
             .setData(Uri.parse("package:${context.packageName}"))
+
+    /**
+     * Seals the home's own key (the wall tablet's identity) with its Keystore
+     * key ([KeySeal]), when the panel starts the home; the home's service
+     * reaches [KeySeal] through JNI instead (`android_seal.rs`). Base64 in
+     * and out. Rejects with `failed` (it may pass).
+     */
+    @Command
+    fun sealHubKey(invoke: Invoke) {
+        val args = invoke.parseArgs(HubKeyArgs::class.java)
+        try {
+            val plain = Base64.decode(args.key, Base64.NO_WRAP)
+            val sealed = KeySeal.sealHubKey(plain)
+            plain.fill(0)
+            invoke.resolve(JSObject().put("key", Base64.encodeToString(sealed, Base64.NO_WRAP)))
+        } catch (error: Exception) {
+            Log.w(TAG, "could not seal the home's key: ${error.javaClass.simpleName}")
+            invoke.reject("failed")
+        }
+    }
+
+    /** Opens the home's own key; rejects with `gone` when it never will, `failed` otherwise. */
+    @Command
+    fun openHubKey(invoke: Invoke) {
+        val args = invoke.parseArgs(HubKeyArgs::class.java)
+        try {
+            val opened = KeySeal.openHubKey(Base64.decode(args.key, Base64.NO_WRAP))
+            if (opened.isEmpty()) {
+                Log.w(TAG, "the home's key cannot be opened")
+                invoke.reject("gone")
+                return
+            }
+            val answer = JSObject().put("key", Base64.encodeToString(opened, Base64.NO_WRAP))
+            opened.fill(0)
+            invoke.resolve(answer)
+        } catch (error: IllegalArgumentException) {
+            invoke.reject("gone")
+        } catch (error: Exception) {
+            Log.w(TAG, "could not open the home's key: ${error.javaClass.simpleName}")
+            invoke.reject("failed")
+        }
+    }
 }

@@ -25,7 +25,7 @@
 //! here too ([`Runtime::update_home`]), because they live in the same
 //! `config.json`. One change of any kind at a time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +66,11 @@ pub(crate) struct Runtime {
     /// In config order; devices added later come last. Never held across an
     /// `.await`.
     devices: RwLock<Vec<vesta_core::Device>>,
+    /// Devices whose driver says when they were last heard
+    /// (`EventSink::availability_heard`): their `last_seen` is only ever
+    /// what the driver says, never the time a state arrived. Never held
+    /// across an `.await`.
+    dated: Mutex<HashSet<DeviceId>>,
     /// Grows when devices are added. Never held across an `.await`.
     drivers: RwLock<HashMap<DeviceId, Arc<dyn DeviceDriver>>>,
     /// Every configured device, including those whose driver could not be
@@ -145,6 +150,7 @@ impl Runtime {
         let (changed, _) = watch::channel(0);
         let runtime = Arc::new(Self {
             devices: RwLock::new(devices),
+            dated: Mutex::new(HashSet::new()),
             drivers: RwLock::new(drivers),
             configs: RwLock::new(config.devices.clone()),
             rooms: RwLock::new(config.rooms.clone()),
@@ -183,6 +189,12 @@ impl Runtime {
 
     pub(crate) fn set_store(&self, store: Arc<dyn ConfigStore>) {
         *self.store.write().unwrap_or_else(PoisonError::into_inner) = store;
+    }
+
+    /// The link to the home's phones, if it has one: who is still an admin,
+    /// for a sign-in that only one phone may hold.
+    pub(crate) fn phone_link(&self) -> Option<&Arc<dyn PhoneLink>> {
+        self.phone_link.as_ref()
     }
 
     /// The home's devices as configured, for a sign-in that needs to know
@@ -524,6 +536,10 @@ impl Runtime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         self.write().retain(|device| &device.id != id);
+        self.dated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
         self.configs
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -931,6 +947,14 @@ impl Runtime {
             return false;
         };
         let now = Timestamp::now();
+        let mut dated = self.dated.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(update, BusEvent::Availability(change) if change.last_seen.is_some()) {
+            dated.insert(device_id.clone());
+        }
+        // A device dated by its driver: its `last_seen` is only what the
+        // driver says.
+        let heard_now = (!dated.contains(device_id)).then_some(now);
+        drop(dated);
         match update {
             BusEvent::State(change) => {
                 let applied =
@@ -947,7 +971,9 @@ impl Runtime {
                     );
                     return false;
                 }
-                device.last_seen = Some(now);
+                if heard_now.is_some() {
+                    device.last_seen = heard_now;
+                }
                 true
             }
             BusEvent::Event(event) => {
@@ -963,19 +989,25 @@ impl Runtime {
                     );
                     return false;
                 }
-                device.last_seen = Some(now);
+                if heard_now.is_some() {
+                    device.last_seen = heard_now;
+                }
                 true
             }
             BusEvent::Availability(change) => {
-                if change.online {
-                    device.last_seen = Some(now);
+                let before = device.last_seen;
+                match change.last_seen {
+                    Some(at) => device.last_seen = Some(at),
+                    None if change.online && heard_now.is_some() => device.last_seen = heard_now,
+                    None => {}
                 }
                 let changed = device.online != change.online;
                 device.online = change.online;
                 if changed {
                     tracing::info!(device = %device.id, online = change.online, "availability changed");
                 }
-                changed
+                // Clients learn a new "last heard" too.
+                changed || (change.last_seen.is_some() && device.last_seen != before)
             }
         }
     }
@@ -1669,6 +1701,7 @@ async fn supervise(id: DeviceId, driver: Arc<dyn DeviceDriver>, tx: mpsc::Sender
         let offline = BusEvent::Availability(AvailabilityChange {
             device_id: id.clone(),
             online: false,
+            last_seen: None,
         });
         if tx.send(offline).await.is_err() {
             return;
@@ -2515,6 +2548,79 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// A device whose driver says when it was last heard (a battery
+    /// sensor heard through another device): its `last_seen` is only what
+    /// the driver says, kept while it is not responding, and clients are
+    /// told when it changes.
+    #[tokio::test]
+    async fn a_device_dated_by_its_driver_keeps_its_last_heard() {
+        let home: HubConfig = serde_json::from_value(json!({
+            "schema_version": 1,
+            "home_name": "Test Home",
+            "devices": [{ "id": "desk_lamp", "name": "Desk lamp", "driver": "sim",
+                          "config": { "model": "light", "latency_ms": 0 } }]
+        }))
+        .unwrap();
+        let mut tasks = JoinSet::new();
+        let runtime = Runtime::start(
+            &home,
+            &Registry::builtin(),
+            &HubOptions::default(),
+            &mut tasks,
+        );
+        // Only what this test records.
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let id = device_id("desk_lamp");
+        let last_seen = || {
+            runtime
+                .read()
+                .iter()
+                .find(|device| device.id == id)
+                .and_then(|device| device.last_seen)
+        };
+        let state = || {
+            BusEvent::State(vesta_core::StateChange {
+                target: vesta_core::Target::new(id.clone(), vesta_core::EndpointId::main()),
+                state: vesta_core::OnOffState { on: true }.into(),
+            })
+        };
+        let heard = |online: bool, at: Option<&str>| {
+            BusEvent::Availability(AvailabilityChange {
+                device_id: id.clone(),
+                online,
+                last_seen: at.map(|at| at.parse().unwrap()),
+            })
+        };
+        let at = |text: &str| Some(text.parse::<Timestamp>().unwrap());
+
+        // An ordinary device: the time its state arrived.
+        assert!(runtime.record(&state()));
+        let before = Timestamp::now();
+        assert!(last_seen().is_some_and(|seen| seen <= before));
+
+        // Its driver says when it was heard: that is kept, whatever arrives.
+        assert!(runtime.record(&heard(true, Some("2026-12-01T03:15:00Z"))));
+        assert_eq!(last_seen(), at("2026-12-01T03:15:00Z"));
+        assert!(runtime.record(&state()));
+        assert_eq!(
+            last_seen(),
+            at("2026-12-01T03:15:00Z"),
+            "not the state's time"
+        );
+        // The same again: nothing to tell.
+        assert!(!runtime.record(&heard(true, Some("2026-12-01T03:15:00Z"))));
+        // Heard anew: clients are told.
+        assert!(runtime.record(&heard(true, Some("2026-12-01T03:20:00Z"))));
+        assert_eq!(last_seen(), at("2026-12-01T03:20:00Z"));
+        // Not responding (its loop restarted, or its driver says so): the
+        // last time it was heard stays.
+        assert!(runtime.record(&heard(false, None)));
+        assert_eq!(last_seen(), at("2026-12-01T03:20:00Z"));
+        assert!(runtime.record(&heard(true, None)));
+        assert_eq!(last_seen(), at("2026-12-01T03:20:00Z"));
     }
 
     #[tokio::test]

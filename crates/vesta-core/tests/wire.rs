@@ -599,8 +599,19 @@ fn snapshot_and_availability_messages() {
         &ServerMessage::Availability(AvailabilityChange {
             device_id: DeviceId::new("living_room_fan").unwrap(),
             online: true,
+            last_seen: None,
         }),
         json!({ "type": "availability", "device_id": "living_room_fan", "online": true }),
+    );
+    // A device heard through another, by its driver's account.
+    assert_wire(
+        &ServerMessage::Availability(AvailabilityChange {
+            device_id: DeviceId::new("front_door").unwrap(),
+            online: false,
+            last_seen: Some("2026-12-01T03:15:00Z".parse().unwrap()),
+        }),
+        json!({ "type": "availability", "device_id": "front_door", "online": false,
+                "last_seen": "2026-12-01T03:15:00Z" }),
     );
 }
 

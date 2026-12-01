@@ -170,6 +170,12 @@ pub struct FoundThing {
     /// What it is, for the icon.
     pub kind: EndpointType,
     pub status: FoundStatus,
+    /// One sentence about it, when the person can do something about it
+    /// (e.g. why it cannot be added here, and what to do instead). Plain
+    /// words, never an address or a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<LocalizedText>,
 }
 
 /// Why a sign-in stopped, in terms a person can act on. Details stay in
@@ -678,10 +684,12 @@ pub trait AccountFlow: Send + 'static {
         None
     }
 
-    /// The person left, or the session expired or made room for another,
-    /// before it was handed over: undo what can be undone on the device
-    /// (Matter's commissioning, later). Called before the flow is dropped,
-    /// within a few seconds; the default does nothing.
+    /// The flow ends before anything it found was saved: the person left,
+    /// the session expired or made room for another, or the Hub ended it
+    /// (too many refused answers or passwords, a step that failed or took
+    /// too long, a crash). Undo what can be undone on the device (Matter's
+    /// commissioning, later). Called before the flow is dropped, within a
+    /// few seconds; the default does nothing.
     async fn cancel(&mut self) {}
 }
 
