@@ -1,6 +1,6 @@
 # Adding something new: a device out of its box
 
-Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) and step 3 (the borrowed radio over the link: [as built](#the-borrowed-radio-as-built-step-3)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
+Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) step 3 (the borrowed radio over the link, #91: [as built](#the-borrowed-radio-as-built-step-3)) and step 4a (Shelly's flow up to joining the Wi-Fi, not offered yet: [as built](#shellys-flow-as-built-step-4a)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
 
 ## Why this needs a design
 - **Today the panel adds Shelly devices that are already on the home's Wi-Fi** ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md), "Adding devices from the panel"): it listens for them on the home network, asks a password only when one is set, and lists what it found. A device out of its box is not on the Wi-Fi. Getting it there is done today with Shelly's app or the device's own page, and that is the missing step.
@@ -139,7 +139,7 @@ The face or fingerprint check matters because a phone is not always in one perso
 
 ### Never in the API, a log or the panel's state
 - **The API.** The password is in one request body only (`POST …/wifi`); no answer, no session step, no snapshot and no WebSocket message carries it. A kept one shows as the network's name in the step's `remembered`, never as the password; the phone asks for it with `remembered: true`.
-- **Its type.** `WifiPassword` prints as `<redacted>`, has no `Serialize`, and is zeroed when dropped. The flow receives it as that type, never as `&str` ([section 6](#the-wi-fi-seam)). The request frame that carries it, and the radio's buffers, are zeroed too (`Zeroizing`). That cannot cover every copy: the HTTP body's buffers, the QUIC stack's and the Bluetooth stack's are out of reach. The honest claim is "dropped as soon as it has been sent, and never written anywhere by VESTA".
+- **Its type.** `WifiPassword` prints as `<redacted>`, has no `Serialize`, and is zeroed when dropped. The flow receives it as that type, never as `&str` ([section 6](#the-wi-fi-seam)). The frame the driver builds for it is made in room set aside first and zeroed when dropped (`Zeroizing`); the link's own copies on the way (its frames, their base64) are not zeroed yet: that comes with step 5, which touches the phone's side. That cannot cover every copy: the HTTP body's buffers, the QUIC stack's and the Bluetooth stack's are out of reach. The honest claim is "dropped as soon as it has been sent, and never written anywhere by VESTA".
 - **Logs.** Neither the Hub, the driver nor the phone logs a radio payload or a request frame that may carry it. A test captures the whole log of a flow (the Hub, the phone's Rust side, and Android's log for the plugin) and looks for the password and the device's password, as `tests/password_never_logged.rs` does today.
 - **The panel's state.** The field holds what is typed until it is sent, and is cleared then; it is never in the store, the URL, the screen's saved state or anything restored after a reload.
 - **The phone's keyboard and autofill.** The field stays a password field even when "Show" is on (the revealed text is shown beside it, not by turning the field into plain text, which today's secret field does: a keyboard may learn what is typed into a plain field), and asks the system not to offer to save it.
@@ -205,10 +205,10 @@ What a factory-fresh device of each model really holds (a script or a key a mode
 
 ### Before the password: is the person looking at this device?
 Anything can advertise itself as a new Shelly, and the one thing a pretend one cannot do is see the person's hand on the real device. So before the Wi-Fi password is sent, the driver asks for something physical that only the real device sees, in a way a pretend device cannot guess ([decision 6](#9-decisions-for-the-owner)):
-- **A device with a switch input** (1PM, 1 Mini, 2PM, dimmers): "When the screen says Now, flip the wall switch you wired to it {{count}} times." The flow picks `{{count}}` (2 to 4) and the moment of "Now" (a few seconds later) at random. It reads the input's own status (`Input.GetStatus`, or the output that follows it) a few times a second from the moment it connects, the same way before and after "Now", so nothing on the radio tells a pretend device when "Now" is. It passes only with no change before "Now" and exactly `{{count}}` flips within 15 s after it.
+- **A device with a switch input** (1PM, 1 Mini, 2PM, dimmers): "When the screen says Now, flip the wall switch you wired to it {{count}} times." The flow picks `{{count}}` (2 to 5) and the moment of "Now" (anywhere from 3 to 11 s on) at random. It reads the input's own status (`Input.GetStatus`, or the output that follows it) four times a second from the moment it connects until a fixed end, the same way whatever it sees, and decides only then. So nothing on the radio tells a pretend device when "Now" was or whether its count was right. It passes only with no change before "Now", the first flip within 2 s of it, and exactly `{{count}}` flips within 15 s after it. (Changed from 2 to 4 flips "a few seconds later" by the review of step 4a.)
 - **A plug:** the same with its button.
 - **At most three tries per flow**; then "That wasn't it", and nothing is sent.
-- **A device with neither input nor button** (a meter): the person types the last four characters of the code on its label, which the flow compares with the id it read. Never a yes/no question showing the expected characters, which anyone would answer "yes". Whether Shelly's labels carry the id or the MAC is not verified.
+- **A device with neither input nor button** (a meter): the person types the last four characters of the code on its label, which the flow compares with the address the device reported. That address must be the one its advertisement carries, and no other advertisement nearby may claim the same last two bytes. The label is not a secret (the device advertises its address); those two rules are what the check rests on. Never a yes/no question showing the expected characters, which anyone would answer "yes". Whether Shelly's labels carry the id or the MAC is not verified.
 - **Never by switching it from VESTA.** The driver could switch the relay and ask "did it click?", but a relay may drive something other than a lamp (a pump, a door opener), and the device's wiring is the installer's. Watching the person's own action needs no write.
 - **Two devices claiming the same id or address nearby:** nothing is sent; "Two things nearby say they are this one".
 
@@ -502,6 +502,52 @@ The plan put the Hub's own implementation of `NearbyRadio` in `vesta-hub`. It li
 - a flow that uses the radio (Shelly's: step 4);
 - the wall tablet's own Bluetooth (later).
 
+### Shelly's flow as built (step 4a)
+Step 4 is in two pull requests, as the coordinator decided: 4a, then 4b.
+
+**4a** is steps 1 to 9 of [section 4](#the-order-of-things), in `vesta-driver-shelly`'s `new_device`. Its README, "Something new", describes each piece. It has:
+- the advertisement's blocks;
+- RPC over Bluetooth;
+- the set-up closed list;
+- the near part and the flow, in the words of [section 5](#5-what-it-looks-like);
+- a pretend radio over pretend devices out of their box;
+- `examples/shelly_probe.rs`, the probe of step 0.
+
+It is **not offered**: no provider list has it. It hands over the entry the way the search does, still without a password. That is why it waits for 4b.
+
+**4b** adds:
+- the entry saved first, with the home's password and "protection pending";
+- `replaces`;
+- `Protect` in `saved` (the `auth_en` check, `SetAuth`, access point and Bluetooth RPC off, the check again);
+- "Protect it" (`POST /api/v1/devices/{id}/protect`);
+- `mock_shelly --new`;
+- the whole flow through a real Hub;
+- offering it.
+
+**Found while building it:** Shelly's own pages disagree on which of two UUIDs is TX control. The driver follows the knowledge base, whose assignment matches what the UUIDs spell, tries the other once, and keeps whichever worked; the probe says which. The advertisement's byte order is not stated at all. Both are added to [Unverified](#unverified-without-real-hardware).
+
+**After the adversarial review of 4a** (two High findings, both about a pretend device passing the check before the password):
+- **The physical check reads the device at the same pace until a fixed end** and decides only then. Before, it stopped early once the count was seen, which told a pretend device its count was right.
+  - Now the count is 2 to 5, "Now" falls anywhere from 3 to 11 s, and the first flip must come within 2 s of it.
+  - A guessing impostor passes one try at most 1 time in 16, about 18 % over the three tries decision 6 allows. That is the figure for "stops an impostor that has to guess".
+  - **For the owner:** a stronger form, a "Now" for each flip (three, each with its own 2 s window), would bring it to 1 in 64 per try or less, at the cost of a slower check.
+- **The label check is chosen by the device's model**, never by what a device reports having. It holds only because its id, its reported address and its advertisement must agree, and no other advertisement may claim that address, both when it is chosen and by a fresh scan just before the password. The label is not a secret.
+- **Finding it on the home network** takes only a device answering with the id and address seen over Bluetooth, no password, and `provision: confirmed`. It looks at the address it reported if that is private or link-local; this is not checked against the Hub's own subnet. It also looks among at most 16 announced devices at such addresses. A device already in the home is refused before anything is sent (4b will replace it instead).
+- **A second look at the fixes** found that a pretend meter could still pass the label check. It claimed an address of its own that ended like the real one's, which is all the label shows. Now:
+  - two advertisements sharing the last two bytes are both refused;
+  - the label check needs the address in the advertisement;
+  - a device whose advertised and reported addresses differ gets "VESTA can't use this one yet", not "two claim it", because whether a real device's advertisement carries the address it reports is not verified;
+  - a flip is timed from when its reading was asked.
+
+  **The 1 in 16 figure is for the switch and button check.** The label check holds only while the real device advertises its address nearby.
+- **The rest:**
+  - only the set-up list can be sent (`BleRpc::call` takes a `Setup`), and never the protection of 4b over Bluetooth;
+  - each request has 20 s in all;
+  - the cloud is read back off before the password;
+  - the device is let go on every stop;
+  - the probe asks on the terminal with echo off and saves the certificate outside the repository.
+- **Still not checked from "As it left the factory":** its cloud server, its Bluetooth settings and an installed certificate. Their factory values come from the probe first.
+
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
 - **The code.** A `code` provider's first step is an `ask` whose input is a new kind, `device_code`: on a phone the app's own scanner reads it (the one that reads the panel's code today), anywhere else it is typed (Matter's manual code is digits). It reaches the flow as an answer, redacted like every answer.
@@ -608,7 +654,7 @@ Each is one pull request with its tests, against pretend devices and radios only
 1. **The Shelly driver speaks HTTPS** ([section 1](#found-while-writing-this-new-devices-may-speak-only-https)). Needed whatever is decided here: a device bought today may need it. `https://` and `wss://` when a device redirects; the certificate's public key pinned in its entry when it is added (the existing search too) and checked on every connection, never falling back to plain HTTP once pinned; the mock with an HTTPS mode and a self-signed certificate. Touches only `crates/drivers/vesta-driver-shelly`.
 2. **The contract and a made-up provider.** `vesta-core`: `way`, the new steps and failures, `RadioFilter`, `NearbyRadio`/`GattLink`, `WifiCredentials`/`WifiPassword` (redacted, zeroed, exact), `saved` and `Protect`, `replaces`; TypeScript types regenerated. `vesta-hub`: the `…/wifi` route and "Something new" sessions refused from away, sessions that remember who started them, one `new_nearby` session at a time, the Wi-Fi keeping of decision 3 tied to the phone's own check, the task that runs `saved` past the session, replacing an entry in place, `POST /api/v1/devices/{id}/protect` and the "protection pending" mark. `vesta-driver-sim`: the brand-free made-up "new thing" with a pretend radio, offered by `vesta-hubd --dev`. Tests: every step through the API, refusals, from away, the password in no answer and no log, a session dropped right after the save still protecting.
 3. **The borrowed radio over the link.** `vesta-link`: `vesta/radio/1` on the home-network endpoint only, admin keys only, bound to a session and its starter, payloads never logged; on the phone's side a `Radio` trait the app implements, with **the phone's rules enforced in the link crate's client** (vendor-only filter, no standard services, no pairing, direct path only, limits), so every app inherits them. `vesta-hub`: the second `NearbyRadio` implementation. Tests on loopback, including a home that asks for something outside the rules.
-4. **Shelly's "something new".** `shelly_new` over `NearbyRadio`: the Bluetooth framing with the length cap, the set-up closed list and its test, provisioning states, the factory-state check, the physical check, Wi-Fi joining and its limits, the hand-over of [section 4](#the-order-of-things) (save first; then `Protect`: the `auth_en` check, `SetAuth`, access point and Bluetooth RPC off, the check again), `replaces` by Shelly id; `PretendRadio` and every variant of [section 8](#what-the-mock-needs); `mock_shelly --new`; `tests/shelly_hub.rs` grows the whole flow.
+4. **Shelly's "something new"**, in two pull requests: 4a (steps 1 to 9, the pretend radio, the probe; not offered) and 4b (the hand-over and protection; offered). `shelly_new` over `NearbyRadio`: the Bluetooth framing with the length cap, the set-up closed list and its test, provisioning states, the factory-state check, the physical check, Wi-Fi joining and its limits, the hand-over of [section 4](#the-order-of-things) (save first; then `Protect`: the `auth_en` check, `SetAuth`, access point and Bluetooth RPC off, the check again), `replaces` by Shelly id; `PretendRadio` and every variant of [section 8](#what-the-mock-needs); `mock_shelly --new`; `tests/shelly_hub.rs` grows the whole flow.
 5. **The phone's radio.** A new plugin, `apps/tauri/plugins/radio` (its own Android manifest: `BLUETOOTH_SCAN` with `neverForLocation`, `BLUETOOTH_CONNECT`, location only up to Android 11), Kotlin over `BluetoothLeScanner` (active scanning) and `BluetoothGatt`, registered in both builds; the app's Rust side connecting it to `vesta/radio/1` with `radio_lend` and `radio_stop`, and the existing face or fingerprint check for a kept password. iOS (CoreBluetooth, `NSBluetoothAlwaysUsageDescription` in `Info.ios.plist` and its strings) once the redesign has landed, since those files are open in it. Kotlin tests with a fake GATT and the log captured; Android clippy and APK; emulator checks only for what an emulator can show (permissions, no radio).
 6. **The screens** of [section 5](#5-what-it-looks-like), on the redesigned interface: the panel's "Do this next to it", the phone's flow, naming, "No password yet" and "Protect it" in "Things in your home". The password field stays a password field when shown, with autofill off. Built against step 2's made-up provider.
 7. **The owner's real test**: a 1PM Gen4 and a Plug S Gen3 from their boxes to "ready", with an Android phone and the iPhone; the sniffer on the set-up; a device planted with an MQTT setting before the flow, refused; every remaining line of [Unverified](#unverified-without-real-hardware) answered in the driver's README.
@@ -679,6 +725,12 @@ A first real device must confirm (step 0 asks most of it), and the driver's READ
 17. **Which standard services a Shelly offers once connected.** The phone lets go of a device that offers any standard service but Generic Access, Generic Attribute and Device Information. If a model offers another (Battery, say), the list grows, with the probe's output as evidence.
 18. **Whether Shelly's RPC characteristics are encrypted during the set-up window.** If they are, Android shows its pairing prompt on the first read; the plugin must refuse that and not let the system pair.
 19. **How many radio operations one set-up takes** with the MTU each phone negotiates. 2,000 is an estimate from Shelly's framing.
+20. **Which characteristic takes the request's length**:
+    - the knowledge base names `…5f74-785f63746c5f` TX control, and the BLU TRV's API page `…5f72-785f63746c5f`;
+    - the advertisement's byte order is not stated anywhere;
+    - neither is whether a pause is needed between the length and the request.
+
+    The driver's README, unverified 31 to 36, has these, with how the probe answers each.
 
 ## Sources: what was verified and where
 Read on 2026-12-01. Nothing was sent to any Shelly device or service; documentation was read on the web.

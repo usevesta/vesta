@@ -1074,6 +1074,8 @@ mod tests {
             generation: Some(generation),
             app: None,
             auth_en: false,
+            provision: None,
+            mac: None,
         };
         assert!(can_listen(&info("shelly1pmminig3-000000000001", 3)));
         assert!(can_listen(&info("shelly1pmg4-000000000001", 4)));

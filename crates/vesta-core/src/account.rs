@@ -805,7 +805,8 @@ pub struct RadioFilter {
 /// One advertisement heard, valid within the flow that heard it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advert {
-    /// Opaque, within this flow; never a phone's own identifier for it.
+    /// Opaque, never a phone's own identifier for it, and the same for the
+    /// same device for the whole flow (a scan again gives it again).
     pub id: String,
     /// Its manufacturer data, by manufacturer id (advertisement and scan
     /// response).

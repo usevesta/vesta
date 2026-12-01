@@ -162,6 +162,89 @@ pub struct MockDevice {
     /// answers plain HTTP.
     https: Option<(Redirect, Redirected)>,
     firmware: &'static str,
+    /// Out of its box ([`MockDevice::fresh_1pm`]): what it does while it is
+    /// set up over Bluetooth. `None`: an ordinary device on the network.
+    fresh: Option<Fresh>,
+}
+
+/// A device out of its box, as Shelly's pages describe one (`Sys`,
+/// "Provisioning"; `WiFi`; `BLE`): its set-up window on tokio's clock, the
+/// home's Wi-Fi as the pretend router has it, and what it was told.
+#[derive(Debug, Clone)]
+struct Fresh {
+    /// Firmware with secure provisioning (`provision` in its answers);
+    /// `false`: older firmware, whose window never ends.
+    provisioning: bool,
+    /// When its power came on.
+    started: tokio::time::Instant,
+    /// The network it heard, as `WiFi.Scan` lists it, and the one the
+    /// pretend router accepts with its password.
+    networks: Vec<Value>,
+    network: (String, String),
+    /// What it was told to join, and when.
+    told: Option<(String, Option<String>, tokio::time::Instant)>,
+    /// When it got its address.
+    joined: Option<tokio::time::Instant>,
+    /// The address it reports once joined.
+    sta_ip: String,
+    cloud: bool,
+    ap: bool,
+    ble_rpc: bool,
+    mac: [u8; 6],
+    model_id: u16,
+    rssi: i16,
+    /// Its advertisement leaves its address out.
+    hides_address: bool,
+    /// What someone changed while it waited, as names of the settings.
+    changed: Vec<&'static str>,
+}
+
+/// How long a pretend device takes to join a network.
+const JOINING: Duration = Duration::from_secs(2);
+/// Shelly's set-up window, and the grace once it is online ("Sys").
+const WINDOW: Duration = Duration::from_secs(15 * 60);
+const GRACE: Duration = Duration::from_secs(5 * 60);
+
+impl Fresh {
+    /// Its `provision` state now; `None` on older firmware.
+    fn provision(&self) -> Option<&'static str> {
+        if !self.provisioning {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        Some(match self.joined {
+            Some(at) if now < at + GRACE => "confirmed",
+            Some(_) => "complete",
+            None if now < self.started + WINDOW => "pending",
+            None => "locked",
+        })
+    }
+
+    /// Whether RPC over Bluetooth answers now.
+    fn ble_open(&self) -> bool {
+        self.ble_rpc && matches!(self.provision(), None | Some("pending" | "confirmed"))
+    }
+
+    /// `WiFi.GetStatus`'s `status`, moving on with the clock.
+    fn wifi_status(&mut self) -> &'static str {
+        let Some((ssid, pass, at)) = &self.told else {
+            return "disconnected";
+        };
+        if tokio::time::Instant::now() < *at + JOINING {
+            return "connecting";
+        }
+        let right = *ssid == self.network.0 && pass.as_deref() == Some(self.network.1.as_str());
+        if right {
+            self.joined.get_or_insert(*at + JOINING);
+            "got ip"
+        } else {
+            "disconnected"
+        }
+    }
+
+    fn mac_text(&self) -> String {
+        self.mac.iter().map(|b| format!("{b:02X}")).collect()
+    }
 }
 
 impl MockDevice {
@@ -189,7 +272,186 @@ impl MockDevice {
             nearby: Vec::new(),
             https: None,
             firmware: "1.4.4",
+            fresh: None,
         }
+    }
+
+    /// A Plus 1PM out of its box (firmware 1.7.5 or later: secure
+    /// provisioning): a relay with its switch input, its power just on,
+    /// waiting to be set up over Bluetooth. Not on any network until it is
+    /// told the home's Wi-Fi with `network`'s password; it then reports
+    /// `198.51.100.7` (a documentation address: no network has it) unless
+    /// told otherwise ([`MockDevice::reporting`]).
+    pub fn fresh_1pm(network: &str, password: &str) -> Self {
+        let mut status = Map::new();
+        status.insert("switch:0".to_owned(), Value::Object(object(SWITCH)));
+        status.insert("input:0".to_owned(), json!({ "id": 0, "state": false }));
+        status.insert(
+            "sys".to_owned(),
+            json!({ "mac": "00005E005310", "uptime": 10, "unixtime": null, "cfg_rev": 1 }),
+        );
+        let mut device = Self::new(
+            "shellyplus1pm-00005e005310",
+            "Plus1PM",
+            "SNSW-001P16EU",
+            status,
+        );
+        device.firmware = "1.7.5";
+        for (key, value) in [
+            ("mqtt", json!({ "enable": false, "server": null })),
+            ("ws", json!({ "enable": false, "server": null })),
+            (
+                "cloud",
+                json!({ "enable": true, "server": "shelly-cloud.example:6022/jrpc" }),
+            ),
+            ("ble", json!({ "enable": true, "rpc": { "enable": true } })),
+            (
+                "input:0",
+                json!({ "id": 0, "name": null, "type": "switch" }),
+            ),
+        ] {
+            device.config.insert(key.to_owned(), value);
+        }
+        device.fresh = Some(Fresh {
+            provisioning: true,
+            started: tokio::time::Instant::now(),
+            networks: vec![
+                json!({ "ssid": network, "bssid": "02:00:5e:00:53:01", "auth": 3, "channel": 6, "rssi": -58 }),
+                json!({ "ssid": "Neighbours", "bssid": "02:00:5e:00:53:02", "auth": 4, "channel": 1, "rssi": -82 }),
+                json!({ "ssid": "Cafe", "bssid": "02:00:5e:00:53:03", "auth": 0, "channel": 11, "rssi": -75 }),
+            ],
+            network: (network.to_owned(), password.to_owned()),
+            told: None,
+            joined: None,
+            sta_ip: "198.51.100.7".to_owned(),
+            cloud: true,
+            ap: true,
+            ble_rpc: true,
+            mac: [0x00, 0x00, 0x5E, 0x00, 0x53, 0x10],
+            model_id: 0x0020,
+            rssi: -55,
+            hides_address: false,
+            changed: Vec::new(),
+        });
+        device
+    }
+
+    /// A Plus PM Mini out of its box: a meter, with neither a switch input
+    /// nor a button (its check is the code on its label).
+    pub fn fresh_pm_mini(network: &str, password: &str) -> Self {
+        let mut device = Self::fresh_1pm(network, password);
+        let fresh = device.fresh.take();
+        let mut mini = Self::pm_mini();
+        "shellypluspmmini-00005e005311".clone_into(&mut mini.id);
+        mini.firmware = "1.7.5";
+        mini.config = device.config.clone();
+        mini.config.remove("input:0");
+        mini.status.insert(
+            "sys".to_owned(),
+            json!({ "mac": "00005E005311", "uptime": 10, "unixtime": null, "cfg_rev": 1 }),
+        );
+        mini.fresh = fresh.map(|mut fresh| {
+            fresh.mac = [0x00, 0x00, 0x5E, 0x00, 0x53, 0x11];
+            fresh
+        });
+        device = mini;
+        device
+    }
+
+    /// A pretend meter of its own address that ends like this one's (all
+    /// the label shows): a consistent id and address, advertised, louder.
+    #[must_use]
+    pub fn sharing_the_label(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            let tail = [fresh.mac[4], fresh.mac[5]];
+            fresh.mac = [0xAA, 0xBB, 0xCC, 0xDD, tail[0], tail[1]];
+            fresh.rssi = -40;
+            let suffix: String = fresh.mac.iter().map(|b| format!("{b:02x}")).collect();
+            let model = self.id.split('-').next().unwrap_or("shelly").to_owned();
+            self.id = format!("{model}-{suffix}");
+        }
+        self
+    }
+
+    /// A twin: another device that copies this one's id and address, and
+    /// leaves the address out of its advertisement so nothing over the air
+    /// says two claim it. Louder than the real one.
+    #[must_use]
+    pub fn as_twin(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.hides_address = true;
+            fresh.rssi = -40;
+        }
+        self
+    }
+
+    /// Older firmware (before 1.7.5): no `provision` in its answers, and a
+    /// window that never ends.
+    #[must_use]
+    pub fn without_provisioning(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.provisioning = false;
+        }
+        self
+    }
+
+    /// Reports `ip` once it has joined.
+    #[must_use]
+    pub fn reporting(mut self, ip: &str) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            ip.clone_into(&mut fresh.sta_ip);
+        }
+        self
+    }
+
+    /// Someone in range changed it while it waited: `what` is `mqtt`,
+    /// `script`, `webhook`, `schedule`, `kvs`, `sta1`, `ap_password` or
+    /// `default_config`.
+    #[must_use]
+    pub fn changed(mut self, what: &'static str) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.changed.push(what);
+        }
+        if what == "mqtt" {
+            self.config.insert(
+                "mqtt".to_owned(),
+                json!({ "enable": true, "server": "broker.example:1883" }),
+            );
+        }
+        self
+    }
+
+    /// Another device, claiming the same address over the air (a pretend
+    /// impostor next to the real one): a different id, the same MAC.
+    #[must_use]
+    pub fn as_impostor(mut self) -> Self {
+        self.id = "shellyplus1pm-00005e0053ff".to_owned();
+        if let Some(fresh) = &mut self.fresh {
+            fresh.rssi = -40;
+        }
+        self
+    }
+
+    /// Its power came on longer ago than its set-up window: it stopped
+    /// waiting (`locked`).
+    #[must_use]
+    pub fn waited_too_long(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh
+            && let Some(started) =
+                tokio::time::Instant::now().checked_sub(WINDOW + Duration::from_secs(60))
+        {
+            fresh.started = started;
+        }
+        self
+    }
+
+    /// Heard at `rssi` dBm.
+    #[must_use]
+    pub fn heard_at(mut self, rssi: i16) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.rssi = rssi;
+        }
+        self
     }
 
     /// A Shelly BLU sensor nearby, not paired: `model_id` from the BLU
@@ -593,6 +855,14 @@ struct Shared {
     open_channels: AtomicU64,
 }
 
+/// A pretend device over the air: what it advertises under Allterco's id,
+/// how loud, and its RPC over Bluetooth.
+pub struct OnAir {
+    pub manufacturer_data: Vec<u8>,
+    pub rssi: i16,
+    pub handler: crate::new_device::gatt::device::Handler,
+}
+
 /// A device's HTTPS: where, and its current certificate.
 struct Secure {
     port: u16,
@@ -734,6 +1004,8 @@ impl MockShelly {
         let (notify, _) = broadcast::channel(64);
         let (events, _) = broadcast::channel(64);
         let (generation, _) = watch::channel(0);
+        // Out of its box: not on any network until it joins one.
+        let device_is_fresh = device.fresh.is_some();
         let secure_listener = if device.https.is_some() {
             let tcp = TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?;
             let (config, pin) = match key {
@@ -761,7 +1033,7 @@ impl MockShelly {
                 nonces: HashMap::new(),
                 expired: Vec::new(),
                 calls: Vec::new(),
-                away: false,
+                away: device_is_fresh,
                 push: true,
                 refused_passwords: 0,
                 failing: Vec::new(),
@@ -896,6 +1168,88 @@ impl MockShelly {
         let mut patch = Map::new();
         patch.insert(key.to_owned(), fields);
         crate::model::overlay(&mut self.shared.lock().device.status, &patch);
+    }
+
+    /// What the device is over the air while it waits to be set up: its
+    /// advertisement (Allterco's id, the flags, MAC and model blocks), and
+    /// its RPC over Bluetooth while that is open (`pending` or `confirmed`,
+    /// and not switched off). `None` for an ordinary device.
+    pub fn on_air(&self) -> Option<OnAir> {
+        let (mac, model_id, rssi, locked, rpc, hides) = {
+            let inner = self.shared.lock();
+            let fresh = inner.device.fresh.as_ref()?;
+            (
+                fresh.mac,
+                fresh.model_id,
+                fresh.rssi,
+                fresh.provision() == Some("locked"),
+                fresh.ble_rpc,
+                fresh.hides_address,
+            )
+        };
+        let mut flags: u16 = 1; // discoverable
+        if rpc {
+            flags |= 1 << 2;
+        }
+        if locked {
+            flags |= 1 << 5;
+        }
+        let mut data = vec![0x01];
+        data.extend_from_slice(&flags.to_le_bytes());
+        if !hides {
+            data.push(0x0A);
+            data.extend_from_slice(&mac);
+        }
+        data.push(0x0B);
+        data.extend_from_slice(&model_id.to_le_bytes());
+        let shared = Arc::clone(&self.shared);
+        let handler: crate::new_device::gatt::device::Handler =
+            Arc::new(move |method: &str, params: &Value| {
+                let mut inner = shared.lock();
+                let open = inner.device.fresh.as_ref().is_some_and(Fresh::ble_open);
+                if !open {
+                    return Err((-1, "RPC over Bluetooth is off".to_owned()));
+                }
+                inner.calls.push(Call {
+                    channel: "ble",
+                    method: method.to_owned(),
+                    params: params.clone(),
+                    authenticated: false,
+                });
+                run(&mut inner, &shared, method, params)
+            });
+        Some(OnAir {
+            manufacturer_data: data,
+            rssi,
+            handler,
+        })
+    }
+
+    /// Flips its switch input (`input:0`), as a hand on the wall switch
+    /// would: the relay follows, as a 1PM's does by default.
+    pub fn flip(&self) {
+        let mut inner = self.shared.lock();
+        let device = &mut inner.device;
+        let state = device
+            .status
+            .get("input:0")
+            .and_then(|input| input.get("state"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut patch = Map::new();
+        patch.insert("input:0".to_owned(), json!({ "state": !state }));
+        patch.insert("switch:0".to_owned(), json!({ "output": !state }));
+        crate::model::overlay(&mut device.status, &patch);
+    }
+
+    /// Whether its cloud connection is on.
+    pub fn cloud_on(&self) -> bool {
+        self.shared
+            .lock()
+            .device
+            .fresh
+            .as_ref()
+            .is_none_or(|fresh| fresh.cloud)
     }
 
     /// Unplugged (`true`): stops answering, closes its push channel.
@@ -1203,23 +1557,49 @@ fn run(
     if inner.failing.iter().any(|m| m == method) {
         return Err((-1, "Internal error".to_owned()));
     }
+    if inner.device.fresh.is_some() && set_up_method(method) {
+        let joined = |inner: &Inner| {
+            inner
+                .device
+                .fresh
+                .as_ref()
+                .and_then(|fresh| fresh.joined)
+                .is_some()
+        };
+        let before = joined(inner);
+        let result = set_up(&mut inner.device, method, params)?;
+        if joined(inner) && !before {
+            // On the network now: it answers there.
+            inner.away = false;
+        }
+        return Ok(result);
+    }
     let id = params.get("id").and_then(Value::as_u64).unwrap_or(0);
     let key_of = |kind: &str| format!("{kind}:{id}");
     let bad_id = || (-105, format!("Bad id={id}"));
     let device = &mut inner.device;
     let mut patch = Map::new();
     let result = match method {
-        "Shelly.GetDeviceInfo" => json!({
-            "id": device.id,
-            "mac": "000000000001",
-            "model": device.model,
-            "gen": device.generation,
-            "fw_id": format!("20241011-114455/{}-g6d2a586", device.firmware),
-            "ver": device.firmware,
-            "app": device.app,
-            "auth_en": device.password.is_some(),
-            "auth_domain": device.password.as_ref().map(|_| device.id.clone()),
-        }),
+        "Shelly.GetDeviceInfo" => {
+            let mut info = json!({
+                "id": device.id,
+                "mac": "000000000001",
+                "model": device.model,
+                "gen": device.generation,
+                "fw_id": format!("20241011-114455/{}-g6d2a586", device.firmware),
+                "ver": device.firmware,
+                "app": device.app,
+                "auth_en": device.password.is_some(),
+                "auth_domain": device.password.as_ref().map(|_| device.id.clone()),
+            });
+            if let Some(fresh) = &device.fresh {
+                info["mac"] = fresh.mac_text().into();
+                if let Some(provision) = fresh.provision() {
+                    info["provision"] = provision.into();
+                }
+            }
+            info
+        }
         "Shelly.GetStatus" => status_frame(device),
         "Shelly.GetConfig" => Value::Object(device.config.clone()),
         "Shelly.GetComponents" => components_page(device, params),
@@ -1419,6 +1799,137 @@ fn run(
         let _ = shared.notify.send(patch);
     }
     Ok(result)
+}
+
+/// The requests a device out of its box answers besides the everyday ones.
+fn set_up_method(method: &str) -> bool {
+    matches!(
+        method,
+        "WiFi.Scan"
+            | "WiFi.SetConfig"
+            | "WiFi.GetStatus"
+            | "WiFi.GetConfig"
+            | "Cloud.SetConfig"
+            | "Input.GetStatus"
+            | "Switch.GetStatus"
+            | "Script.List"
+            | "Webhook.List"
+            | "Schedule.List"
+            | "KVS.List"
+            | "Sys.GetStatus"
+            | "Matter.GetStatus"
+            | "BLE.GetConfig"
+            | "BLE.SetConfig"
+    )
+}
+
+/// Answers a set-up request of a device out of its box, as Shelly's pages
+/// describe the answers (`WiFi`, `Cloud`, `Input`, `Script`, `Webhook`,
+/// `Schedule`, `KVS`, `Sys`, `BLE`).
+fn set_up(device: &mut MockDevice, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    let id = params.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let Some(fresh) = device.fresh.as_mut() else {
+        return Err((-114, format!("Method {method} not found")));
+    };
+    let changed = fresh.changed.clone();
+    let has = |what: &str| changed.contains(&what);
+    Ok(match method {
+        "WiFi.Scan" => json!({ "results": fresh.networks }),
+        "WiFi.SetConfig" => {
+            let config = params.get("config").cloned().unwrap_or(Value::Null);
+            if let Some(sta) = config.get("sta") {
+                let ssid = sta
+                    .get("ssid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let pass = sta.get("pass").and_then(Value::as_str).map(str::to_owned);
+                fresh.told = Some((ssid, pass, tokio::time::Instant::now()));
+                fresh.joined = None;
+            }
+            if let Some(enable) = config.pointer("/ap/enable").and_then(Value::as_bool) {
+                fresh.ap = enable;
+            }
+            json!({ "restart_required": false })
+        }
+        "WiFi.GetStatus" => {
+            let status = fresh.wifi_status();
+            let ssid = fresh.told.as_ref().map(|(ssid, ..)| ssid.clone());
+            if status == "got ip" {
+                json!({ "sta_ip": fresh.sta_ip, "status": status, "ssid": ssid, "rssi": -58 })
+            } else {
+                json!({ "sta_ip": null, "status": status, "ssid": ssid, "rssi": 0 })
+            }
+        }
+        "WiFi.GetConfig" => json!({
+            "ap": {
+                "ssid": device.id,
+                "is_open": !has("ap_password"),
+                "enable": fresh.ap,
+                "range_extender": { "enable": false },
+            },
+            "sta": {
+                "ssid": fresh.told.as_ref().map(|(ssid, ..)| ssid.clone()),
+                "is_open": false,
+                "enable": fresh.told.is_some(),
+            },
+            "sta1": { "ssid": if has("sta1") { Value::from("Elsewhere") } else { Value::Null }, "enable": has("sta1") },
+        }),
+        "Cloud.SetConfig" => {
+            if let Some(enable) = params.pointer("/config/enable").and_then(Value::as_bool) {
+                fresh.cloud = enable;
+                device.config.insert(
+                    "cloud".to_owned(),
+                    json!({ "enable": enable, "server": "shelly-cloud.example:6022/jrpc" }),
+                );
+            }
+            json!({ "restart_required": false })
+        }
+        "Input.GetStatus" | "Switch.GetStatus" => {
+            let kind = if method == "Input.GetStatus" {
+                "input"
+            } else {
+                "switch"
+            };
+            device
+                .status
+                .get(&format!("{kind}:{id}"))
+                .cloned()
+                .ok_or((-105, format!("Bad id={id}")))?
+        }
+        "Script.List" => json!({
+            "scripts": if has("script") { vec![json!({ "id": 1, "name": "added", "enable": true, "running": true })] } else { Vec::new() },
+        }),
+        "Webhook.List" => json!({
+            "hooks": if has("webhook") { vec![json!({ "id": 1, "event": "input.toggle_on", "enable": true })] } else { Vec::new() },
+            "rev": 0,
+        }),
+        "Schedule.List" => json!({
+            "jobs": if has("schedule") { vec![json!({ "id": 1, "enable": true, "timespec": "0 0 * * * *" })] } else { Vec::new() },
+            "rev": 0,
+        }),
+        "KVS.List" => json!({
+            "keys": if has("kvs") { json!({ "added": { "etag": "x" } }) } else { json!({}) },
+            "rev": 0,
+        }),
+        "Sys.GetStatus" => {
+            let mut sys = device.status.get("sys").cloned().unwrap_or(json!({}));
+            sys["default_config"] = json!({ "exists": has("default_config") });
+            sys
+        }
+        "BLE.GetConfig" => json!({ "enable": true, "rpc": { "enable": fresh.ble_rpc } }),
+        "BLE.SetConfig" => {
+            if let Some(enable) = params
+                .pointer("/config/rpc/enable")
+                .and_then(Value::as_bool)
+            {
+                fresh.ble_rpc = enable;
+            }
+            json!({ "restart_required": false })
+        }
+        // No Matter component on this model.
+        _ => return Err((-114, format!("Method {method} not found"))),
+    })
 }
 
 /// The `bthomedevice` key of sensor `addr`, if paired.
