@@ -559,6 +559,9 @@ pub(super) enum StatusNow {
     },
     NotLetIn,
     Ended,
+    /// Gone while its phone's question was held, before its end: cancelled.
+    /// The door says nothing more, as a cancelled door does.
+    Gone,
 }
 
 /// What a number typed for an invitation decided, before the phone is
@@ -859,6 +862,14 @@ impl Book {
             None if self.over(entry, now, mono) => StatusNow::Ended,
             None => StatusNow::Waiting(claim.door_value),
         }
+    }
+
+    /// When `id` stops waiting, by the wall clock and the monotonic one:
+    /// what a door holding its phone's question remembers, to say "ended"
+    /// rather than nothing once the invitation is swept away.
+    pub fn ends(&self, id: &str) -> Option<(Timestamp, Duration)> {
+        self.find(id)
+            .map(|at| (self.entries[at].stored.end(), self.entries[at].mono_end))
     }
 
     /// The phone that was not let in has been told: the invitation is

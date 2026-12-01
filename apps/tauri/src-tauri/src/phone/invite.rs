@@ -43,6 +43,13 @@ const REST: Duration = Duration::from_secs(2);
 /// After a door did not answer: first wait, and the longest.
 const RETRY_FIRST: Duration = Duration::from_secs(3);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// At least this long between two questions to doors: a door that answers
+/// at once every time (a misbehaving one, or a let-in this phone cannot
+/// keep yet) never makes the phone ask in a loop.
+const MIN_GAP: Duration = Duration::from_secs(2);
+/// At most this many invitations held in memory unanswered (each with its
+/// secret): a flood of links from other apps drops the oldest not opened.
+const MAX_UNANSWERED: usize = 8;
 
 /// One invitation as this phone holds it.
 struct Held {
@@ -57,6 +64,9 @@ struct Held {
     key: Option<SecretKey>,
     /// From the look: what the door said the invitation is for.
     offer: Option<Offer>,
+    /// This run kept `key` in the keystore at "Join" (the door may not have
+    /// been reached): looking again is still allowed.
+    key_kept: bool,
 }
 
 impl Held {
@@ -166,6 +176,16 @@ impl Phone {
             } else {
                 (InvitationStep::Arrived, Some(invitation))
             };
+            // Bounded: the oldest one never opened makes room.
+            let unanswered = held.iter().filter(|held| held.invitation.is_some()).count();
+            let oldest = held
+                .iter()
+                .position(|held| matches!(held.step, InvitationStep::Arrived));
+            if let Some(at) =
+                oldest.filter(|_| invitation.is_some() && unanswered >= MAX_UNANSWERED)
+            {
+                held.remove(at);
+            }
             held.push(Held {
                 door,
                 id: id.clone(),
@@ -173,6 +193,7 @@ impl Phone {
                 invitation,
                 key: None,
                 offer: None,
+                key_kept: false,
             });
         }
         tracing::info!("an invitation arrived");
@@ -210,6 +231,7 @@ impl Phone {
                 invitation: None,
                 key: None,
                 offer: None,
+                key_kept: false,
             });
         }
     }
@@ -229,7 +251,8 @@ impl Phone {
     /// new key for the home. Uses nothing up. Again after it could not
     /// reach the home.
     pub async fn open_invitation(&self, id: &str) -> Result<(), PhoneError> {
-        let (door, invitation, key) = {
+        let homes = self.proxy.homes().clone();
+        let looking = {
             let mut held = self.invitations.held();
             let held = held
                 .iter_mut()
@@ -245,15 +268,33 @@ impl Phone {
             let Some(invitation) = held.invitation.clone().filter(|_| can) else {
                 return Err(PhoneError::Failed);
             };
-            let key = match held.key.clone() {
-                Some(key) => key,
-                None => invitation::new_key().map_err(|_| PhoneError::Failed)?,
+            // Asked again: what changed since it arrived (a home added with
+            // that key, the link answered from elsewhere in this app).
+            let refused = if homes.get(&held.door).is_some() {
+                Some(InvitationStep::Broken)
+            } else if homes.opened_before(&held.door) && !held.key_kept {
+                Some(InvitationStep::Spent)
+            } else {
+                None
             };
-            held.key = Some(key.clone());
-            held.step = InvitationStep::Looking;
-            (held.door, invitation, key)
+            if let Some(step) = refused {
+                held.step = step;
+                held.drop_secret();
+                None
+            } else {
+                let key = match held.key.clone() {
+                    Some(key) => key,
+                    None => invitation::new_key().map_err(|_| PhoneError::Failed)?,
+                };
+                held.key = Some(key.clone());
+                held.step = InvitationStep::Looking;
+                Some((held.door, invitation, key))
+            }
         };
         self.refresh();
+        let Some((door, invitation, key)) = looking else {
+            return Ok(());
+        };
         self.reaching_out();
         let looked = invitation::look(&invitation, &key, &self.settings.client).await;
         drop(invitation);
@@ -320,7 +361,7 @@ impl Phone {
 
         // The key first: a keystore that refuses leaves nothing anywhere.
         match self.keep_key(door, key.clone()).await {
-            Ok(()) => {}
+            Ok(()) => self.set_step(&door, |held| held.key_kept = true),
             Err(step) => {
                 self.set_step(&door, |held| {
                     held.step = step;
@@ -517,6 +558,18 @@ impl Phone {
                 true
             }
             Ok(Status::LetIn(joined)) => {
+                // This phone's own name for a home it already has, never
+                // the one the door gives.
+                let here = self
+                    .proxy
+                    .homes()
+                    .list()
+                    .into_iter()
+                    .find(|entry| {
+                        entry.home.hub == joined.home.hub
+                            || entry.home.home_id == joined.home.home_id
+                    })
+                    .map(|entry| entry.display_name().to_owned());
                 let homes = self.proxy.homes().clone();
                 match blocking(move || homes.add_invited(*joined, &door)).await {
                     Ok(entry) => {
@@ -526,19 +579,27 @@ impl Phone {
                             name: entry.display_name().to_owned(),
                         };
                         self.set_step(&door, |held| held.step = step);
+                        true
                     }
                     Err(HomesError::AlreadyHere) => {
                         self.forget(door).await;
-                        self.set_step(&door, |held| {
-                            held.step = InvitationStep::AlreadyHere { home };
-                        });
+                        // A home here: said so. Anything else (a name an
+                        // invitation or the keystore holds): a door that
+                        // does not add up.
+                        let step = match here {
+                            Some(home) => InvitationStep::AlreadyHere { home },
+                            None => InvitationStep::Broken,
+                        };
+                        self.set_step(&door, |held| held.step = step);
+                        true
                     }
                     Err(error) => {
-                        // The door gives it again until this phone connects.
+                        // The door gives it again until this phone connects:
+                        // asked again later, not at once.
                         tracing::warn!("let in, but the home could not be kept yet: {error}");
+                        false
                     }
                 }
-                true
             }
             Ok(Status::NotLetIn) => {
                 self.forget(door).await;
@@ -595,6 +656,7 @@ fn ending(error: &InvitationError, invitation: Option<&Invitation>) -> Invitatio
 pub async fn follow(phone: Weak<Phone>) {
     let mut last = None;
     let mut wait = RETRY_FIRST;
+    let mut asked: Option<tokio::time::Instant> = None;
     loop {
         let Some(strong) = phone.upgrade() else {
             return;
@@ -611,6 +673,10 @@ pub async fn follow(phone: Weak<Phone>) {
             continue;
         };
         last = Some(door);
+        if let Some(asked) = asked {
+            tokio::time::sleep_until(asked + MIN_GAP).await;
+        }
+        asked = Some(tokio::time::Instant::now());
         if strong.ask_door(door).await {
             wait = RETRY_FIRST;
         } else {

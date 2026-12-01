@@ -417,16 +417,20 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
          3. drops the secret from memory.
 
          A join that did not reach the door keeps the key for another try with the same key.
-       - `phone_invitation_dismiss` ("Not now", or OK on an ending). It never dismisses an answer that is waiting or under way. A key kept at a "Join" that never reached the door is let go (`Homes::drop_unanswered`, never once a claim is kept), so the same link can be answered later.
-     - **Waiting.** While VESTA is on screen (the page asked for the view in the last minute), the phone asks each waiting answer's door where it stands, one question at a time, each held by the door up to 25 s. After a door does not answer, it waits 3 s, doubling up to 30 s.
+       - `phone_invitation_dismiss` ("Not now", or OK on an ending). It never dismisses an answer that is waiting or under way. A key kept at a "Join" that never reached the door is let go (`Homes::drop_unanswered`, never once a claim is kept), so the same link can be answered later. One a run left behind (the app closed or killed after such a "Join") is let go at the next start (`Homes::drop_all_unanswered`).
+       - "Open" checks again what changed since the link arrived (a home with that key, the link answered meanwhile) before anything is sent. At most 8 invitations are held unanswered in memory; a flood of links drops the oldest never opened.
+     - **Waiting.** While VESTA is on screen (the page asked for the view in the last minute), the phone asks each waiting answer's door where it stands, one question at a time, each held by the door up to 25 s, at least 2 s apart. After a door does not answer, or a let-in this phone cannot keep yet, it waits 3 s, doubling up to 30 s.
        - It shows the number as read out ("481 273").
        - Let in: the home is kept with `Homes::add_invited` (never replacing a home here) and shown as `let_in`. The page then offers "Show {{home}}" with `phone_show`.
        - Every other ending forgets the invitation and its key.
      - **Never logged**: the link, its secret, the number or the exchange's values. Only what kind of thing happened.
-     - **Test seam** (`vesta-link` feature `test-relays`, `testing.rs`; a release build with it does not compile). The app's tests use iroh's relay for tests, on loopback. From the moment a test asks for it, in that process only, every endpoint of the link uses it and loopback relays are accepted. `invitation_link.rs` still pins the rule for every other build, the feature compiled in or not.
+     - **Test seam** (`vesta-link` feature `test-relays`, `testing.rs`; a release build with it does not compile). The app's tests use iroh's relay for tests, on loopback. From the moment a test asks for it, in that process only, every endpoint of the link uses it and loopback relays are accepted; every dial to a door is counted where it starts (`testing::dials_to`). `invitation_link.rs` still pins the rule for every other build, the feature compiled in or not.
      - **Tests** (`phone/invite_tests.rs`), against a real `LinkHost` whose doors and endpoint for away use that relay:
        - joined after the number (a wrong one first), then the home as usual through its relay;
-       - nothing reached before "Open" (counted where the phone reaches a door);
+       - nothing reached before "Open" (counted at the door's dial, and where the phone reaches out);
+       - a "Join" that never reached the door: tried again with the same key, let go by "Not now", and let go at the next start;
+       - two "Open" at once: one goes ahead;
+       - a let-in this phone cannot keep yet is asked again later, never in a loop;
        - the secret never in `homes.json`, which forgets the answer once let in;
        - the link, the secret and the number in no log line at any level;
        - refused, three wrong numbers, ended by the home's clock, and used by another phone first;
@@ -563,6 +567,19 @@ It found weaknesses, all answered with a test:
 | 5 | **"Remove them too?" stopped at a save that failed**, and could not be retried (the phone was gone already) | A removal not yet saved has still happened: it goes on, and answers `save_failed` at the end |
 | 6 | **The panel would take a phone let in from away for the one scanning its code** (`PhoneAdded`) | A let-in is announced as the invitation's own event and a plain "the list changed", never `PhoneAdded` |
 | — | Smaller: a clock jump wiped notices; an unreadable file would be overwritten; the dev route had nothing to answer under `--dev`; the simulated link did not check the inviting phone; the headless hub's panel is a phone | Kept kinds the panel has not seen survive a clock jump; an unreadable file is left alone; `--dev`'s simulated phones turn invitations on; the simulated link checks the inviter; the headless case is stated above for the owner |
+
+## Adversarial review of step 4's code
+A separate reviewer had the design, `AGENTS.md`, the diff and the tests, and was told to make the phone send something before "Open", leak the secret, the number or the claim's values, send two values for one invitation, let a door make the phone lose or replace a home or key, and leak the test seam into real builds. It found no second value for an invitation (the claim is kept before the value leaves, and nothing retries after it), no secret in a log, the page or `homes.json`, nothing sent before "Open", and the seam off in every app build, release builds refusing it. It found these, each answered with a test that fails when the answer is undone:
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | **A door's "let in" could overwrite this phone's key for another invitation**: the home's key is a name the door chooses, and `add_invited` checked it against homes, not against the invitations' keys | `add_invited` checks, saves the key and keeps the home in one step under the file's locks, refusing a name an invitation holds or a key the keystore holds unaccounted for (both guards tested) |
+| 2 | **The follower could ask a door in a loop** (233 times in 5 s) when a let-in could not be kept, or a door answered at once every time | At least 2 s between questions; a let-in not kept yet backs off like a door that did not answer |
+| 3 | **A "Join" that never reached the door, then the app killed, burned the link** (`Spent`) and left the key | Let go at the next start (`Homes::drop_all_unanswered`): its door never got a value |
+| 4 | **Weak tests**: "nothing before Open" counted only the code's own calls; "Not now" after a failed "Join" never joined | The seam counts every dial to a door; a test joins a cancelled invitation, retries with the same key, lets go, and restarts |
+| 5 | Smaller: no re-check at "Open"; the door's name shown for a home already here; no bound on links held | Checked again at "Open"; this phone's own name for the home (anything else is "didn't work"); at most 8 held |
+
+**Found while answering it, in step 1's door:** a question held at the door while its invitation ended, or was cancelled, got "not yours", which the phone reads as "This invitation didn't work". The door now remembers the end while it holds a question: past it, "ended"; before it (a cancel), it closes without a word, as a cancelled door does. `every_way_of_not_being_let_in` holds a question through both (the cancel fails without the fix).
 
 ## Sources: what was verified and where
 Read for this design: iroh 1.5.0, iroh-base 1.5.0, iroh-relay 1.5.0 and rustls 0.23.46, the versions in `Cargo.lock`, from the cargo registry. Statements already verified for [`away-from-home.md`](away-from-home.md) are cited there and not repeated. Nothing was sent to n0's relays or DNS service from this machine.

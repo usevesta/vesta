@@ -578,6 +578,52 @@ async fn every_way_of_not_being_let_in() {
         Err(InviteError::Unknown)
     );
 
+    // The wait ends while the phone's question is held at the door: it
+    // hears "ended", or nothing (the door goes silent; the phone knows the
+    // end by its own clock), never that it did something wrong.
+    let made = home.invite(PhoneRole::Member).await;
+    let (key, claimed) = answer(&made.link, &relays).await;
+    let (claim, _) = claimed.unwrap();
+    let held = {
+        let (claim, key, options) = (claim.clone(), key.clone(), phone(&relays));
+        tokio::spawn(async move { invitation::status(&claim, &key, &options).await })
+    };
+    // The first answer comes at once; the next question is the one held.
+    assert!(matches!(held.await.unwrap(), Ok(Status::Waiting(_))));
+    let held = {
+        let (claim, key, options) = (claim.clone(), key.clone(), phone(&relays));
+        tokio::spawn(async move { invitation::status(&claim, &key, &options).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    clock.advance(Duration::from_secs(24 * 3600 + 1));
+    let got = held.await.unwrap();
+    assert!(
+        matches!(got, Ok(Status::Ended) | Err(InvitationError::Unreachable)),
+        "{got:?}"
+    );
+    drain(&mut events);
+
+    // Cancelled while its question is held: the door goes silent, never
+    // "didn't work".
+    let made = home.invite(PhoneRole::Member).await;
+    let (key, claimed) = answer(&made.link, &relays).await;
+    let (claim, _) = claimed.unwrap();
+    assert!(matches!(
+        invitation::status(&claim, &key, &phone(&relays)).await,
+        Ok(Status::Waiting(_))
+    ));
+    let held = {
+        let (claim, key, options) = (claim.clone(), key.clone(), phone(&relays));
+        tokio::spawn(async move { invitation::status(&claim, &key, &options).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    home.host.cancel_invitation(&made.id).unwrap();
+    assert_eq!(
+        held.await.unwrap().unwrap_err(),
+        InvitationError::Unreachable
+    );
+    drain(&mut events);
+
     // Cancelled while it waits: the door goes silent.
     let made = home.invite(PhoneRole::Member).await;
     let (key, claimed) = answer(&made.link, &relays).await;
@@ -1789,6 +1835,73 @@ fn a_link_never_takes_a_homes_key_and_is_answered_once() {
     ));
     homes.drop_unanswered(&hub).unwrap();
     assert_eq!(kept().unwrap(), home_key.to_bytes(), "the home's key stays");
+
+    // A run that stopped after "Join" kept a key and no answer: let go at
+    // the next start, the home's key never.
+    let stopped = SecretKey::generate().public();
+    homes
+        .keep_invitation_key(&stopped, &SecretKey::generate())
+        .unwrap();
+    assert_eq!(homes.drop_all_unanswered().unwrap(), 1);
+    assert!(!homes.opened_before(&stopped));
+    assert_eq!(homes.drop_all_unanswered().unwrap(), 0);
+    assert_eq!(kept().unwrap(), home_key.to_bytes(), "the home's key stays");
+
+    // A door's "let in" names another invitation's door as its home: the
+    // name is that invitation's, so it is refused and its key stays.
+    let (a, b) = (
+        SecretKey::generate().public(),
+        SecretKey::generate().public(),
+    );
+    let b_key = SecretKey::generate();
+    homes
+        .keep_invitation_key(&a, &SecretKey::generate())
+        .unwrap();
+    homes.keep_invitation_key(&b, &b_key).unwrap();
+    let let_in = |name: iroh::EndpointId, home_id: &str| crate::client::Joined {
+        home: crate::client::Home {
+            hub: name,
+            home_id: home_id.to_owned(),
+            home_name: "Elsewhere".to_owned(),
+            role: PhoneRole::Member,
+            expires_at: None,
+            addrs: Vec::new(),
+            lookup: None,
+            relays: None,
+        },
+        key: SecretKey::generate(),
+    };
+    assert!(matches!(
+        homes.add_invited(let_in(b, "a home elsewhere"), &a),
+        Err(HomesError::AlreadyHere)
+    ));
+    assert_eq!(
+        homes.invitation_key(&b).unwrap().to_bytes(),
+        b_key.to_bytes()
+    );
+    assert!(homes.get(&b).is_none());
+    // Nor the name of a home here, nor a key the file does not account for.
+    assert!(matches!(
+        homes.add_invited(let_in(hub, "another id"), &a),
+        Err(HomesError::AlreadyHere)
+    ));
+    assert_eq!(kept().unwrap(), home_key.to_bytes());
+    let stray = SecretKey::generate().public();
+    crate::client::KeyStore::save(
+        &FileKeyStore::new(dir.join("keys")),
+        &stray,
+        &SecretKey::generate(),
+    )
+    .unwrap();
+    assert!(matches!(
+        homes.add_invited(let_in(stray, "a third id"), &a),
+        Err(HomesError::AlreadyHere)
+    ));
+    // Its own fresh name: kept.
+    let fresh = SecretKey::generate().public();
+    homes.add_invited(let_in(fresh, "a fourth id"), &a).unwrap();
+    assert!(homes.get(&fresh).is_some());
+    assert!(homes.opened_before(&a));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

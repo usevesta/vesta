@@ -445,6 +445,8 @@ async fn dial(
     key: &SecretKey,
     options: &ClientOptions,
 ) -> Result<(Endpoint, Connection), InvitationError> {
+    #[cfg(feature = "test-relays")]
+    crate::testing::dialled(door);
     let endpoint = endpoint(key.clone(), relays, options)
         .await
         .map_err(|_| InvitationError::Unreachable)?;

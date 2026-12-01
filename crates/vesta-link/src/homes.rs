@@ -157,6 +157,13 @@ struct HomesFile {
 pub const MAX_SPENT_INVITATIONS: usize = 64;
 
 /// Remembers `door` as spent, the latest kept.
+/// Whether `name` is a door this file keeps a key or an answer for: a
+/// name no home may take.
+fn taken_by_an_invitation(file: &HomesFile, name: &EndpointId) -> bool {
+    file.invitation_keys.contains(name)
+        || file.invitations.iter().any(|claim| claim.door() == *name)
+}
+
 fn spend(file: &mut HomesFile, door: EndpointId) {
     file.spent_invitations.retain(|kept| *kept != door);
     file.spent_invitations.push(door);
@@ -445,6 +452,38 @@ impl Homes {
         Ok(())
     }
 
+    /// Lets go of every key kept at a "Join" whose door was never reached
+    /// (no answer kept for it): what a run that stopped there left (closed
+    /// or killed meanwhile). Its door never got a value from this phone, so
+    /// the link can be answered later. For the app's start, before any
+    /// "Join"; never a home's key. How many were let go.
+    pub fn drop_all_unanswered(&self) -> Result<usize, HomesError> {
+        let unanswered = |file: &HomesFile| -> Vec<EndpointId> {
+            file.invitation_keys
+                .iter()
+                .filter(|door| {
+                    !file.invitations.iter().any(|claim| claim.door() == **door)
+                        && !file.homes.iter().any(|home| home.hub == **door)
+                })
+                .copied()
+                .collect()
+        };
+        // Nothing to let go (nearly always): the file is not written.
+        if unanswered(&self.lock()).is_empty() {
+            return Ok(0);
+        }
+        let mut dropped = Vec::new();
+        self.change(|file| {
+            dropped = unanswered(file);
+            file.invitation_keys.retain(|door| !dropped.contains(door));
+            Ok(())
+        })?;
+        for door in &dropped {
+            self.keys.remove(door)?;
+        }
+        Ok(dropped.len())
+    }
+
     /// This phone's key for the home behind the invitation of `door`.
     pub fn invitation_key(&self, door: &EndpointId) -> Result<SecretKey, HomesError> {
         if !self.lock().invitation_keys.contains(door) {
@@ -509,55 +548,65 @@ impl Homes {
     /// its key moves from the door's name to the home's, and the
     /// invitation is forgotten. **Never replaces a home**: one with the
     /// same key or the same opaque id is [`HomesError::AlreadyHere`], and
-    /// nothing changes.
+    /// nothing changes. **Never takes another invitation's name** either:
+    /// the home's key is a name the door chooses, so one that this file
+    /// keeps for an invitation, or that the keystore holds without this
+    /// file accounting for it, is refused the same way.
     pub fn add_invited(&self, joined: Joined, door: &EndpointId) -> Result<HomeEntry, HomesError> {
         let Joined { home, key } = joined;
-        {
-            let file = self.lock();
-            if file
-                .homes
-                .iter()
-                .any(|kept| kept.hub == home.hub || kept.home_id == home.home_id)
-            {
-                return Err(HomesError::AlreadyHere);
-            }
-        }
-        if home.hub == *door || !self.lock().invitation_keys.contains(door) {
+        let door = *door;
+        let hub = home.hub;
+        if hub == door {
             return Err(HomesError::AlreadyHere);
         }
-        self.keys.save(&home.hub, &key)?;
-        drop(key);
-        let hub = home.hub;
-        let home_id = home.home_id.clone();
+        let keys = &self.keys;
         let mut added = None;
+        let mut saved = false;
+        // Checked, the key saved and the home kept in one step under the
+        // file's locks, as `keep_invitation_key` reserves its names: no
+        // invitation can take the name in between.
         let result = self.change(|file| {
-            // Read again under the lock: still no such home.
             if file
                 .homes
                 .iter()
-                .any(|kept| kept.hub == hub || kept.home_id == home_id)
+                .any(|kept| kept.hub == hub || kept.home_id == home.home_id)
+                || taken_by_an_invitation(file, &hub)
+                || !file.invitation_keys.contains(&door)
             {
                 return Err(HomesError::AlreadyHere);
             }
+            // A key under that name that this file does not account for:
+            // never overwritten.
+            match keys.load(&hub) {
+                Ok(None) | Err(KeyStoreError::Damaged) => {}
+                Ok(Some(_)) => return Err(HomesError::AlreadyHere),
+                Err(err) => return Err(err.into()),
+            }
+            keys.save(&hub, &key)?;
+            saved = true;
             let stored = stored_home(home);
             added = Some(stored.entry());
             file.homes.push(stored);
             if file.active.is_none() {
                 file.active = Some(hub);
             }
-            file.invitations.retain(|kept| kept.door() != *door);
-            file.invitation_keys.retain(|kept| kept != door);
-            spend(file, *door);
+            file.invitations.retain(|kept| kept.door() != door);
+            file.invitation_keys.retain(|kept| *kept != door);
+            spend(file, door);
             Ok(())
         });
+        drop(key);
         match (result, added) {
             (Ok(()), Some(entry)) => {
-                let _ = self.keys.remove(door);
+                let _ = self.keys.remove(&door);
                 Ok(entry)
             }
             (result, _) => {
-                // Not kept: no key without an entry.
-                let _ = self.keys.remove(&hub);
+                // Not kept: no key without an entry (only the one saved
+                // here, under a name nobody else holds).
+                if saved {
+                    let _ = self.keys.remove(&hub);
+                }
                 Err(result.err().unwrap_or(HomesError::Damaged))
             }
         }

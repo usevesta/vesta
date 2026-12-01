@@ -18,6 +18,32 @@ use iroh::{RelayMap, RelayUrl};
 use crate::away::RelayList;
 
 static RELAY: OnceLock<RelayMap> = OnceLock::new();
+/// How many times a phone of this process dialled each door.
+static DIALS: std::sync::Mutex<Vec<(iroh::EndpointId, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many times a phone of this process dialled the door `door` (every
+/// look, answer and status starts with a dial): what a test checks to
+/// prove nothing went out before "Open".
+#[allow(clippy::expect_used)]
+pub fn dials_to(door: &iroh::EndpointId) -> usize {
+    DIALS
+        .lock()
+        .expect("the dial count")
+        .iter()
+        .find(|(dialled, _)| dialled == door)
+        .map_or(0, |(_, count)| *count)
+}
+
+/// A phone of this process dials `door`.
+pub(crate) fn dialled(door: iroh::EndpointId) {
+    let mut dials = DIALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match dials.iter_mut().find(|(dialled, _)| *dialled == door) {
+        Some((_, count)) => *count += 1,
+        None => dials.push((door, 1)),
+    }
+}
 
 /// iroh's relay for tests, started once for this process on a thread of
 /// its own (it outlives every test's runtime), and used from now on by

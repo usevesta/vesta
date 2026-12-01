@@ -19,7 +19,7 @@ use vesta_link::{Clock, Invite, Inviter, LetInOutcome, LinkHost, LinkOptions, Ma
 use super::state::{
     Arrival, Camera, HomeLink, InvitationStep, JoinOutcome, JoinStatus, PhoneState,
 };
-use super::{Phone, Settings};
+use super::{Phone, PhoneError, Settings};
 
 fn temp_dir(name: &str) -> PathBuf {
     let suffix: String = vesta_link::SecretKey::generate().public().as_bytes()[..6]
@@ -40,16 +40,8 @@ fn relays() -> RelayList {
     vesta_link::testing::relay()
 }
 
-/// A wall clock the test moves (the home's), and a monotonic one with it.
+/// The home's clock, as the tests of the link set it up.
 struct TestClock(Mutex<(vesta_core::Timestamp, Duration)>);
-
-impl TestClock {
-    fn advance(&self, by: Duration) {
-        let mut now = self.0.lock().unwrap();
-        now.0 = now.0.checked_add(by).unwrap();
-        now.1 += by;
-    }
-}
 
 impl Clock for TestClock {
     fn now(&self) -> vesta_core::Timestamp {
@@ -115,7 +107,11 @@ struct TestPhone {
 
 impl TestPhone {
     async fn start() -> Self {
-        let dir = temp_dir("phone");
+        Self::start_in(temp_dir("phone")).await
+    }
+
+    /// The phone's app started on `dir` (again, after a stop: a restart).
+    async fn start_in(dir: PathBuf) -> Self {
         let homes = Arc::new(Homes::open(&dir, FileKeyStore::new(dir.join("keys"))).unwrap());
         let mut ui = UiFiles::new();
         ui.insert("index.html", "<!doctype html><title>VESTA</title>");
@@ -156,6 +152,12 @@ impl TestPhone {
     async fn stop(self) {
         self.phone.proxy().shutdown().await;
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    /// Stops the app, keeping its folder (for a restart on it).
+    async fn quit(self) -> PathBuf {
+        self.phone.proxy().shutdown().await;
+        self.dir
     }
 }
 
@@ -286,9 +288,17 @@ async fn joined_after_the_number_and_then_the_home_as_usual() {
         phone.phone.arrive(&made.link),
         Arrival::Arrived { id: id.clone() }
     );
-    // Nothing goes out before "Open", however long the page is on screen.
+    // Nothing goes out before "Open", however long the page is on screen:
+    // counted where every connection to a door starts, and where this
+    // phone reaches out.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let _ = phone.phone.wait(None, Duration::ZERO).await;
+    let door = door_of(&made.link);
+    assert_eq!(
+        vesta_link::testing::dials_to(&door),
+        0,
+        "nothing is sent before \"Open\""
+    );
     assert_eq!(phone.reached(), 0, "nothing is sent before \"Open\"");
     assert!(
         !phone.homes_file().contains("invitations\": ["),
@@ -304,6 +314,7 @@ async fn joined_after_the_number_and_then_the_home_as_usual() {
         }
     );
     assert!(phone.reached() >= 1);
+    assert!(vesta_link::testing::dials_to(&door) >= 1);
     let number = join(&phone.phone, &id).await;
     assert_eq!(number.len(), 7, "read out as \"481 273\"");
 
@@ -364,12 +375,19 @@ async fn joined_after_the_number_and_then_the_home_as_usual() {
 
     // Opened again from the message afterwards: done with, nothing sent.
     let reached = phone.reached();
+    let dials = vesta_link::testing::dials_to(&door);
     let again = arrived(phone.phone.arrive(&made.link));
     assert_eq!(
         step(&phone.phone.wait(None, Duration::ZERO).await, &again),
         Some(InvitationStep::Spent)
     );
     assert_eq!(phone.reached(), reached);
+    assert_eq!(vesta_link::testing::dials_to(&door), dials);
+    assert_eq!(
+        phone.phone.open_invitation(&again).await,
+        Err(PhoneError::Failed)
+    );
+    assert_eq!(vesta_link::testing::dials_to(&door), dials);
 
     phone.stop().await;
     home.stop().await;
@@ -435,19 +453,44 @@ async fn every_way_an_invitation_ends() {
     .await;
     phone.phone.dismiss_invitation(&id).await.unwrap();
 
-    // Its time over while waiting (the home's clock).
-    let made = home.invite(PhoneRole::Member).await;
+    // Its time over while waiting: a guest's end a minute away, on both
+    // clocks. The door goes silent at its end; the phone knows by itself.
+    let made = home
+        .host
+        .invite(Invite {
+            name: "Sam".to_owned(),
+            role: PhoneRole::Guest,
+            guest_until: Some(
+                vesta_core::Timestamp::now()
+                    .checked_add(jiff::SignedDuration::from_secs(70))
+                    .unwrap(),
+            ),
+            by: Inviter::Panel,
+        })
+        .await
+        .unwrap();
     let id = arrived(phone.phone.arrive(&made.link));
     assert!(matches!(
         open(&phone.phone, &id).await,
         InvitationStep::Offer { .. }
     ));
     join(&phone.phone, &id).await;
-    home.clock.advance(Duration::from_secs(49 * 3600));
-    until(&phone.phone, |state| {
-        matches!(step(state, &id), Some(InvitationStep::Ended { .. }))
-    })
-    .await;
+    let mut state = phone.phone.wait(None, Duration::ZERO).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    while !matches!(step(&state, &id), Some(InvitationStep::Ended { .. })) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never ended: {state:?}"
+        );
+        assert!(
+            !matches!(step(&state, &id), Some(InvitationStep::Broken)),
+            "an end is never \"didn't work\""
+        );
+        state = phone
+            .phone
+            .wait(Some(state.version), Duration::from_millis(500))
+            .await;
+    }
     phone.phone.dismiss_invitation(&id).await.unwrap();
 
     // Someone else answered first.
@@ -549,4 +592,142 @@ fn door_of(link: &str) -> vesta_link::EndpointId {
     vesta_link::client::invitation::Invitation::read(link)
         .unwrap()
         .door()
+}
+
+/// "Join" that never reached the door (the invitation cancelled before):
+/// tried again with the same key, let go by "Not now", and let go at the
+/// next start when the app stopped there. The same link can then be
+/// answered later: its door never got a value from this phone.
+#[tokio::test]
+async fn a_join_that_never_reached_the_door_keeps_nothing() {
+    let home = TestHome::start().await;
+    let phone = TestPhone::start().await;
+
+    let made = home.invite(PhoneRole::Member).await;
+    let door = door_of(&made.link);
+    let id = arrived(phone.phone.arrive(&made.link));
+    assert!(matches!(
+        open(&phone.phone, &id).await,
+        InvitationStep::Offer { .. }
+    ));
+    // Two "Open" at once: one goes ahead, the other is refused.
+    home.host.cancel_invitation(&made.id).unwrap();
+    phone.phone.join_invitation(&id).await.unwrap();
+    let state = phone.phone.wait(None, Duration::ZERO).await;
+    assert_eq!(step(&state, &id), Some(InvitationStep::Unreachable));
+    assert!(
+        phone.phone.proxy().homes().opened_before(&door),
+        "the key is kept for another try"
+    );
+    assert!(
+        phone.phone.proxy().homes().claims().is_empty(),
+        "no answer kept"
+    );
+    // Again: the same key, still nothing reaches the door.
+    phone.phone.join_invitation(&id).await.unwrap();
+    let state = phone.phone.wait(None, Duration::ZERO).await;
+    assert_eq!(step(&state, &id), Some(InvitationStep::Unreachable));
+    // "Not now": let go.
+    phone.phone.dismiss_invitation(&id).await.unwrap();
+    assert!(!phone.phone.proxy().homes().opened_before(&door));
+    assert!(phone.phone.proxy().homes().invitation_key(&door).is_err());
+
+    // The app stopped right after such a "Join": let go at the next start.
+    let made = home.invite(PhoneRole::Member).await;
+    let door = door_of(&made.link);
+    let id = arrived(phone.phone.arrive(&made.link));
+    assert!(matches!(
+        open(&phone.phone, &id).await,
+        InvitationStep::Offer { .. }
+    ));
+    home.host.cancel_invitation(&made.id).unwrap();
+    phone.phone.join_invitation(&id).await.unwrap();
+    assert!(phone.phone.proxy().homes().opened_before(&door));
+    let dir = phone.quit().await;
+    let again = TestPhone::start_in(dir).await;
+    assert!(!again.phone.proxy().homes().opened_before(&door));
+    let id = arrived(again.phone.arrive(&made.link));
+    assert_eq!(
+        step(&again.phone.wait(None, Duration::ZERO).await, &id),
+        Some(InvitationStep::Arrived)
+    );
+
+    again.stop().await;
+    home.stop().await;
+}
+
+/// Two "Open" at once: one goes ahead, the other is refused, and the door
+/// is looked at once.
+#[tokio::test]
+async fn one_open_at_a_time() {
+    let home = TestHome::start().await;
+    let phone = TestPhone::start().await;
+    let made = home.invite(PhoneRole::Member).await;
+    let door = door_of(&made.link);
+    let id = arrived(phone.phone.arrive(&made.link));
+    // The door is on its relay before the race.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (first, second) = tokio::join!(
+            phone.phone.open_invitation(&id),
+            phone.phone.open_invitation(&id)
+        );
+        assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+        let now = step(&phone.phone.wait(None, Duration::ZERO).await, &id).unwrap();
+        if now != InvitationStep::Unreachable || tokio::time::Instant::now() > deadline {
+            assert!(matches!(now, InvitationStep::Offer { .. }), "{now:?}");
+            break;
+        }
+    }
+    let dials = vesta_link::testing::dials_to(&door);
+    assert!(
+        phone.phone.open_invitation(&id).await.is_err(),
+        "an offer is not looked at again"
+    );
+    assert_eq!(vesta_link::testing::dials_to(&door), dials);
+    phone.stop().await;
+    home.stop().await;
+}
+
+/// Let in, but this phone cannot keep the home yet (its folder refuses
+/// writes): it asks the door again later, never in a loop.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_let_in_that_cannot_be_kept_is_asked_again_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TestHome::start().await;
+    let phone = TestPhone::start().await;
+    let made = home.invite(PhoneRole::Member).await;
+    let door = door_of(&made.link);
+    let id = arrived(phone.phone.arrive(&made.link));
+    assert!(matches!(
+        open(&phone.phone, &id).await,
+        InvitationStep::Offer { .. }
+    ));
+    let number = join(&phone.phone, &id).await;
+    let read_only = |mode| {
+        for dir in [phone.dir.clone(), phone.dir.join("keys")] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    read_only(0o555);
+    assert!(matches!(
+        home.host.let_in(&made.id, &number).unwrap(),
+        LetInOutcome::LetIn(_)
+    ));
+    let before = vesta_link::testing::dials_to(&door);
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(6) {
+        let _ = phone.phone.wait(None, Duration::from_millis(500)).await;
+    }
+    let asked = vesta_link::testing::dials_to(&door) - before;
+    assert!(asked <= 4, "asked the door {asked} times in 6 s");
+    // Once it can keep it, it does.
+    read_only(0o755);
+    until(&phone.phone, |state| {
+        matches!(step(state, &id), Some(InvitationStep::LetIn { .. }))
+    })
+    .await;
+    phone.stop().await;
+    home.stop().await;
 }

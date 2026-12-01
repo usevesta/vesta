@@ -781,6 +781,11 @@ async fn status(
                 conn.close(VarInt::from_u32(close::BAD_REQUEST), b"");
                 return;
             }
+            StatusNow::Gone => {
+                // Cancelled: the door says nothing more.
+                conn.close(VarInt::from_u32(close::DONE), b"");
+                return;
+            }
             StatusNow::Waiting(value) => DoorAnswer::Waiting { value: *value },
             StatusNow::LetIn { role, guest_until } => {
                 // Only while it is still one of the home's phones: one
@@ -841,12 +846,31 @@ async fn status(
 async fn hold(shared: &Shared, door: &Door, remote: &EndpointId) -> StatusNow {
     let mut changes = shared.invite_changes.subscribe();
     let until = Instant::now() + STATUS_HOLD;
+    // While this phone waits: when it stops waiting. The invitation may be
+    // swept away while the question is held; its phone then hears "ended"
+    // if its time is over, and nothing (a cancel) otherwise.
+    let mut ends: Option<(jiff::Timestamp, Duration)> = None;
     loop {
         let now = shared.clock.now();
         let mono = shared.clock.monotonic();
-        let status = shared.lock().invites.status(&door.id, remote, now, mono);
-        if !matches!(status, StatusNow::Waiting(_)) {
-            return status;
+        let status = {
+            let mut state = shared.lock();
+            let status = state.invites.status(&door.id, remote, now, mono);
+            if matches!(status, StatusNow::Waiting(_)) {
+                ends = state.invites.ends(&door.id);
+            }
+            status
+        };
+        match (&status, ends) {
+            (StatusNow::Waiting(_), _) => {}
+            (StatusNow::NotYours, Some((at, mono_end))) => {
+                return if now >= at || mono >= mono_end {
+                    StatusNow::Ended
+                } else {
+                    StatusNow::Gone
+                };
+            }
+            _ => return status,
         }
         match tokio::time::timeout_at(until, changes.changed()).await {
             Ok(Ok(())) => {}

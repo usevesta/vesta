@@ -192,6 +192,14 @@ pub struct Phone {
 
 impl Phone {
     pub fn new(proxy: PhoneProxy, settings: Settings) -> Arc<Self> {
+        // A "Join" that a run left before reaching the door (closed or
+        // killed meanwhile): its key is let go, so the link can be
+        // answered again (`invite.rs`).
+        match proxy.homes().drop_all_unanswered() {
+            Ok(0) => {}
+            Ok(_) => tracing::info!("let go of keys kept for invitations never answered"),
+            Err(error) => tracing::warn!("could not tidy keys kept for invitations: {error}"),
+        }
         let handles = Handles::default();
         let initial = state::view(
             &handles,
