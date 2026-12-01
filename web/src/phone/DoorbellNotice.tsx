@@ -130,7 +130,7 @@ function RingSheet({ overlay, ring }: { overlay: DoorbellOverlay; ring: PhoneRin
         onFocus={(event) => {
           event.stopPropagation()
         }}
-        className="pointer-events-auto relative w-full max-w-lg animate-in overflow-hidden rounded-t-3xl border-x border-t bg-card pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-card-foreground shadow-2xl duration-300 fade-in slide-in-from-bottom-8 motion-reduce:animate-none"
+        className="pointer-events-auto relative w-full max-w-lg animate-in overflow-hidden rounded-t-3xl border-x border-t bg-popover pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-popover-foreground shadow-2xl duration-300 fade-in slide-in-from-bottom-8 motion-reduce:animate-none"
       >
         {/* What screen readers say at once; the sheet itself is read in place. */}
         <p role="alert" className="sr-only">
