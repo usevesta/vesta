@@ -2,9 +2,11 @@
  * The doorbell on a phone with VESTA on screen, against a real `vesta-hubd
  * --dev`: its simulated doorbell rings by itself 180 s after the hub
  * starts (`demo-config.json`, `ring_every_sec`), and the phone's notice
- * (`src/phone/doorbell.ts`) shows it from the same WebSocket a phone's
- * page uses through the link; its button opens the door linked to the
- * doorbell. The wall panel's side never takes it.
+ * (`src/phone/doorbell.ts`, the logic behind the sheet) takes it from the
+ * same WebSocket messages a phone's page gets through the link (here
+ * straight from the hub); its button's action opens the door linked to the
+ * doorbell. The wall panel's side never takes it. The tests run in order:
+ * the last two need the ring the first one waited for.
  *
  *   pnpm test:e2e e2e/doorbell.e2e.ts
  */
@@ -34,7 +36,7 @@ import {
 const RING_WAIT_MS = 200_000
 const NO_WAKE_SIGNALS = { subscribe: () => () => undefined }
 /** No page here: always on screen. */
-const ON_SCREEN: PageVisibility = { visible: () => true, onHidden: () => () => undefined }
+const ON_SCREEN: PageVisibility = { visible: () => true, onChange: () => () => undefined }
 
 function waitUntil(check: () => boolean, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -125,7 +127,10 @@ describe('the doorbell on a phone with VESTA on screen, against vesta-hubd --dev
     if (target === undefined || command === null || door === undefined) return
     // Without a phone's prompt here (no app), the "yes" on screen confirms;
     // the home still refuses it unconfirmed (hub-smoke.e2e.ts).
-    await expect(openLinkedDoor(live(), { target, command, name: door.endpoint.name })).resolves.toEqual({ ok: true })
+    const visit = usePhoneDoorbellStore.getState().ring?.visit ?? 0
+    await expect(openLinkedDoor(live(), { target, command, name: door.endpoint.name }, visit)).resolves.toEqual({
+      ok: true,
+    })
     expect(usePhoneDoorbellStore.getState().ring).toBeNull()
   })
 })

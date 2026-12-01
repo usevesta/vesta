@@ -42,10 +42,13 @@ export function DoorbellNotice({ onRing }: DoorbellNoticeProps) {
   return overlay === undefined ? null : <PhoneDoorbell overlay={overlay} onRing={onRing} />
 }
 
+/** Taps on the sheet count only after this long: a tap already on its way lands on what was there. */
+const ARMED_AFTER_MS = 500
+
 /**
  * Listens for the doorbell, and shows a sheet at the bottom of the screen,
  * in reach of a thumb and clear of the messages at the top. Tapping it
- * closes it. The door linked to the doorbell opens as from its tile: "Open
+ * closes it, and nothing under it (a dialog left open stays open). The door linked to the doorbell opens as from its tile: "Open
  * the door?", then the phone's own face or fingerprint check, and the
  * home's rules (from away, "Open doors only at home"); a refusal says why
  * and leaves the sheet up. Focus stays where it was: a ring never takes the
@@ -83,9 +86,19 @@ function RingSheet({ overlay, ring }: { overlay: DoorbellOverlay; ring: PhoneRin
   const { t, i18n } = useTranslation()
   const now = useNow('second')
   const [confirming, setConfirming] = useState(false)
+  const [armed, setArmed] = useState(false)
   const titleId = useId()
   const doorbell = useEndpointView(overlay.doorbell_target)
   const door = useEndpointView(overlay.open_target)
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setArmed(true)
+    }, ARMED_AFTER_MS)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [])
 
   const showing = ringShowing(ring, now.getTime())
   // A ring that ran out takes its question with it.
@@ -100,21 +113,29 @@ function RingSheet({ overlay, ring }: { overlay: DoorbellOverlay; ring: PhoneRin
   // The question stays open (busy) until the door answered.
   const openDoor = () => {
     if (door === undefined || command === null) return undefined
-    return openLinkedDoor(liveClient(), { target: door.target, command, name: doorName }).then((outcome) => {
+    return openLinkedDoor(liveClient(), { target: door.target, command, name: doorName }, ring.visit).then((outcome) => {
       if (outcome.ok) toast.success(t('door.opened', { name: doorName }))
     })
   }
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex justify-center">
+      {/* A tap or focus here never reaches a dialog left open underneath,
+          which would take it for a tap outside and close. */}
       <section
         aria-labelledby={titleId}
+        onPointerDown={(event) => {
+          event.stopPropagation()
+        }}
+        onFocus={(event) => {
+          event.stopPropagation()
+        }}
         className="pointer-events-auto relative w-full max-w-lg animate-in overflow-hidden rounded-t-3xl border-x border-t bg-card pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-card-foreground shadow-2xl duration-300 fade-in slide-in-from-bottom-8 motion-reduce:animate-none"
       >
         {/* What screen readers say at once; the sheet itself is read in place. */}
         <p role="alert" className="sr-only">
           {[t('doorbell.phoneTitle'), doorbellName, time].filter(Boolean).join(', ')}
-          {ring.until !== null && `. ${t('doorbell.autoClose', { seconds: overlay.auto_dismiss_sec })}`}
+          {ring.until !== null && `. ${t('doorbell.phoneAutoClose', { seconds: overlay.auto_dismiss_sec })}`}
         </p>
 
         {ring.until !== null && (
@@ -129,7 +150,9 @@ function RingSheet({ overlay, ring }: { overlay: DoorbellOverlay; ring: PhoneRin
 
         <button
           type="button"
-          onClick={dismissPhoneDoorbell}
+          onClick={() => {
+            if (armed) dismissPhoneDoorbell()
+          }}
           className="flex min-h-20 w-full items-center gap-4 rounded-t-3xl px-5 pt-5 pb-4 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring focus-visible:ring-inset"
         >
           <span className="relative flex size-14 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
@@ -159,7 +182,7 @@ function RingSheet({ overlay, ring }: { overlay: DoorbellOverlay; ring: PhoneRin
               icon="door_open"
               iconClassName="size-6"
               onClick={() => {
-                setConfirming(true)
+                if (armed) setConfirming(true)
               }}
             >
               {door?.pending === true ? t('door.opening') : t('doorbell.open')}

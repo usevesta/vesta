@@ -577,8 +577,9 @@ export const es: Translation = {
   },
   doorbell: {
     title: 'Hay alguien en la puerta',
-    // On a phone with VESTA open, a notice in place of the wall panel's overlay.
+    // On a phone with VESTA on screen, a notice in place of the wall panel's overlay.
     phoneTitle: 'Están llamando a la puerta',
+    phoneAutoClose: 'Se cierra solo en {{seconds}} s',
     open: 'Abrir la puerta',
     dismiss: 'Cerrar',
     autoClose: 'Se cierra sola en {{seconds}} s',

@@ -33,9 +33,12 @@
 // The phone's vibration as the doorbell's notice shows with VESTA on
 // screen (`web/src/phone/doorbell.ts`): `vibrate`, two brief vibrations.
 // Apple: `kSystemSoundID_Vibrate` with `AudioServicesPlayAlertSound`
-// invokes "a brief vibration"; a device without one does nothing. No
-// sound: "System-supplied alert sounds and system-supplied user-interface
-// sound effects are not available to your iOS application." When the app
+// invokes "a brief vibration" on an iPhone ("On the iPod touch, does
+// nothing"); Apple documents nothing more on which of the phone's settings
+// silence it. No sound: the phone's own alert sounds are not for apps
+// ("System-supplied alert sounds and system-supplied user-interface sound
+// effects are not available to your iOS application"), so a sound would be
+// one of VESTA's own, a choice for later. When the app
 // records sound some day (the doorbell's two-way audio), mind Apple's note
 // on that call: the device "does not vibrate if your app's audio session
 // is configured with the playAndRecord or record audio session category".

@@ -7,6 +7,7 @@ import {
   dismissPhoneDoorbell,
   doorbellToShow,
   formatRingTime,
+  HELD_RING_MS,
   openLinkedDoor,
   RING_ATTENTION_GAP_MS,
   ringShowing,
@@ -35,20 +36,24 @@ class FakeEvents implements EventSource {
 /** The page on screen or not, as a test says. */
 class FakeVisibility implements PageVisibility {
   shown = true
-  readonly #hidden = new Set<() => void>()
+  readonly #listeners = new Set<(visible: boolean) => void>()
   visible = () => this.shown
-  onHidden = (listener: () => void) => {
-    this.#hidden.add(listener)
+  onChange = (listener: (visible: boolean) => void) => {
+    this.#listeners.add(listener)
     return () => {
-      this.#hidden.delete(listener)
+      this.#listeners.delete(listener)
     }
   }
   hide() {
     this.shown = false
-    for (const listener of this.#hidden) listener()
+    for (const listener of this.#listeners) listener(false)
+  }
+  show() {
+    this.shown = true
+    for (const listener of this.#listeners) listener(true)
   }
   get watching() {
-    return this.#hidden.size
+    return this.#listeners.size
   }
 }
 
@@ -170,6 +175,44 @@ describe('the doorbell on a phone with VESTA on screen', () => {
     page.hide()
     expect(ring()).toBeNull()
     expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it('counts a ring held while VESTA was away from the home’s time of it, without a vibration', () => {
+    const { events, onRing, stop } = start()
+    page.hide()
+    wait(20_000)
+    page.show()
+    wait(1_000)
+
+    // Rang 30 s ago by the home's clock, delivered as VESTA came back.
+    events.emit('front_doorbell/main', 'doorbell.pressed', new Date(now - 30_000).toISOString())
+    expect(ring()).toMatchObject({ until: now - 30_000 + 45_000 })
+    expect(onRing).not.toHaveBeenCalled()
+    wait(14_999)
+    expect(ring()).not.toBeNull()
+    wait(1)
+    expect(ring()).toBeNull()
+
+    // One already over by then is not shown at all.
+    page.hide()
+    page.show()
+    events.emit('front_doorbell/main', 'doorbell.pressed', new Date(now - 50_000).toISOString())
+    expect(ring()).toBeNull()
+    expect(onRing).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('trusts only its own clock while VESTA stays on screen: a home whose clock is off loses no ring', () => {
+    const { events, onRing, stop } = start()
+    page.hide()
+    page.show()
+    wait(HELD_RING_MS)
+
+    // The home's clock is ten minutes behind.
+    events.emit('front_doorbell/main', 'doorbell.pressed', new Date(now - 600_000).toISOString())
+    expect(ring()).toMatchObject({ at: now - 600_000, until: now + 45_000 })
+    expect(onRing).toHaveBeenCalledTimes(1)
     stop()
   })
 
@@ -299,7 +342,7 @@ describe('opening the door from the notice', () => {
     events.emit('front_doorbell/main', 'doorbell.pressed')
     const home = client({ ok: true })
 
-    await expect(openLinkedDoor(home, DOOR)).resolves.toEqual({ ok: true })
+    await expect(openLinkedDoor(home, DOOR, ring()?.visit ?? 0)).resolves.toEqual({ ok: true })
     expect(home.sendCommand).toHaveBeenCalledWith(
       'front_door_strike/main',
       { capability: 'trigger', action: 'fire' },
@@ -320,7 +363,31 @@ describe('opening the door from the notice', () => {
       rejectReason: 'at_home_only',
     }
 
-    await expect(openLinkedDoor(client(refusal), DOOR)).resolves.toMatchObject({ ok: false })
+    await expect(openLinkedDoor(client(refusal), DOOR, ring()?.visit ?? 0)).resolves.toMatchObject({ ok: false })
+    expect(ring()).not.toBeNull()
+    stop()
+  })
+})
+
+describe('opening the door from an earlier ring', () => {
+  it('leaves a newer ring’s notice up', async () => {
+    const { events, stop } = start()
+    events.emit('front_doorbell/main', 'doorbell.pressed')
+    const first = ring()?.visit ?? 0
+    // The person confirms; meanwhile the first notice runs out and the bell rings again.
+    let answer: (outcome: CommandOutcome) => void = () => undefined
+    const home = { sendCommand: vi.fn<LiveClient['sendCommand']>(() => new Promise((resolve) => (answer = resolve))) }
+    const opening = openLinkedDoor(
+      home,
+      { target: 'front_door_strike/main', command: { capability: 'trigger', action: 'fire' }, name: 'Front door' },
+      first,
+    )
+    wait(46_000)
+    events.emit('front_doorbell/main', 'doorbell.pressed')
+    expect(ring()?.visit).not.toBe(first)
+
+    answer({ ok: true })
+    await opening
     expect(ring()).not.toBeNull()
     stop()
   })

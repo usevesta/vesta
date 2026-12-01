@@ -90,8 +90,9 @@ export interface PhonePlatform {
    */
   tie: (home: string, pin: string | null, prompt: string, cancel: string) => Promise<TieOutcome>
   /**
-   * A short vibration, as the doorbell's notice shows with VESTA open: the
-   * phone's own, following its settings. Nothing where it has none (a
+   * A short vibration, as the doorbell's notice shows with VESTA on screen: the
+   * phone's own (Android: its settings for a notification's vibration
+   * apply; iOS: Apple's brief vibration). Nothing where it has none (a
    * computer), and never an error.
    */
   vibrate: () => Promise<void>

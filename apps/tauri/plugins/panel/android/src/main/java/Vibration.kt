@@ -3,12 +3,13 @@
 // overlay is not for a phone, and a notice alone is easy to miss.
 //
 // Two short vibrations, marked as a notification's (`USAGE_NOTIFICATION`),
-// so Android applies the phone's own settings for those. In AOSP: nothing
-// while the phone is on silent or with notification vibration turned off
-// (`VibrationSettings.shouldIgnoreVibration`), nothing in Battery Saver
+// so Android applies the phone's own settings for those. In AOSP's
+// `VibrationSettings.shouldIgnoreVibration`: nothing with notification
+// vibration turned off, nothing in Battery Saver
 // (`BATTERY_SAVER_USAGE_ALLOWLIST` leaves notifications out), and nothing
-// when Do Not Disturb silences notifications (`ZenModeHelper` restricts
-// `OP_VIBRATE` for them). Android would let a notification's vibration
+// on silent from Android 13 (Android 12 and older check only ringtones
+// against silent). Nothing when Do Not Disturb silences notifications
+// (`ZenModeHelper` restricts `OP_VIBRATE` for them). Android would let a notification's vibration
 // through from the background too; only the page asks, and only while
 // VESTA is on screen. No sound: one through the page would play at the
 // media volume, on silent too.

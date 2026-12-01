@@ -75,6 +75,12 @@ export function formatRingTime(at: number, language: string): string {
 /** At most one vibration in this long, however often the bell is pressed. */
 export const RING_ATTENTION_GAP_MS = 4_000
 
+/**
+ * A ring that reaches the page this soon after VESTA came back on screen
+ * may have been held while it was away (the phone suspends the app).
+ */
+export const HELD_RING_MS = 5_000
+
 let dismissTimer: ReturnType<typeof setTimeout> | null = null
 let lastVisit = 0
 
@@ -89,20 +95,20 @@ export function dismissPhoneDoorbell(): void {
   if (usePhoneDoorbellStore.getState().ring !== null) usePhoneDoorbellStore.setState({ ring: null })
 }
 
-/** Whether the page is on screen, and when it leaves it. */
+/** Whether the page is on screen, and when that changes. */
 export interface PageVisibility {
   visible: () => boolean
-  /** Calls `listener` each time the page leaves the screen; returns a stop function. */
-  onHidden: (listener: () => void) => () => void
+  /** Calls `listener` each time the page leaves or comes back on screen; returns a stop function. */
+  onChange: (listener: (visible: boolean) => void) => () => void
 }
 
 /** The page's own (`document.visibilityState`): hidden behind another app or a locked screen. */
 const documentVisibility: PageVisibility = {
   visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
-  onHidden: (listener) => {
+  onChange: (listener) => {
     if (typeof document === 'undefined') return () => undefined
     const changed = () => {
-      if (document.visibilityState === 'hidden') listener()
+      listener(document.visibilityState !== 'hidden')
     }
     document.addEventListener('visibilitychange', changed)
     return () => {
@@ -131,9 +137,10 @@ export interface PhoneDoorbellOptions {
  * Show the notice on `doorbell.pressed` from `settings.doorbell_target`
  * while the page is visible; close it after `auto_dismiss_sec` (never by
  * itself with 0), and whenever the page leaves the screen. Another press
- * while it shows restarts the countdown. A ring that reaches the page as
- * VESTA comes back on screen (held while it was away) shows with the
- * home's time of it. Returns a stop function.
+ * while it shows restarts the countdown. A ring that reaches the page just
+ * after VESTA came back on screen may be one held while it was away: it
+ * counts down from the home's time of it (and does not show once that is
+ * over), and it does not vibrate. Returns a stop function.
  */
 export function startPhoneDoorbell(
   settings: PhoneDoorbellSettings,
@@ -141,29 +148,38 @@ export function startPhoneDoorbell(
   { now = Date.now, visibility = documentVisibility, onRing }: PhoneDoorbellOptions = {},
 ): () => void {
   let lastAttention = Number.NEGATIVE_INFINITY
+  let backAt = Number.NEGATIVE_INFINITY
   const stopEvents = events.onEvent((event) => {
     if (event.event !== 'doorbell.pressed' || event.target !== settings.doorbell_target) return
     // Off screen nothing could be seen: no notice to find later.
     if (!visibility.visible()) return
-    clearDismissTimer()
     const arrived = now()
+    const at = rangAt(event, arrived)
+    const durationMs = settings.auto_dismiss_sec * 1_000
+    // Only then is the home's clock trusted for the countdown: a home whose
+    // clock is off never loses a ring that comes in while VESTA is on screen.
+    const held = arrived - backAt < HELD_RING_MS
+    const from = held ? Math.min(at, arrived) : arrived
+    const until = durationMs > 0 ? from + durationMs : null
+    if (until !== null && until <= arrived) return
+    clearDismissTimer()
     const previous = usePhoneDoorbellStore.getState().ring
     const visit = ringShowing(previous, arrived) ? previous.visit : ++lastVisit
-    const durationMs = settings.auto_dismiss_sec * 1_000
-    usePhoneDoorbellStore.setState({
-      ring: { visit, at: rangAt(event, arrived), until: durationMs > 0 ? arrived + durationMs : null },
-    })
-    if (durationMs > 0) dismissTimer = setTimeout(dismissPhoneDoorbell, durationMs)
-    if (arrived - lastAttention >= RING_ATTENTION_GAP_MS) {
+    usePhoneDoorbellStore.setState({ ring: { visit, at, until } })
+    if (until !== null) dismissTimer = setTimeout(dismissPhoneDoorbell, until - arrived)
+    if (!held && arrived - lastAttention >= RING_ATTENTION_GAP_MS) {
       lastAttention = arrived
       onRing?.()
     }
   })
-  // Off screen, the notice goes, and its question with it.
-  const stopHidden = visibility.onHidden(dismissPhoneDoorbell)
+  const stopVisibility = visibility.onChange((visible) => {
+    if (visible) backAt = now()
+    // Off screen, the notice goes, and its question with it.
+    else dismissPhoneDoorbell()
+  })
   return () => {
     stopEvents()
-    stopHidden()
+    stopVisibility()
     dismissPhoneDoorbell()
   }
 }
@@ -180,11 +196,16 @@ export interface LinkedDoor {
  * Opens the door linked to the doorbell, once the person said yes on
  * screen: sent as confirmed, so on a phone its own face or fingerprint
  * check comes next (`live.ts`), and the home applies its rules ("Open doors
- * only at home" from away). The notice closes once the door answered yes;
- * after a refusal it stays, and the refusal says why.
+ * only at home" from away). The notice of `visit` closes once the door
+ * answered yes (a newer ring's stays); after a refusal it stays, and the
+ * refusal says why.
  */
-export async function openLinkedDoor(client: Pick<LiveClient, 'sendCommand'>, door: LinkedDoor): Promise<CommandOutcome> {
+export async function openLinkedDoor(
+  client: Pick<LiveClient, 'sendCommand'>,
+  door: LinkedDoor,
+  visit: number,
+): Promise<CommandOutcome> {
   const outcome = await client.sendCommand(door.target, door.command, { label: door.name, confirmed: true })
-  if (outcome.ok) dismissPhoneDoorbell()
+  if (outcome.ok && usePhoneDoorbellStore.getState().ring?.visit === visit) dismissPhoneDoorbell()
   return outcome
 }

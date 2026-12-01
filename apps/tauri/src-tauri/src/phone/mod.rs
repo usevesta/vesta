@@ -854,9 +854,10 @@ pub async fn phone_tie<R: Runtime>(
 
 /// `phone_vibrate`: two short vibrations as the doorbell's notice shows with
 /// VESTA on screen (`web/src/phone/doorbell.ts`), through the panel
-/// plugin, following the phone's own settings for a notification's
-/// vibration (`Vibration.kt`). Nothing on a computer. Never an error: it is
-/// only a nudge, and the notice shows either way.
+/// plugin: on Android the phone's settings for a notification's vibration
+/// apply (`Vibration.kt`), on iOS it is Apple's brief vibration
+/// (`PanelPlugin.swift`). Nothing on a computer. Never an error: it is only
+/// a nudge, and the notice shows either way.
 #[tauri::command]
 pub async fn phone_vibrate<R: Runtime>(app: AppHandle<R>) {
     #[cfg(mobile)]
