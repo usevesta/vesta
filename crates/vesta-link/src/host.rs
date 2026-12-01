@@ -1425,8 +1425,10 @@ impl LinkHost {
     /// is in the answer only: send it to the person, never log it. Who may
     /// ask, and the settings PIN, are the Hub's to check first. A member or
     /// a guest for at most 31 days, never an admin; at most
-    /// [`MAX_OPEN_INVITATIONS`](invites::MAX_OPEN_INVITATIONS) open; only
-    /// while the home can be reached away from home.
+    /// [`MAX_OPEN_INVITATIONS`](invites::MAX_OPEN_INVITATIONS) waiting
+    /// and [`MAX_KEPT_INVITATIONS`](invites::MAX_KEPT_INVITATIONS) kept,
+    /// decided ones included; only while the home can be reached away from
+    /// home.
     pub async fn invite(&self, invite: Invite) -> Result<MadeInvitation, InviteError> {
         self.invites.make(invite).await
     }

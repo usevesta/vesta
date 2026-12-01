@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import {
   decodeDashboard,
+  decodeInvitationMade,
+  decodeInvitations,
+  decodeLetInResult,
+  decodeNotices,
   decodePairingStatus,
   decodePhone,
   decodePhoneList,
@@ -248,12 +252,22 @@ describe('phones', () => {
     }
     expect(decodeServerMessage({ type: 'pairing_alert', kind: 'something_new' })).toBeNull()
     expect(decodeServerMessage({ type: 'pairing_alert' })).toBeNull()
-    // Invitations' alerts wait for their screens (step 3): dropped, never
-    // shown as something else.
-    const invitation = { id: 'inv-1', name: 'Sam' }
-    for (const kind of ['invitation_made', 'invitation_answered', 'invitation_let_in', 'invitations_lost'] as const) {
-      expect(decodeServerMessage({ type: 'pairing_alert', kind, invitation })).toBeNull()
-    }
+    // Invitations' alerts say which invitation; one that does not is dropped.
+    const invitation = { id: 'inv-1', name: 'Sam', reason: 'wrong_numbers' }
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_not_let_in', invitation })).toEqual({
+      type: 'pairing_alert',
+      kind: 'invitation_not_let_in',
+      invitation,
+    })
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_answered' })).toBeNull()
+    expect(decodeServerMessage({ type: 'pairing_alert', kind: 'invitations_lost' })).toEqual({
+      type: 'pairing_alert',
+      kind: 'invitations_lost',
+    })
+    // A reason this version does not know is left out, not a reason to drop the alert.
+    expect(
+      decodeServerMessage({ type: 'pairing_alert', kind: 'invitation_ended', invitation: { id: 'i', name: 'Sam', reason: 'new' } }),
+    ).toEqual({ type: 'pairing_alert', kind: 'invitation_ended', invitation: { id: 'i', name: 'Sam' } })
   })
 
   it('accepts only codes that can be drawn', () => {
@@ -294,6 +308,72 @@ describe('phones', () => {
     expect(decodePairingStatus({ available: true, pin_set: true, window: { ...window, qr: { size: 3, modules: '1' } } })).toBeNull()
     expect(decodePairingStatus({ available: true })).toBeNull()
     expect(decodePairingStatus(null)).toBeNull()
+  })
+})
+
+describe('invitations', () => {
+  const invitation = {
+    id: 'inv-1',
+    name: 'Sam',
+    role: 'guest',
+    guest_until: '2026-01-11T22:59:00Z',
+    by: { by: 'phone', id: 'p1' },
+    made_at: '2026-01-10T12:00:00Z',
+    ends_at: '2026-01-11T12:00:00Z',
+    state: { state: 'answered', at: '2026-01-10T13:00:00Z' },
+  }
+
+  it('reads the list, skipping what it cannot', () => {
+    expect(decodeInvitations({ invitations: [invitation, { ...invitation, state: { state: 'new' } }, { id: 'x' }] })).toEqual([
+      invitation,
+    ])
+    expect(decodeInvitations({ invitations: [{ ...invitation, by: { by: 'panel' }, state: { state: 'open' } }] })).toEqual([
+      { ...invitation, by: { by: 'panel' }, state: { state: 'open' } },
+    ])
+    expect(decodeInvitations({})).toBeNull()
+  })
+
+  it('takes the link only as an https address', () => {
+    const made = { invitation: { ...invitation, state: { state: 'open' } }, link: 'https://example.com/p#x' }
+    expect(decodeInvitationMade(made)).toEqual(made)
+    expect(decodeInvitationMade({ ...made, link: 'javascript:alert(1)' })).toBeNull()
+    expect(decodeInvitationMade({ ...made, invitation: {} })).toBeNull()
+  })
+
+  it('reads what typing the number did', () => {
+    const phone = { id: 'p9', name: 'Sam', role: 'member', added_at: '2026-01-10T13:00:00Z', connected: false, invited_by: { by: 'panel' } }
+    expect(decodeLetInResult({ result: 'let_in', phone })).toEqual({ result: 'let_in', phone })
+    expect(decodeLetInResult({ result: 'wrong_number', tries_left: 2 })).toEqual({ result: 'wrong_number', tries_left: 2 })
+    expect(decodeLetInResult({ result: 'not_let_in' })).toEqual({ result: 'not_let_in' })
+    expect(decodeLetInResult({ result: 'wrong_number', tries_left: -1 })).toBeNull()
+    expect(decodeLetInResult({ result: 'let_in', phone: {} })).toBeNull()
+  })
+
+  it('keeps who invited a phone, and never drops the phone for it', () => {
+    const phone = { id: 'p9', name: 'Sam', role: 'member', added_at: '2026-01-10T13:00:00Z', connected: false }
+    expect(decodePhone({ ...phone, invited_by: { by: 'phone', id: 'p1' }, let_in_by: { by: 'panel' } })).toEqual({
+      ...phone,
+      invited_by: { by: 'phone', id: 'p1' },
+      let_in_by: { by: 'panel' },
+    })
+    expect(decodePhone({ ...phone, invited_by: { by: 'someone' } })).toEqual(phone)
+  })
+
+  it('reads notices with this viewer\'s seen, skipping kinds it does not know', () => {
+    const notice = {
+      id: 'n1',
+      kind: 'invitation_let_in',
+      at: '2026-01-10T13:00:00Z',
+      invitation: { id: 'inv-1', name: 'Sam' },
+      phone: { id: 'p9', name: 'Sam' },
+      by: { by: 'panel' },
+      seen: false,
+    }
+    expect(decodeNotices({ notices: [notice, { ...notice, id: 'n2', kind: 'new_kind' }, { ...notice, seen: 'no' }] })).toEqual([notice])
+    expect(decodeNotices({ notices: [{ id: 'n3', kind: 'notices_missed', at: notice.at, seen: true }] })).toEqual([
+      { id: 'n3', kind: 'notices_missed', at: notice.at, seen: true },
+    ])
+    expect(decodeNotices(null)).toBeNull()
   })
 })
 

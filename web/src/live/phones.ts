@@ -3,14 +3,37 @@
  * and the two WebSocket messages the home sends to the people at the panel
  * (`phones_changed`, `pairing_alert`).
  */
-import type { OpenPairing, RemovePhone, ServerMessage, SetPin, UseAway, UseAwayChange } from '@/api/generated'
+import type {
+  LetInRequest,
+  MakeInvitation,
+  OpenPairing,
+  RemovePhone,
+  SeenNotices,
+  ServerMessage,
+  SetPin,
+  UseAway,
+  UseAwayChange,
+} from '@/api/generated'
 import { API_BASE_PATH, type RequestOptions } from '@/api/http'
-import { decodePairingStatus, decodePhone, decodePhoneList } from '@/api/protocol'
+import {
+  decodeInvitationMade,
+  decodeInvitations,
+  decodeLetInResult,
+  decodeNotices,
+  decodePairingStatus,
+  decodePhone,
+  decodePhoneList,
+} from '@/api/protocol'
 import { liveClient } from '@/live/live'
 import {
   isPinRefusal,
   type ChangePhoneProblem,
+  type InviteProblem,
+  type InviteResult,
+  type LetInAnswer,
+  type LetInProblem,
   type OpenPairingProblem,
+  type RefuseResult,
   type OpenPairingResult,
   type PhonesApi,
   type RemoveResult,
@@ -20,6 +43,7 @@ import {
   type UseAwayProblem,
   type UseAwayResult,
 } from '@/phones/api'
+import { connectInvitations } from '@/phones/invitations-store'
 import { connectPhones, leavePhonesForGood } from '@/phones/phones-store'
 
 /** Where the home's messages come from: the app's one connection. */
@@ -85,6 +109,23 @@ export function decodeUseAway(value: unknown): UseAway | null {
   return { offered, on, doors_only_at_home: doorsOnlyAtHome }
 }
 const isSetPinProblem = (code: string): code is SetPinProblem => (SET_PIN_PROBLEMS as readonly string[]).includes(code)
+const INVITE_PROBLEMS: readonly string[] = [
+  'invalid_name',
+  'invalid_grant',
+  'too_many_invitations',
+  'invitations_unavailable',
+  'guests_at_home_only',
+  'invitations_off',
+]
+const isInviteProblem = (code: string): code is InviteProblem => INVITE_PROBLEMS.includes(code) || isPinRefusal(code)
+const LET_IN_PROBLEMS: readonly string[] = [
+  'number_invalid',
+  'not_answered',
+  'invitation_decided',
+  'invitation_ended',
+  'unknown_invitation',
+]
+const isLetInProblem = (code: string): code is LetInProblem => LET_IN_PROBLEMS.includes(code) || isPinRefusal(code)
 const isChangeProblem = (code: string): code is ChangePhoneProblem => code === 'invalid_name' || isPinRefusal(code)
 
 /** How long the home gets to answer one request. */
@@ -125,8 +166,12 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return phone === null ? { ok: false, problem: 'failed' } : { ok: true, phone }
     },
 
-    async remove(id, pin): Promise<RemoveResult> {
-      const body: RemovePhone | undefined = pin === undefined ? undefined : { pin }
+    async remove(id, pin, invitedToo): Promise<RemoveResult> {
+      const fields: RemovePhone = {
+        ...(pin === undefined ? {} : { pin }),
+        ...(invitedToo === true ? { invited_too: true } : {}),
+      }
+      const body: RemovePhone | undefined = Object.keys(fields).length === 0 ? undefined : fields
       const response = await request('DELETE', `/phones/${encodeURIComponent(id)}`, body)
       if (response === null) return { ok: false, problem: 'failed' }
       // Already gone is as good as removed.
@@ -180,6 +225,71 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
       return away === null ? { ok: false, problem: 'failed' } : { ok: true, away }
     },
 
+    async invitations() {
+      const response = await request('GET', '/invitations')
+      if (response === null) return null
+      // Off for this home (until the household may use them), or an older home.
+      if (response.status === 404) return { offered: false }
+      if (!response.ok) return null
+      const invitations = decodeInvitations(await json(response))
+      return invitations === null ? null : { offered: true, invitations }
+    },
+
+    async invite(make: MakeInvitation): Promise<InviteResult> {
+      // The PIN travels in the body, never in the address.
+      const response = await request('POST', '/invitations', make)
+      if (response === null) return { ok: false, problem: 'failed' }
+      if (response.ok) {
+        const made = decodeInvitationMade(await json(response))
+        return made === null ? { ok: false, problem: 'failed' } : { ok: true, made }
+      }
+      return refused(response, isInviteProblem, now)
+    },
+
+    async cancelInvitation(id) {
+      const response = await request('DELETE', `/invitations/${encodeURIComponent(id)}`)
+      if (response === null) return false
+      // Already gone is as good as cancelled.
+      if (response.ok || response.status === 404) return true
+      // Cancelled at once even when it could not be saved (the home tries again).
+      return response.status === 500 && (await errorCode(response)) === 'save_failed'
+    },
+
+    async letIn(id, number, pin): Promise<LetInAnswer> {
+      const body: LetInRequest = { number, pin }
+      const response = await request('POST', `/invitations/${encodeURIComponent(id)}/let-in`, body)
+      if (response === null) return { ok: false, problem: 'failed' }
+      if (response.ok) {
+        const result = decodeLetInResult(await json(response))
+        return result === null ? { ok: false, problem: 'failed' } : { ok: true, result }
+      }
+      return refused(response, isLetInProblem, now)
+    },
+
+    async refuseInvitation(id): Promise<RefuseResult> {
+      const response = await request('POST', `/invitations/${encodeURIComponent(id)}/refuse`)
+      if (response === null) return 'failed'
+      if (response.ok) return 'done'
+      const code = await errorCode(response)
+      // Refused at once even when it could not be saved (the home tries again).
+      if (response.status === 500 && code === 'save_failed') return 'done'
+      // Let in, refused, cancelled or ended meanwhile: nobody left to refuse.
+      if (response.status === 404 || response.status === 409) return 'gone'
+      return 'failed'
+    },
+
+    async notices() {
+      const response = await request('GET', '/notices')
+      if (response?.ok !== true) return null
+      return decodeNotices(await json(response))
+    },
+
+    async seeNotices(ids) {
+      const body: SeenNotices = ids === undefined ? {} : { ids: [...ids] }
+      const response = await request('POST', '/notices/seen', body)
+      return response?.ok === true
+    },
+
     subscribe(listener) {
       return source.onMessage((message) => {
         if (message.type === 'phones_changed') {
@@ -193,6 +303,7 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
             type: 'pairing_alert',
             kind: message.kind,
             ...(message.phone === undefined ? {} : { phone: message.phone }),
+            ...(message.invitation === undefined ? {} : { invitation: message.invitation }),
           })
         }
       })
@@ -206,10 +317,13 @@ export function createLivePhonesApi(source: PhonesEventSource, options: Options 
  * screen is closed at the home too, by a request that outlives the page.
  */
 export function startLivePhones(page: EventTarget = window): () => void {
-  const stop = connectPhones(createLivePhonesApi(liveClient()))
+  const home = createLivePhonesApi(liveClient())
+  const stop = connectPhones(home)
+  const stopInvitations = connectInvitations(home)
   page.addEventListener('pagehide', leavePhonesForGood)
   return () => {
     page.removeEventListener('pagehide', leavePhonesForGood)
+    stopInvitations()
     stop()
   }
 }

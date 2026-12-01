@@ -89,7 +89,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vesta_core::{Dashboard, HubConfig, Phone, PhoneRole, Timestamp};
+use vesta_core::{Dashboard, HubConfig, Inviter, Phone, PhoneRole, Timestamp};
 use vesta_drivers::Registry;
 use vesta_hub::JsonConfigStore;
 use vesta_hub::{AWAY_FILE, AwayChoice, NOTICES_FILE, read_away_choice};
@@ -327,6 +327,24 @@ fn dev_phone_list() -> MemoryLink {
             connected: false,
             invited_by: None,
             let_in_by: None,
+        },
+        // Joined by invitation from away, invited and let in from Sam's
+        // phone: "invited from" in the list, "Remove them too?" when Sam's
+        // phone is removed.
+        Phone {
+            id: "phone-robin".to_owned(),
+            name: "Robin's phone".to_owned(),
+            role: PhoneRole::Member,
+            added_at: days_ago(3),
+            expires_at: None,
+            last_seen_at: Some(days_ago(1)),
+            connected: false,
+            invited_by: Some(Inviter::Phone {
+                id: "phone-sam".to_owned(),
+            }),
+            let_in_by: Some(Inviter::Phone {
+                id: "phone-sam".to_owned(),
+            }),
         },
     ])
 }

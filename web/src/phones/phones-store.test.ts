@@ -32,6 +32,7 @@ import {
   changeAway as changeAwaySetting,
   loadAway,
   usePhonesStore,
+  type AddFlow,
 } from '@/phones/phones-store'
 
 const flow = () => usePhonesStore.getState().flow
@@ -55,6 +56,13 @@ function scripted(overrides: Partial<PhonesApi> = {}) {
     setPin: vi.fn(() => Promise.resolve({ ok: true as const })),
     away: vi.fn(() => Promise.resolve<UseAway | null>({ offered: true, on: true, doors_only_at_home: false })),
     changeAway: vi.fn(() => Promise.resolve({ ok: false as const, problem: 'failed' as const })),
+    invitations: vi.fn(() => Promise.resolve({ offered: false as const })),
+    invite: vi.fn(() => Promise.resolve({ ok: false as const, problem: 'failed' as const })),
+    cancelInvitation: vi.fn(() => Promise.resolve(true)),
+    letIn: vi.fn(() => Promise.resolve({ ok: false as const, problem: 'failed' as const })),
+    refuseInvitation: vi.fn(() => Promise.resolve('done' as const)),
+    notices: vi.fn(() => Promise.resolve([])),
+    seeNotices: vi.fn(() => Promise.resolve(true)),
     subscribe: (next) => {
       listener = next
       return () => {
@@ -172,6 +180,23 @@ describe('adding a phone', () => {
     expect(flow()).toMatchObject({ step: 'pin', mode: 'enter', grant: { role: 'member' } })
     send({ type: 'pairing_alert', kind: 'window_closed' })
     expect(flow()).toMatchObject({ step: 'pin' })
+  })
+
+  it('never takes an alert about invitations for the end of the code on screen', () => {
+    const { api, send } = scripted()
+    disconnect = connectPhones(api)
+    const code: AddFlow = {
+      step: 'code',
+      grant: { role: 'member' },
+      window: { role: 'member', qr: DEMO_CODES[0] ?? { size: 0, modules: '' }, rotates_at: '2026-01-10T12:00:30Z', closes_at: '2026-01-10T12:10:00Z' },
+    }
+    usePhonesStore.setState({ flow: code })
+    for (const kind of ['invitation_answered', 'invitation_let_in', 'notices_missed', 'invitations_lost'] as const) {
+      send({ type: 'pairing_alert', kind, invitation: { id: 'i', name: 'Sam' } })
+    }
+    expect(flow()).toBe(code)
+    send({ type: 'pairing_alert', kind: 'window_closed' })
+    expect(flow()).toEqual({ step: 'closed', grant: { role: 'member' } })
   })
 
   it('keeps the code while the home cannot be asked, and tries again', async () => {
@@ -364,6 +389,24 @@ describe('renaming and removing the phones of people who live here', () => {
     expect(usePhonesStore.getState().pinPrompt).toBeNull()
     expect(usePhonesStore.getState().phones.map((phone) => phone.id)).toEqual(['visitor'])
     expect(toasts.said).toContain('phones.removed')
+  })
+
+  it('removes the phones it invited too, asking the PIN once for all of them, and reads the list again', async () => {
+    const remove = vi.fn<PhonesApi['remove']>((_id, pin) =>
+      Promise.resolve(pin === '2468' ? { ok: true as const } : { ok: false as const, problem: 'pin_required' as const }),
+    )
+    const list = vi.fn(() => Promise.resolve([MEMBER]))
+    disconnect = connectPhones(scripted({ remove, list }).api)
+    // A guest's phone that invited someone who lives here: the PIN is needed after all.
+    expect(await removePhone(GUEST, true)).toBe('asking')
+    expect(remove).toHaveBeenLastCalledWith('visitor', undefined, true)
+    await submitPromptPin('2468')
+    expect(remove).toHaveBeenLastCalledWith('visitor', '2468', true)
+    expect(list).toHaveBeenCalled()
+
+    // Without "Remove them too?", nothing else is asked for.
+    await removePhone(MEMBER)
+    expect(remove).toHaveBeenLastCalledWith('kitchen', undefined)
   })
 
   it('renames with the PIN, and a guest without it', async () => {

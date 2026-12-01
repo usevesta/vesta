@@ -21,6 +21,7 @@ import { captureLiveScene, removeLiveScene, startLiveScenes, useSceneStore } fro
 import { startLiveSetup } from '@/live/setup'
 import { startLiveThings } from '@/live/things'
 import { useConnectionStore } from '@/lib/ws/connection-store'
+import { NoticesBanner } from '@/phones/NoticesBanner'
 import { platform } from '@/platform'
 import type { SceneEditing } from '@/scenes/scenes'
 import { FinishedHint, FirstRun } from '@/setup/FirstRun'
@@ -145,6 +146,7 @@ export function LiveApp({ onTrySample, wallPanel = true, homeName, headerExtra, 
           <>
             {connection}
             {wallPanel && <FinishedHint />}
+            <NoticesBanner />
           </>
         }
       />

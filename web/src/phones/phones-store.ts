@@ -55,7 +55,8 @@ export type AddFlow =
 
 /** Renaming or removing a phone of someone who lives here, or switching away from home, waiting for the settings PIN. */
 export type PinAction =
-  | { readonly kind: 'remove'; readonly phone: Phone }
+  /** `invitedToo`: also the phones it invited or let in ("Remove them too?"). */
+  | { readonly kind: 'remove'; readonly phone: Phone; readonly invitedToo?: boolean }
   | { readonly kind: 'rename'; readonly phone: Phone; readonly name: string }
   | { readonly kind: 'away'; readonly change: Readonly<Omit<UseAwayChange, 'pin'>> }
 
@@ -228,7 +229,7 @@ async function perform(
   if (api === null) return null
   switch (action.kind) {
     case 'remove':
-      return api.remove(action.phone.id, pin)
+      return action.invitedToo === true ? api.remove(action.phone.id, pin, true) : api.remove(action.phone.id, pin)
     case 'rename':
       return api.rename(action.phone.id, action.name, pin)
     case 'away':
@@ -242,6 +243,8 @@ function performed(action: PinAction, result: RenameResult | RemoveResult | UseA
     usePhonesStore.setState({ away: result.away })
   } else if (action.kind === 'remove') {
     usePhonesStore.setState((state) => ({ phones: state.phones.filter((phone) => phone.id !== action.phone.id) }))
+    // The others went with it: the home says which.
+    if (action.invitedToo === true) void loadPhones()
   } else if ('phone' in result) {
     replacePhone(result.phone)
   }
@@ -284,9 +287,13 @@ export function renamePhone(phone: Phone, name: string): Promise<ChangeOutcome> 
   return change({ kind: 'rename', phone, name: name.trim() })
 }
 
-/** Remove a phone; immediate. Anyone who is not a guest takes the settings PIN. */
-export function removePhone(phone: Phone): Promise<ChangeOutcome> {
-  return change({ kind: 'remove', phone })
+/**
+ * Remove a phone; immediate. Anyone who is not a guest takes the settings
+ * PIN. `invitedToo`: also every phone it invited or let in, and then the
+ * PIN is needed if any of them is not a guest.
+ */
+export function removePhone(phone: Phone, invitedToo = false): Promise<ChangeOutcome> {
+  return change(invitedToo ? { kind: 'remove', phone, invitedToo } : { kind: 'remove', phone })
 }
 
 function toastOutcome(action: PinAction, done: boolean): void {
@@ -750,6 +757,8 @@ function onEvent(event: PhonesEvent): void {
     setFlow({ step: 'reused', phone: event.phone ?? (flow?.step === 'added' ? flow.phone : null) })
     return
   }
+  // Invitations and notices are `invitations-store.ts`'s; only the code's own end is left.
+  if (event.kind !== 'window_closed') return
   if (flow?.step === 'code') {
     stopRotation()
     windowOpen = false

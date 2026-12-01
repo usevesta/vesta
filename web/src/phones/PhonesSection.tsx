@@ -12,7 +12,12 @@ import { Input } from '@/components/ui/input'
 import type { IconName } from '@/lib/icons'
 import { useNow } from '@/lib/use-now'
 import { formatDay, formatWhen } from '@/phones/format'
-import { MAX_PHONE_NAME_CHARS, roleWording, seenWording } from '@/phones/logic'
+import { Switch } from '@/components/ui/switch'
+import { InvitationsList, InviteChoice } from '@/phones/Invitations'
+import { loadInvitations } from '@/phones/invitations-store'
+import { NoticesList } from '@/phones/NoticesBanner'
+import { invitedThrough, MAX_PHONE_NAME_CHARS, roleWording, seenWording } from '@/phones/logic'
+import { useInviterName } from '@/phones/use-inviter-name'
 import { AwaySwitches } from '@/phones/AwaySwitches'
 import { loadPhones, openAddFlow, removePhone, renamePhone, usePhonesStore } from '@/phones/phones-store'
 
@@ -50,6 +55,53 @@ function useSeenText(): (phone: Phone, now: Date) => string {
         return t(`phones.seen.${wording.key}`)
     }
   }
+}
+
+/** "Remove Alex's phone?", and "Remove them too?" when it invited others. */
+function RemoveDialog({ phone, onClose }: { phone: Phone | null; onClose: () => void }) {
+  const { t } = useTranslation()
+  const switchId = useId()
+  const phones = usePhonesStore((state) => state.phones)
+  const [alsoInvited, setAlsoInvited] = useState(false)
+  const invited = phone === null ? [] : invitedThrough(phone, phones)
+
+  return (
+    <ConfirmDialog
+      open={phone !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          setAlsoInvited(false)
+          onClose()
+        }
+      }}
+      title={t('phones.removeTitle', { name: phone?.name ?? '' })}
+      description={t('phones.removeBody')}
+      confirmLabel={t('phones.remove')}
+      confirmVariant="destructive"
+      icon="remove"
+      onConfirm={() => {
+        if (phone === null) return undefined
+        const { name } = phone
+        // Someone who lives here: the PIN prompt opens once this closes, and reports itself.
+        return removePhone(phone, invited.length > 0 && alsoInvited).then((outcome) => {
+          if (outcome === 'done') toast.success(t('phones.removed', { name }))
+          else if (outcome === 'failed') toast.error(t('phones.removeFailed', { name }))
+        })
+      }}
+    >
+      {phone !== null && invited.length > 0 && (
+        <label
+          htmlFor={switchId}
+          className="flex min-h-16 cursor-pointer items-center gap-4 rounded-xl border border-border p-4 text-left"
+        >
+          <span className="flex-1 text-base font-medium text-pretty">
+            {t('phones.removeInvited', { phone: phone.name, count: invited.length })}
+          </span>
+          <Switch id={switchId} size="lg" checked={alsoInvited} onCheckedChange={setAlsoInvited} />
+        </label>
+      )}
+    </ConfirmDialog>
+  )
 }
 
 function RenameDialog({ phone, onClose }: { phone: Phone; onClose: () => void }) {
@@ -121,11 +173,13 @@ export function PhonesSection() {
   const now = useNow('minute')
   const roleText = useRoleText()
   const seenText = useSeenText()
+  const inviterName = useInviterName()
   const [renaming, setRenaming] = useState<Phone | null>(null)
   const [removing, setRemoving] = useState<Phone | null>(null)
 
   useEffect(() => {
     void loadPhones()
+    void loadInvitations()
   }, [])
 
   return (
@@ -144,6 +198,8 @@ export function PhonesSection() {
         <Icon name="add" className="size-6" />
         {t('phones.add')}
       </Button>
+      <InviteChoice />
+      <InvitationsList />
 
       {status === 'failed' && (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-border p-6 text-center">
@@ -190,6 +246,13 @@ export function PhonesSection() {
               <div className="flex min-w-0 flex-1 flex-col">
                 <span className="text-lg leading-snug font-medium break-words">{phone.name}</span>
                 <span className="text-sm text-pretty text-muted-foreground">{roleText(phone, now)}</span>
+                {phone.invited_by !== undefined && (
+                  <span className="text-sm text-pretty text-muted-foreground">
+                    {t('phones.invitedFrom', {
+                      phone: inviterName(phone.invited_by) ?? t('phones.notices.removedPhone'),
+                    })}
+                  </span>
+                )}
                 <span className="text-sm text-muted-foreground">{seenText(phone, now)}</span>
               </div>
               <Button
@@ -229,26 +292,13 @@ export function PhonesSection() {
         />
       )}
 
-      <ConfirmDialog
-        open={removing !== null}
-        onOpenChange={(open) => {
-          if (!open) setRemoving(null)
-        }}
-        title={t('phones.removeTitle', { name: removing?.name ?? '' })}
-        description={t('phones.removeBody')}
-        confirmLabel={t('phones.remove')}
-        confirmVariant="destructive"
-        icon="remove"
-        onConfirm={() => {
-          if (removing === null) return undefined
-          const { name } = removing
-          // Someone who lives here: the PIN prompt opens once this closes, and reports itself.
-          return removePhone(removing).then((outcome) => {
-            if (outcome === 'done') toast.success(t('phones.removed', { name }))
-            else if (outcome === 'failed') toast.error(t('phones.removeFailed', { name }))
-          })
+      <RemoveDialog
+        phone={removing}
+        onClose={() => {
+          setRemoving(null)
         }}
       />
+      <NoticesList />
       <AwaySwitches />
     </section>
   )

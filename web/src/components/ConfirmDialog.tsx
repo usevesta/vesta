@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BusyIcon } from '@/components/BusyIcon'
@@ -28,6 +29,8 @@ export interface ConfirmDialogProps {
   /** `destructive` for removing things. */
   confirmVariant?: 'default' | 'destructive'
   icon?: IconName
+  /** More to choose before confirming, under the description. */
+  children?: ReactNode
   /**
    * Runs only when the person confirms. Cancel is focused by default. When
    * it returns a promise (a command on its way), the dialog stays open with
@@ -46,6 +49,7 @@ export function ConfirmDialog({
   cancelLabel,
   confirmVariant = 'default',
   icon,
+  children,
   onConfirm,
 }: ConfirmDialogProps) {
   const { t } = useTranslation()
@@ -80,6 +84,7 @@ export function ConfirmDialog({
           <AlertDialogTitle className="text-2xl">{title}</AlertDialogTitle>
           <AlertDialogDescription className="text-base">{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {children}
         <AlertDialogFooter className="-mx-6 -mb-6 p-6">
           <AlertDialogCancel className="h-auto min-h-14 flex-1 text-lg" disabled={confirm.busy}>
             {cancelLabel ?? t('common.cancel')}

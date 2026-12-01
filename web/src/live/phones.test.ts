@@ -265,6 +265,42 @@ describe('phones of the real home', () => {
     for (const call of calls) expect(call.url).not.toContain('2468')
   })
 
+  it('invites with the PIN in the body, and says what cancelling and refusing really did', async () => {
+    const made = {
+      invitation: {
+        id: 'inv-1',
+        name: 'Sam',
+        role: 'member',
+        by: { by: 'panel' },
+        made_at: '2026-01-10T12:00:00Z',
+        ends_at: '2026-01-11T12:00:00Z',
+        state: { state: 'open' },
+      },
+      link: 'https://example.com/p#secret',
+    }
+    const invited = home(json(made, 201))
+    expect(await invited.api.invite({ name: 'Sam', role: 'member', pin: '2468' })).toEqual({ ok: true, made })
+    expect(invited.calls[0]).toMatchObject({ method: 'POST', body: { name: 'Sam', role: 'member', pin: '2468' } })
+    expect(invited.calls[0]?.url).not.toContain('2468')
+
+    expect(await home(json({ error: 'too_many_invitations' }, 409)).api.invite({ name: 'Sam', role: 'member' })).toEqual({
+      ok: false,
+      problem: 'too_many_invitations',
+    })
+    // Off for this home: not offered, rather than "could not ask".
+    expect(await home(json({ error: 'invitations_off' }, 404)).api.invitations()).toEqual({ offered: false })
+
+    // Cancelled even when the home could not save it; gone already counts.
+    expect(await home(json({ error: 'save_failed' }, 500)).api.cancelInvitation('inv-1')).toBe(true)
+    expect(await home(json({ error: 'unknown_invitation' }, 404)).api.cancelInvitation('inv-1')).toBe(true)
+    expect(await home(json({ error: 'unavailable' }, 503)).api.cancelInvitation('inv-1')).toBe(false)
+
+    expect(await home(empty(204)).api.refuseInvitation('inv-1')).toBe('done')
+    expect(await home(json({ error: 'invitation_decided' }, 409)).api.refuseInvitation('inv-1')).toBe('gone')
+    expect(await home(json({ error: 'unknown_invitation' }, 404)).api.refuseInvitation('inv-1')).toBe('gone')
+    expect(await home(new Error('offline')).api.refuseInvitation('inv-1')).toBe('failed')
+  })
+
   it('reads the switches strictly', () => {
     expect(decodeUseAway({ offered: true, on: false, doors_only_at_home: true })).toEqual({
       offered: true,

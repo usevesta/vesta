@@ -17,6 +17,7 @@ import type {
   UseAwayResult,
 } from '@/phones/api'
 import { PIN_MAX_DIGITS, PIN_MIN_DIGITS } from '@/phones/logic'
+import { connectInvitations } from '@/phones/invitations-store'
 import { connectPhones } from '@/phones/phones-store'
 
 /**
@@ -329,6 +330,15 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
       return Promise.resolve({ ok: true, away })
     },
 
+    // The sample home does not offer invitations: there is nobody away to invite.
+    invitations: () => Promise.resolve({ offered: false }),
+    invite: () => Promise.resolve({ ok: false, problem: 'invitations_off' }),
+    cancelInvitation: () => Promise.resolve(true),
+    letIn: () => Promise.resolve({ ok: false, problem: 'unknown_invitation' }),
+    refuseInvitation: () => Promise.resolve('gone' as const),
+    notices: () => Promise.resolve([]),
+    seeNotices: () => Promise.resolve(true),
+
     subscribe(listener) {
       listeners.add(listener)
       return () => {
@@ -340,5 +350,11 @@ export function createDemoPhonesApi(options: DemoPhonesOptions = {}): PhonesApi 
 
 /** Use the sample home for the "Phones" settings. Returns a stop function. */
 export function startDemoPhones(): () => void {
-  return connectPhones(createDemoPhonesApi())
+  const home = createDemoPhonesApi()
+  const stop = connectPhones(home)
+  const stopInvitations = connectInvitations(home)
+  return () => {
+    stopInvitations()
+    stop()
+  }
 }
