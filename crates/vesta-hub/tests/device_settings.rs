@@ -7,6 +7,8 @@
 // Integration-test crate: helpers outside #[test] fns may panic too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -34,6 +36,8 @@ use vesta_core::{
 use vesta_hub::{
     ApiAuth, ConfigStore, Hub, HubOptions, JsonConfigStore, Registry, StateStorage, bind_loopback,
 };
+
+use common::shows_pin;
 
 const SECRETS: [&str; 3] = ["SECRET-key-one", "SECRET-key-two", "SECRET-wrong-key"];
 const PIN: &str = "2468";
@@ -413,11 +417,16 @@ impl Home {
                 kept.push_str(&fs::read_to_string(file.unwrap().path()).unwrap_or_default());
             }
         }
-        for secret in SECRETS.iter().chain(&[PIN]) {
+        for secret in SECRETS {
             assert!(!self.seen.contains(secret), "{secret} reached a client");
             assert!(!logged.contains(secret), "{secret} was logged");
             assert!(!kept.contains(secret), "{secret} is in a device's state");
         }
+        // The PIN as a value of its own: its four digits also turn up inside
+        // times, ports and ids (`common::shows_pin`).
+        assert!(!shows_pin(&self.seen, PIN), "the PIN reached a client");
+        assert!(!shows_pin(&logged, PIN), "the PIN was logged");
+        assert!(!shows_pin(&kept, PIN), "the PIN is in a device's state");
     }
 }
 

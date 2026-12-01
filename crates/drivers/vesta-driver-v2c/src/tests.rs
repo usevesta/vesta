@@ -922,6 +922,13 @@ impl CloudState {
             None => tokio::time::Instant::now(),
         }
     }
+
+    /// Shows `changes` in `reported` `after` from now on this state's
+    /// clock: hours saved elsewhere (in V2C's app) that the copy shows late.
+    pub(crate) fn show_later(&self, changes: Vec<(String, Value)>, after: Duration) {
+        let at = self.now() + after;
+        self.pending.lock().unwrap().push((at, changes));
+    }
 }
 
 pub(crate) struct CloudMock {

@@ -668,6 +668,8 @@ fn watching(every_s: u64, times: u32) -> Options {
     }
 }
 
+/// On a test clock: on the machine's own, a read or a wake-up about 50 ms
+/// late moved the change to another read (`check_on_test_clock`).
 #[tokio::test]
 async fn the_watch_says_when_the_hours_changed_and_after_how_long() {
     let setup = setup(timers(night(0), unset(1))).await;
@@ -677,14 +679,13 @@ async fn the_watch_says_when_the_hours_changed_and_after_how_long() {
     let person = Person::default().then(
         Some(""),
         Some(Box::new(move || {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let mut reported = state.reported.lock().unwrap();
-                reported["hourend_00"] = json!(7);
-            });
+            state.show_later(
+                vec![("hourend_00".to_owned(), json!(7))],
+                Duration::from_millis(250),
+            );
         })),
     );
-    let ran = check(&setup, watching(10, 6), person).await;
+    let ran = check_on_test_clock(&setup, watching(10, 6), person).await;
     assert_eq!(ran.report.outcome, Outcome::Done);
     ran.assert_says("Watching: 6 reads of the cloud's copy, one every 10 s (up to 50 s). That spends 6 of today's calls");
     ran.assert_says("after you pressed Enter (read 4 of 6): the cloud's copy shows new hours.");
@@ -821,11 +822,16 @@ async fn experiment_with(setup: &Setup, wait_s: u64, person: Person) -> Ran {
     check(setup, experiment(wait_s), person).await
 }
 
-/// [`experiment_with`] on a [`TestClock`] that the cloud's copy lags by
-/// too (`lag_ms`): when each read happens and what it shows depend on the
-/// tool's plan and the lag alone, not on how quickly this machine answers
-/// a request or wakes the tool.
+/// [`experiment_with`] on a [`TestClock`] (see [`check_on_test_clock`]).
 async fn experiment_on_test_clock(setup: &Setup, wait_s: u64, person: Person) -> Ran {
+    check_on_test_clock(setup, experiment(wait_s), person).await
+}
+
+/// [`check`] on a [`TestClock`] that the cloud's copy runs on too (its
+/// `lag_ms`, `CloudState::show_later`): when each read happens and what it
+/// shows depend on the tool's plan and the copy's delay alone, not on how
+/// quickly this machine answers a request or wakes the tool.
+async fn check_on_test_clock(setup: &Setup, options: Options, person: Person) -> Ran {
     let clock = TestClock::new();
     *setup.cloud.state.clock.lock().unwrap() = Some(clock);
     let timing = Timing {
@@ -836,7 +842,7 @@ async fn experiment_on_test_clock(setup: &Setup, wait_s: u64, person: Person) ->
         setup,
         &setup.config,
         &setup.cloud.base(),
-        experiment(wait_s),
+        options,
         person,
         Stop::new(),
         timing,

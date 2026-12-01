@@ -716,9 +716,10 @@ async fn what_an_invitation_may_be() {
     };
     assert_eq!(joined.home.expires_at, Some(until));
 
-    // At most four open.
+    // At most four waiting. The guest's, let in, no longer counts: it is
+    // spent, and nobody could cancel it to make room.
     let mut open = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         open.push(home.invite(PhoneRole::Member).await);
     }
     assert_eq!(
@@ -743,7 +744,7 @@ async fn what_an_invitation_may_be() {
         .into_iter()
         .filter(|event| matches!(event, InvitationEvent::Cancelled { .. }))
         .count();
-    assert_eq!(cancelled, 3);
+    assert_eq!(cancelled, 4);
     assert!(home.host.invitations().is_empty());
     for made in &open {
         eventually("every door closes", async || {
