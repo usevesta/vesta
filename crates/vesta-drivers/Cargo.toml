@@ -17,6 +17,11 @@ v2c = ["dep:vesta-driver-v2c"]
 tuya = ["dep:vesta-driver-tuya"]
 # Shelly devices, Gen2 and later (local RPC API), found on the home network.
 shelly = ["dep:vesta-driver-shelly"]
+# Matter devices, any brand (the Hub as a Matter controller). Registered only
+# with the home's controller (`Registry::register_matter`), which the apps do
+# not start yet: no build a household uses can add a Matter device before
+# the attestation check (`matter.md`, steps 2 and 3).
+matter = ["dep:vesta-driver-matter"]
 
 [dependencies]
 serde_json.workspace = true
@@ -29,6 +34,7 @@ vesta-driver-sim = { workspace = true, optional = true }
 vesta-driver-v2c = { workspace = true, optional = true }
 vesta-driver-tuya = { workspace = true, optional = true }
 vesta-driver-shelly = { workspace = true, optional = true }
+vesta-driver-matter = { path = "../drivers/vesta-driver-matter", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
