@@ -7,7 +7,7 @@
 // a secret, one or two addresses), random bytes from a fixed seed and
 // documentation addresses (192.0.2.0/24, 2001:db8::/32). Never a real home.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import java.nio.ByteBuffer
 import java.util.Base64

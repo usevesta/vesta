@@ -1,4 +1,4 @@
-//! The VESTA app (`com.usevesta.app`).
+//! The VESTA app (`org.usevesta.app`).
 //!
 //! - With `--features hub` (wall tablet, desktop panel) it runs the Hub
 //!   in-process and shows the wall panel served by it (see [`hub`]). On

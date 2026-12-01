@@ -8,7 +8,7 @@
 // host again included (`vesta-link`, `payload.rs`); here it only has to
 // look like one.
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import android.content.ComponentName
 import android.content.Context
@@ -25,7 +25,7 @@ object PairingLinks {
     const val PATH = "/p"
 
     /** `AndroidManifest.xml`: the activity alias that carries the link filter. */
-    private const val ALIAS = "com.usevesta.phone.PairingLink"
+    private const val ALIAS = "org.usevesta.phone.PairingLink"
 
     /**
      * Makes sure Android hands this app the links (the alias is enabled in

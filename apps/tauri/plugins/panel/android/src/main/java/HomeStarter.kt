@@ -16,7 +16,7 @@
 // so a tablet starts the home only once it is one; Android keeps the
 // setting across restarts and updates.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.content.BroadcastReceiver
 import android.content.ComponentName

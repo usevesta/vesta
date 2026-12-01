@@ -8,7 +8,7 @@
 // Only the wall tablet's build (`--features hub`) has these functions; the
 // phone's build never starts the service, so never loads this.
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.content.Context
 

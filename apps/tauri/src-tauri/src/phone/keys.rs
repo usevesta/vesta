@@ -148,7 +148,7 @@ mod android {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod keychain {
     //! The keychain, as generic passwords (service
-    //! `com.usevesta.app.home-key`, account: the home's public key).
+    //! `org.usevesta.app.home-key`, account: the home's public key).
     //!
     //! - macOS: the login keychain, the legacy file keychain, which an
     //!   unsigned or ad-hoc signed debug build can use; macOS ties each item
@@ -186,7 +186,7 @@ mod keychain {
     impl Default for Keychain {
         fn default() -> Self {
             Self {
-                service: "com.usevesta.app.home-key".to_owned(),
+                service: "org.usevesta.app.home-key".to_owned(),
             }
         }
     }
@@ -291,7 +291,7 @@ mod keychain {
         #[test]
         #[ignore = "touches the login keychain; run by hand on a Mac"]
         fn keychain_keeps_one_key_per_home() {
-            let store = Keychain::with_service("com.usevesta.app.test-home-key");
+            let store = Keychain::with_service("org.usevesta.app.test-home-key");
             let home = SecretKey::from_bytes(&[3; 32]).public();
             let other = SecretKey::from_bytes(&[4; 32]).public();
             let key = SecretKey::from_bytes(&[9; 32]);
