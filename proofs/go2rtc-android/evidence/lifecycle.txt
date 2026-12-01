@@ -1,0 +1,17 @@
+== service
+   at 19:06:31: the app 4020, go2rtc 4121, sleeps 0
+Success
+   at 19:06:35: the app 4623, go2rtc 4697, sleeps 0
+   on screen: topResumedActivity=ActivityRecord{f2be6fd u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity t14}
+   the home's service: ServiceRecord{cb7a2a6 u0 com.usevesta.app/com.usevesta.panel.HomeService c:com.usevesta.app}
+== kill
+   at 19:06:41: the app 4623, go2rtc 4697, sleeps 0
+   at 19:07:06: the app 4623, go2rtc 4736, sleeps 0
+== phantoms
+   at 19:07:11: the app 4623, go2rtc 4736, sleeps 0
+   at 19:07:51: the app 4623, go2rtc 4736, sleeps 40
+   Android's log about phantom processes:
+12-01 19:06:34.306 I/ActivityManager(  568): Process PhantomProcessRecord {3624aa2 4121:4020:libgo2rtc.so/u0a207} died
+== stop
+   at 19:11:46: the app 4623, go2rtc 5115, sleeps 0
+   at 19:11:51: the app , go2rtc , sleeps 0

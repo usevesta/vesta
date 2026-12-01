@@ -46,3 +46,5 @@ local.properties
 # Claude Code: agent worktrees and personal settings
 .claude/worktrees/
 .claude/settings.local.json
+# PROOF, NOT FOR MERGING: go2rtc put here by proofs/go2rtc-android/fetch-go2rtc.sh
+apps/tauri/plugins/panel/android/src/main/jniLibs/

@@ -21,6 +21,9 @@ path = "src/main.rs"
 default = []
 # Run the Hub in-process (wall tablet, desktop panel), with the home's link
 # to its phones, announced on the home network. Never on iOS.
+# PROOF, NOT FOR MERGING: go2rtc started inside the Android app
+# (proofs/go2rtc-android).
+go2rtc-spike = ["hub"]
 hub = ["dep:jni", "dep:ndk-context", "dep:vesta-drivers", "dep:vesta-hub", "vesta-drivers/shelly", "vesta-drivers/sim", "vesta-drivers/tuya", "vesta-drivers/v2c", "vesta-link/hub", "vesta-link/mdns"]
 
 [build-dependencies]

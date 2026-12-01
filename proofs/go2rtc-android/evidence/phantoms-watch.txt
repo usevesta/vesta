@@ -1,0 +1,19 @@
+19:09:13 known phantoms 0, sleeps alive 40, go2rtc 4736
+19:09:33 known phantoms 0, sleeps alive 40, go2rtc 4736
+19:09:53 known phantoms 0, sleeps alive 40, go2rtc 4736
+19:10:13 known phantoms 32, sleeps alive 32, go2rtc 5115
+12-01 19:10:06.539 I/ActivityManager(  568): Killing PhantomProcessRecord {7981647 4763:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.539 I/ActivityManager(  568): Killing PhantomProcessRecord {4754e74 4764:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.540 I/ActivityManager(  568): Killing PhantomProcessRecord {591ef9d 4765:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.541 I/ActivityManager(  568): Killing PhantomProcessRecord {6930c12 4766:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.541 I/ActivityManager(  568): Killing PhantomProcessRecord {235cfe3 4767:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.542 I/ActivityManager(  568): Killing PhantomProcessRecord {2d2dde0 4768:4623:sleep/u0a207}: Trimming phantom processes
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {b07ce61 4761:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {33a9d86 4762:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {3181dc8 4736:4623:libgo2rtc.so/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {4754e74 4764:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {6930c12 4766:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {591ef9d 4765:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {7981647 4763:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {235cfe3 4767:4623:sleep/u0a207} died
+12-01 19:10:06.543 I/ActivityManager(  568): Process PhantomProcessRecord {2d2dde0 4768:4623:sleep/u0a207} died
