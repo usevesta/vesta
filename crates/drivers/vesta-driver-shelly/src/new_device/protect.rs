@@ -4,15 +4,19 @@
 //!
 //! The entry was saved first with a password the home made, marked
 //! "protection pending". Then, on the home network:
-//! - a device set up again takes its old entry's place;
-//! - immediately before, it must still have no password: someone else's
-//!   means its entry is removed;
-//! - `Shelly.SetAuth` gives it the password's `ha1` (the password itself
-//!   never leaves the home), and one request with the password proves it;
+//! - immediately before, it must still be the device seen and have no
+//!   password, or already the home's (a run before this one got that far);
+//!   anyone else's means its entry is removed;
+//! - its entry must still be there as saved: the household may have taken
+//!   it out meanwhile, and then nothing is sent;
+//! - `Shelly.SetAuth` gives it the password's `ha1`, and one request with
+//!   the password proves it (refused without, answered with). The password
+//!   itself is never sent; `ha1` is as good as it for the device, and goes
+//!   over the home network in the clear to a device without HTTPS;
 //! - its access point and its RPC over Bluetooth are switched off and read
 //!   back;
-//! - it is checked again as it left the factory, now with its password:
-//!   anything changed on the way removes its entry;
+//! - it is checked again as it left the factory, its cloud still off, now
+//!   with its password: anything changed on the way removes its entry;
 //! - the mark is cleared.
 //!
 //! When the device cannot be reached, nothing is undone: the entry keeps
@@ -28,9 +32,9 @@ use zeroize::Zeroizing;
 
 use super::near::{self, Found};
 use super::setup::Setup;
-use crate::config::{Address, Password, Route, ShellyConfig};
+use crate::config::{Address, Route, ShellyConfig};
 use crate::digest;
-use crate::discovery::{self, DeviceInfo};
+use crate::discovery::DeviceInfo;
 use crate::http::Http;
 use crate::rpc::Failure;
 
@@ -42,8 +46,6 @@ pub struct Protect {
     pub(crate) config: ShellyConfig,
     /// The id it gave over the radio.
     pub(crate) shelly_id: String,
-    /// The home's earlier entry for the same device, whose place it takes.
-    pub(crate) replaces: Option<DeviceId>,
     pub(crate) request: Duration,
 }
 
@@ -68,13 +70,8 @@ pub(crate) enum Protected {
 #[async_trait]
 impl AfterSaving for Protect {
     async fn run(self: Box<Self>, home: Arc<dyn SavedDevices>) {
-        let mut entry = self.entry.clone();
-        if let Some(old) = &self.replaces
-            && home.adopt(old, &entry).await.is_ok()
-        {
-            entry = old.clone();
-        }
-        match protect(&self).await {
+        let entry = self.entry.clone();
+        match protect(&self, home.as_ref()).await {
             Protected::Done => {
                 let mut config = self.config.clone();
                 config.protection_pending = false;
@@ -108,7 +105,7 @@ fn route_of(config: &ShellyConfig) -> Option<Route> {
     })
 }
 
-async fn protect(work: &Protect) -> Protected {
+async fn protect(work: &Protect, home: &dyn SavedDevices) -> Protected {
     let Some(route) = route_of(&work.config) else {
         return Protected::NotYet;
     };
@@ -122,25 +119,32 @@ async fn protect(work: &Protect) -> Protected {
     ) else {
         return Protected::NotYet;
     };
-    // Immediately before: still the device seen, still with no password.
-    match open.call_setup(&route, &Setup::GetDeviceInfo).await {
-        Ok(answer) => {
-            let Ok(info) = serde_json::from_value::<DeviceInfo>(answer.result) else {
-                return Protected::NotYet;
-            };
-            if info.id != work.shelly_id {
-                return Protected::NotYet;
-            }
-            if info.auth_en {
-                return Protected::Taken;
-            }
-        }
+    // Immediately before: still the device seen, and its password none or
+    // already the home's.
+    let has_password = match open.call_setup(&route, &Setup::GetDeviceInfo).await {
+        Ok(answer) => match serde_json::from_value::<DeviceInfo>(answer.result) {
+            Ok(info) if info.id == work.shelly_id => info.auth_en,
+            _ => return Protected::NotYet,
+        },
         Err(_) => return Protected::NotYet,
+    };
+    if has_password {
+        return match authed.call_setup(&route, &Setup::GetStatus).await {
+            // Ours, from a run before this one.
+            Ok(_) => close_and_check(&authed, &route).await,
+            Err(Failure::WrongPassword | Failure::NeedsPassword) => Protected::Taken,
+            Err(_) => Protected::NotYet,
+        };
+    }
+    // Nothing that cannot be taken back is sent for an entry the household
+    // took out (or changed) meanwhile.
+    if !home.still_there(&work.entry).await {
+        return Protected::NotYet;
     }
     let ha1 = Zeroizing::new(digest::ha1(
         digest::USER,
         &work.shelly_id,
-        expose(&password),
+        password.expose(),
     ));
     let set = Setup::SetAuth {
         realm: &work.shelly_id,
@@ -158,21 +162,23 @@ async fn protect(work: &Protect) -> Protected {
     if !refused || authed.call_setup(&route, &Setup::GetStatus).await.is_err() {
         return Protected::NotYet;
     }
-    // Its access point and its RPC over Bluetooth off, and read back.
+    close_and_check(&authed, &route).await
+}
+
+/// With its password set: its access point and its RPC over Bluetooth off
+/// and read back, then the factory check again.
+async fn close_and_check(authed: &Http, route: &Route) -> Protected {
     for setup in [Setup::ApOff, Setup::BleRpcOff] {
-        if authed.call_setup(&route, &setup).await.is_err() {
+        if authed.call_setup(route, &setup).await.is_err() {
             return Protected::NotYet;
         }
     }
-    let read = |setup: Setup<'static>| {
-        let (authed, route) = (&authed, &route);
-        async move {
-            authed
-                .call_setup(route, &setup)
-                .await
-                .ok()
-                .map(|answer| answer.result)
-        }
+    let read = |setup: Setup<'static>| async move {
+        authed
+            .call_setup(route, &setup)
+            .await
+            .ok()
+            .map(|answer| answer.result)
     };
     let closed = read(Setup::WifiGetConfig)
         .await
@@ -188,6 +194,10 @@ async fn protect(work: &Protect) -> Protected {
     let Some(config) = read(Setup::GetConfig).await else {
         return Protected::NotYet;
     };
+    // Its cloud stayed off since it joined.
+    if config.pointer("/cloud/enable").and_then(Value::as_bool) != Some(false) {
+        return Protected::Changed;
+    }
     let matter = config.get("matter").is_some();
     let mut found = Found {
         config,
@@ -207,33 +217,14 @@ async fn protect(work: &Protect) -> Protected {
         *slot = value;
     }
     if matter {
-        found.matter = read(Setup::MatterGetStatus).await;
+        let Some(status) = read(Setup::MatterGetStatus).await else {
+            return Protected::NotYet;
+        };
+        found.matter = Some(status);
     }
     if near::changed_from_factory(&found).is_empty() {
         Protected::Done
     } else {
         Protected::Changed
     }
-}
-
-fn expose(password: &Password) -> &str {
-    password.expose()
-}
-
-/// Whether the device of an entry already in the home still answers to
-/// the home's password at its address: then it was not reset, and a new
-/// device claiming its id is not it.
-pub(crate) async fn still_answers(config: &ShellyConfig, request: Duration) -> bool {
-    let (Some(route), Some(password)) = (route_of(config), config.password.clone()) else {
-        return false;
-    };
-    let Ok(http) = Http::new(request, Some(password), crate::source_name()) else {
-        return false;
-    };
-    let Ok(info) = discovery::identify(&http, &route).await else {
-        return false;
-    };
-    info.auth_en
-        && config.device_id.as_deref() == Some(info.id.as_str())
-        && http.call_setup(&route, &Setup::GetStatus).await.is_ok()
 }

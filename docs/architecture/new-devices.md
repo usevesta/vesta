@@ -549,17 +549,24 @@ It is **not offered**: no provider list has it. It hands over the entry the way 
 - **Still not checked from "As it left the factory":** its cloud server, its Bluetooth settings and an installed certificate. Their factory values come from the probe first.
 
 ### Shelly's protection as built (step 4b)
-- **The seam.** `AfterSaving::run` is given a `SavedDevices` by the Hub. It can change the driver settings of, remove, or adopt (an entry of the same driver takes another's settings, and that one goes) the entries its flow added, and the ones those adopted. Nothing else. The runtime's `replace_driver_config` is the same build, save, swap as "change settings", so the name, room, parts and screens stay.
+- **The seam.** `AfterSaving::run` is given a `SavedDevices` by the Hub. It can change the driver settings of, or remove, the entries its flow added, and only while each is as the work last left it. One the household took out, edited, or whose id went to another device is refused, and `still_there` lets the work ask before anything that cannot be taken back. The runtime's `replace_driver_config` is the same build, save, swap as "change settings", so the name, room, parts and screens stay.
 - **Saved first** with a password the home makes, marked `protection_pending`.
 - **The work after saving** does steps 12 to 14:
-  - `SetAuth` (`ha1` only), proven;
+  - nothing is sent when the entry was taken out meanwhile;
+  - a device already holding the home's password (a run before got that far) goes on, and counts as nobody else's;
+  - `SetAuth` (`ha1` only, in the clear to a device without HTTPS), proven;
   - access point and Bluetooth RPC off and read back;
-  - the factory check again, with its password;
+  - the factory check again, with its password, its cloud still off;
   - the mark cleared.
 
   Someone else's password, or a change found, removes the entry. Not reached: the mark stays.
-- **`replaces`**: an entry with the same Shelly id is replaced only if its device no longer answers to the home's password. That is checked before the Wi-Fi password is sent, so a pretend device claiming an id of the home's is "already set up" and never told it.
+- **`replaces` is not built.** A device whose Shelly id the home already has is "already set up" before anything is sent. The review showed that "its old entry's device no longer answers" is no evidence of a reset: a device merely off, or one without a password, would lose its entry to a pretend one. Taking the place needs:
+  - positive evidence (the only one announcing that id on the home network, the old address no longer having it);
+  - the household's own "yes, that is the hall light" on a screen.
+
+  Both are designed with the screens.
 - **Not built yet:**
+  - `replaces` (above);
   - "Protect it" (`POST /api/v1/devices/{id}/protect`, through the thing's driver) for an entry whose protection did not finish;
   - `mock_shelly --new`;
   - the whole flow through a real Hub;

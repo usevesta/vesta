@@ -329,22 +329,27 @@ only a phone can start this one. The phone's radio (step 5) and the redesigned s
   1. **Saved first.** The entry is saved with a password the home makes (32 random bytes; nobody
      sees it), marked `protection_pending`. The device asks for no password yet, so the driver
      talks to it as to any other.
-  2. **A device set up again keeps its place.** When the home already has an entry with its
-     Shelly id, it goes on only if that entry's device no longer answers to the home's password at
-     its address. Otherwise it is "already set up", and is never told the Wi-Fi. A pretend device
-     claiming an id of the home's cannot take over its entry. Once saved, the new entry's
-     settings move into the old one (`adopt`), which keeps its name, room and screens.
+  2. **A device the home already has** (its Shelly id is in an entry) is "already set up", before
+     anything is sent to it. Letting a reset device take its old entry's place needs two things:
+     positive evidence that it was reset, and the household saying on a screen that it is that one.
+     That is designed with the screens: an old device that is merely off must never lose its
+     entry to a pretend one.
   3. **Protected**, on the home network, in the work after saving (whatever happens to the
      screen):
      - immediately before, still no password on it (someone else's: its entry goes);
-     - `Shelly.SetAuth` with `ha1` only (the password never leaves the home), then proven:
-       refused without it, answered with it;
+     - its entry still there as saved (taken out meanwhile: nothing is sent);
+     - `Shelly.SetAuth` with `ha1` only, then proven: refused without it, answered with it. The
+       password itself is never sent, but `ha1` is as good as it for the device. To a device
+       without HTTPS it crosses the home network in the clear: anyone listening there at that
+       minute could learn what opens it (`new-devices.md`, threat model);
      - its access point and its RPC over Bluetooth off, and read back;
-     - checked again as it left the factory (a change: its entry goes);
+     - checked again as it left the factory, its cloud still off (a change: its entry goes);
      - the mark cleared.
 
-     Not reached: nothing undone. The device works, with its mark and no password yet.
+     Not reached: nothing undone. The device works, with its mark and no password yet. A later run
+     finds the home's password already on it and goes on from there.
 - **Not built yet:**
+  - taking a reset device's old entry's place;
   - "Protect it" for an entry whose protection did not finish (`POST /api/v1/devices/{id}/protect`);
   - `mock_shelly --new`;
   - the whole flow through a real Hub.

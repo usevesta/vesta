@@ -463,16 +463,10 @@ async fn what_stops_it_before_anything_is_sent() {
     let step = until(&mut flow, 10, |step| stopped(step).is_some()).await;
     assert_eq!(stopped(&step), Some(AddProblem::PasswordTaken));
 
-    // One the home has, whose device still answers to the home's
-    // password: not it, never told the Wi-Fi.
-    let old = fresh(
-        MockDevice::plug()
-            .with_id("shellyplus1pm-00005e005310")
-            .with_password("the home's"),
-    )
-    .await;
+    // One the home has already, by its Shelly id: never set up twice, and
+    // never told the Wi-Fi.
     let here = fresh(MockDevice::fresh_1pm(HOME, RIGHT)).await;
-    let existing = entry_of("hall_light", &old.host(), Some("the home's"));
+    let existing = entry_of("hall_light", "192.0.2.10", Some("the home's"));
     let mut flow = begin_with(Vec::new(), 1, vec![existing]).await;
     flow.attach_radio(Arc::new(PretendRadio::new(vec![Arc::clone(&here)])));
     let step = until(&mut flow, 10, |step| stopped(step).is_some()).await;
@@ -499,21 +493,29 @@ fn entry_of(id: &str, host: &str, password: Option<&str>) -> DeviceConfig {
 enum Done {
     SetConfig(vesta_core::DeviceId, Value),
     Remove(vesta_core::DeviceId),
-    Adopt(vesta_core::DeviceId, vesta_core::DeviceId),
 }
 
 /// A pretend home for the work after saving: says yes, and remembers.
 #[derive(Default)]
-struct PretendHome(Mutex<Vec<Done>>);
+struct PretendHome(Mutex<Vec<Done>>, std::sync::atomic::AtomicBool);
 
 impl PretendHome {
     fn done(&self) -> Vec<Done> {
         self.0.lock().unwrap().clone()
     }
+
+    /// The household takes the entry out.
+    fn take_out(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl vesta_core::account::SavedDevices for PretendHome {
+    async fn still_there(&self, _id: &vesta_core::DeviceId) -> bool {
+        !self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn set_config(
         &self,
         id: &vesta_core::DeviceId,
@@ -531,18 +533,6 @@ impl vesta_core::account::SavedDevices for PretendHome {
         id: &vesta_core::DeviceId,
     ) -> Result<(), vesta_core::account::SavedError> {
         self.0.lock().unwrap().push(Done::Remove(id.clone()));
-        Ok(())
-    }
-
-    async fn adopt(
-        &self,
-        into: &vesta_core::DeviceId,
-        from: &vesta_core::DeviceId,
-    ) -> Result<(), vesta_core::account::SavedError> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(Done::Adopt(into.clone(), from.clone()));
         Ok(())
     }
 }
@@ -598,20 +588,44 @@ async fn taken_or_changed_after_the_save_and_the_entry_goes() {
 }
 
 #[tokio::test]
-async fn a_device_reset_and_set_up_again_keeps_its_place() {
-    // Its old entry points where nothing answers any more (a documentation
-    // address: no network has it).
+async fn protection_runs_again_safely_and_never_for_an_entry_taken_out() {
+    // Not reached: nothing done, the mark stays (no change asked).
     let mock = fresh(MockDevice::fresh_1pm(HOME, RIGHT)).await;
-    let existing = entry_of("hall_light", "192.0.2.10", Some("the old one"));
-    let (mut flow, entry) = set_up(&mock, vec![existing]).await;
+    let (mut flow, entry) = set_up(&mock, Vec::new()).await;
+    mock.set_away(true);
     let home = Arc::new(PretendHome::default());
     run_after(&mut flow, &entry, home.clone()).await;
-    let done = home.done();
-    let hall: vesta_core::DeviceId = "hall_light".parse().unwrap();
-    assert_eq!(done[0], Done::Adopt(hall.clone(), entry.id.clone()));
+    assert!(home.done().is_empty());
+    assert!(mock.ha1().is_none());
+
+    // The household took the entry out meanwhile: no SetAuth, nothing
+    // that cannot be taken back.
+    let mock = fresh(MockDevice::fresh_1pm(HOME, RIGHT)).await;
+    let (mut flow, entry) = set_up(&mock, Vec::new()).await;
+    let home = Arc::new(PretendHome::default());
+    home.take_out();
+    run_after(&mut flow, &entry, home.clone()).await;
     assert!(
-        matches!(&done[1], Done::SetConfig(id, _) if *id == hall),
-        "{done:?}"
+        mock.ha1().is_none(),
+        "never locked with a discarded password"
+    );
+    assert!(home.done().is_empty());
+
+    // Its password already the home's (a run before got that far): done,
+    // not taken.
+    let mock = fresh(MockDevice::fresh_1pm(HOME, RIGHT)).await;
+    let (mut flow, entry) = set_up(&mock, Vec::new()).await;
+    let password = ShellyConfig::from_value(&entry.config)
+        .unwrap()
+        .password
+        .unwrap();
+    mock.take_with_password(password.expose());
+    let home = Arc::new(PretendHome::default());
+    run_after(&mut flow, &entry, home.clone()).await;
+    assert!(
+        matches!(home.done().as_slice(), [Done::SetConfig(id, _)] if *id == entry.id),
+        "{:?}",
+        home.done()
     );
 }
 

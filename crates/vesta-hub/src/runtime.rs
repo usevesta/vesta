@@ -1132,7 +1132,6 @@ pub(crate) enum ChangeError {
     Store(anyhow::Error),
 }
 
-/// Why a device's settings were not changed. Nothing changed.
 /// Why a device's driver settings were not replaced.
 #[derive(Debug)]
 pub(crate) enum SwapError {
@@ -1142,6 +1141,7 @@ pub(crate) enum SwapError {
     Store(anyhow::Error),
 }
 
+/// Why a device's settings were not changed. Nothing changed.
 #[derive(Debug)]
 pub(crate) enum SettingsError {
     /// No such device in the home (or its driver does not run).

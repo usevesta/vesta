@@ -23,7 +23,7 @@
 //!
 //! The words are the design's (section 5, "On the phone, step by step").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +45,7 @@ use vesta_core::{
 use super::air::{ALLTERCO, ShellyAdvert};
 use super::gatt::{BleError, BleRpc, RPC_SERVICE};
 use super::near::{self, Identity, Watch};
-use super::protect::{self, Protect};
+use super::protect::Protect;
 use super::setup::Setup;
 use crate::account::{self, free_id};
 use crate::config::{Address, Route, ShellyConfig};
@@ -184,10 +184,8 @@ impl AccountProvider for ShellyNew {
         let in_home = existing
             .iter()
             .filter(|device| device.driver == crate::DRIVER)
-            .filter_map(|device| {
-                let config = ShellyConfig::from_value(&device.config).ok()?;
-                Some((config.device_id.clone()?, (device.id.clone(), config)))
-            })
+            .filter_map(|device| ShellyConfig::from_value(&device.config).ok())
+            .filter_map(|config| config.device_id)
             .collect();
         Ok(Box::new(NewFlow {
             radio: None,
@@ -258,8 +256,6 @@ struct Device {
     /// The advertisement it was chosen by.
     advert: String,
     watch: Watch,
-    /// The home's earlier entry for it: reset and set up again.
-    replaces: Option<DeviceId>,
 }
 
 /// The device found on the home network.
@@ -314,10 +310,9 @@ enum Stage {
 struct NewFlow {
     radio: Option<Arc<dyn NearbyRadio>>,
     stage: Stage,
-    /// The home's device ids (for the new one's), and its Shelly devices
-    /// by their own id.
+    /// The home's device ids (for the new one's), and its Shelly ids.
     taken: BTreeSet<String>,
-    in_home: BTreeMap<String, (DeviceId, ShellyConfig)>,
+    in_home: BTreeSet<String>,
     finder: Arc<dyn Finder>,
     timing: Timing,
     http_port: u16,
@@ -471,7 +466,6 @@ impl NewFlow {
             mac: candidate.mac,
             others,
             in_home: self.in_home.clone(),
-            request: self.timing.request,
         };
         self.stage = Stage::Checking(Task::spawn(async move { check(radio, chosen).await }));
         true
@@ -600,9 +594,8 @@ struct Chosen {
     mac: Option<[u8; 6]>,
     /// The addresses other advertisements claimed.
     others: Vec<[u8; 6]>,
-    /// The Shelly devices already in the home.
-    in_home: BTreeMap<String, (DeviceId, ShellyConfig)>,
-    request: Duration,
+    /// The Shelly ids already in the home.
+    in_home: BTreeSet<String>,
 }
 
 /// Connects and checks the device before anything is sent to it: who it
@@ -629,18 +622,12 @@ async fn check(
         if chosen.others.iter().any(|other| same_tail(*other, mac)) {
             return Err(AddProblem::TwoClaim);
         }
-        // One the home has already: set up again only once reset. If its
-        // entry's device still answers to the home's password, this is not
-        // it (and is never told the Wi-Fi).
-        let replaces = match chosen.in_home.get(&identity.id) {
-            Some((entry, config)) => {
-                if protect::still_answers(config, chosen.request).await {
-                    return Err(AddProblem::AlreadySetUp);
-                }
-                Some(entry.clone())
-            }
-            None => None,
-        };
+        // One the home has already: never set up twice. Taking an old
+        // entry's place once reset needs the household to say it is that
+        // one, on a screen (designed with the screens).
+        if chosen.in_home.contains(&identity.id) {
+            return Err(AddProblem::AlreadySetUp);
+        }
         let wifi = if identity.provision.is_none() {
             Some(
                 near::ask(&mut rpc, &Setup::WifiGetStatus)
@@ -685,7 +672,6 @@ async fn check(
             mac,
             advert: chosen.advert.clone(),
             watch,
-            replaces,
         })
     };
     match checked.await {
@@ -1189,7 +1175,6 @@ impl AccountFlow for NewFlow {
             entry,
             config,
             shelly_id: device.identity.id.clone(),
-            replaces: device.replaces.clone(),
             request: self.timing.request,
         }))
     }
