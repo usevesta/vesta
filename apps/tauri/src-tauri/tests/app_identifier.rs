@@ -44,11 +44,19 @@ fn contents() -> Option<Vec<(String, Vec<u8>)>> {
         return None;
     };
     let root = root();
+    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // During a merge, a file with conflicts is listed once per stage.
+    paths.sort();
+    paths.dedup();
     Some(
-        String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| Some((path.to_owned(), std::fs::read(root.join(path)).ok()?)))
+        paths
+            .into_iter()
+            .filter_map(|path| Some((std::fs::read(root.join(&path)).ok()?, path)))
+            .map(|(bytes, path)| (path, bytes))
             .collect(),
     )
 }
