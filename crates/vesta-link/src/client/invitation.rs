@@ -236,6 +236,13 @@ pub enum InvitationError {
     Random(#[from] RandomError),
 }
 
+/// This phone's new key for the home behind an invitation, made when the
+/// person taps "Open": in memory for the look, kept (under the door's id)
+/// only at "Join".
+pub fn new_key() -> Result<SecretKey, RandomError> {
+    crate::new_secret_key()
+}
+
 /// Asks the door what the invitation is for. Uses nothing up.
 pub async fn look(
     invitation: &Invitation,

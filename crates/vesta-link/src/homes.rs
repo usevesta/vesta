@@ -409,6 +409,42 @@ impl Homes {
         Ok(())
     }
 
+    /// Whether a link with this door must not be looked at or answered
+    /// from this phone: its key is kept, its claim waits, this phone is done
+    /// with it, or it is the key of a home here. Asked before anything is
+    /// sent for a link.
+    pub fn opened_before(&self, door: &EndpointId) -> bool {
+        let file = self.lock();
+        file.homes.iter().any(|home| home.hub == *door)
+            || file.invitation_keys.contains(door)
+            || file.spent_invitations.contains(door)
+            || file.invitations.iter().any(|claim| claim.door() == *door)
+    }
+
+    /// Lets go of the key kept for the invitation of `door` when nothing
+    /// was claimed with it (the door was not reached after "Join"), so that
+    /// the same link can be answered later: its door never got a value from
+    /// this phone. A claim kept for it is [`HomesError::AlreadyOpened`] and
+    /// nothing changes; only a key this file kept for an invitation is
+    /// removed, never a home's.
+    pub fn drop_unanswered(&self, door: &EndpointId) -> Result<(), HomesError> {
+        let door = *door;
+        let mut ours = false;
+        self.change(|file| {
+            if file.invitations.iter().any(|claim| claim.door() == door) {
+                return Err(HomesError::AlreadyOpened);
+            }
+            ours = file.invitation_keys.contains(&door)
+                && !file.homes.iter().any(|home| home.hub == door);
+            file.invitation_keys.retain(|kept| *kept != door);
+            Ok(())
+        })?;
+        if ours {
+            self.keys.remove(&door)?;
+        }
+        Ok(())
+    }
+
     /// This phone's key for the home behind the invitation of `door`.
     pub fn invitation_key(&self, door: &EndpointId) -> Result<SecretKey, HomesError> {
         if !self.lock().invitation_keys.contains(door) {

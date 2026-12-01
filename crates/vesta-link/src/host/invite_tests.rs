@@ -344,6 +344,12 @@ async fn a_phone_with_nothing_but_the_invitation_joins_from_away() {
         homes.keep_claim(&claimed.claim),
         Err(HomesError::AlreadyOpened)
     ));
+    // Claimed: its key is never let go as if nothing had been sent.
+    assert!(matches!(
+        homes.drop_unanswered(&invitation.door()),
+        Err(HomesError::AlreadyOpened)
+    ));
+    assert!(homes.opened_before(&invitation.door()));
     assert_eq!(homes.claims(), vec![claimed.claim.clone()]);
     assert!(matches!(
         &drain(&mut events)[..],
@@ -1758,6 +1764,27 @@ fn a_link_never_takes_a_homes_key_and_is_answered_once() {
         Err(HomesError::AlreadyOpened)
     ));
     assert_eq!(kept().unwrap(), home_key.to_bytes());
+
+    // Opened before: a home's key, a kept key, a waiting claim, a spent door.
+    assert!(homes.opened_before(&hub));
+    assert!(homes.opened_before(&door));
+    let fresh = SecretKey::generate().public();
+    assert!(!homes.opened_before(&fresh));
+
+    // A key kept at "Join" whose door was never reached: let go, and the
+    // same link can be answered later. Never a home's key.
+    homes
+        .keep_invitation_key(&fresh, &SecretKey::generate())
+        .unwrap();
+    assert!(homes.opened_before(&fresh));
+    homes.drop_unanswered(&fresh).unwrap();
+    assert!(!homes.opened_before(&fresh));
+    assert!(matches!(
+        homes.invitation_key(&fresh),
+        Err(HomesError::KeyMissing)
+    ));
+    homes.drop_unanswered(&hub).unwrap();
+    assert_eq!(kept().unwrap(), home_key.to_bytes(), "the home's key stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
