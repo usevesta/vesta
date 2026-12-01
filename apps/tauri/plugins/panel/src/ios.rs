@@ -3,10 +3,22 @@
 
 use serde::Serialize;
 use tauri::Runtime;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::plugin::mobile::PluginInvokeError;
 use tauri::plugin::{PluginApi, PluginHandle};
 
-use super::{BiometryState, NotConfirmed};
+use super::{BiometryState, NetworkPath, NotConfirmed, PanelEvent};
+
+/// The event `PanelPlugin.swift` sends (`trigger("panel", …)`), the same
+/// name as Android's `PanelPlugin.PANEL_EVENT`.
+const PANEL_EVENT: &str = "panel";
+
+/// Tauri's built-in `registerListener` command on every iOS plugin.
+#[derive(Serialize)]
+struct RegisterListener {
+    event: &'static str,
+    handler: Channel,
+}
 
 // `@_cdecl("init_plugin_vesta_panel")` in `PanelPlugin.swift`.
 tauri::ios_plugin_binding!(init_plugin_vesta_panel);
@@ -41,6 +53,46 @@ fn not_confirmed(error: PluginInvokeError) -> NotConfirmed {
 }
 
 impl<R: Runtime> Panel<R> {
+    /// Calls `on_event` for each event the Swift side sends (only
+    /// [`PanelEvent::NetworkPath`] on iOS, from the monitor's own queue:
+    /// keep it short). Register before [`Panel::watch_network`]: Tauri's
+    /// listeners are not safe to change while events are sent.
+    pub fn watch(
+        &self,
+        on_event: impl Fn(PanelEvent) + Send + Sync + 'static,
+    ) -> Result<(), PluginInvokeError> {
+        let handler = Channel::new(move |body: InvokeResponseBody| {
+            match body.deserialize::<PanelEvent>() {
+                Ok(event) => on_event(event),
+                Err(error) => {
+                    tracing::warn!(%error, "unexpected event from the panel's native side");
+                }
+            }
+            Ok(())
+        });
+        self.0.run_mobile_plugin(
+            "registerListener",
+            RegisterListener {
+                event: PANEL_EVENT,
+                handler,
+            },
+        )
+    }
+
+    /// Starts following the path the system uses (`NWPathMonitor`, on its
+    /// own queue, never the main thread) and answers what it is now; each
+    /// change then arrives as [`PanelEvent::NetworkPath`]. Starting again
+    /// only answers.
+    pub fn watch_network(&self) -> Result<NetworkPath, PluginInvokeError> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            path: NetworkPath,
+        }
+        self.0
+            .run_mobile_plugin::<Answer>("watchNetwork", ())
+            .map(|answer| answer.path)
+    }
+
     /// Turns the idle timer off (the screen stays on while the app is in
     /// the foreground) or on again.
     pub fn set_keep_on(&self, on: bool) -> Result<(), PluginInvokeError> {

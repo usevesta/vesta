@@ -28,9 +28,17 @@
 //! - Always with sessions: the panel window first opens a one-time login
 //!   URL, so no secret ever reaches JavaScript. A window opened again later
 //!   (Android may destroy it while the hub keeps running) gets a fresh code.
-//! - On Android the hub outlives its window: a foreground service keeps the
-//!   process running while the hub runs (`crate::android_home`), with the
-//!   locks the link needs with the screen off.
+//! - One per process ([`home`]): whoever comes first starts it, and
+//!   whoever comes next uses the one running. On the wall tablet that is the
+//!   panel (Tauri's setup) or the home's foreground service, which starts
+//!   it without the panel when the tablet has started or after Android
+//!   restarted the process (`crate::android_service`); the panel opened
+//!   later attaches to it for its sign-in codes. It runs the same whoever
+//!   started it: the same folder, the UI Tauri embedded at build time
+//!   (from the generated context, not the running app), its link to phones.
+//! - On Android the hub outlives its window: the foreground service keeps
+//!   the process running while the hub runs (`crate::android_home`), with
+//!   the locks the link needs with the screen off.
 //! - Development only: a debug desktop build started with
 //!   `VESTA_DEV_HOME=<folder>` runs the home kept in that folder instead of
 //!   the app's data folder, keeps nothing in the window's web storage
@@ -38,17 +46,20 @@
 //!   one-time sign-in link for a browser on this machine, as `vesta-hubd`
 //!   does. Release builds ignore it.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use tauri::async_runtime::{self, JoinHandle};
-use tauri::{AppHandle, AssetResolver, Manager, Runtime, Url};
+use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
+use tauri::utils::mime_type::MimeType;
+use tauri::{AppHandle, Manager, Runtime, Url};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use vesta_core::PhoneLink;
 use vesta_drivers::Registry;
 use vesta_hub::{
@@ -73,9 +84,173 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// (see the module docs).
 pub const DEV_HOME_ENV: &str = "VESTA_DEV_HOME";
 
-/// The running Hub, kept as app state until exit.
+/// The process's one home ([`home`]).
+static HOME: OneHome<InProcessHub> = OneHome::new();
+
+/// Who asks for the home (said in the log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartedBy {
+    /// The panel, as the app starts (Tauri's setup).
+    Panel,
+    /// The home's foreground service on the wall tablet
+    /// (`crate::android_service`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Service,
+}
+
+/// The home the panel shows: the one running in this process, or one
+/// started now from the app's data folder (or, in development, the
+/// `VESTA_DEV_HOME` folder).
+pub fn for_panel<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<Arc<InProcessHub>> {
+    let data_dir = match dev_home() {
+        Some(dir) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                "{DEV_HOME_ENV}: running the home kept in this folder, not the app's own \
+                 (development only)"
+            );
+            dir
+        }
+        None => app.path().app_data_dir().context("no app data directory")?,
+    };
+    home(&data_dir, StartedBy::Panel)
+}
+
+/// The home kept in `data_dir`, running in this process: the one already
+/// running, whoever started it, or one started now. Never a second one: a
+/// start waits for one in progress and uses it, and waits for one that is
+/// stopping to be gone (its folder, port and link free) before starting.
+pub fn home(data_dir: &Path, by: StartedBy) -> anyhow::Result<Arc<InProcessHub>> {
+    HOME.get_or_start(data_dir, by, || start(data_dir))
+}
+
+/// The home running in this process, if one runs.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn running() -> Option<Arc<InProcessHub>> {
+    HOME.running()
+}
+
+/// Stops the home of this process, if it has one, and waits for it to be
+/// gone (see [`InProcessHub::stop`]).
+pub fn stop() {
+    if let Some(home) = HOME.last() {
+        home.stop();
+    }
+}
+
+/// What [`OneHome`] needs to know of a home.
+pub(crate) trait Home {
+    /// Started, and neither stopped nor failed.
+    fn is_running(&self) -> bool;
+    /// Waits up to `timeout` for it to be gone; whether it is.
+    fn wait_until_stopped_for(&self, timeout: Duration) -> bool;
+}
+
+/// At most one home at a time, whoever asks: the panel or the service.
+pub(crate) struct OneHome<T> {
+    /// Held while a home starts, so whoever asks meanwhile waits for it.
+    slot: Mutex<Option<Started<T>>>,
+}
+
+struct Started<T> {
+    home: Arc<T>,
+    data_dir: PathBuf,
+    by: StartedBy,
+}
+
+impl<T: Home> OneHome<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    /// The running home, or the one `start` starts now (see [`home`]). A
+    /// start that fails keeps nothing: the next one tries again.
+    pub(crate) fn get_or_start(
+        &self,
+        data_dir: &Path,
+        by: StartedBy,
+        start: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Arc<T>> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(started) = slot.as_ref() {
+            if started.home.is_running() {
+                if !same_folder(&started.data_dir, data_dir) {
+                    // Both come from the app's data folder: never expected.
+                    tracing::error!(
+                        running = %started.data_dir.display(),
+                        asked = %data_dir.display(),
+                        "the home runs from another folder than the one asked for; using it"
+                    );
+                }
+                tracing::info!(
+                    started_by = ?started.by,
+                    "the home is running already: the {} uses it",
+                    by.name()
+                );
+                return Ok(Arc::clone(&started.home));
+            }
+            if !started.home.wait_until_stopped_for(STOP_TIMEOUT) {
+                bail!("the home is still stopping; it cannot start again yet");
+            }
+        }
+        *slot = None;
+        let home = Arc::new(start()?);
+        tracing::info!("the home is running, started by the {}", by.name());
+        *slot = Some(Started {
+            home: Arc::clone(&home),
+            data_dir: data_dir.to_owned(),
+            by,
+        });
+        Ok(home)
+    }
+
+    /// The home, if it runs.
+    pub(crate) fn running(&self) -> Option<Arc<T>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|started| &started.home)
+            .filter(|home| home.is_running())
+            .cloned()
+    }
+
+    /// The last home started, running or not.
+    pub(crate) fn last(&self) -> Option<Arc<T>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|started| Arc::clone(&started.home))
+    }
+}
+
+impl StartedBy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::Service => "home's service",
+        }
+    }
+}
+
+/// The same folder, however it was written (`/data/user/0/<app>` and
+/// `/data/data/<app>` are one on Android).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// A running Hub with its link to phones: the process's one home
+/// ([`home`]), until it stops.
 pub struct InProcessHub {
     running: Mutex<Option<Running>>,
+    /// `true` once it has stopped (asked to, or failed), its link too.
+    stopped: watch::Receiver<bool>,
     codes: LoginCodes,
     origin: PanelOrigin,
     /// The home's link to its phones, while it runs.
@@ -95,26 +270,12 @@ enum PanelOrigin {
     DevServer(Url),
 }
 
-/// Starts the Hub. `on_stopped` runs (on a blocking thread) once it has
-/// stopped, whether it was asked to or failed on its own.
-pub fn start<R: Runtime>(
-    app: &AppHandle<R>,
-    on_stopped: impl FnOnce() + Send + 'static,
-) -> anyhow::Result<InProcessHub> {
-    let data_dir = match dev_home() {
-        Some(dir) => {
-            tracing::warn!(
-                dir = %dir.display(),
-                "{DEV_HOME_ENV}: running the home kept in this folder, not the app's own \
-                 (development only)"
-            );
-            dir
-        }
-        None => app.path().app_data_dir().context("no app data directory")?,
-    };
-    let home = HomeFolder::load(&data_dir)?;
+/// Starts the Hub kept in `data_dir`, with the UI Tauri embedded in the app
+/// (or the dev server's, in development).
+fn start(data_dir: &Path) -> anyhow::Result<InProcessHub> {
+    let context = crate::context();
     let dev_url = tauri::is_dev()
-        .then(|| app.config().build.dev_url.clone())
+        .then(|| context.config().build.dev_url.clone())
         .flatten();
     // Tauri's mobile dev mode loads dev server pages through its own
     // `http://tauri.localhost` proxy, which drops the login path, and the
@@ -127,24 +288,38 @@ pub fn start<R: Runtime>(
              APK instead (README, \"Android\")"
         );
     }
+    let ui = match dev_url {
+        Some(_) => None,
+        None => Some(Arc::new(EmbeddedUi::new(context)) as Arc<dyn UiAssets>),
+    };
+    start_with(data_dir, dev_url, ui, Arc::new(Mdns::new()))
+}
 
+/// [`start`], with what it takes from the build and the platform given.
+fn start_with(
+    data_dir: &Path,
+    dev_url: Option<Url>,
+    ui: Option<Arc<dyn UiAssets>>,
+    announcer: Arc<dyn Announcer>,
+) -> anyhow::Result<InProcessHub> {
+    let home = HomeFolder::load(data_dir)?;
     let mut options = HubOptions {
         auth: ApiAuth::Sessions,
         ..HubOptions::default()
     };
     match &dev_url {
         Some(dev_url) => options.allowed_origins = vec![dev_url.origin().ascii_serialization()],
-        None => options.ui = Some(Arc::new(EmbeddedUi::new(app.asset_resolver()))),
+        None => options.ui = ui,
     }
 
     let (hub, listener, link) = async_runtime::block_on(async {
-        let (hub, link) = start_home(home, options, Arc::new(Mdns::new())).await?;
+        let (hub, link) = start_home(home, options, announcer).await?;
         let listener = match &dev_url {
             Some(_) => bind_loopback(dev_hub_addr()?).await.context(
                 "is another app or `vesta-hubd --port 8181` running? \
                  Stop it or set VESTA_HUB_ORIGIN for both the app and the dev server",
             ),
-            None => bind_remembered(&data_dir).await,
+            None => bind_remembered(data_dir).await,
         };
         match listener {
             Ok(listener) => anyhow::Ok((hub, listener, link)),
@@ -165,13 +340,14 @@ pub fn start<R: Runtime>(
         None => PanelOrigin::Local(listener.local_addr()?),
     };
 
-    let (stop, stopped) = oneshot::channel::<()>();
+    let (stop, asked_to_stop) = oneshot::channel::<()>();
+    let (gone, stopped) = watch::channel(false);
     let kept = link.clone();
     let task = async_runtime::spawn(async move {
         let served = hub
             .serve(listener, async move {
                 // A dropped sender also stops the Hub.
-                let _ = stopped.await;
+                let _ = asked_to_stop.await;
             })
             .await;
         if let Err(error) = &served {
@@ -182,12 +358,14 @@ pub fn start<R: Runtime>(
         if let Some(link) = link {
             link.shutdown().await;
         }
-        // Without waiting for it: `on_stopped` may call into the platform.
-        drop(async_runtime::spawn_blocking(on_stopped));
+        // The home is gone: a new one may start (`OneHome`), and the
+        // wall tablet's service takes its notice away.
+        gone.send_replace(true);
         served
     });
     let hub = InProcessHub {
         running: Mutex::new(Some(Running { stop, task })),
+        stopped,
         codes,
         origin,
         link: kept,
@@ -376,7 +554,6 @@ impl InProcessHub {
     }
 
     /// Whether the Hub is running (not stopped yet, and not failed).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn is_running(&self) -> bool {
         self.running
             .lock()
@@ -385,7 +562,20 @@ impl InProcessHub {
             .is_some_and(|running| !running.task.inner().is_finished())
     }
 
-    /// Stops the Hub gracefully (open requests finish, devices stop).
+    /// Returns once the Hub has stopped (asked to, or failed), its link
+    /// too: the wall tablet's service waits here to take its notice away.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn wait_until_stopped(&self) {
+        let mut stopped = self.stopped.clone();
+        async_runtime::block_on(async move {
+            // An error: the task is gone without saying so (it panicked).
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        });
+    }
+
+    /// Stops the Hub gracefully (open requests finish, devices stop, the
+    /// link says goodbye), and returns once it has (within
+    /// [`STOP_TIMEOUT`]), also when someone else asked first.
     pub fn stop(&self) {
         let running = self
             .running
@@ -393,6 +583,9 @@ impl InProcessHub {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(Running { stop, task }) = running else {
+            if !self.wait_until_stopped_for(STOP_TIMEOUT) {
+                tracing::warn!("hub did not stop within {STOP_TIMEOUT:?}");
+            }
             return;
         };
         let _ = stop.send(());
@@ -405,6 +598,22 @@ impl InProcessHub {
             Ok(Err(error)) => tracing::error!(%error, "hub task failed"),
             Err(_) => tracing::warn!("hub did not stop within {STOP_TIMEOUT:?}"),
         }
+    }
+}
+
+impl Home for InProcessHub {
+    fn is_running(&self) -> bool {
+        InProcessHub::is_running(self)
+    }
+
+    fn wait_until_stopped_for(&self, timeout: Duration) -> bool {
+        let mut stopped = self.stopped.clone();
+        async_runtime::block_on(async move {
+            // Stopped, or gone without saying so (it panicked): not timed out.
+            tokio::time::timeout(timeout, stopped.wait_for(|stopped| *stopped))
+                .await
+                .is_ok()
+        })
     }
 }
 
@@ -459,37 +668,42 @@ async fn bind_remembered(data_dir: &Path) -> anyhow::Result<TcpListener> {
 }
 
 /// The frontend Tauri embedded at build time (`web/dist`), served by the
-/// Hub. Only exact file names are looked up: the Hub does its own SPA
-/// fallback, so a missing script is a 404 rather than `index.html`.
-struct EmbeddedUi<R: Runtime> {
-    resolver: AssetResolver<R>,
+/// Hub, taken from the app's generated context ([`crate::context`]): the
+/// same files the app's own asset resolver serves (no CSP is configured, so
+/// it changes none), also when the service started the Hub before the app.
+/// Only exact file names are looked up: the Hub does its own SPA fallback,
+/// so a missing script is a 404 rather than `index.html`.
+struct EmbeddedUi {
+    assets: Box<dyn tauri::Assets<tauri::Wry>>,
     files: HashSet<String>,
 }
 
-impl<R: Runtime> EmbeddedUi<R> {
-    fn new(resolver: AssetResolver<R>) -> Self {
-        let files = resolver
+impl EmbeddedUi {
+    fn new(mut context: tauri::Context<tauri::Wry>) -> Self {
+        let assets = context.set_assets(Box::new(NoAssets));
+        let files = assets
             .iter()
             .map(|(key, _)| key.trim_start_matches('/').to_owned())
             .collect();
-        Self { resolver, files }
+        Self { assets, files }
     }
 }
 
-impl<R: Runtime> UiAssets for EmbeddedUi<R> {
+impl UiAssets for EmbeddedUi {
     fn get(&self, path: &str) -> Option<UiAsset> {
         if !self.files.contains(path) {
             return None;
         }
-        let asset = self.resolver.get(path.to_owned())?;
+        let bytes = self.assets.get(&AssetKey::from(path))?.into_owned();
         let mime = if path.ends_with(".html") || path.ends_with(".js") || path.ends_with(".css") {
             // Name the charset explicitly; Tauri's types omit it.
             vesta_hub::mime_for(path).to_owned()
         } else {
-            asset.mime_type
+            // What Tauri's asset resolver says.
+            MimeType::parse(&bytes, path)
         };
         Some(UiAsset {
-            bytes: asset.bytes.into(),
+            bytes: bytes.into(),
             mime,
         })
     }
@@ -498,6 +712,23 @@ impl<R: Runtime> UiAssets for EmbeddedUi<R> {
     /// `http://ipc.localhost` on Windows) and falls back to `postMessage`.
     fn extra_connect_src(&self) -> &[&'static str] {
         &["ipc:", "http://ipc.localhost"]
+    }
+}
+
+/// What the context the Hub took its UI from keeps: nothing (it is dropped).
+struct NoAssets;
+
+impl<R: Runtime> tauri::Assets<R> for NoAssets {
+    fn get(&self, _key: &AssetKey) -> Option<Cow<'_, [u8]>> {
+        None
+    }
+
+    fn iter(&self) -> Box<AssetsIter<'_>> {
+        Box::new(std::iter::empty())
+    }
+
+    fn csp_hashes(&self, _html_path: &AssetKey) -> Box<dyn Iterator<Item = CspHash<'_>> + '_> {
+        Box::new(std::iter::empty())
     }
 }
 
@@ -723,6 +954,260 @@ mod tests {
         for dir in [held, marked] {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A home for [`OneHome`]'s tests: running until told otherwise, gone
+    /// once told so.
+    struct FakeHome {
+        by: StartedBy,
+        running: std::sync::atomic::AtomicBool,
+        gone: std::sync::atomic::AtomicBool,
+    }
+
+    impl Home for FakeHome {
+        fn is_running(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn wait_until_stopped_for(&self, _timeout: Duration) -> bool {
+            self.gone.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl FakeHome {
+        fn stopping(&self) {
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn gone(&self) {
+            self.stopping();
+            self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Starts a [`FakeHome`] for `by`, counted in `starts`, taking long
+    /// enough that whoever asks meanwhile finds a start in progress.
+    fn fake_start(
+        by: StartedBy,
+        starts: &std::sync::atomic::AtomicUsize,
+    ) -> impl FnOnce() -> anyhow::Result<FakeHome> + '_ {
+        move || {
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(FakeHome {
+                by,
+                running: true.into(),
+                gone: false.into(),
+            })
+        }
+    }
+
+    const FOLDER: &str = "/data/user/0/com.usevesta.app";
+
+    fn starts(count: &std::sync::atomic::AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The tablet started (or Android restarted the process): the service
+    /// starts the home, and the panel opened later uses that one.
+    #[test]
+    fn the_panel_uses_the_home_the_service_started() {
+        let one = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let folder = Path::new(FOLDER);
+        let service = one
+            .get_or_start(
+                folder,
+                StartedBy::Service,
+                fake_start(StartedBy::Service, &count),
+            )
+            .unwrap();
+        let panel = one
+            .get_or_start(
+                folder,
+                StartedBy::Panel,
+                fake_start(StartedBy::Panel, &count),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&service, &panel));
+        assert_eq!(panel.by, StartedBy::Service);
+        assert_eq!(starts(&count), 1);
+        assert!(
+            one.running()
+                .is_some_and(|home| Arc::ptr_eq(&home, &service))
+        );
+    }
+
+    /// The panel opened first: the service it starts uses the panel's home.
+    #[test]
+    fn the_service_uses_the_home_the_panel_started() {
+        let one = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let folder = Path::new(FOLDER);
+        let panel = one
+            .get_or_start(
+                folder,
+                StartedBy::Panel,
+                fake_start(StartedBy::Panel, &count),
+            )
+            .unwrap();
+        let service = one
+            .get_or_start(
+                folder,
+                StartedBy::Service,
+                fake_start(StartedBy::Service, &count),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&service, &panel));
+        assert_eq!(service.by, StartedBy::Panel);
+        assert_eq!(starts(&count), 1);
+    }
+
+    /// Both at once (VESTA as the Home screen after a crash: Android
+    /// restarts the service and opens the panel in the same second): one
+    /// home, whoever wins; the others wait for its start and use it.
+    #[test]
+    fn a_panel_and_a_service_starting_at_once_start_one_home() {
+        let one = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let folder = Path::new(FOLDER);
+        let ready = std::sync::Barrier::new(8);
+        let homes: Vec<Arc<FakeHome>> = std::thread::scope(|scope| {
+            let asking: Vec<_> = (0..8)
+                .map(|i| {
+                    let by = if i % 2 == 0 {
+                        StartedBy::Panel
+                    } else {
+                        StartedBy::Service
+                    };
+                    let (one, count, ready) = (&one, &count, &ready);
+                    scope.spawn(move || {
+                        ready.wait();
+                        one.get_or_start(folder, by, fake_start(by, count)).unwrap()
+                    })
+                })
+                .collect();
+            asking
+                .into_iter()
+                .map(|asked| asked.join().unwrap())
+                .collect()
+        });
+        assert_eq!(starts(&count), 1, "one home started");
+        assert!(homes.iter().all(|home| Arc::ptr_eq(home, &homes[0])));
+    }
+
+    /// A home that stopped is started again by whoever asks next, but never
+    /// beside one still stopping (its folder, port and link still held).
+    #[test]
+    fn a_home_starts_again_only_once_the_last_one_is_gone() {
+        let one = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let folder = Path::new(FOLDER);
+        let first = one
+            .get_or_start(
+                folder,
+                StartedBy::Service,
+                fake_start(StartedBy::Service, &count),
+            )
+            .unwrap();
+        first.stopping();
+        assert!(one.running().is_none());
+        let refused = one.get_or_start(
+            folder,
+            StartedBy::Panel,
+            fake_start(StartedBy::Panel, &count),
+        );
+        assert!(refused.is_err(), "still stopping");
+        assert_eq!(starts(&count), 1);
+        assert!(one.last().is_some_and(|home| Arc::ptr_eq(&home, &first)));
+
+        first.gone();
+        let second = one
+            .get_or_start(
+                folder,
+                StartedBy::Panel,
+                fake_start(StartedBy::Panel, &count),
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.by, StartedBy::Panel);
+        assert_eq!(starts(&count), 2);
+    }
+
+    /// A home that cannot start (a damaged file) is not kept: nothing says
+    /// it runs, and the next one to ask tries again.
+    #[test]
+    fn a_home_that_cannot_start_is_not_kept() {
+        let one: OneHome<FakeHome> = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let folder = Path::new(FOLDER);
+        let failed = one.get_or_start(folder, StartedBy::Service, || {
+            anyhow::bail!("config.json: not a home")
+        });
+        assert!(failed.is_err());
+        assert!(one.running().is_none());
+        assert!(one.last().is_none());
+        one.get_or_start(
+            folder,
+            StartedBy::Panel,
+            fake_start(StartedBy::Panel, &count),
+        )
+        .unwrap();
+        assert_eq!(starts(&count), 1);
+    }
+
+    /// The real thing, as on the tablet: the service and the panel asking at
+    /// once get one Hub (one link, announced once, one origin for the
+    /// panel); stopped, it is gone (its link said goodbye) and the next
+    /// start runs the same home again, link included.
+    #[test]
+    fn one_real_home_whoever_asks() {
+        use vesta_link::lookup::MemoryNetwork;
+
+        let dir = temp_dir("one-home");
+        let network = MemoryNetwork::new();
+        let one = OneHome::new();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let ready = std::sync::Barrier::new(2);
+        let ask = |by| {
+            ready.wait();
+            one.get_or_start(&dir, by, || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                start_with(&dir, None, None, Arc::new(network.clone()))
+            })
+            .unwrap()
+        };
+        let (service, panel) = std::thread::scope(|scope| {
+            let service = scope.spawn(|| ask(StartedBy::Service));
+            let panel = scope.spawn(|| ask(StartedBy::Panel));
+            (service.join().unwrap(), panel.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&service, &panel), "one hub");
+        assert_eq!(starts(&count), 1);
+        assert!(panel.is_running());
+        assert!(panel.link.is_some(), "its link to phones runs");
+        assert_eq!(network.names().len(), 1, "announced once");
+        let Panel::Local(url) = panel.panel().unwrap() else {
+            panic!("the panel signs in at the hub's own origin");
+        };
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+
+        service.stop();
+        assert!(!panel.is_running());
+        assert!(panel.wait_until_stopped_for(Duration::ZERO), "gone");
+        assert!(one.running().is_none());
+        assert!(network.names().is_empty(), "goodbye on the home network");
+
+        let again = one
+            .get_or_start(&dir, StartedBy::Panel, || {
+                start_with(&dir, None, None, Arc::new(network.clone()))
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&again, &panel));
+        assert!(again.link.is_some(), "the folder was free again");
+        again.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
