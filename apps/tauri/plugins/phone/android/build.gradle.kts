@@ -11,6 +11,8 @@ android {
 
     defaultConfig {
         minSdk = 24
+        // KeySeal's methods the wall tablet calls through JNI keep their names.
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {

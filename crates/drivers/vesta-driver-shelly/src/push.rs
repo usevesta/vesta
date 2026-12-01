@@ -1,4 +1,7 @@
-//! The device's push channel: its WebSocket at `ws://<device>/rpc`.
+//! The device's push channel: its WebSocket at `ws://<device>/rpc`, or at
+//! `wss://<device>/rpc` to its pinned key once it asked for HTTPS
+//! ([`crate::tls`]). An upgrade answered with a redirect is a device asking
+//! for HTTPS ([`Failure::AsksForHttps`]); it is never followed.
 //!
 //! Source: "RPC Channels" and "Notifications" in Shelly's Gen2+ API
 //! documentation
@@ -22,21 +25,92 @@
 //! then to check the channel still works); commands go over HTTP.
 
 use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
-use crate::config::{Address, Password};
+use crate::config::{Password, Route};
 use crate::digest::{Challenge, Session};
-use crate::http::MAX_RESPONSE_BYTES;
-use crate::model;
+use crate::http::{MAX_RESPONSE_BYTES, redirected};
 use crate::rpc::{Failure, Request, answer_of, auth_challenge, frame_id};
+use crate::{model, tls};
+
+/// The connection under the WebSocket: plain, or TLS to the pinned key.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
+            Self::Tls(tls) => Pin::new(tls.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_write(cx, buf),
+            Self::Tls(tls) => Pin::new(tls.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_flush(cx),
+            Self::Tls(tls) => Pin::new(tls.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            Self::Tls(tls) => Pin::new(tls.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// The connection for `route`, within `deadline`.
+async fn connect(route: &Route, deadline: Instant) -> Result<Conn, Failure> {
+    let host = route.address.host.as_str();
+    match &route.https {
+        None => {
+            let tcp = timeout_at(deadline, TcpStream::connect((host, route.address.port)))
+                .await
+                .map_err(|_| Failure::Timeout)?
+                .map_err(|_| Failure::Unreachable)?;
+            let _ = tcp.set_nodelay(true);
+            Ok(Conn::Plain(tcp))
+        }
+        Some(https) => {
+            let limit = deadline.saturating_duration_since(Instant::now());
+            let tls = tls::connect(host, https.port, https.public_key_sha256, limit).await?;
+            Ok(Conn::Tls(Box::new(tls)))
+        }
+    }
+}
 
 /// What came in on the channel.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +140,7 @@ struct Pending {
 }
 
 pub(crate) struct Push {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: WebSocketStream<Conn>,
     src: String,
     password: Option<Password>,
     session: Option<Session>,
@@ -87,9 +161,10 @@ fn closed() -> Failure {
 }
 
 impl Push {
-    /// Opens the channel and reads the full status, within `limit`.
+    /// Opens the channel by `route` and reads the full status, within
+    /// `limit`.
     pub(crate) async fn open(
-        address: &Address,
+        route: &Route,
         src: String,
         password: Option<Password>,
         limit: Duration,
@@ -98,14 +173,25 @@ impl Push {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_RESPONSE_BYTES))
             .max_frame_size(Some(MAX_RESPONSE_BYTES));
+        let conn = connect(route, deadline).await?;
         let (ws, _) = timeout_at(
             deadline,
-            connect_async_with_config(address.url("ws", "/rpc"), Some(config), true),
+            client_async_with_config(route.url("/rpc", true), conn, Some(config)),
         )
         .await
         .map_err(|_| Failure::Timeout)?
         .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Io(_) => Failure::Unreachable,
+            tungstenite::Error::Http(response)
+                if response.status().is_redirection() && route.https.is_none() =>
+            {
+                redirected(
+                    response
+                        .headers()
+                        .get("location")
+                        .and_then(|value| value.to_str().ok()),
+                )
+            }
+            tungstenite::Error::Io(_) => Failure::Unreachable,
             other => Failure::Protocol(format!("no push channel: {other}")),
         })?;
         let mut push = Self {

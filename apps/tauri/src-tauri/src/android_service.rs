@@ -19,6 +19,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use vesta_link::seal::KeySealer;
 
 use crate::hub::{self, StartedBy};
 
@@ -27,7 +30,9 @@ use crate::hub::{self, StartedBy};
 /// service then says the home stopped (AGENTS.md rule 7) and the log says
 /// why. `context_handed_over`: Android's context reached `ndk-context`
 /// (`crate::entry`).
-pub fn start(data_dir: PathBuf, context_handed_over: bool) -> bool {
+/// `sealer`: the Keystore, which seals the home's key at rest
+/// (`hub::android_seal`).
+pub fn start(data_dir: PathBuf, context_handed_over: bool, sealer: Arc<dyn KeySealer>) -> bool {
     crate::init_logging();
     if !context_handed_over {
         tracing::warn!(
@@ -36,7 +41,7 @@ pub fn start(data_dir: PathBuf, context_handed_over: bool) -> bool {
         );
     }
     caught("start the home", false, || {
-        match hub::home(&data_dir, StartedBy::Service) {
+        match hub::home(&data_dir, StartedBy::Service, Some(sealer)) {
             Ok(_) => true,
             Err(error) => {
                 tracing::error!("the home cannot run on this screen: {error:#}");
