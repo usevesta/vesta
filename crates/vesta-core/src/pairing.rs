@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use ts_rs::TS;
 
 use crate::invitation::{
@@ -530,6 +530,14 @@ pub trait PhoneLink: Send + Sync + 'static {
         None
     }
 
+    /// The radios admin phones lend to a "Something new" flow of this home
+    /// (`new-devices.md`, "The borrowed radio"), for the Hub to bind each
+    /// to the flow it names. One receiver, as [`PhoneLink::take_streams`].
+    /// The default: this link carries none.
+    fn take_radios(&self) -> Option<mpsc::Receiver<LentRadio>> {
+        None
+    }
+
     /// What the household calls the home now, for the link to tell every
     /// phone that joins from here on ("(home name) is ready"). The Hub
     /// calls it when it starts and whenever the name changes (the first
@@ -644,6 +652,143 @@ impl fmt::Debug for PhoneStream {
             .field("phone_id", &self.phone_id)
             .field("away", &self.away)
             .finish_non_exhaustive()
+    }
+}
+
+/// A radio an admin phone lends to one "Something new" flow of this home,
+/// on the home network (`vesta/radio/1`). The link has checked the phone's
+/// key and role; the Hub checks that the flow it names is that phone's,
+/// then [accepts](LentRadio::accept) it with the filter the phone narrows
+/// to, or drops it (the phone is told no).
+pub struct LentRadio {
+    phone_id: String,
+    session: String,
+    radio: std::sync::Arc<dyn crate::account::NearbyRadio>,
+    answer: oneshot::Sender<(crate::account::RadioFilter, oneshot::Receiver<()>)>,
+    ended: watch::Receiver<bool>,
+}
+
+/// The link's half of a [`LentRadio`]: the Hub's answer, and the end of
+/// the lending to tell it. Dropped, the Hub hears the radio is gone.
+pub struct RadioLending {
+    answer: oneshot::Receiver<(crate::account::RadioFilter, oneshot::Receiver<()>)>,
+    ended: watch::Sender<bool>,
+}
+
+impl LentRadio {
+    /// A lending of `radio` by `phone_id` to the flow of `session`, and
+    /// the link's half of it.
+    pub fn new(
+        phone_id: impl Into<String>,
+        session: impl Into<String>,
+        radio: std::sync::Arc<dyn crate::account::NearbyRadio>,
+    ) -> (Self, RadioLending) {
+        let (answer_tx, answer_rx) = oneshot::channel();
+        let (ended_tx, ended_rx) = watch::channel(false);
+        (
+            Self {
+                phone_id: phone_id.into(),
+                session: session.into(),
+                radio,
+                answer: answer_tx,
+                ended: ended_rx,
+            },
+            RadioLending {
+                answer: answer_rx,
+                ended: ended_tx,
+            },
+        )
+    }
+
+    /// The [`Phone::id`] of the phone lending it.
+    pub fn phone_id(&self) -> &str {
+        &self.phone_id
+    }
+
+    /// The sign-in session the phone says the radio is for. Compare it in
+    /// constant time: it is the session's only secret.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Yes: the phone narrows to `filter` (and its own rules) and the radio
+    /// is usable. The lending lasts while the [`RadioLease`] is kept:
+    /// dropping it ends it, whatever else holds the radio.
+    pub fn accept(
+        self,
+        filter: crate::account::RadioFilter,
+    ) -> (std::sync::Arc<dyn crate::account::NearbyRadio>, RadioLease) {
+        let (hold, released) = oneshot::channel();
+        // A phone already gone: the lease ends at once (`ended`).
+        let _ = self.answer.send((filter, released));
+        (
+            self.radio,
+            RadioLease {
+                _hold: hold,
+                ended: self.ended,
+            },
+        )
+    }
+}
+
+impl fmt::Debug for LentRadio {
+    /// Never the session: it is a secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LentRadio")
+            .field("phone_id", &self.phone_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RadioLending {
+    /// The Hub's answer: the filter, and what resolves once the Hub lets
+    /// the radio go. `None`: refused (or the Hub is gone).
+    pub async fn accepted(
+        &mut self,
+    ) -> Option<(crate::account::RadioFilter, oneshot::Receiver<()>)> {
+        (&mut self.answer).await.ok()
+    }
+
+    /// The phone stopped lending (also when this is dropped).
+    pub fn end(&self) {
+        self.ended.send_replace(true);
+    }
+}
+
+impl Drop for RadioLending {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+impl fmt::Debug for RadioLending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RadioLending")
+    }
+}
+
+/// A radio bound to a flow: kept by the Hub for as long as the flow may
+/// use it. Dropping it ends the lending.
+pub struct RadioLease {
+    _hold: oneshot::Sender<()>,
+    ended: watch::Receiver<bool>,
+}
+
+impl RadioLease {
+    /// Resolves once the phone stopped lending (left the flow, locked,
+    /// lost the home network), whoever waits for it.
+    pub fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            // A sender dropped counts as ended too.
+            let _ = ended.wait_for(|ended| *ended).await;
+        }
+    }
+}
+
+impl fmt::Debug for RadioLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RadioLease")
     }
 }
 

@@ -710,6 +710,80 @@ pub trait AfterSaving: Send + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GattUuid(pub u128);
 
+impl GattUuid {
+    /// The Bluetooth Base UUID, `00000000-0000-1000-8000-00805F9B34FB`:
+    /// every service and characteristic the Bluetooth SIG assigns (the
+    /// 16- and 32-bit ones) is this with its number in the first 32 bits
+    /// (Bluetooth Core Specification, Vol 3, Part B, 2.5.1).
+    pub const BASE: Self = Self(0x0000_0000_0000_1000_8000_0080_5F9B_34FB);
+
+    /// The full UUID of an assigned 16-bit number (`0x1812`, say).
+    pub const fn assigned(number: u16) -> Self {
+        Self(Self::BASE.0 | ((number as u128) << 96))
+    }
+
+    /// Assigned by the Bluetooth SIG (a standard service or
+    /// characteristic, under the Base UUID), not a vendor's own 128-bit one.
+    pub const fn is_standard(self) -> bool {
+        self.0 & ((1u128 << 96) - 1) == Self::BASE.0
+    }
+
+    /// Its assigned number, when [standard](Self::is_standard).
+    pub const fn number(self) -> Option<u32> {
+        if self.is_standard() {
+            // The top 32 bits: always fits.
+            Some((self.0 >> 96) as u32)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for GattUuid {
+    /// The usual form, `5f6d4f53-5f52-5043-5f53-56435f49445f`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = self.0;
+        write!(
+            f,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (v >> 96) as u32,
+            (v >> 80) as u16,
+            (v >> 64) as u16,
+            (v >> 48) as u16,
+            v & 0xFFFF_FFFF_FFFF
+        )
+    }
+}
+
+impl std::str::FromStr for GattUuid {
+    type Err = InvalidGattUuid;
+
+    /// The usual form only: 36 characters, hyphens where they belong.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 36 {
+            return Err(InvalidGattUuid);
+        }
+        let mut value = 0u128;
+        for (at, byte) in bytes.iter().enumerate() {
+            if matches!(at, 8 | 13 | 18 | 23) {
+                if *byte != b'-' {
+                    return Err(InvalidGattUuid);
+                }
+                continue;
+            }
+            let digit = char::from(*byte).to_digit(16).ok_or(InvalidGattUuid)?;
+            value = (value << 4) | u128::from(digit);
+        }
+        Ok(Self(value))
+    }
+}
+
+/// Not a UUID in its usual form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a UUID in its usual form")]
+pub struct InvalidGattUuid;
+
 /// What a provider's devices look like over the air: the vendor
 /// manufacturer ids in their advertisements and the vendor GATT services
 /// they offer. The device lending its radio narrows to it, and refuses
@@ -779,4 +853,35 @@ pub trait GattLink: Send {
         characteristic: GattUuid,
     ) -> Result<tokio::sync::mpsc::Receiver<Vec<u8>>, RadioError>;
     async fn close(self: Box<Self>);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn standard_uuids_are_told_from_vendor_ones() {
+        let hid = GattUuid::assigned(0x1812);
+        assert_eq!(hid.to_string(), "00001812-0000-1000-8000-00805f9b34fb");
+        assert!(hid.is_standard());
+        assert_eq!(hid.number(), Some(0x1812));
+        // A vendor's own service (Shelly's RPC service, from its docs).
+        let vendor: GattUuid = "5f6d4f53-5f52-5043-5f53-56435f49445f".parse().unwrap();
+        assert!(!vendor.is_standard());
+        assert_eq!(vendor.number(), None);
+        assert_eq!(vendor.to_string(), "5f6d4f53-5f52-5043-5f53-56435f49445f");
+        // One bit off the Base UUID is a vendor's.
+        assert!(!GattUuid(GattUuid::BASE.0 ^ 1).is_standard());
+        for bad in [
+            "",
+            "5f6d4f53-5f52-5043-5f53-56435f49445",
+            "5f6d4f53_5f52-5043-5f53-56435f49445f",
+            "5f6d4f53-5f52-5043-5f53-56435f49445g",
+            "+f6d4f53-5f52-5043-5f53-56435f49445f",
+        ] {
+            assert_eq!(bad.parse::<GattUuid>(), Err(InvalidGattUuid), "{bad}");
+        }
+    }
 }
