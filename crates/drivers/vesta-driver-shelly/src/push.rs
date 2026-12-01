@@ -13,16 +13,19 @@
 //!   `Shelly.GetStatus`, so the channel starts with the full status.
 //! - `NotifyStatus` carries what changed ("Some or all unchanged attributes
 //!   … may not be visible"), to lay over the known status;
-//!   `NotifyFullStatus` carries all of it; `NotifyEvent` is about inputs
-//!   and settings and is not used here.
+//!   `NotifyFullStatus` carries all of it; `NotifyEvent` carries events
+//!   (inputs, settings, and the Bluetooth sensors a device finds while it
+//!   looks for them, which pairing reads).
 //! - A device with a password answers the first request with an error
 //!   frame, code 401, and its challenge; the request goes again with an
 //!   `auth` object ([`crate::digest`]).
 //! - "The number of simultaneous non-persistent RPC channels that can be
 //!   opened on a Shelly is limited to 6": VESTA keeps one.
 //!
-//! Only `Shelly.GetStatus` is sent on this channel (to start, and now and
-//! then to check the channel still works); commands go over HTTP.
+//! The device's driver sends only `Shelly.GetStatus` on this channel (to
+//! start, and now and then to check the channel still works); commands go
+//! over HTTP. Pairing a Bluetooth sensor sends `BTHome.StartDeviceDiscovery`
+//! on a channel of its own, whose events only come this way.
 
 use std::collections::HashMap;
 use std::io;
@@ -127,7 +130,14 @@ pub(crate) enum Incoming {
         src: Option<String>,
         patch: Map<String, Value>,
     },
-    /// Anything else (events, answers this driver does not use).
+    /// Events (`NotifyEvent`): each one of `params.events`.
+    Events {
+        src: Option<String>,
+        events: Vec<Value>,
+    },
+    /// The answer to request `id`, other than the full status.
+    Answered { id: u64, result: Value },
+    /// Anything else.
     Other,
 }
 
@@ -238,6 +248,12 @@ impl Push {
         self.send(Request::GetStatus, false).await
     }
 
+    /// Sends `request`; its answer comes through [`Push::next`] with this
+    /// id ([`Incoming::Answered`]).
+    pub(crate) async fn ask(&mut self, request: Request) -> Result<u64, Failure> {
+        self.send(request, false).await
+    }
+
     /// The next frame worth reading. Answers a password challenge by
     /// itself (once per request).
     pub(crate) async fn next(&mut self) -> Result<Incoming, Failure> {
@@ -278,6 +294,14 @@ impl Push {
                     status: model::full(status),
                     answers: None,
                 },
+                ("NotifyEvent", Some(params)) => Incoming::Events {
+                    src,
+                    events: params
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                },
                 _ => Incoming::Other,
             }));
         }
@@ -305,7 +329,8 @@ impl Push {
                 status,
                 answers: Some(id),
             },
-            _ => Incoming::Other,
+            (Request::GetStatus, _) => Incoming::Other,
+            (_, result) => Incoming::Answered { id, result },
         }))
     }
 
