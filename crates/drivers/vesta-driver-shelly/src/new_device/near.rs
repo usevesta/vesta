@@ -32,7 +32,7 @@ const MAX_SSID_BYTES: usize = 32;
 
 /// Calls one set-up request over the radio.
 pub async fn ask(rpc: &mut BleRpc, setup: &Setup<'_>) -> Result<Value, BleError> {
-    rpc.call(setup.method(), &setup.params()).await
+    rpc.call(setup).await
 }
 
 /// Who a device says it is (`Shelly.GetDeviceInfo`). Untrusted: the id is
@@ -87,7 +87,43 @@ impl Identity {
             .unwrap_or_else(|| "Shelly".to_owned())
     }
 
-    /// The last four characters of its address, for the label check.
+    /// Its address as bytes, from what it reports.
+    pub fn mac_bytes(&self) -> Option<[u8; 6]> {
+        let mac: String = self
+            .mac
+            .as_deref()?
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect();
+        if mac.len() != 12 {
+            return None;
+        }
+        let mut bytes = [0u8; 6];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&mac[at * 2..at * 2 + 2], 16).ok()?;
+        }
+        Some(bytes)
+    }
+
+    /// Whether what it says hangs together: an address, an id that ends
+    /// with it (Shelly's ids are `<model>-<address>`, as in the
+    /// documentation's `shellypro4pm-f008d1d8b8b8`), and the address its
+    /// advertisement gave, if it gave one.
+    pub fn consistent(&self, advertised: Option<[u8; 6]>) -> bool {
+        let Some(mac) = self.mac_bytes() else {
+            return false;
+        };
+        let suffix: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        self.id
+            .to_ascii_lowercase()
+            .ends_with(&format!("-{suffix}"))
+            && advertised.is_none_or(|advertised| advertised == mac)
+    }
+
+    /// The last four characters of its address, for the label check. Not a
+    /// secret: the device advertises its address. What makes the label
+    /// check worth anything is that no other advertisement nearby claims
+    /// the same address (the flow refuses then).
     pub fn label_tail(&self) -> Option<String> {
         let mac: String = self
             .mac
@@ -242,14 +278,22 @@ pub enum Watch {
 }
 
 impl Watch {
-    pub fn of(status: &Map<String, Value>, plug: bool) -> Self {
-        if status.contains_key("input:0") {
-            Self::Input(0)
-        } else if plug && status.contains_key("switch:0") {
-            Self::Output(0)
-        } else {
-            Self::Label
+    /// What the check reads on a device of application `app`, decided by
+    /// its model, never by what the device reports it has: a device that
+    /// should have a switch input and reports none is refused (`None`),
+    /// not checked by its label instead. Plugs: their button. Meters (the
+    /// PM Mini, the EM family): their label. Everything else: its switch
+    /// input. Which models have which is read off Shelly's pages, not yet
+    /// off real devices.
+    pub fn for_model(app: Option<&str>, status: &Map<String, Value>) -> Option<Self> {
+        let app = app.unwrap_or("").to_ascii_lowercase();
+        if app.contains("plug") {
+            return status.contains_key("switch:0").then_some(Self::Output(0));
         }
+        if app.contains("pmmini") || app.ends_with("em") || app.contains("emg") {
+            return Some(Self::Label);
+        }
+        status.contains_key("input:0").then_some(Self::Input(0))
     }
 }
 
@@ -504,12 +548,40 @@ mod tests {
     }
 
     #[test]
-    fn what_the_check_watches() {
+    fn what_the_check_watches_is_the_models_not_the_devices_say() {
         let input: Map<String, Value> =
             serde_json::from_value(json!({ "input:0": {}, "switch:0": {} })).unwrap();
-        assert_eq!(Watch::of(&input, false), Watch::Input(0));
-        let plug: Map<String, Value> = serde_json::from_value(json!({ "switch:0": {} })).unwrap();
-        assert_eq!(Watch::of(&plug, true), Watch::Output(0));
-        assert_eq!(Watch::of(&plug, false), Watch::Label);
+        let relay_only: Map<String, Value> =
+            serde_json::from_value(json!({ "switch:0": {} })).unwrap();
+        assert_eq!(
+            Watch::for_model(Some("Plus1PM"), &input),
+            Some(Watch::Input(0))
+        );
+        // A 1PM that reports no input: refused, never checked by its label.
+        assert_eq!(Watch::for_model(Some("Plus1PM"), &relay_only), None);
+        assert_eq!(
+            Watch::for_model(Some("PlusPlugS"), &relay_only),
+            Some(Watch::Output(0))
+        );
+        assert_eq!(
+            Watch::for_model(Some("PMMiniG3"), &relay_only),
+            Some(Watch::Label)
+        );
+        assert_eq!(Watch::for_model(None, &relay_only), None);
+    }
+
+    #[test]
+    fn what_a_device_says_must_hang_together() {
+        let real = identity(Some("pending"), false);
+        let mac = [0x00, 0x00, 0x5E, 0x00, 0x53, 0x10];
+        assert!(real.consistent(None));
+        assert!(real.consistent(Some(mac)));
+        assert!(!real.consistent(Some([0; 6])), "another address advertised");
+        let other_id =
+            Identity::read(&json!({ "id": "shellyplus1pm-00005e0053ff", "mac": "00005E005310" }))
+                .unwrap();
+        assert!(!other_id.consistent(None), "an id that is not its address");
+        let no_mac = Identity::read(&json!({ "id": "shellyplus1pm-00005e005310" })).unwrap();
+        assert!(!no_mac.consistent(None));
     }
 }

@@ -8,6 +8,19 @@
 //! 10 to 14) come with step 4b, and only then is it offered: a household
 //! never gets a device set up by VESTA without its password.
 //!
+//! Before the Wi-Fi password is sent, the device must:
+//! - say who it is consistently: an id that ends with its address, the
+//!   address its advertisement gave, and no other advertisement nearby
+//!   claiming that address, both when it is chosen and again just before
+//!   the password;
+//! - be waiting to be set up, not be in the home already, and be as it
+//!   left the factory;
+//! - pass the physical check: the flips come after a "Now" picked at
+//!   random, the first within [`Timing::first_flip`], exactly the count
+//!   picked at random, and the device is read at the same pace until a
+//!   fixed end whatever it does, so nothing on the radio tells it when
+//!   "Now" was or whether its count was right.
+//!
 //! The words are the design's (section 5, "On the phone, step by step").
 
 use std::collections::BTreeSet;
@@ -20,8 +33,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use vesta_core::account::{
-    AddProblem, AddWay, Advert, FlowStep, NearbyRadio, RadioError, RadioFilter, WifiCredentials,
-    WifiProblem, WifiSecurity,
+    AddProblem, AddWay, Advert, FlowStep, NearbyRadio, RadioError, RadioFilter, Signal,
+    WifiCredentials, WifiProblem, WifiSecurity,
 };
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
@@ -34,7 +47,7 @@ use super::gatt::{BleError, BleRpc, RPC_SERVICE};
 use super::near::{self, Identity, Watch};
 use super::setup::Setup;
 use crate::account::{self, free_id};
-use crate::config::{Address, Route};
+use crate::config::{Address, Route, ShellyConfig};
 use crate::discovery::{DeviceInfo, Finder, Mdns};
 use crate::http::Http;
 use crate::model;
@@ -45,14 +58,13 @@ const THE_DEVICE: &str = "device";
 /// Tries of the physical check, and of the Wi-Fi password (the Hub counts
 /// those too).
 const MAX_TRIES: u8 = 3;
-/// After "Now", the flips are counted for this long.
-const CHECK_WINDOW: Duration = Duration::from_secs(15);
-/// How often the check reads the device: the same before and after "Now".
+/// How often the check reads the device: the same from start to end.
 const CHECK_POLL: Duration = Duration::from_millis(250);
-/// The check ends early this long after the last flip, once enough.
-const CHECK_QUIET: Duration = Duration::from_secs(3);
 /// The port of a device's own page and RPC on the home network.
 const HTTP_PORT: u16 = 80;
+/// Devices announced on the home network asked at most, when the one set
+/// up is not at the address it reported.
+const MAX_ASKED: usize = 16;
 
 fn text(en: &str, es: &str) -> LocalizedText {
     LocalizedText::new(en, es)
@@ -61,18 +73,28 @@ fn text(en: &str, es: &str) -> LocalizedText {
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     scan: Duration,
+    /// The scan again just before the password.
+    rescan: Duration,
     find: Duration,
     request: Duration,
     join: Duration,
+    /// From "Now", how long the flips are counted; the check reads the
+    /// device until then whatever happens.
+    window: Duration,
+    /// From "Now", by when the first flip must come.
+    first_flip: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Self {
             scan: Duration::from_secs(5),
+            rescan: Duration::from_secs(2),
             find: Duration::from_secs(20),
             request: Duration::from_secs(5),
             join: near::JOIN_WAIT,
+            window: Duration::from_secs(15),
+            first_flip: Duration::from_secs(2),
         }
     }
 }
@@ -122,9 +144,12 @@ impl ShellyNew {
         self.check = Some((count, now_after));
         self.timing = Timing {
             scan: Duration::from_millis(200),
+            rescan: Duration::from_millis(200),
             find: Duration::from_millis(500),
             request: Duration::from_secs(2),
             join: Duration::from_secs(4),
+            window: Duration::from_secs(4),
+            first_flip: Duration::from_secs(2),
         };
         self
     }
@@ -155,6 +180,12 @@ impl AccountProvider for ShellyNew {
         &self,
         existing: Vec<DeviceConfig>,
     ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+        let in_home = existing
+            .iter()
+            .filter(|device| device.driver == crate::DRIVER)
+            .filter_map(|device| ShellyConfig::from_value(&device.config).ok())
+            .filter_map(|config| config.device_id)
+            .collect();
         Ok(Box::new(NewFlow {
             radio: None,
             stage: Stage::Nearby,
@@ -162,6 +193,7 @@ impl AccountProvider for ShellyNew {
                 .iter()
                 .map(|device| device.id.to_string())
                 .collect(),
+            in_home,
             finder: Arc::clone(&self.finder),
             timing: self.timing,
             http_port: self.http_port,
@@ -177,33 +209,38 @@ impl AccountProvider for ShellyNew {
     }
 }
 
-/// A task of the flow's, stopped when the flow lets it go.
-struct Task<T>(JoinHandle<T>);
+/// A task of the flow's, stopped when the flow lets it go. Its result is
+/// taken once; asked again (a request cut off halfway), there is none.
+struct Task<T>(Option<JoinHandle<T>>);
 
 impl<T> Drop for Task<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
     }
 }
 
 impl<T: Send + 'static> Task<T> {
     fn spawn(future: impl std::future::Future<Output = T> + Send + 'static) -> Self {
-        Self(tokio::spawn(future))
+        Self(Some(tokio::spawn(future)))
     }
 
     fn done(&self) -> bool {
-        self.0.is_finished()
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Its result once [`Task::done`]; `None` if it was stopped or failed.
+    /// Its result once [`Task::done`]; `None` if it was stopped, failed or
+    /// already taken.
     async fn result(&mut self) -> Option<T> {
-        (&mut self.0).await.ok()
+        self.0.take()?.await.ok()
     }
 }
 
 /// A device heard that may be it.
 struct Candidate {
     advert: Advert,
+    mac: Option<[u8; 6]>,
     shown: String,
     /// Another advertisement nearby claims the same address.
     claimed_twice: bool,
@@ -212,6 +249,10 @@ struct Candidate {
 /// What the flow knows of the device it is connected to.
 struct Device {
     identity: Identity,
+    /// Its address, as its id, its answer and its advertisement agree.
+    mac: [u8; 6],
+    /// The advertisement it was chosen by.
+    advert: String,
     watch: Watch,
 }
 
@@ -231,6 +272,16 @@ struct Physical {
     retried: bool,
 }
 
+/// How joining ended.
+enum JoinEnd {
+    Joined(IpAddr),
+    Failed(near::Joined),
+    /// Just before the password, something else nearby claimed its address.
+    TwoClaim,
+    /// Its cloud did not stay off.
+    CloudOn,
+}
+
 enum Stage {
     Nearby,
     Looking(Task<Result<Vec<Advert>, RadioError>>),
@@ -247,7 +298,7 @@ enum Stage {
     Joining {
         network: String,
         weak: bool,
-        task: Task<Result<IpAddr, near::Joined>>,
+        task: Task<JoinEnd>,
     },
     Finding(Task<Option<Reached>>),
     Review(Reached),
@@ -257,7 +308,9 @@ enum Stage {
 struct NewFlow {
     radio: Option<Arc<dyn NearbyRadio>>,
     stage: Stage,
+    /// The home's device ids (for the new one's), and its Shelly ids.
     taken: BTreeSet<String>,
+    in_home: BTreeSet<String>,
     finder: Arc<dyn Finder>,
     timing: Timing,
     http_port: u16,
@@ -271,21 +324,19 @@ struct NewFlow {
     cloud_off: bool,
 }
 
-/// The count and the moment of a physical check: 2 to 4 flips, "Now" 3 to
-/// 6 seconds on, picked at random so nothing on the radio can guess them.
-fn random_check() -> (u8, Duration) {
-    let mut bytes = [0u8; 2];
-    if getrandom::fill(&mut bytes).is_err() {
-        bytes = [1, 1];
-    }
-    (
-        2 + bytes[0] % 3,
-        Duration::from_secs(3 + u64::from(bytes[1] % 4)),
-    )
+/// The count and the moment of a physical check: 2 to 5 flips, "Now"
+/// anywhere from 3 to 11 seconds on, picked at random so nothing on the
+/// radio can guess them. `None` without randomness: no check is made up.
+fn random_check() -> Option<(u8, Duration)> {
+    let mut bytes = [0u8; 3];
+    getrandom::fill(&mut bytes).ok()?;
+    let count = 2 + bytes[0] % 4;
+    let millis = 3_000 + u64::from(u16::from_le_bytes([bytes[1], bytes[2]])) % 8_001;
+    Some((count, Duration::from_millis(millis)))
 }
 
-/// Whether an address a device reports is one the home may ask: on the
-/// home network (private, link-local), never the internet.
+/// Whether an address is one the home may ask: on the home network
+/// (private, link-local), never the internet.
 fn on_home_network(ip: IpAddr, loopback_ok: bool) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -293,6 +344,15 @@ fn on_home_network(ip: IpAddr, loopback_ok: bool) -> bool {
         }
         IpAddr::V6(_) => false,
     }
+}
+
+/// The address an advertisement claims, if it carries Shelly's block.
+fn advertised_mac(advert: &Advert) -> Option<[u8; 6]> {
+    advert
+        .manufacturer_data
+        .iter()
+        .find(|(id, _)| *id == ALLTERCO)
+        .and_then(|(_, data)| ShellyAdvert::read(data).mac)
 }
 
 impl NewFlow {
@@ -307,7 +367,7 @@ impl NewFlow {
 
     fn looked(&mut self, adverts: Vec<Advert>) {
         let mut locked = 0;
-        let mut candidates: Vec<(Candidate, Option<[u8; 6]>)> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
         for advert in adverts {
             let Some((_, data)) = advert
                 .manufacturer_data
@@ -328,23 +388,19 @@ impl NewFlow {
                 Some(mac) => format!("Shelly {:02X}{:02X}", mac[4], mac[5]),
                 None => "Shelly".to_owned(),
             };
-            candidates.push((
-                Candidate {
-                    advert,
-                    shown,
-                    claimed_twice: false,
-                },
-                air.mac,
-            ));
+            candidates.push(Candidate {
+                advert,
+                mac: air.mac,
+                shown,
+                claimed_twice: false,
+            });
         }
         // Two that claim the same address: neither is trusted.
-        for at in 0..candidates.len() {
-            let mac = candidates[at].1;
-            if mac.is_some() && candidates.iter().filter(|(_, other)| *other == mac).count() > 1 {
-                candidates[at].0.claimed_twice = true;
-            }
+        let macs: Vec<Option<[u8; 6]>> = candidates.iter().map(|c| c.mac).collect();
+        for candidate in &mut candidates {
+            candidate.claimed_twice = candidate.mac.is_some()
+                && macs.iter().filter(|mac| **mac == candidate.mac).count() > 1;
         }
-        let mut candidates: Vec<Candidate> = candidates.into_iter().map(|(c, _)| c).collect();
         // Closest first, none left out: a real one in a metal box may be
         // faint while an impostor is loud.
         candidates.sort_by_key(|c| std::cmp::Reverse(c.advert.rssi));
@@ -371,31 +427,46 @@ impl NewFlow {
             return false;
         };
         if candidate.claimed_twice {
-            self.stage = Stage::Stopped(AddProblem::TwoClaim);
+            self.stop(AddProblem::TwoClaim);
             return true;
         }
         let Some(radio) = self.radio.clone() else {
             self.stage = Stage::Nearby;
             return true;
         };
-        let advert = candidate.advert.id.clone();
-        self.stage = Stage::Checking(Task::spawn(async move { check(radio, advert).await }));
+        let others: Vec<[u8; 6]> = candidates
+            .iter()
+            .filter(|other| other.advert.id != candidate.advert.id)
+            .filter_map(|other| other.mac)
+            .collect();
+        let chosen = Chosen {
+            advert: candidate.advert.id.clone(),
+            mac: candidate.mac,
+            others,
+            in_home: self.in_home.clone(),
+        };
+        self.stage = Stage::Checking(Task::spawn(async move { check(radio, chosen).await }));
         true
     }
 
     fn start_physical(&mut self, retried: bool) {
         let (Some(rpc), Some(device)) = (self.rpc.clone(), self.device.as_ref()) else {
-            self.stage = Stage::Stopped(AddProblem::NoRadio);
+            self.stop(AddProblem::NoRadio);
             return;
         };
         if device.watch == Watch::Label {
             self.stage = Stage::Label { error: retried };
             return;
         }
-        let (count, now_after) = self.check.unwrap_or_else(random_check);
+        let Some((count, now_after)) = self.check.or_else(random_check) else {
+            self.stop(AddProblem::NoMatch);
+            return;
+        };
         let watch = device.watch;
         let now_at = Instant::now() + now_after;
-        let ends = now_at + CHECK_WINDOW;
+        let ends = now_at + self.timing.window;
+        // The same reading at the same pace until the end, whatever it
+        // sees: nothing on the radio says when "Now" is or how it went.
         let task = Task::spawn(async move {
             let mut changes = Vec::new();
             let mut last = None;
@@ -409,13 +480,7 @@ impl NewFlow {
                     changes.push(at);
                 }
                 last = reading;
-                let after = changes.iter().filter(|change| **change >= now_at).count();
-                let quiet = changes
-                    .last()
-                    .is_some_and(|change| at >= *change + CHECK_QUIET);
-                // A change before Now has already failed this try.
-                let early = changes.iter().any(|change| *change < now_at);
-                if early || at >= ends || (after >= usize::from(count) && quiet) {
+                if at >= ends {
                     return Some(changes);
                 }
                 tokio::time::sleep(CHECK_POLL).await;
@@ -429,10 +494,20 @@ impl NewFlow {
         });
     }
 
+    /// Whether the flips seen are the person's: none before "Now", the
+    /// first soon after it, and exactly the count.
+    fn passed(&self, changes: &[Instant], count: u8, now_at: Instant) -> bool {
+        changes.iter().all(|change| *change >= now_at)
+            && changes
+                .first()
+                .is_some_and(|first| *first <= now_at + self.timing.first_flip)
+            && changes.len() == usize::from(count)
+    }
+
     /// The check went well: what the device hears.
     fn start_scanning(&mut self) {
         let Some(rpc) = self.rpc.clone() else {
-            self.stage = Stage::Stopped(AddProblem::NoRadio);
+            self.stop(AddProblem::NoRadio);
             return;
         };
         self.stage = Stage::Scanning(Task::spawn(async move {
@@ -445,7 +520,7 @@ impl NewFlow {
     fn not_it(&mut self) {
         self.checks += 1;
         if self.checks >= MAX_TRIES {
-            self.stage = Stage::Stopped(AddProblem::NoMatch);
+            self.stop(AddProblem::NoMatch);
         } else {
             self.start_physical(true);
         }
@@ -453,10 +528,13 @@ impl NewFlow {
 
     fn start_finding(&mut self, ip: IpAddr) {
         let Some(device) = self.device.as_ref() else {
-            self.stage = Stage::Stopped(AddProblem::NotFoundOnNetwork);
+            self.stop(AddProblem::NotFoundOnNetwork);
             return;
         };
-        let id = device.identity.id.clone();
+        let wanted = Wanted {
+            id: device.identity.id.clone(),
+            mac: device.mac,
+        };
         let (finder, timing, port, loopback_ok) = (
             Arc::clone(&self.finder),
             self.timing,
@@ -464,38 +542,63 @@ impl NewFlow {
             self.loopback_ok,
         );
         self.stage = Stage::Finding(Task::spawn(async move {
-            find(finder, timing, port, loopback_ok, ip, &id).await
+            find(finder, timing, port, loopback_ok, ip, wanted).await
         }));
     }
 
-    /// Lets the device go: nothing more goes over the radio.
-    async fn let_go(&mut self) {
+    /// Lets the device go: nothing more goes over the radio. Waits, in a
+    /// task of its own, for whatever still reads it to stop.
+    fn release(&mut self) {
         if let Some(rpc) = self.rpc.take()
-            && let Ok(rpc) = Arc::try_unwrap(rpc)
+            && tokio::runtime::Handle::try_current().is_ok()
         {
-            rpc.into_inner().close().await;
+            tokio::spawn(async move {
+                rpc.lock().await.shut().await;
+            });
         }
     }
 
     fn stop(&mut self, problem: AddProblem) {
         self.stage = Stage::Stopped(problem);
+        self.release();
     }
 }
 
+/// The advertisement chosen, and what else was heard.
+struct Chosen {
+    advert: String,
+    mac: Option<[u8; 6]>,
+    /// The addresses other advertisements claimed.
+    others: Vec<[u8; 6]>,
+    /// The Shelly ids already in the home.
+    in_home: BTreeSet<String>,
+}
+
 /// Connects and checks the device before anything is sent to it: who it
-/// is, that it is still waiting, what it is, and that it is as it left the
-/// factory (steps 2 to 4).
+/// is, that it is still waiting and not in the home already, what it is,
+/// and that it is as it left the factory (steps 2 to 4).
 async fn check(
     radio: Arc<dyn NearbyRadio>,
-    advert: String,
+    chosen: Chosen,
 ) -> Result<(BleRpc, Device), AddProblem> {
-    let link = radio.connect(&advert).await.map_err(lost)?;
+    let link = radio.connect(&chosen.advert).await.map_err(lost)?;
     let mut rpc = BleRpc::new(link);
     let checked = async {
         let info = near::ask(&mut rpc, &Setup::GetDeviceInfo)
             .await
             .map_err(lost_ble)?;
         let identity = Identity::read(&info).ok_or(AddProblem::NotSupported)?;
+        if !identity.consistent(chosen.mac) {
+            // Its answer and its advertisement disagree: not trusted.
+            return Err(AddProblem::TwoClaim);
+        }
+        let mac = identity.mac_bytes().ok_or(AddProblem::NotSupported)?;
+        if chosen.others.contains(&mac) {
+            return Err(AddProblem::TwoClaim);
+        }
+        if chosen.in_home.contains(&identity.id) {
+            return Err(AddProblem::AlreadySetUp);
+        }
         let wifi = if identity.provision.is_none() {
             Some(
                 near::ask(&mut rpc, &Setup::WifiGetStatus)
@@ -516,6 +619,8 @@ async fn check(
         if model::components_of(&status).is_empty() {
             return Err(AddProblem::NotSupported);
         }
+        let watch =
+            Watch::for_model(identity.app.as_deref(), &status).ok_or(AddProblem::NotSupported)?;
         let config = near::ask(&mut rpc, &Setup::GetConfig)
             .await
             .map_err(lost_ble)?;
@@ -528,12 +633,12 @@ async fn check(
             );
             return Err(AddProblem::Changed);
         }
-        let plug = identity
-            .app
-            .as_deref()
-            .is_some_and(|app| app.to_ascii_lowercase().contains("plug"));
-        let watch = Watch::of(&status, plug);
-        Ok(Device { identity, watch })
+        Ok(Device {
+            identity,
+            mac,
+            advert: chosen.advert.clone(),
+            watch,
+        })
     };
     match checked.await {
         Ok(device) => Ok((rpc, device)),
@@ -558,49 +663,116 @@ fn lost_ble(error: BleError) -> AddProblem {
     }
 }
 
+/// The device being looked for on the home network.
+struct Wanted {
+    id: String,
+    mac: [u8; 6],
+}
+
 /// Finds the device on the home network (step 9): at the address it
-/// reported, if that is on the home network, else among the devices that
-/// announce themselves; it must answer with the id seen over the radio.
+/// reported if that is on the home network, else among the devices that
+/// announce themselves there. It must answer with the id and address seen
+/// over the radio, no password, and a set-up just done (`confirmed`; no
+/// state at all on older firmware): never a device already set up.
 async fn find(
     finder: Arc<dyn Finder>,
     timing: Timing,
     port: u16,
     loopback_ok: bool,
     reported: IpAddr,
-    id: &str,
+    wanted: Wanted,
 ) -> Option<Reached> {
     let http = Http::new(timing.request, None, crate::source_name()).ok()?;
-    let meet_at = |address: Address| {
-        let http = &http;
-        async move {
-            let (route, info) = account::meet(http, address, None, timing.request).await?;
-            (info.id == id).then_some((route, info))
-        }
+    let mac: String = wanted.mac.iter().map(|b| format!("{b:02X}")).collect();
+    let fits = |info: &DeviceInfo| {
+        info.id == wanted.id
+            && info
+                .mac
+                .as_deref()
+                .is_some_and(|reported| reported.eq_ignore_ascii_case(&mac))
+            && !info.auth_en
+            && matches!(info.provision.as_deref(), None | Some("confirmed"))
     };
-    let mut met = None;
+    let mut addresses = Vec::new();
     if on_home_network(reported, loopback_ok)
         && let IpAddr::V4(ip) = reported
     {
-        met = meet_at(Address::from_ip(ip, port)).await;
+        addresses.push(Address::from_ip(ip, port));
     }
-    if met.is_none() {
-        for heard in finder.find(timing.find).await {
-            if let Some(found) = meet_at(heard.address()).await {
-                met = Some(found);
-                break;
+    let announced = finder.find(timing.find).await;
+    addresses.extend(
+        announced
+            .into_iter()
+            .filter(|heard| on_home_network(IpAddr::V4(heard.ip), loopback_ok))
+            .take(MAX_ASKED)
+            .map(|heard| heard.address()),
+    );
+    for address in addresses {
+        let Some((route, info)) = account::meet(&http, address, None, timing.request).await else {
+            continue;
+        };
+        if !fits(&info) {
+            continue;
+        }
+        let (status, settings, _) = account::read(&route, &info.id, None, timing.request)
+            .await
+            .ok()?;
+        return Some(Reached {
+            route,
+            info,
+            status,
+            settings,
+        });
+    }
+    None
+}
+
+/// Gives the device the home's Wi-Fi: first, nothing else nearby may claim
+/// its address now; its cloud off (and read back) the first time; then the
+/// network and its password.
+async fn join(
+    radio: Option<Arc<dyn NearbyRadio>>,
+    rescan: Duration,
+    rpc: Arc<Mutex<BleRpc>>,
+    device: (String, [u8; 6]),
+    cloud_off: bool,
+    credentials: WifiCredentials,
+    wait: Duration,
+) -> JoinEnd {
+    let (advert, mac) = device;
+    let Some(radio) = radio else {
+        return JoinEnd::Failed(near::Joined::Radio(BleError::Radio(RadioError::Gone)));
+    };
+    match radio.scan(rescan).await {
+        Ok(adverts) => {
+            let claimed = adverts
+                .iter()
+                .any(|other| other.id != advert && advertised_mac(other) == Some(mac));
+            if claimed {
+                return JoinEnd::TwoClaim;
             }
         }
+        Err(error) => return JoinEnd::Failed(near::Joined::Radio(BleError::Radio(error))),
     }
-    let (route, info) = met?;
-    let (status, settings, _) = account::read(&route, &info.id, None, timing.request)
-        .await
-        .ok()?;
-    Some(Reached {
-        route,
-        info,
-        status,
-        settings,
-    })
+    let mut rpc = rpc.lock().await;
+    if cloud_off {
+        // Off before it can reach the internet (decision 5), and read back.
+        if let Err(error) = near::ask(&mut rpc, &Setup::CloudOff).await {
+            return JoinEnd::Failed(near::Joined::Radio(error));
+        }
+        match near::ask(&mut rpc, &Setup::GetConfig).await {
+            Ok(config)
+                if config.pointer("/cloud/enable").and_then(Value::as_bool) == Some(false) => {}
+            Ok(_) => return JoinEnd::CloudOn,
+            Err(error) => return JoinEnd::Failed(near::Joined::Radio(error)),
+        }
+    }
+    let WifiCredentials { network, password } = credentials;
+    let pass = password.as_ref().map(|password| password.expose());
+    match near::join(&mut rpc, &network, pass, wait).await {
+        Ok(ip) => JoinEnd::Joined(ip),
+        Err(failed) => JoinEnd::Failed(failed),
+    }
 }
 
 #[async_trait]
@@ -683,9 +855,7 @@ impl AccountFlow for NewFlow {
                         let (count, now_at) = (physical.count, physical.now_at);
                         match physical.task.result().await {
                             Some(Some(changes)) => {
-                                let before = changes.iter().filter(|c| **c < now_at).count();
-                                let after = changes.len() - before;
-                                if before == 0 && after == usize::from(count) {
+                                if self.passed(&changes, count, now_at) {
                                     self.start_scanning();
                                 } else {
                                     self.not_it();
@@ -790,11 +960,11 @@ impl AccountFlow for NewFlow {
                     }
                     let weak = *weak;
                     match task.result().await {
-                        Some(Ok(ip)) => {
-                            self.let_go().await;
+                        Some(JoinEnd::Joined(ip)) => {
+                            self.release();
                             self.start_finding(ip);
                         }
-                        Some(Err(near::Joined::NotJoined)) => {
+                        Some(JoinEnd::Failed(near::Joined::NotJoined)) => {
                             if self.joins >= MAX_TRIES {
                                 self.stop(AddProblem::WifiFailed);
                             } else {
@@ -803,7 +973,11 @@ impl AccountFlow for NewFlow {
                                 };
                             }
                         }
-                        Some(Err(near::Joined::Radio(BleError::Radio(RadioError::Gone)))) => {
+                        Some(JoinEnd::TwoClaim) => self.stop(AddProblem::TwoClaim),
+                        Some(JoinEnd::CloudOn) => self.stop(AddProblem::Changed),
+                        Some(JoinEnd::Failed(near::Joined::Radio(BleError::Radio(
+                            RadioError::Gone,
+                        )))) => {
                             self.stop(AddProblem::NoRadio);
                         }
                         _ => self.stop(AddProblem::OutOfReach),
@@ -857,7 +1031,7 @@ impl AccountFlow for NewFlow {
         }
         self.checks += 1;
         if self.checks >= MAX_TRIES {
-            self.stage = Stage::Stopped(AddProblem::NoMatch);
+            self.stop(AddProblem::NoMatch);
             return Ok(());
         }
         self.stage = Stage::Label { error: true };
@@ -881,8 +1055,7 @@ impl AccountFlow for NewFlow {
             .iter()
             .find(|heard| heard.seen.name.as_deref() == Some(credentials.network.as_str()));
         let security = heard.map_or(WifiSecurity::Unknown, |heard| heard.seen.security);
-        let weak =
-            heard.is_some_and(|heard| heard.seen.signal == vesta_core::account::Signal::Weak);
+        let weak = heard.is_some_and(|heard| heard.seen.signal == Signal::Weak);
         let problem = match security {
             WifiSecurity::NeedsUser | WifiSecurity::Old => Some(WifiProblem::CannotUse),
             WifiSecurity::Protected if credentials.password.is_none() => {
@@ -896,27 +1069,23 @@ impl AccountFlow for NewFlow {
             };
             return Ok(());
         }
-        let Some(rpc) = self.rpc.clone() else {
-            self.stage = Stage::Stopped(AddProblem::NoRadio);
+        let (Some(rpc), Some(device)) = (self.rpc.clone(), self.device.as_ref()) else {
+            self.stop(AddProblem::NoRadio);
             return Ok(());
         };
         self.joins += 1;
         let cloud_off = !self.cloud_off;
         self.cloud_off = true;
         let network = credentials.network.clone();
-        let wait = self.timing.join;
-        let task = Task::spawn(async move {
-            let mut rpc = rpc.lock().await;
-            // Off before it can reach the internet (decision 5).
-            if cloud_off {
-                near::ask(&mut rpc, &Setup::CloudOff)
-                    .await
-                    .map_err(near::Joined::Radio)?;
-            }
-            let WifiCredentials { network, password } = credentials;
-            let pass = password.as_ref().map(|password| password.expose());
-            near::join(&mut rpc, &network, pass, wait).await
-        });
+        let task = Task::spawn(join(
+            self.radio.clone(),
+            self.timing.rescan,
+            rpc,
+            (device.advert.clone(), device.mac),
+            cloud_off,
+            credentials,
+            self.timing.join,
+        ));
         self.stage = Stage::Joining {
             network,
             weak,
@@ -954,17 +1123,18 @@ impl AccountFlow for NewFlow {
 
     fn radio_gone(&mut self) {
         self.radio = None;
-        self.stage = match std::mem::replace(&mut self.stage, Stage::Nearby) {
+        match std::mem::replace(&mut self.stage, Stage::Nearby) {
             // Nothing connected yet: wait for a radio again.
-            Stage::Nearby | Stage::Looking(_) | Stage::Pick(_) => Stage::Nearby,
+            Stage::Nearby | Stage::Looking(_) | Stage::Pick(_) => {}
             // On the home network now: no radio needed.
-            stage @ (Stage::Finding(_) | Stage::Review(_) | Stage::Stopped(_)) => stage,
-            _ => Stage::Stopped(AddProblem::NoRadio),
-        };
+            stage @ (Stage::Finding(_) | Stage::Review(_) | Stage::Stopped(_)) => {
+                self.stage = stage
+            }
+            _ => self.stop(AddProblem::NoRadio),
+        }
     }
 
     async fn cancel(&mut self) {
-        self.stage = Stage::Stopped(AddProblem::NoRadio);
-        self.let_go().await;
+        self.stop(AddProblem::NoRadio);
     }
 }

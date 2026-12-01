@@ -203,6 +203,40 @@ mod tests {
         ]
     }
 
+    /// Each variant's place in [`every`]. No wildcard: a new request fails
+    /// to build here until it is listed, and the test below checks the
+    /// list has each once.
+    fn place(setup: &Setup<'_>) -> usize {
+        match setup {
+            Setup::GetDeviceInfo => 0,
+            Setup::GetStatus => 1,
+            Setup::GetConfig => 2,
+            Setup::InputGetStatus { .. } => 3,
+            Setup::SwitchGetStatus { .. } => 4,
+            Setup::WifiGetConfig => 5,
+            Setup::WifiGetStatus => 6,
+            Setup::WifiScan => 7,
+            Setup::ScriptList => 8,
+            Setup::WebhookList => 9,
+            Setup::ScheduleList => 10,
+            Setup::KvsList => 11,
+            Setup::SysGetStatus => 12,
+            Setup::MatterGetStatus => 13,
+            Setup::BleGetConfig => 14,
+            Setup::CloudOff => 15,
+            Setup::WifiJoin { .. } => 16,
+            Setup::SetAuth { .. } => 17,
+            Setup::ApOff => 18,
+            Setup::BleRpcOff => 19,
+        }
+    }
+
+    #[test]
+    fn every_request_is_listed_once() {
+        let places: Vec<usize> = every().iter().map(place).collect();
+        assert_eq!(places, (0..20).collect::<Vec<_>>());
+    }
+
     /// The list the design gives, and nothing else.
     #[test]
     fn the_set_up_list_is_closed() {

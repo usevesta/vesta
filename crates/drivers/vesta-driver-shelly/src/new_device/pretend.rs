@@ -21,6 +21,9 @@ const MTU: usize = 185;
 /// The devices around, and what was done through it.
 pub struct PretendRadio {
     devices: Vec<Arc<MockShelly>>,
+    /// Heard only from the second scan on, with how many scans were made.
+    later: Vec<Arc<MockShelly>>,
+    scans: AtomicUsize,
     wire: Mutex<Wire>,
     gone: Arc<AtomicBool>,
     connects: AtomicUsize,
@@ -30,6 +33,8 @@ impl PretendRadio {
     pub fn new(devices: Vec<Arc<MockShelly>>) -> Self {
         Self {
             devices,
+            later: Vec::new(),
+            scans: AtomicUsize::new(0),
             wire: Mutex::new(Wire::default()),
             gone: Arc::new(AtomicBool::new(false)),
             connects: AtomicUsize::new(0),
@@ -44,6 +49,14 @@ impl PretendRadio {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .swapped = true;
+        self
+    }
+
+    /// `device` is heard from the second scan on: something that turns up
+    /// while the flow is under way.
+    #[must_use]
+    pub fn appearing_later(mut self, device: Arc<MockShelly>) -> Self {
+        self.later.push(device);
         self
     }
 
@@ -76,9 +89,12 @@ impl NearbyRadio for PretendRadio {
     async fn scan(&self, listen: Duration) -> Result<Vec<Advert>, RadioError> {
         self.check()?;
         tokio::time::sleep(listen.min(Duration::from_secs(1))).await;
+        let first = self.scans.fetch_add(1, Ordering::AcqRel) == 0;
+        let later: &[Arc<MockShelly>] = if first { &[] } else { &self.later };
         Ok(self
             .devices
             .iter()
+            .chain(later)
             .enumerate()
             .filter_map(|(at, device)| {
                 let air = device.on_air()?;
@@ -97,7 +113,7 @@ impl NearbyRadio for PretendRadio {
         let at: usize = advert.parse().map_err(|_| RadioError::Refused)?;
         let device = at
             .checked_sub(1)
-            .and_then(|at| self.devices.get(at))
+            .and_then(|at| self.devices.iter().chain(&self.later).nth(at))
             .ok_or(RadioError::OutOfReach)?;
         let air = device.on_air().ok_or(RadioError::OutOfReach)?;
         self.connects.fetch_add(1, Ordering::AcqRel);

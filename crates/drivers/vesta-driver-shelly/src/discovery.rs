@@ -168,6 +168,13 @@ pub(crate) struct DeviceInfo {
     pub app: Option<String>,
     #[serde(default)]
     pub auth_en: bool,
+    /// Its secure provisioning state (firmware 1.7.5 and later): a device
+    /// just set up says `confirmed`.
+    #[serde(default)]
+    pub provision: Option<String>,
+    /// Its address, as it writes it (`A8032ABE54DC`).
+    #[serde(default)]
+    pub mac: Option<String>,
 }
 
 /// Asks the device by `route` who it is.

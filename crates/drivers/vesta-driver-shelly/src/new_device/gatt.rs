@@ -26,6 +26,8 @@ use tokio::time::Instant;
 use vesta_core::account::{GattLink, GattUuid, RadioError};
 use zeroize::Zeroizing;
 
+use super::setup::Setup;
+
 /// The RPC service (`_mOS_RPC_SVC_ID_`).
 pub const RPC_SERVICE: GattUuid = GattUuid(0x5f6d_4f53_5f52_5043_5f53_5643_5f49_445f);
 /// Requests and answers (`_mOS_RPC_data___`).
@@ -41,6 +43,12 @@ pub const MAX_ANSWER: usize = 64 * 1024;
 const MIN_CHUNK: usize = 20;
 /// How long a device has to have its answer ready.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// How long one request may take in all, its answer read: a device that
+/// trickles a long answer a byte at a time is cut off.
+const CALL_LIMIT: Duration = Duration::from_secs(20);
+/// Room for a frame, made before it is written so it never moves (a moved
+/// buffer would leave an unwiped copy of the Wi-Fi password behind).
+const FRAME_ROOM: usize = 4096;
 /// How often its length is asked while there is none.
 const POLL: Duration = Duration::from_millis(100);
 /// Who asks, in the frame's `src`.
@@ -69,9 +77,11 @@ struct Frame<'a, P: Serialize> {
     params: &'a P,
 }
 
-/// RPC with one Shelly over a link through a lent radio.
+/// RPC with one Shelly over a link through a lent radio. Only the set-up
+/// list's requests can be sent ([`BleRpc::call`] takes a [`Setup`]).
 pub struct BleRpc {
-    link: Box<dyn GattLink>,
+    /// `None` once let go.
+    link: Option<Box<dyn GattLink>>,
     /// Which characteristic takes the request's length: `Some(false)` the
     /// knowledge base's, `Some(true)` the other; `None` until one worked.
     swapped: Option<bool>,
@@ -81,21 +91,37 @@ pub struct BleRpc {
 impl BleRpc {
     pub fn new(link: Box<dyn GattLink>) -> Self {
         Self {
-            link,
+            link: Some(link),
             swapped: None,
             next: 1,
         }
     }
 
-    /// Calls `method` with `params`; the answer's `result`.
-    pub async fn call<P: Serialize>(
+    /// Sends one request of the set-up list; the answer's `result`.
+    pub async fn call(&mut self, setup: &Setup<'_>) -> Result<Value, BleError> {
+        self.request(setup.method(), &setup.params()).await
+    }
+
+    /// Any method, within [`CALL_LIMIT`]. Not public: the set-up list is
+    /// the only way in from outside this module.
+    async fn request<P: Serialize>(&mut self, method: &str, params: &P) -> Result<Value, BleError> {
+        tokio::time::timeout(CALL_LIMIT, self.exchange(method, params))
+            .await
+            .unwrap_or(Err(BleError::NoAnswer))
+    }
+
+    fn link(&mut self) -> Result<&mut Box<dyn GattLink>, BleError> {
+        self.link.as_mut().ok_or(BleError::Radio(RadioError::Gone))
+    }
+
+    async fn exchange<P: Serialize>(
         &mut self,
         method: &str,
         params: &P,
     ) -> Result<Value, BleError> {
         let id = self.next;
         self.next += 1;
-        let mut frame = Zeroizing::new(Vec::new());
+        let mut frame = Zeroizing::new(Vec::with_capacity(FRAME_ROOM));
         serde_json::to_writer(
             &mut *frame,
             &Frame {
@@ -110,15 +136,16 @@ impl BleRpc {
             .map_err(|_| BleError::TooLong)?
             .to_be_bytes();
         let (_, rx) = self.announce(&len).await?;
-        let chunk = self.link.mtu().max(MIN_CHUNK);
+        let link = self.link()?;
+        let chunk = link.mtu().max(MIN_CHUNK);
         for part in frame.chunks(chunk) {
-            self.link.write(RPC_SERVICE, DATA, part).await?;
+            link.write(RPC_SERVICE, DATA, part).await?;
         }
         drop(frame);
 
         let deadline = Instant::now() + ANSWER_WAIT;
         let len = loop {
-            let bytes = self.link.read(RPC_SERVICE, rx).await?;
+            let bytes = self.link()?.read(RPC_SERVICE, rx).await?;
             let len = <[u8; 4]>::try_from(bytes.as_slice()).map_err(|_| BleError::Garbled)?;
             let len = u32::from_be_bytes(len);
             if len > 0 {
@@ -134,7 +161,7 @@ impl BleRpc {
         }
         let mut answer = Zeroizing::new(Vec::with_capacity(len));
         while answer.len() < len {
-            let part = self.link.read(RPC_SERVICE, DATA).await?;
+            let part = self.link()?.read(RPC_SERVICE, DATA).await?;
             if part.is_empty() || answer.len() + part.len() > len {
                 return Err(BleError::Garbled);
             }
@@ -164,12 +191,12 @@ impl BleRpc {
         };
         if let Some(swapped) = self.swapped {
             let (tx, rx) = pair(swapped);
-            self.link.write(RPC_SERVICE, tx, len).await?;
+            self.link()?.write(RPC_SERVICE, tx, len).await?;
             return Ok((tx, rx));
         }
         for swapped in [false, true] {
             let (tx, rx) = pair(swapped);
-            match self.link.write(RPC_SERVICE, tx, len).await {
+            match self.link()?.write(RPC_SERVICE, tx, len).await {
                 Ok(()) => {
                     self.swapped = Some(swapped);
                     return Ok((tx, rx));
@@ -188,9 +215,16 @@ impl BleRpc {
         self.swapped
     }
 
+    /// Lets the device go. Nothing more can be sent through it.
+    pub async fn shut(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.close().await;
+        }
+    }
+
     /// Lets the device go.
-    pub async fn close(self) {
-        self.link.close().await;
+    pub async fn close(mut self) {
+        self.shut().await;
     }
 }
 
@@ -394,15 +428,15 @@ mod tests {
     async fn a_request_and_its_answer_cross_in_chunks() {
         let (mut rpc, seen) = connect(Wire::default(), 20);
         let info = rpc
-            .call("Shelly.GetDeviceInfo", &json!({ "ident": true }))
+            .request("Shelly.GetDeviceInfo", &json!({ "ident": true }))
             .await
             .unwrap();
         assert_eq!(info["provision"], "pending");
         // Longer than one read, in chunks of 20.
-        let big = rpc.call("Big.Answer", &json!({})).await.unwrap();
+        let big = rpc.request("Big.Answer", &json!({})).await.unwrap();
         assert_eq!(big["text"].as_str().unwrap().len(), 5_000);
         assert_eq!(
-            rpc.call("Nope.Nope", &json!({})).await.err(),
+            rpc.request("Nope.Nope", &json!({})).await.err(),
             Some(BleError::Device(-114))
         );
         let seen = seen.lock().unwrap();
@@ -421,9 +455,13 @@ mod tests {
             },
             185,
         );
-        rpc.call("Shelly.GetDeviceInfo", &json!({})).await.unwrap();
+        rpc.request("Shelly.GetDeviceInfo", &json!({}))
+            .await
+            .unwrap();
         assert_eq!(rpc.swapped, Some(true));
-        rpc.call("Shelly.GetDeviceInfo", &json!({})).await.unwrap();
+        rpc.request("Shelly.GetDeviceInfo", &json!({}))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -436,7 +474,7 @@ mod tests {
             185,
         );
         assert_eq!(
-            rpc.call("Shelly.GetDeviceInfo", &json!({})).await.err(),
+            rpc.request("Shelly.GetDeviceInfo", &json!({})).await.err(),
             Some(BleError::TooLong)
         );
         let (mut rpc, _) = connect(
@@ -447,7 +485,7 @@ mod tests {
             185,
         );
         assert_eq!(
-            rpc.call("Shelly.GetDeviceInfo", &json!({})).await.err(),
+            rpc.request("Shelly.GetDeviceInfo", &json!({})).await.err(),
             Some(BleError::NoAnswer)
         );
     }

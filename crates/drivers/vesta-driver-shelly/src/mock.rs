@@ -193,6 +193,8 @@ struct Fresh {
     mac: [u8; 6],
     model_id: u16,
     rssi: i16,
+    /// Its advertisement leaves its address out.
+    hides_address: bool,
     /// What someone changed while it waited, as names of the settings.
     changed: Vec<&'static str>,
 }
@@ -328,9 +330,44 @@ impl MockDevice {
             mac: [0x00, 0x00, 0x5E, 0x00, 0x53, 0x10],
             model_id: 0x0020,
             rssi: -55,
+            hides_address: false,
             changed: Vec::new(),
         });
         device
+    }
+
+    /// A Plus PM Mini out of its box: a meter, with neither a switch input
+    /// nor a button (its check is the code on its label).
+    pub fn fresh_pm_mini(network: &str, password: &str) -> Self {
+        let mut device = Self::fresh_1pm(network, password);
+        let fresh = device.fresh.take();
+        let mut mini = Self::pm_mini();
+        "shellypluspmmini-00005e005311".clone_into(&mut mini.id);
+        mini.firmware = "1.7.5";
+        mini.config = device.config.clone();
+        mini.config.remove("input:0");
+        mini.status.insert(
+            "sys".to_owned(),
+            json!({ "mac": "00005E005311", "uptime": 10, "unixtime": null, "cfg_rev": 1 }),
+        );
+        mini.fresh = fresh.map(|mut fresh| {
+            fresh.mac = [0x00, 0x00, 0x5E, 0x00, 0x53, 0x11];
+            fresh
+        });
+        device = mini;
+        device
+    }
+
+    /// A twin: another device that copies this one's id and address, and
+    /// leaves the address out of its advertisement so nothing over the air
+    /// says two claim it. Louder than the real one.
+    #[must_use]
+    pub fn as_twin(mut self) -> Self {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.hides_address = true;
+            fresh.rssi = -40;
+        }
+        self
     }
 
     /// Older firmware (before 1.7.5): no `provision` in its answers, and a
@@ -1123,7 +1160,7 @@ impl MockShelly {
     /// its RPC over Bluetooth while that is open (`pending` or `confirmed`,
     /// and not switched off). `None` for an ordinary device.
     pub fn on_air(&self) -> Option<OnAir> {
-        let (mac, model_id, rssi, locked, rpc) = {
+        let (mac, model_id, rssi, locked, rpc, hides) = {
             let inner = self.shared.lock();
             let fresh = inner.device.fresh.as_ref()?;
             (
@@ -1132,6 +1169,7 @@ impl MockShelly {
                 fresh.rssi,
                 fresh.provision() == Some("locked"),
                 fresh.ble_rpc,
+                fresh.hides_address,
             )
         };
         let mut flags: u16 = 1; // discoverable
@@ -1143,8 +1181,10 @@ impl MockShelly {
         }
         let mut data = vec![0x01];
         data.extend_from_slice(&flags.to_le_bytes());
-        data.push(0x0A);
-        data.extend_from_slice(&mac);
+        if !hides {
+            data.push(0x0A);
+            data.extend_from_slice(&mac);
+        }
         data.push(0x0B);
         data.extend_from_slice(&model_id.to_le_bytes());
         let shared = Arc::clone(&self.shared);

@@ -22,8 +22,12 @@
 //!   typed `yes`, sends one `WiFi.SetConfig`, and prints how joining goes.
 //! - `http` (any computer) asks a device on the home network how it
 //!   answers plain HTTP (a redirect to HTTPS, and where to), its WebSocket,
-//!   and its HTTPS certificate, saved as `shelly-probe-cert.pem` for
-//!   `openssl x509 -in shelly-probe-cert.pem -noout -text`.
+//!   and its HTTPS certificate, saved as `shelly-probe-cert.pem` in the
+//!   system's temporary folder (it prints where) for `openssl x509 -in
+//!   <it> -noout -text`.
+//!
+//! Questions go to the terminal (stderr), answers to stdout: send stdout
+//! to a file and still see every question.
 //!
 //! What it prints holds your devices' ids and addresses: keep it out of the
 //! repository, and send it privately.
@@ -61,6 +65,8 @@ async fn main() {
     }
 }
 
+// Only the Bluetooth half (macOS) prints answers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
@@ -116,10 +122,19 @@ async fn http(address: &str) -> Result<(), String> {
         Ok((der, version)) => {
             use sha2::Digest;
             println!("TLS: {version}");
-            println!("certificate: {} bytes, SHA-256 {}", der.len(), hex(&sha2::Sha256::digest(&der)));
-            let pem = pem(&der);
-            std::fs::write("shelly-probe-cert.pem", pem).map_err(|e| e.to_string())?;
-            println!("saved as shelly-probe-cert.pem: `openssl x509 -in shelly-probe-cert.pem -noout -text` shows its names and key");
+            println!(
+                "certificate: {} bytes, SHA-256 {}",
+                der.len(),
+                hex(&sha2::Sha256::digest(&der))
+            );
+            // Outside the repository: it names the device.
+            let path = std::env::temp_dir().join("shelly-probe-cert.pem");
+            std::fs::write(&path, pem(&der)).map_err(|e| e.to_string())?;
+            println!(
+                "saved as {}: `openssl x509 -in {} -noout -text` shows its names and key",
+                path.display(),
+                path.display()
+            );
         }
         Err(error) => println!("{error}"),
     }
@@ -237,7 +252,10 @@ mod tls {
 mod air {
     use std::time::Duration;
 
-    use btleplug::api::{Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+    use btleplug::api::{
+        Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
+        WriteType,
+    };
     use btleplug::platform::{Adapter, Manager, Peripheral};
     use serde_json::Value;
     use vesta_core::account::{GattLink, GattUuid, RadioError};
@@ -262,7 +280,9 @@ mod air {
     }
 
     /// The devices heard with Allterco's id, loudest first.
-    async fn heard(adapter: &Adapter) -> Result<Vec<(Peripheral, btleplug::api::PeripheralProperties)>, String> {
+    async fn heard(
+        adapter: &Adapter,
+    ) -> Result<Vec<(Peripheral, btleplug::api::PeripheralProperties)>, String> {
         adapter
             .start_scan(ScanFilter::default())
             .await
@@ -282,7 +302,9 @@ mod air {
     }
 
     fn tail(advert: &ShellyAdvert) -> Option<String> {
-        advert.mac.map(|mac| format!("{:02X}{:02X}", mac[4], mac[5]))
+        advert
+            .mac
+            .map(|mac| format!("{:02X}{:02X}", mac[4], mac[5]))
     }
 
     fn flags(flags: u16) -> String {
@@ -310,7 +332,10 @@ mod air {
             println!("nothing heard with Allterco's id (0x0BA9)");
         }
         for (_, properties) in &heard {
-            println!("\n== {}", properties.local_name.as_deref().unwrap_or("(no name)"));
+            println!(
+                "\n== {}",
+                properties.local_name.as_deref().unwrap_or("(no name)")
+            );
             println!("signal: {:?} dBm", properties.rssi);
             for (id, data) in &properties.manufacturer_data {
                 println!("manufacturer data {id:#06x}: {}", super::hex(data));
@@ -353,17 +378,30 @@ mod air {
                     .as_deref()
                     == Some(wanted.as_str())
             })
-            .ok_or_else(|| format!("no device heard whose address ends in {wanted}: run `scan` first"))?;
-        peripheral.connect().await.map_err(|e| format!("could not connect: {e}"))?;
+            .ok_or_else(|| {
+                format!("no device heard whose address ends in {wanted}: run `scan` first")
+            })?;
+        peripheral
+            .connect()
+            .await
+            .map_err(|e| format!("could not connect: {e}"))?;
         peripheral
             .discover_services()
             .await
             .map_err(|e| format!("could not list its services: {e}"))?;
         println!("== connected; what it offers (MTU {})", peripheral.mtu());
         for service in peripheral.services() {
-            println!("service {}{}", service.uuid, if service.primary { "" } else { " (secondary)" });
+            println!(
+                "service {}{}",
+                service.uuid,
+                if service.primary { "" } else { " (secondary)" }
+            );
             for characteristic in &service.characteristics {
-                println!("  characteristic {}: {}", characteristic.uuid, properties(characteristic.properties));
+                println!(
+                    "  characteristic {}: {}",
+                    characteristic.uuid,
+                    properties(characteristic.properties)
+                );
             }
         }
         let link = ProbeLink {
@@ -379,7 +417,7 @@ mod air {
     }
 
     async fn ask(rpc: &mut BleRpc, setup: &Setup<'_>) -> Value {
-        match rpc.call(setup.method(), &setup.params()).await {
+        match rpc.call(setup).await {
             Ok(result) => result,
             Err(error) => Value::String(format!("failed: {error}")),
         }
@@ -392,7 +430,8 @@ mod air {
             "\n== the request's length went to {}",
             match rpc.length_swapped() {
                 Some(false) => "TX control as the knowledge base names it (…5f74-785f63746c5f)",
-                Some(true) => "the other characteristic (…5f72-785f63746c5f), as Shelly's API page names it",
+                Some(true) =>
+                    "the other characteristic (…5f72-785f63746c5f), as Shelly's API page names it",
                 None => "neither: the device refused both",
             }
         );
@@ -414,7 +453,11 @@ mod air {
             asks.push(Setup::MatterGetStatus);
         }
         for setup in &asks {
-            println!("\n== {}\n{}", setup.method(), pretty(&ask(&mut rpc, setup).await));
+            println!(
+                "\n== {}\n{}",
+                setup.method(),
+                pretty(&ask(&mut rpc, setup).await)
+            );
         }
         let _ = peripheral.disconnect().await;
         Ok(())
@@ -426,8 +469,14 @@ mod air {
         let started = tokio::time::Instant::now();
         let (mut input, mut output) = (None, None);
         while started.elapsed() < Duration::from_secs(30) {
-            let now_input = ask(&mut rpc, &Setup::InputGetStatus { id: 0 }).await.get("state").cloned();
-            let now_output = ask(&mut rpc, &Setup::SwitchGetStatus { id: 0 }).await.get("output").cloned();
+            let now_input = ask(&mut rpc, &Setup::InputGetStatus { id: 0 })
+                .await
+                .get("state")
+                .cloned();
+            let now_output = ask(&mut rpc, &Setup::SwitchGetStatus { id: 0 })
+                .await
+                .get("output")
+                .cloned();
             if now_input != input || now_output != output {
                 println!(
                     "{:>6} ms  input {:?}  output {:?}",
@@ -444,18 +493,13 @@ mod air {
     }
 
     pub async fn join(tail: &str, network: &str) -> Result<(), String> {
-        println!("Password for {network} (shown as you type; never printed by this program):");
-        let mut password = String::new();
-        std::io::stdin()
-            .read_line(&mut password)
-            .map_err(|e| e.to_string())?;
-        let password = password.trim_end_matches(['\r', '\n']).to_owned();
-        println!(
+        eprintln!("Password for {network} (not shown as you type, never printed):");
+        let password = secret()?;
+        eprintln!(
             "This sends {network}'s password to the device once, over Bluetooth, without pairing:\n\
              that is what this checks (have the sniffer recording). Type yes to send it:"
         );
-        let mut yes = String::new();
-        std::io::stdin().read_line(&mut yes).map_err(|e| e.to_string())?;
+        let yes = line(false)?;
         if yes.trim() != "yes" {
             return Err("nothing sent".to_owned());
         }
@@ -463,7 +507,16 @@ mod air {
         let pass = (!password.is_empty()).then_some(password.as_str());
         println!(
             "\n== WiFi.SetConfig\n{}",
-            pretty(&ask(&mut rpc, &Setup::WifiJoin { ssid: network, pass }).await)
+            pretty(
+                &ask(
+                    &mut rpc,
+                    &Setup::WifiJoin {
+                        ssid: network,
+                        pass
+                    }
+                )
+                .await
+            )
         );
         drop(password);
         let started = tokio::time::Instant::now();
@@ -479,9 +532,50 @@ mod air {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        println!("\n== Shelly.GetDeviceInfo after\n{}", pretty(&ask(&mut rpc, &Setup::GetDeviceInfo).await));
+        println!(
+            "\n== Shelly.GetDeviceInfo after\n{}",
+            pretty(&ask(&mut rpc, &Setup::GetDeviceInfo).await)
+        );
         let _ = peripheral.disconnect().await;
         Ok(())
+    }
+
+    /// One line typed on the terminal itself (not stdin, which may be a
+    /// file), without echo when `hidden`; wiped when dropped.
+    fn line(hidden: bool) -> Result<zeroize::Zeroizing<String>, String> {
+        use std::io::BufRead;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|e| format!("no terminal to ask on: {e}"))?;
+        let stty = |arg: &str| {
+            tty.try_clone().ok().and_then(|input| {
+                std::process::Command::new("stty")
+                    .arg(arg)
+                    .stdin(input)
+                    .status()
+                    .ok()
+            })
+        };
+        if hidden {
+            stty("-echo");
+        }
+        let mut typed = zeroize::Zeroizing::new(String::new());
+        let read = std::io::BufReader::new(&tty).read_line(&mut typed);
+        if hidden {
+            stty("echo");
+            eprintln!();
+        }
+        read.map_err(|e| e.to_string())?;
+        while typed.ends_with(['\r', '\n']) {
+            typed.pop();
+        }
+        Ok(typed)
+    }
+
+    fn secret() -> Result<zeroize::Zeroizing<String>, String> {
+        line(true)
     }
 
     /// The driver's framing over this Mac's Bluetooth.
@@ -492,8 +586,15 @@ mod air {
     }
 
     impl ProbeLink {
-        fn find(&self, service: GattUuid, characteristic: GattUuid) -> Result<&Characteristic, RadioError> {
-            let (service, characteristic) = (uuid::Uuid::from_u128(service.0), uuid::Uuid::from_u128(characteristic.0));
+        fn find(
+            &self,
+            service: GattUuid,
+            characteristic: GattUuid,
+        ) -> Result<&Characteristic, RadioError> {
+            let (service, characteristic) = (
+                uuid::Uuid::from_u128(service.0),
+                uuid::Uuid::from_u128(characteristic.0),
+            );
             self.characteristics
                 .iter()
                 .find(|c| c.uuid == characteristic && c.service_uuid == service)
@@ -507,7 +608,12 @@ mod air {
             self.mtu
         }
 
-        async fn write(&mut self, service: GattUuid, characteristic: GattUuid, bytes: &[u8]) -> Result<(), RadioError> {
+        async fn write(
+            &mut self,
+            service: GattUuid,
+            characteristic: GattUuid,
+            bytes: &[u8],
+        ) -> Result<(), RadioError> {
             let found = self.find(service, characteristic)?;
             self.peripheral
                 .write(found, bytes, WriteType::WithResponse)
@@ -518,7 +624,11 @@ mod air {
                 })
         }
 
-        async fn read(&mut self, service: GattUuid, characteristic: GattUuid) -> Result<Vec<u8>, RadioError> {
+        async fn read(
+            &mut self,
+            service: GattUuid,
+            characteristic: GattUuid,
+        ) -> Result<Vec<u8>, RadioError> {
             let found = self.find(service, characteristic)?;
             self.peripheral.read(found).await.map_err(|error| {
                 eprintln!("  reading {characteristic}: {error}");

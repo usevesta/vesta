@@ -314,6 +314,137 @@ From the documentation's changelog and its "Authentication" page, read on 2026-1
 | "Reject cross-origin (CSRF) requests on the /rpc endpoint" (2.2.2, not released yet) | VESTA's requests carry no `Origin`; unaffected, to confirm once it ships. |
 | Secure provisioning (1.7.5), pairing for RPC over Bluetooth (2.0.0) | Set-up only, not this driver's (`docs/architecture/new-devices.md`). |
 
+## Something new: a device out of its box (step 4a, not offered yet)
+
+`src/new_device/` sets up a Shelly that has never been on a network, through the Bluetooth a
+phone lends the home (`docs/architecture/new-devices.md`). Step 4a goes as far as the device
+joining the Wi-Fi and being found on the home network. It is built from Shelly's pages and proven
+against pretend devices only, and **no household is offered it yet**. Step 4b adds what must come
+before that:
+
+- the entry saved first, with a password the home makes;
+- `Shelly.SetAuth`;
+- the access point and Bluetooth RPC closed;
+- the check again;
+- replacing an earlier entry of the same device.
+
+The pieces:
+
+- **`air`**: what a device says before anyone connects. These are the blocks of its
+  manufacturer data under Allterco's id `0x0BA9`:
+  - flags: discoverable, RPC on, locked;
+  - its address;
+  - its model.
+- **`gatt`**: RPC over Bluetooth, framed as Shelly's knowledge base describes.
+  - The request's length (4 bytes, big endian) goes to TX control, then the request goes to the
+    data characteristic in chunks.
+  - The answer's length is read from RX control (0 while there is none), and the answer from data,
+    in chunks, up to 64 KiB.
+  - Each request has 20 s in all.
+  - The frames are made in room set aside first and wiped when dropped. Nothing is logged.
+  - Only the set-up list's requests can be sent: `BleRpc::call` takes a `Setup`.
+- **`setup`**: the set-up requests, a closed list of their own (the everyday one never writes
+  settings). It allows reads, then writes only at these steps:
+  - `Cloud.SetConfig` (off, before joining);
+  - `WiFi.SetConfig` (the home's network, at most three times);
+  - then, in 4b, `Shelly.SetAuth`, the access point off, and Bluetooth RPC off.
+
+  A test pins the list. Never: a reset, an update, a reboot, an input mode, a script, a backup.
+- **`near` and `flow`**: steps 1 to 9.
+  1. Look near the person.
+  2. Choose. Closest first. Two advertisements that claim one address are both refused.
+  3. Check it, without writing anything:
+     - Who it is. Its id must end with its address, the address it reports must be the one its
+       advertisement gave, and no other advertisement may claim that address.
+     - That it is still waiting: `provision: pending`, and no password on it.
+     - That it is not in the home already (step 4b will replace it instead).
+     - What it is.
+     - That it is as it left the factory.
+  4. Is this the one? The check is chosen by the device's model, never by what the device reports
+     having:
+     - a switch input for most models;
+     - a plug's button;
+     - for meters, the last four characters of the code on the label.
+
+     For a switch or a button:
+     - The flow picks 2 to 5 flips and a "Now" at a random moment, 3 to 11 s on.
+     - The first flip must come within 2 s of "Now", with none before it.
+     - The device is read at the same pace until a fixed end, and the try is decided only then. So
+       nothing on the radio tells a device when "Now" was or whether its count was right.
+     - Three tries.
+
+     The label is not a secret, since the device advertises its address. It means something only
+     because no other advertisement may claim that address.
+  5. Choose the Wi-Fi.
+  6. Turn its cloud off, and read it back.
+  7. Check again, by a fresh scan just before the password, that nothing else nearby claims its
+     address.
+  8. Join.
+  9. Find it on the home network: at the address it reports if that is a private or link-local one,
+     else among at most 16 devices announced at such addresses. It must answer with the id and
+     address seen over Bluetooth, with no password and `provision: confirmed` (a set-up just done).
+     An existing device is never taken for it.
+
+  **What a guessing impostor still has.** It does not know the count or "Now". Each try passes for
+  it at most 1 time in 16: a quarter for the count, and a quarter at most for a first flip inside
+  the 2 s after a "Now" it cannot see. Over three tries, that is about 18 %. Before that, it must also:
+  - be the one chosen;
+  - hang together with its own advertisement;
+  - be the only one claiming its address, both when chosen and just before the password.
+
+  A prepared relay of the real device passes all of this, as `new-devices.md` says. A stronger check
+  (a "Now" for each flip) is a decision for the owner.
+- **`pretend`** (feature `mock`): a pretend radio over `MockShelly` devices out of their box
+  (`MockDevice::fresh_1pm`). Their set-up window runs on the clock, they answer the set-up list,
+  they join only with the right password, and they are on the network only once joined.
+
+### The probe: what to run the day the devices arrive
+
+`examples/shelly_probe.rs` asks a real device what only a real device can tell (the list below,
+items 31 to 36, and `new-devices.md`'s "Unverified"). Its Bluetooth half runs on a Mac.
+
+- Its questions go to the terminal, and its answers go to stdout. Each command below sends stdout to
+  a file and still shows every question.
+- The Wi-Fi password is read with echo off, never printed, and wiped after use.
+
+1. Switch the new device's power on (it waits about 15 minutes). Stand next to it with the Mac.
+2. Run `cargo run -p vesta-driver-shelly --example shelly_probe -- scan > scan.txt`.
+   - The first time, macOS asks whether Terminal may use Bluetooth: allow it.
+   - The output lists every advertisement under Allterco's id and the last four characters of
+     each device's address.
+3. Run `cargo run -p vesta-driver-shelly --example shelly_probe -- read <last 4> > read.txt`.
+   - This connects, lists every service and characteristic with what each allows, and asks only
+     read-only questions: its whole configuration, scripts, hooks, schedules, keys, its status,
+     and the networks it hears.
+   - It changes nothing.
+4. Run `cargo run -p vesta-driver-shelly --example shelly_probe -- watch <last 4> > watch.txt`.
+   Then flip the wall switch slowly, three times, and three times quickly, within 30 s.
+5. Optionally, with Bluetooth recording on another machine (the sniffer of
+   `new-devices.md`, "What to buy"), run
+   `cargo run -p vesta-driver-shelly --example shelly_probe -- join <last 4> "<your Wi-Fi>" > join.txt`.
+   - It asks for the password in the terminal and never prints it, waits for a typed `yes`,
+     sends one `WiFi.SetConfig`, and prints how joining goes.
+   - This is the only command that changes the device.
+6. Once it is on your Wi-Fi, run
+   `cargo run -p vesta-driver-shelly --example shelly_probe -- http <its address> > http.txt`.
+   - This works on any computer.
+   - It checks how the device answers plain HTTP and its WebSocket, and reads its HTTPS
+     certificate.
+   - The certificate is saved as `shelly-probe-cert.pem` in the system's temporary folder (the
+     output says where). Also save the output of `openssl x509 -in <that file> -noout -text >
+     cert.txt`.
+7. Do the same with a device updated to 2.0.0 or later and one that came with it, if you have
+   both.
+
+**What to send back:** the `.txt` files and the model of each device. They hold:
+- your devices' ids and addresses;
+- the names of the networks your devices hear, your neighbours' included.
+
+Keep them out of the repository and send them privately. The Wi-Fi password is in none of them.
+
+Only the facts go into this README, with ids, addresses and network names left out: a UUID's
+role, a byte order, a state's name, a timing, a model's settings.
+
 ## Units and signs
 
 The documentation's units are VESTA's: W, V, A, Wh, brightness and cover position in percent with
@@ -595,6 +726,10 @@ Shelly's Gen2+ API documentation, <https://shelly-api-docs.shelly.cloud/gen2/>, 
 | Page | Used for |
 |---|---|
 | General → RPC Protocol | frames: request, response, notification |
+| Knowledge base: "Communicating with Shelly Devices via Bluetooth Low Energy (BLE) Using RPC" (`kb.shelly.cloud`) | the RPC service and its data, TX control and RX control characteristics; the 4-byte big-endian length; the chunked reads |
+| Bluetooth devices: Shelly BLU TRV (`docs-ble/Devices/BLU_ZB/trv`) | the same service's table, which names TX and RX control the other way round (item 31) |
+| Bluetooth devices: "Common features" (`docs-ble/common`) | Allterco's id `0x0BA9`; the flags, address and model blocks "in scan response"; the flag bits (item 32) |
+| Components → Sys | `provision` (`pending`, `confirmed`, `complete`, `locked`) and its windows; the `locked` flag (bit 5) |
 | General → RPC Channels | `POST /rpc`, the WebSocket at `/rpc`, "limited to 6" channels, no keep-alive over HTTP |
 | General → Notifications | `NotifyStatus` (lay over a known status, keys sent as `null` are gone), `NotifyFullStatus`, `NotifyEvent` |
 | General → Authentication | digest with SHA-256, the HTTP and WebSocket challenges, `ha2` per transport, nonce reuse ("Nonce Handling (Firmware 2.0.0+)"), brute-force protection |
@@ -733,6 +868,30 @@ Pairing from the panel (built from the documentation's BTHome pages and examples
     paired with).
 30. **Looking does not disturb the device**: its own relay and the sensors it already hears keep
     working during the 30 s active scan.
+31. **Which characteristic takes the request's length.** Shelly's pages disagree:
+    - the knowledge base names `…5f74-785f63746c5f` (`_tx_ctl_` in ASCII) TX control;
+    - the BLU TRV's API page gives TX control the UUID `…5f72-785f63746c5f`.
+
+    The driver tries the knowledge base's first and the other once, and keeps the one that worked.
+    The probe's `read` says which.
+32. **The advertisement's byte order.** The "Common features" page does not state it for the flags,
+    the address or the model. They are read least significant byte first, as Bluetooth does
+    elsewhere.
+33. **The blocks themselves**:
+    - that a Gen2+ device waiting to be set up advertises them (the page documents Shelly's
+      battery sensors);
+    - whether they come in the advertisement or the scan response;
+    - whether the address block is there;
+    - the model ids of Gen2+ devices.
+34. **Whether a pause is needed** between the length and the request: the knowledge base's example
+    waits about a second; the driver does not.
+35. **What a factory-fresh device holds**, model by model. The factory-state check refuses MQTT,
+    an outbound WebSocket, UDP RPC, debug targets, a second Wi-Fi, an access point with a password
+    or a range extender, scripts, webhooks, schedules, keys, a default configuration and a Matter
+    network. If one ships with any of these, every new one of that model is refused until the list
+    learns it.
+36. **How joining shows**: the states of `WiFi.GetStatus` in order, how long `got ip` takes, how a
+    wrong password shows (here: no `got ip` within 30 s), and how WPA3 networks are listed (`auth`).
 
 ## Tests
 
