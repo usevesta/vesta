@@ -560,6 +560,73 @@ async fn only_the_flow_the_home_takes_gets_the_radio() {
     house.host.shutdown().await;
 }
 
+/// A crowd of made-up devices, all carrying the vendor's id, the
+/// strongest the first heard; it remembers what it was asked to connect.
+struct Crowd {
+    connected: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Radio for Crowd {
+    async fn scan(
+        &self,
+        _filter: &RadioFilter,
+        _listen: Duration,
+    ) -> Result<Vec<Heard>, RadioError> {
+        Ok((0..300i16)
+            .map(|n| Heard {
+                device: format!("crowd-{n}"),
+                manufacturer_data: vec![(VENDOR_ID, vec![1])],
+                services: Vec::new(),
+                rssi: -100 - n,
+            })
+            .collect())
+    }
+
+    async fn connect(&self, device: &str) -> Result<Box<dyn RadioLink>, RadioError> {
+        self.connected.lock().unwrap().push(device.to_owned());
+        Err(RadioError::OutOfReach)
+    }
+}
+
+#[tokio::test]
+async fn a_crowd_of_devices_cannot_push_out_the_ones_answered() {
+    let _log = CapturedLog::start();
+    let mut house = House::start().await;
+    let joined = house.join(PhoneRole::Admin).await;
+    let connected = Arc::new(Mutex::new(Vec::new()));
+    let crowd = Arc::new(Crowd {
+        connected: Arc::clone(&connected),
+    });
+    let lending = {
+        let (home, key) = (joined.home.clone(), joined.key.clone());
+        tokio::spawn(async move {
+            vesta_link::radio::lend(
+                &home,
+                key,
+                &phone_options(),
+                "session-crowd",
+                crowd,
+                LendLimits::default(),
+            )
+            .await
+        })
+    };
+    let lent = house.next_radio("session-crowd").await;
+    let (radio, _lease) = lent.accept(filter()).unwrap();
+    let lending = lending.await.unwrap().unwrap();
+    let adverts = radio.scan(Duration::from_millis(10)).await.unwrap();
+    assert_eq!(adverts.len(), 64, "only as many as are answered");
+    // The strongest, and its id still names it.
+    assert_eq!(
+        radio.connect(&adverts[0].id).await.err(),
+        Some(RadioError::OutOfReach)
+    );
+    assert_eq!(*connected.lock().unwrap(), ["crowd-0"]);
+    assert_eq!(lending.stop().await, LendEnd::Stopped);
+    house.host.shutdown().await;
+}
+
 #[tokio::test]
 async fn only_an_admins_phone_lends_its_radio() {
     let _log = CapturedLog::start();

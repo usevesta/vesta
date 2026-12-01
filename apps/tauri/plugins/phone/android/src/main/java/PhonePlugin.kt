@@ -41,14 +41,50 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.PermissionState
 import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
+
+@InvokeArg
+class RadioPermissionArgs {
+    /** Ask Android's own question when it is not granted yet. */
+    var ask: Boolean = false
+}
+
+/** Which lending an operation is for (`radioBegin`'s number). */
+@InvokeArg
+open class RadioLendingArgs {
+    var lending: Long = 0
+}
+
+@InvokeArg
+class RadioScanArgs : RadioLendingArgs() {
+    var manufacturerIds: IntArray = IntArray(0)
+    var services: Array<String> = arrayOf()
+    var listenMs: Long = 0
+}
+
+@InvokeArg
+class RadioConnectArgs : RadioLendingArgs() {
+    lateinit var device: String
+}
+
+@InvokeArg
+class RadioOpArgs : RadioLendingArgs() {
+    lateinit var service: String
+    lateinit var characteristic: String
+    /** What is written, base64; absent for a read. */
+    var bytes: String? = null
+}
 
 @InvokeArg
 class SealArgs {
@@ -104,14 +140,38 @@ class ScanArgs {
     var ticket: Long = 0
 }
 
-@TauriPlugin(permissions = [Permission(strings = [Manifest.permission.CAMERA], alias = "camera")])
+@TauriPlugin(
+    permissions = [
+        Permission(strings = [Manifest.permission.CAMERA], alias = "camera"),
+        // Lending Bluetooth to the home (Radio.kt): scanning and connecting,
+        // never for finding where the phone is (`neverForLocation`).
+        Permission(
+            strings = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT],
+            alias = "bluetooth",
+        ),
+        // Android 11 and older look for things nearby only with location.
+        Permission(strings = [Manifest.permission.ACCESS_FINE_LOCATION], alias = "bluetoothLegacy"),
+    ],
+)
 class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private const val TAG = "VestaPhone"
 
         /** Listened to by Rust: a link is waiting (`takeLink`). No payload. */
         const val LINK_EVENT = "link"
+
+        /**
+         * Listened to by Rust: the lending ended on this side, because the
+         * app left the screen (the person switched apps or locked the
+         * phone) or a bond started with one of its devices. Rust stops
+         * lending. No payload.
+         */
+        const val RADIO_EVENT = "radio-stopped"
     }
+
+    /** The Bluetooth lent to the home, and the thread its operations wait on. */
+    private val radio by lazy { Radio(context) { trigger(RADIO_EVENT, JSObject()) } }
+    private val radioThread = Executors.newSingleThreadExecutor()
 
     private val context = activity.applicationContext
 
@@ -162,6 +222,176 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onPause(activity: AppCompatActivity) {
         holdMulticast(false)
+        // Off the screen: the lending ends here and now (what is under way
+        // is answered at once), and Rust stops lending.
+        if (radio.end(null)) trigger(RADIO_EVENT, JSObject())
+    }
+
+    private fun bluetoothAlias(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "bluetooth" else "bluetoothLegacy"
+
+    private fun radioState(invoke: Invoke) {
+        val state = getPermissionState(bluetoothAlias())
+        invoke.resolve(
+            JSObject()
+                .put("state", state?.toString() ?: "denied")
+                .put("on", radio.ready()),
+        )
+    }
+
+    /** `{"state": "granted" | "denied" | "prompt" | …, "on": bool}`. */
+    @Command
+    fun radioPermission(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioPermissionArgs::class.java)
+        if (args.ask && getPermissionState(bluetoothAlias()) != PermissionState.GRANTED) {
+            requestPermissionForAlias(bluetoothAlias(), invoke, "radioPermissionAnswered")
+        } else {
+            radioState(invoke)
+        }
+    }
+
+    @PermissionCallback
+    private fun radioPermissionAnswered(invoke: Invoke) {
+        radioState(invoke)
+    }
+
+    /** Opens a lending, ending any other: `{"lending": n}`, named by every operation. */
+    @Command
+    fun radioBegin(invoke: Invoke) {
+        try {
+            invoke.resolve(JSObject().put("lending", radio.begin()))
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+            invoke.reject(RadioFailure.REFUSED)
+        }
+    }
+
+    /**
+     * Runs one operation of `lending` on the radio's thread; failures carry
+     * a code. Every call is answered, whatever happens.
+     */
+    private fun radioDo(invoke: Invoke, lending: Long, work: () -> JSObject) {
+        if (!radio.isOpen(lending)) {
+            invoke.reject(RadioFailure.GONE)
+            return
+        }
+        radioThread.execute {
+            try {
+                if (!radio.isOpen(lending)) throw RadioFailure(RadioFailure.GONE)
+                invoke.resolve(work())
+            } catch (failure: RadioFailure) {
+                invoke.reject(failure.code)
+            } catch (error: SecurityException) {
+                invoke.reject(RadioFailure.REFUSED)
+            } catch (error: Throwable) {
+                Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+                invoke.reject(RadioFailure.REFUSED)
+            }
+        }
+    }
+
+    private fun bytes(base64: String?): ByteArray =
+        Base64.decode(base64 ?: throw RadioFailure(RadioFailure.REFUSED), Base64.NO_WRAP)
+
+    private fun uuid(text: String): UUID =
+        try {
+            UUID.fromString(text)
+        } catch (_: IllegalArgumentException) {
+            throw RadioFailure(RadioFailure.REFUSED)
+        }
+
+    /** `{"heard": [{device, manufacturer: [[id, base64]], services, rssi}]}`. */
+    @Command
+    fun radioScan(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioScanArgs::class.java)
+        radioDo(invoke, args.lending) {
+            val heard = radio.scan(
+                args.lending,
+                args.manufacturerIds.toSet(),
+                args.services.map(::uuid).toSet(),
+                args.listenMs,
+            )
+            val list = JSArray()
+            for (one in heard) {
+                val data = JSArray()
+                for ((id, value) in one.manufacturerData) {
+                    data.put(JSArray().put(id).put(Base64.encodeToString(value, Base64.NO_WRAP)))
+                }
+                val services = JSArray()
+                one.services.forEach { services.put(it.toString()) }
+                list.put(
+                    JSObject()
+                        .put("device", one.device)
+                        .put("manufacturer", data)
+                        .put("services", services)
+                        .put("rssi", one.rssi),
+                )
+            }
+            JSObject().put("heard", list)
+        }
+    }
+
+    /** `{"services": [{uuid, characteristics}], "mtu": n}`. */
+    @Command
+    fun radioConnect(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioConnectArgs::class.java)
+        radioDo(invoke, args.lending) {
+            val (services, mtu) = radio.connect(args.lending, args.device)
+            val list = JSArray()
+            for (service in services) {
+                val characteristics = JSArray()
+                service.characteristics.forEach { characteristics.put(it.toString()) }
+                list.put(
+                    JSObject()
+                        .put("uuid", service.uuid.toString())
+                        .put("characteristics", characteristics),
+                )
+            }
+            JSObject().put("services", list).put("mtu", mtu)
+        }
+    }
+
+    @Command
+    fun radioWrite(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioOpArgs::class.java)
+        radioDo(invoke, args.lending) {
+            radio.write(args.lending, uuid(args.service), uuid(args.characteristic), bytes(args.bytes))
+            JSObject()
+        }
+    }
+
+    /** `{"bytes": base64}`. */
+    @Command
+    fun radioRead(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioOpArgs::class.java)
+        radioDo(invoke, args.lending) {
+            val value = radio.read(args.lending, uuid(args.service), uuid(args.characteristic))
+            JSObject().put("bytes", Base64.encodeToString(value, Base64.NO_WRAP))
+        }
+    }
+
+    /** Lets the device of a lending go, at once; the lending stays open. */
+    @Command
+    fun radioClose(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioLendingArgs::class.java)
+        try {
+            radio.disconnect(args.lending)
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+        }
+        invoke.resolve(JSObject())
+    }
+
+    /** Ends a lending, at once: a scan ends, the device is let go. */
+    @Command
+    fun radioEnd(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioLendingArgs::class.java)
+        try {
+            radio.end(args.lending)
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+        }
+        invoke.resolve(JSObject())
     }
 
     private fun holdMulticast(on: Boolean) {

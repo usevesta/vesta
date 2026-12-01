@@ -641,6 +641,7 @@ mod tests {
         super::super::confirm::ConfirmOutcome::export(&cfg)?;
         super::super::confirm::TieState::export(&cfg)?;
         super::super::confirm::TieOutcome::export(&cfg)?;
+        super::super::radio::RadioLend::export(&cfg)?;
 
         let mut modules = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -668,6 +669,7 @@ mod tests {
                 "PhoneHome",
                 "PhoneInvitation",
                 "PhoneState",
+                "RadioLend",
                 "Reach",
                 "Scan",
                 "TieOutcome",
