@@ -1,6 +1,6 @@
 # Adding something new: a device out of its box
 
-Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) step 3 (the borrowed radio over the link, #91: [as built](#the-borrowed-radio-as-built-step-3)) and step 4a (Shelly's flow up to joining the Wi-Fi, not offered yet: [as built](#shellys-flow-as-built-step-4a)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
+Status: **design, revised after an adversarial review ([findings and answers](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#10-the-implementation-plan).** Step 1 (the Shelly driver speaks HTTPS, #69), step 2 (the contract and a made-up provider, #87: [as built](#the-contract-as-built-step-2)) step 3 (the borrowed radio over the link, #91: [as built](#the-borrowed-radio-as-built-step-3)) and steps 4a and 4b (Shelly's flow up to joining the Wi-Fi, #92, then saved first and protected; not offered yet: [as built](#shellys-flow-as-built-step-4a)) are built; nothing a household can use exists before the phone's radio (step 5) and the screens (step 6), which wait for the interface's redesign. It answers one request of the owner's: a household buys a Shelly device, wires it behind a switch, and adds it from VESTA's own screen without installing Shelly's app. Shelly is the first case; the shape is meant for every brand, and for Matter's "scan the code on the device" later ([section 6](#6-the-contract-what-a-driver-crate-offers)). Statements about Shelly, Android and Apple say where they were verified ([Sources](#sources-what-was-verified-and-where)); what only a real device can settle is listed on its own ([Unverified without hardware](#unverified-without-real-hardware)), and the plan answers it with real hardware before building on it ([step 0](#10-the-implementation-plan)). The screens are written down, not built: they wait for the interface's redesign ([section 5](#5-what-it-looks-like)).
 
 ## Why this needs a design
 - **Today the panel adds Shelly devices that are already on the home's Wi-Fi** ([`crates/drivers/vesta-driver-shelly/README.md`](../../crates/drivers/vesta-driver-shelly/README.md), "Adding devices from the panel"): it listens for them on the home network, asks a password only when one is set, and lists what it found. A device out of its box is not on the Wi-Fi. Getting it there is done today with Shelly's app or the device's own page, and that is the missing step.
@@ -547,6 +547,32 @@ It is **not offered**: no provider list has it. It hands over the entry the way 
   - the device is let go on every stop;
   - the probe asks on the terminal with echo off and saves the certificate outside the repository.
 - **Still not checked from "As it left the factory":** its cloud server, its Bluetooth settings and an installed certificate. Their factory values come from the probe first.
+
+### Shelly's protection as built (step 4b)
+- **The seam.** `AfterSaving::run` is given a `SavedDevices` by the Hub. It can change the driver settings of, or remove, the entries its flow added, and only while each is as the work last left it. One the household took out, edited, or whose id went to another device is refused, and `still_there` lets the work ask before anything that cannot be taken back. The runtime's `replace_driver_config` is the same build, save, swap as "change settings", so the name, room, parts and screens stay.
+- **Saved first** with a password the home makes, marked `protection_pending`.
+- **The work after saving** does steps 12 to 14:
+  - nothing is sent when the entry was taken out meanwhile;
+  - a device already holding the home's password (a run before got that far) goes on, and counts as nobody else's;
+  - `SetAuth` (`ha1` only, in the clear to a device without HTTPS), proven;
+  - access point and Bluetooth RPC off and read back;
+  - the factory check again, with its password, its cloud still off;
+  - the mark cleared.
+
+  Someone else's password, or a change found, removes the entry. Not reached: the mark stays.
+- **`replaces` is not built.** A device whose Shelly id the home already has is "already set up" before anything is sent. The review showed that "its old entry's device no longer answers" is no evidence of a reset: a device merely off, or one without a password, would lose its entry to a pretend one. Taking the place needs:
+  - positive evidence (the only one announcing that id on the home network, the old address no longer having it);
+  - the household's own "yes, that is the hall light" on a screen.
+
+  Both are designed with the screens.
+- **Not built yet:**
+  - `replaces` (above);
+  - "Protect it" (`POST /api/v1/devices/{id}/protect`, through the thing's driver) for an entry whose protection did not finish;
+  - `mock_shelly --new`;
+  - the whole flow through a real Hub;
+  - offering the provider.
+
+  They come with the phone's radio (step 5) and the screens. Today's panel would list it as an app to connect and could not start it.
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:

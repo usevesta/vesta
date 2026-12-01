@@ -227,6 +227,12 @@ pub struct ShellyConfig {
     /// `true`; needs `device_id`.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub rediscover: bool,
+    /// Set up by VESTA and saved with its password, which the device has
+    /// not been given yet (`docs/architecture/new-devices.md`, step 11):
+    /// until then the device asks for none, and anything on the home
+    /// network can switch it. Not a secret. Cleared once it is protected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protection_pending: bool,
 }
 
 impl fmt::Debug for ShellyConfig {
@@ -243,6 +249,7 @@ impl fmt::Debug for ShellyConfig {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field("rediscover", &self.rediscover)
+            .field("protection_pending", &self.protection_pending)
             .finish()
     }
 }
@@ -298,6 +305,7 @@ impl ShellyConfig {
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             rediscover: true,
+            protection_pending: false,
         }
     }
 

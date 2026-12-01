@@ -704,9 +704,44 @@ pub struct AddedDevice {
 
 /// Work a flow leaves once its devices are saved; see
 /// [`AccountFlow::saved`]. It runs to its end, or until the Hub stops.
+/// `home` lets it change the entries its flow added, and only those, and
+/// only while each is as this work left it: a device given its password
+/// marks its entry protected, one someone else took is removed.
 #[async_trait]
 pub trait AfterSaving: Send + 'static {
-    async fn run(self: Box<Self>);
+    async fn run(self: Box<Self>, home: Arc<dyn SavedDevices>);
+}
+
+/// The changes the work after saving may make to the home: on the entries
+/// its flow added only, and only while each is as this work last left it
+/// (removed by the household, edited, or its id given to another device
+/// since: refused). Given by the Hub.
+#[async_trait]
+pub trait SavedDevices: Send + Sync {
+    /// Whether `id` is still in the home as this work last left it. Asked
+    /// before anything is sent to the device that cannot be taken back.
+    async fn still_there(&self, id: &DeviceId) -> bool;
+
+    /// Replaces the driver settings of `id`: its name, room, parts and
+    /// screens stay, and the device starts again with the new ones.
+    async fn set_config(&self, id: &DeviceId, config: serde_json::Value) -> Result<(), SavedError>;
+
+    /// Takes `id` out of the home.
+    async fn remove(&self, id: &DeviceId) -> Result<(), SavedError>;
+}
+
+/// Why the home did not make a change after saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SavedError {
+    /// Not an entry this work may change, or not as it left it.
+    #[error("not an entry this work may change")]
+    NotAllowed,
+    /// The driver cannot run with those settings: nothing was saved.
+    #[error("the driver cannot run with those settings")]
+    Invalid,
+    /// It could not be saved.
+    #[error("the home could not save it")]
+    Failed,
 }
 
 // ---------------------------------------------------------------------------

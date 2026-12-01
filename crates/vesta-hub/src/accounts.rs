@@ -85,18 +85,18 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, sleep_until, timeout};
 use vesta_core::LocalizedText;
-use vesta_core::account::RadioFilter;
 use vesta_core::account::{
     AddProblem, AddWay, AddedDevice, MAX_WIFI_NAME_BYTES, MAX_WIFI_PASSWORD_CHARS, NewStep,
     WifiAnswer, WifiCredentials, WifiPassword, WifiProblem,
 };
+use vesta_core::account::{RadioFilter, SavedDevices, SavedError};
 use vesta_core::pairing::{LentRadio, RadioLease};
 use vesta_core::{
     ACCOUNT_SESSION_IDLE_SECS, AccountAnswer, AccountChoice, AccountFailure, AccountFlow,
     AccountProvider, AccountProviderInfo, AccountProviders, AccountSession, AccountStep, FlowStep,
     FoundStatus, MAX_ACCOUNT_ANSWER_CHARS, MAX_ACCOUNT_SESSIONS,
 };
-use vesta_core::{CONFIRMED_BY_HEADER, Confirmation};
+use vesta_core::{CONFIRMED_BY_HEADER, Confirmation, DeviceId};
 
 use crate::auth::{Identity, IdentityKind, Role};
 use crate::qr;
@@ -1149,10 +1149,12 @@ async fn hand_over(
                 if !added.is_empty()
                     && let Ok(Some(left)) = timeout(ANSWER_TIMEOUT, flow.saved(&added)).await
                 {
+                    let saved: Arc<dyn SavedDevices> =
+                        Arc::new(Saved::new(Arc::clone(&work.runtime), &added));
                     let mut after = work.after.lock().unwrap_or_else(PoisonError::into_inner);
                     while after.try_join_next().is_some() {}
                     after.spawn(async move {
-                        if timeout(AFTER_SAVING_LIMIT, left.run()).await.is_err() {
+                        if timeout(AFTER_SAVING_LIMIT, left.run(saved)).await.is_err() {
                             tracing::warn!("work left after saving new devices ran out of time");
                         }
                     });
@@ -1347,6 +1349,92 @@ async fn show(work: &Work, state: &mut SignIn) -> AccountStep {
         end(state, step.clone(), None).await;
     }
     step
+}
+
+/// The home's changes a flow's work after saving may make: on the entries
+/// it added only, and only while each is as it last left it.
+struct Saved {
+    runtime: Arc<Runtime>,
+    /// Each entry it may change, and its driver settings as it last left
+    /// them.
+    allowed: Mutex<std::collections::BTreeMap<DeviceId, serde_json::Value>>,
+}
+
+impl Saved {
+    fn new(runtime: Arc<Runtime>, added: &[AddedDevice]) -> Self {
+        let configs = runtime.device_configs();
+        let allowed = added
+            .iter()
+            .filter_map(|added| {
+                let config = configs.iter().find(|config| config.id == added.id)?;
+                Some((added.id.clone(), config.config.clone()))
+            })
+            .collect();
+        Self {
+            runtime,
+            allowed: Mutex::new(allowed),
+        }
+    }
+
+    /// Whether `id` is one of its entries, still as it left it.
+    fn as_left(&self, id: &DeviceId) -> bool {
+        let expected = self
+            .allowed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        let Some(expected) = expected else {
+            return false;
+        };
+        self.runtime
+            .device_configs()
+            .into_iter()
+            .any(|config| &config.id == id && config.config == expected)
+    }
+}
+
+#[vesta_core::async_trait]
+impl SavedDevices for Saved {
+    async fn still_there(&self, id: &DeviceId) -> bool {
+        self.as_left(id)
+    }
+
+    async fn set_config(&self, id: &DeviceId, config: serde_json::Value) -> Result<(), SavedError> {
+        if !self.as_left(id) {
+            return Err(SavedError::NotAllowed);
+        }
+        self.runtime
+            .replace_driver_config(id, config.clone())
+            .await
+            .map_err(|failure| match failure {
+                crate::runtime::SwapError::Invalid => SavedError::Invalid,
+                crate::runtime::SwapError::Store(error) => {
+                    tracing::error!("could not save a device's new settings: {error:#}");
+                    SavedError::Failed
+                }
+            })?;
+        self.allowed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), config);
+        Ok(())
+    }
+
+    async fn remove(&self, id: &DeviceId) -> Result<(), SavedError> {
+        if !self.as_left(id) {
+            return Err(SavedError::NotAllowed);
+        }
+        self.runtime
+            .remove_device(id)
+            .await
+            .map_err(|_| SavedError::Failed)?;
+        self.allowed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        Ok(())
+    }
 }
 
 /// Ends a sign-in that handed nothing over: its flow is told first
@@ -2497,7 +2585,7 @@ mod tests {
 
     #[vesta_core::async_trait]
     impl AfterSaving for Left {
-        async fn run(self: Box<Self>) {
+        async fn run(self: Box<Self>, _home: Arc<dyn SavedDevices>) {
             self.after.notified().await;
             self.finished.fetch_add(1, Ordering::SeqCst);
         }
@@ -2950,5 +3038,100 @@ mod tests {
             radio.scan(Duration::from_secs(1)).await.err(),
             Some(RadioError::Gone)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The work after saving: only its own entries
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn work_after_saving_changes_only_its_own_entries_as_it_left_them() {
+        let mut tasks = JoinSet::new();
+        let home = r#"{ "schema_version": 1, "home_name": "Test Home", "devices": [
+            { "id": "fan", "name": "Fan", "driver": "sim", "config": { "model": "light", "seed": 2 } }
+        ] }"#;
+        let runtime = Runtime::start(
+            &HubConfig::from_json(home).unwrap(),
+            &Registry::builtin(),
+            &HubOptions::default(),
+            &mut tasks,
+        );
+        let new = |seed: u64| -> DeviceConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": "new_lamp", "name": "New lamp", "driver": "sim",
+                "config": { "model": "light", "seed": seed }
+            }))
+            .unwrap()
+        };
+        let added = runtime.add_devices_named(vec![new(3)]).await.unwrap();
+        let ids: Vec<AddedDevice> = added
+            .into_iter()
+            .map(|(asked, id)| AddedDevice { asked, id })
+            .collect();
+        let new_id = ids[0].id.clone();
+        let saved = Saved::new(Arc::clone(&runtime), &ids);
+        let fan: DeviceId = "fan".parse().unwrap();
+        let config_of = |id: &DeviceId| {
+            runtime
+                .device_configs()
+                .into_iter()
+                .find(|config| &config.id == id)
+                .map(|config| config.config)
+        };
+        let seed = |seed: u64| serde_json::json!({ "model": "light", "seed": seed });
+        // Another entry of the home: never.
+        assert!(!saved.still_there(&fan).await);
+        assert_eq!(
+            saved.set_config(&fan, seed(9)).await,
+            Err(SavedError::NotAllowed)
+        );
+        assert_eq!(saved.remove(&fan).await, Err(SavedError::NotAllowed));
+        // Settings the driver cannot run with: nothing saved.
+        assert_eq!(
+            saved
+                .set_config(&new_id, serde_json::json!({ "model": "no such model" }))
+                .await,
+            Err(SavedError::Invalid)
+        );
+        // Its own, as it left it: changed.
+        assert!(saved.still_there(&new_id).await);
+        saved.set_config(&new_id, seed(4)).await.unwrap();
+        assert_eq!(config_of(&new_id), Some(seed(4)));
+        // Changed by someone else since: no longer this work's to change.
+        runtime
+            .replace_driver_config(&new_id, seed(5))
+            .await
+            .unwrap();
+        assert!(!saved.still_there(&new_id).await);
+        assert_eq!(
+            saved.set_config(&new_id, seed(6)).await,
+            Err(SavedError::NotAllowed)
+        );
+        assert_eq!(saved.remove(&new_id).await, Err(SavedError::NotAllowed));
+        assert_eq!(config_of(&new_id), Some(seed(5)));
+        assert!(config_of(&fan).is_some());
+
+        // Removed by the household and its id given to another: never that.
+        let added = runtime.add_devices_named(vec![new(7)]).await.unwrap();
+        let other: Vec<AddedDevice> = added
+            .into_iter()
+            .map(|(asked, id)| AddedDevice { asked, id })
+            .collect();
+        let saved = Saved::new(Arc::clone(&runtime), &other);
+        let id = other[0].id.clone();
+        runtime.remove_device(&id).await.unwrap();
+        let again = runtime.add_devices_named(vec![new(8)]).await.unwrap();
+        assert_eq!(again[0].1, id, "the same id, another device");
+        assert!(!saved.still_there(&id).await);
+        assert_eq!(saved.remove(&id).await, Err(SavedError::NotAllowed));
+        // Its own, as it left it: removed.
+        let added = runtime.add_devices_named(vec![new(10)]).await.unwrap();
+        let own: Vec<AddedDevice> = added
+            .into_iter()
+            .map(|(asked, id)| AddedDevice { asked, id })
+            .collect();
+        let saved = Saved::new(Arc::clone(&runtime), &own);
+        saved.remove(&own[0].id).await.unwrap();
+        assert_eq!(config_of(&own[0].id), None);
     }
 }

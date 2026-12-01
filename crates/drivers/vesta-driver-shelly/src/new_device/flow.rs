@@ -38,13 +38,14 @@ use vesta_core::account::{
 };
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
-    AccountProviderInfo, DeviceConfig, EndpointType, FoundStatus, FoundThing, LocalizedText,
-    async_trait,
+    AccountProviderInfo, DeviceConfig, DeviceId, EndpointType, FoundStatus, FoundThing,
+    LocalizedText, async_trait,
 };
 
 use super::air::{ALLTERCO, ShellyAdvert};
 use super::gatt::{BleError, BleRpc, RPC_SERVICE};
 use super::near::{self, Identity, Watch};
+use super::protect::Protect;
 use super::setup::Setup;
 use crate::account::{self, free_id};
 use crate::config::{Address, Route, ShellyConfig};
@@ -205,6 +206,7 @@ impl AccountProvider for ShellyNew {
             joins: 0,
             checks: 0,
             cloud_off: false,
+            saving: None,
         }))
     }
 }
@@ -322,6 +324,8 @@ struct NewFlow {
     joins: u8,
     checks: u8,
     cloud_off: bool,
+    /// The entry handed over, as it asked to be saved, for the work after.
+    saving: Option<(DeviceId, ShellyConfig)>,
 }
 
 /// The count and the moment of a physical check: 2 to 5 flips, "Now"
@@ -333,6 +337,17 @@ fn random_check() -> Option<(u8, Duration)> {
     let count = 2 + bytes[0] % 4;
     let millis = 3_000 + u64::from(u16::from_le_bytes([bytes[1], bytes[2]])) % 8_001;
     Some((count, Duration::from_millis(millis)))
+}
+
+/// A password for a device, made by the home: 32 random bytes, as text.
+/// Nobody ever sees it (decision 4). `None` without randomness.
+fn new_password() -> Option<crate::config::Password> {
+    use base64::Engine;
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).ok()?;
+    Some(crate::config::Password::new(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_slice()),
+    ))
 }
 
 /// Whether an address is one the home may ask: on the home network
@@ -607,6 +622,9 @@ async fn check(
         if chosen.others.iter().any(|other| same_tail(*other, mac)) {
             return Err(AddProblem::TwoClaim);
         }
+        // One the home has already: never set up twice. Taking an old
+        // entry's place once reset needs the household to say it is that
+        // one, on a screen (designed with the screens).
         if chosen.in_home.contains(&identity.id) {
             return Err(AddProblem::AlreadySetUp);
         }
@@ -1125,17 +1143,40 @@ impl AccountFlow for NewFlow {
         let name = account::device_name(&reached.info, &reached.settings);
         let id = free_id(&name, &self.taken).ok_or(AccountFailure::Other)?;
         let components = model::components_of(&reached.status);
-        account::entry(
+        // Saved first, with a password the home makes and nobody sees,
+        // marked until the device has it (step 11).
+        let password = new_password().ok_or(AccountFailure::Other)?;
+        let mut entry = account::entry(
             &id,
             &name,
             &reached.route,
             &reached.info,
             components,
             &reached.settings,
-            None,
+            Some(password),
         )
-        .map(|entry| vec![entry])
-        .ok_or(AccountFailure::Other)
+        .ok_or(AccountFailure::Other)?;
+        let mut config =
+            ShellyConfig::from_value(&entry.config).map_err(|_| AccountFailure::Other)?;
+        config.protection_pending = true;
+        entry.config = serde_json::to_value(&config).map_err(|_| AccountFailure::Other)?;
+        self.saving = Some((id, config));
+        Ok(vec![entry])
+    }
+
+    async fn saved(
+        &mut self,
+        added: &[vesta_core::account::AddedDevice],
+    ) -> Option<Box<dyn vesta_core::account::AfterSaving>> {
+        let (asked, config) = self.saving.take()?;
+        let device = self.device.as_ref()?;
+        let entry = added.iter().find(|added| added.asked == asked)?.id.clone();
+        Some(Box::new(Protect {
+            entry,
+            config,
+            shelly_id: device.identity.id.clone(),
+            request: self.timing.request,
+        }))
     }
 
     fn attach_radio(&mut self, radio: Arc<dyn NearbyRadio>) {
