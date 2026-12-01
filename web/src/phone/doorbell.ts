@@ -1,7 +1,8 @@
 /**
  * The doorbell on a phone, with VESTA on screen. The wall panel's
- * full-screen overlay (`kiosk/kiosk.ts`) is not for a phone, so a phone
- * shows a notice of its own instead: on a `doorbell.pressed` from the
+ * full-screen overlay (`live/kiosk/kiosk.ts`) is not for a phone, so the
+ * phone's own shell (`PhoneApp.tsx`, only ever loaded in the app built for
+ * a phone) shows a notice of its own instead: on a `doorbell.pressed` from the
  * dashboard's doorbell (`doorbell_overlay.doorbell_target`), while the page
  * is visible. It says when it rang and closes by itself after the overlay's
  * `auto_dismiss_sec`, when tapped, or as soon as VESTA leaves the screen
@@ -14,7 +15,7 @@
  */
 import { create } from 'zustand'
 
-import type { Command, Dashboard, DoorbellOverlay, EndpointEvent, Target } from '@/api/generated'
+import type { Command, Dashboard, DoorbellOverlay, EndpointEvent, HomeInfo, Target } from '@/api/generated'
 import type { EventSource } from '@/live/kiosk/kiosk'
 import type { CommandOutcome, LiveClient } from '@/live/live-client'
 
@@ -43,11 +44,12 @@ export const usePhoneDoorbellStore = create<PhoneDoorbellState>()(() => ({ ring:
 export type PhoneDoorbellSettings = Pick<DoorbellOverlay, 'doorbell_target' | 'auto_dismiss_sec'>
 
 /**
- * What a phone's notice follows: the dashboard's doorbell settings, on a
- * phone only. The wall panel keeps its overlay and never shows this.
+ * What the phone's notice follows: the dashboard's doorbell settings, once
+ * the home is known and set up (a home still being set up shows only that
+ * on a phone). `undefined`: no notice.
  */
-export function phoneDoorbellSettings(dashboard: Dashboard | null, wallPanel: boolean): DoorbellOverlay | undefined {
-  return wallPanel ? undefined : dashboard?.doorbell_overlay
+export function doorbellToShow(dashboard: Dashboard | null, home: HomeInfo | null): DoorbellOverlay | undefined {
+  return home?.set_up === true ? dashboard?.doorbell_overlay : undefined
 }
 
 /**
@@ -57,6 +59,12 @@ export function phoneDoorbellSettings(dashboard: Dashboard | null, wallPanel: bo
  */
 export function ringShowing(ring: PhoneRing | null, now: number): ring is PhoneRing {
   return ring !== null && (ring.until === null || now < ring.until)
+}
+
+/** How much of the time before it closes by itself is left, from 1 to 0. */
+export function timeLeft(ring: PhoneRing, now: number, totalSec: number): number {
+  if (ring.until === null || totalSec <= 0) return 1
+  return Math.min(1, Math.max(0, (ring.until - now) / (totalSec * 1_000)))
 }
 
 /** "18:42", "6:42 PM": when it rang, in the language of the screen. */

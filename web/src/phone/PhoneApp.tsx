@@ -7,6 +7,7 @@ import { setViewerRole } from '@/app/viewer'
 import { Icon } from '@/components/Icon'
 import { useNow } from '@/lib/use-now'
 import type { PhonePlatform } from '@/platform/phone'
+import { DoorbellNotice } from '@/phone/DoorbellNotice'
 import { HomeMenu } from '@/phone/HomeMenu'
 import { homeName, sayLongWay, sayNotAnswering, screenOf, unreachableWords } from '@/phone/logic'
 import { startPhone, usePhoneStore, watchNotAnswering } from '@/phone/phone-store'
@@ -113,19 +114,22 @@ export function PhoneApp({ phone, initial }: { phone: PhonePlatform; initial: Ph
     case 'home': {
       const name = homeName(screen.home, t('phone.yourHome'))
       return (
-        <LiveApp
-          wallPanel={false}
-          onDoorbell={vibrate}
-          homeName={name}
-          headerExtra={<HomeMenu home={screen.home} />}
-          connection={
-            <>
-              <QuietNotice name={name} home={screen.home} />
-              <LongWayNotice name={name} />
-              <TieNotice home={screen.home} />
-            </>
-          }
-        />
+        <>
+          <LiveApp
+            wallPanel={false}
+            homeName={name}
+            headerExtra={<HomeMenu home={screen.home} />}
+            connection={
+              <>
+                <QuietNotice name={name} home={screen.home} />
+                <LongWayNotice name={name} />
+                <TieNotice home={screen.home} />
+              </>
+            }
+          />
+          {/* The doorbell with VESTA on screen, in place of the wall panel's overlay. */}
+          <DoorbellNotice onRing={vibrate} />
+        </>
       )
     }
   }

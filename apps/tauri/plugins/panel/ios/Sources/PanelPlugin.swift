@@ -31,7 +31,7 @@
 // them into the kind of network (`NetworkPath::class`).
 //
 // The phone's vibration as the doorbell's notice shows with VESTA on
-// screen (`web/src/live/phone-doorbell.ts`): `vibrate`, two brief vibrations.
+// screen (`web/src/phone/doorbell.ts`): `vibrate`, two brief vibrations.
 // Apple: `kSystemSoundID_Vibrate` with `AudioServicesPlayAlertSound`
 // invokes "a brief vibration"; a device without one does nothing. No
 // sound: "System-supplied alert sounds and system-supplied user-interface

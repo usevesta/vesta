@@ -16,8 +16,6 @@ import { Screensaver } from '@/live/kiosk/Screensaver'
 import { startScreenControl } from '@/live/kiosk/screen'
 import { liveClient, startLive } from '@/live/live'
 import { LiveWidget } from '@/live/LiveWidget'
-import { PhoneDoorbell } from '@/live/PhoneDoorbell'
-import { phoneDoorbellSettings } from '@/live/phone-doorbell'
 import { startLivePhones } from '@/live/phones'
 import { captureLiveScene, removeLiveScene, startLiveScenes, useSceneStore } from '@/live/scene-store'
 import { startLiveSetup } from '@/live/setup'
@@ -51,15 +49,11 @@ function Kiosk({ dashboard }: { dashboard: Dashboard }) {
 export interface LiveAppProps {
   onTrySample?: () => void
   /**
-   * `false` on a phone (`src/phone/`): no screensaver, the screen is not
-   * kept awake, the doorbell shows a notice made for a phone instead of the
-   * wall panel's overlay (`src/live/phone-doorbell.ts`), and a home that is
-   * not set up yet says so instead of starting its first run (that happens
-   * on the wall panel).
+   * `false` on a phone (`src/phone/`): no screensaver, no doorbell overlay,
+   * the screen is not kept awake, and a home that is not set up yet says so
+   * instead of starting its first run (that happens on the wall panel).
    */
   wallPanel?: boolean
-  /** On a phone: called as the doorbell's notice shows (the phone vibrates). */
-  onDoorbell?: () => void
   /** What to call the home while it is not set up (phones). */
   homeName?: string
   /** Extra header items (a phone's choice of home). */
@@ -74,14 +68,7 @@ export interface LiveAppProps {
  * The screen editor saves back to the home. While the home is not set up,
  * the first run takes the whole screen (`src/setup/`).
  */
-export function LiveApp({
-  onTrySample,
-  wallPanel = true,
-  onDoorbell,
-  homeName,
-  headerExtra,
-  connection: phoneConnection,
-}: LiveAppProps) {
+export function LiveApp({ onTrySample, wallPanel = true, homeName, headerExtra, connection: phoneConnection }: LiveAppProps) {
   const { t } = useTranslation()
   const dashboard = useDashboardStore((s) => s.dashboard)
   const revision = useDashboardStore((s) => s.revision)
@@ -131,7 +118,6 @@ export function LiveApp({
     )
   }
 
-  const phoneDoorbell = home === null ? undefined : phoneDoorbellSettings(dashboard, wallPanel)
   const placeholder = failed ? (
     <EmptyState icon="warning" title={t('dashboard.loadFailedTitle')} body={t('dashboard.loadFailedBody')} />
   ) : (
@@ -163,7 +149,6 @@ export function LiveApp({
         }
       />
       {wallPanel && dashboard !== null && home !== null && <Kiosk dashboard={dashboard} />}
-      {phoneDoorbell !== undefined && <PhoneDoorbell overlay={phoneDoorbell} onRing={onDoorbell} />}
     </>
   )
 }

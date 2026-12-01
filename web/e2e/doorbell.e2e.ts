@@ -2,7 +2,7 @@
  * The doorbell on a phone with VESTA on screen, against a real `vesta-hubd
  * --dev`: its simulated doorbell rings by itself 180 s after the hub
  * starts (`demo-config.json`, `ring_every_sec`), and the phone's notice
- * (`src/live/phone-doorbell.ts`) shows it from the same WebSocket a phone's
+ * (`src/phone/doorbell.ts`) shows it from the same WebSocket a phone's
  * page uses through the link; its button opens the door linked to the
  * doorbell. The wall panel's side never takes it.
  *
@@ -12,22 +12,23 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { startHub, type RunningHub } from './hub'
 
-import type { Dashboard, DoorbellOverlay } from '@/api/generated'
+import type { Dashboard, DoorbellOverlay, HomeInfo } from '@/api/generated'
 import { fetchDashboard } from '@/api/http'
+import { decodeHomeInfo } from '@/api/protocol'
 import { createDeviceStore, selectEndpointView, type DeviceStore } from '@/live/device-store'
 import { useKioskStore } from '@/live/kiosk/kiosk'
 import { createLiveClient, requestIdGenerator, type LiveClient } from '@/live/live-client'
+import { openCommand } from '@/live/sensitive'
+import { WS_PATH } from '@/lib/ws/url'
 import {
   dismissPhoneDoorbell,
+  doorbellToShow,
   openLinkedDoor,
-  phoneDoorbellSettings,
   ringShowing,
   startPhoneDoorbell,
   usePhoneDoorbellStore,
   type PageVisibility,
-} from '@/live/phone-doorbell'
-import { openCommand } from '@/live/sensitive'
-import { WS_PATH } from '@/lib/ws/url'
+} from '@/phone/doorbell'
 
 /** The simulated doorbell's first ring comes 180 s after the hub started. */
 const RING_WAIT_MS = 200_000
@@ -51,6 +52,7 @@ let hub: RunningHub | undefined
 let client: LiveClient | undefined
 let store: DeviceStore
 let dashboard: Dashboard
+let home: HomeInfo | null
 let stopDoorbell: (() => void) | undefined
 
 function live(): LiveClient {
@@ -59,7 +61,7 @@ function live(): LiveClient {
 }
 
 function overlay(): DoorbellOverlay {
-  const settings = phoneDoorbellSettings(dashboard, false)
+  const settings = doorbellToShow(dashboard, home)
   if (settings === undefined) throw new Error('the dev dashboard has no doorbell')
   return settings
 }
@@ -67,6 +69,7 @@ function overlay(): DoorbellOverlay {
 beforeAll(async () => {
   hub = await startHub()
   dashboard = await fetchDashboard({ baseUrl: hub.baseUrl })
+  home = decodeHomeInfo(await (await hub.fetch(`${hub.baseUrl}/api/v1/home`)).json())
   store = createDeviceStore()
   client = createLiveClient({
     url: `${hub.baseUrl.replace(/^http/, 'ws')}${WS_PATH}`,
@@ -86,9 +89,9 @@ afterAll(async () => {
 })
 
 describe('the doorbell on a phone with VESTA on screen, against vesta-hubd --dev', () => {
-  it('follows the dashboard’s doorbell on a phone only', () => {
+  it('follows the dashboard’s doorbell, the home being set up', () => {
+    expect(home?.set_up).toBe(true)
     expect(overlay().doorbell_target).toBe('front_doorbell/main')
-    expect(phoneDoorbellSettings(dashboard, true)).toBeUndefined()
   })
 
   it(

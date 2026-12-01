@@ -1,5 +1,5 @@
 // The phone's vibration as the doorbell's notice shows with VESTA on
-// screen (`web/src/live/phone-doorbell.ts`): the wall panel's full-screen
+// screen (`web/src/phone/doorbell.ts`): the wall panel's full-screen
 // overlay is not for a phone, and a notice alone is easy to miss.
 //
 // Two short vibrations, marked as a notification's (`USAGE_NOTIFICATION`),

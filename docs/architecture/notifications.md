@@ -6,7 +6,7 @@ Status: **design, docs only; nothing built. Revised after an adversarial review 
 - **Invitations** ([`invitations.md`](invitations.md)) announce every addition, every answer and every refusal to every admin. Today that can only be the panel's banner and the list in `notices.json`, seen when someone looks.
 - **Reaching the home from away** ([`away-from-home.md`](away-from-home.md)) tells admins the first time each phone uses the home from away (`PairingAlertKind::UsedAway`), the same way.
 - **A doorbell** (v2) needs it most: a ring nobody hears from the garden is a ring missed.
-  - **With VESTA on a phone's screen** that is covered without any push service: the ring comes over the link's WebSocket and the phone shows a notice of its own, with a vibration ([`phone-doorbell.ts`](../../web/src/live/phone-doorbell.ts)). **With VESTA closed or off screen** (another app, the phone locked or in a pocket) it still waits for the owner's decisions ([section 7](#7-decisions-for-the-owner)).
+  - **With VESTA on a phone's screen** that is covered without any push service: the ring comes over the link's WebSocket and the phone shows a notice of its own, with a vibration ([`phone/doorbell.ts`](../../web/src/phone/doorbell.ts)). **With VESTA closed or off screen** (another app, the phone locked or in a pocket) it still waits for the owner's decisions ([section 7](#7-decisions-for-the-owner)).
 
 ## What is already decided
 Not reopened here; the design is built on it.

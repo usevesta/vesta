@@ -5,15 +5,16 @@ import { startScreensaver, useKioskStore, type EventSource } from '@/live/kiosk/
 import type { CommandOutcome, LiveClient } from '@/live/live-client'
 import {
   dismissPhoneDoorbell,
+  doorbellToShow,
   formatRingTime,
   openLinkedDoor,
-  phoneDoorbellSettings,
   RING_ATTENTION_GAP_MS,
   ringShowing,
   startPhoneDoorbell,
+  timeLeft,
   usePhoneDoorbellStore,
   type PageVisibility,
-} from '@/live/phone-doorbell'
+} from '@/phone/doorbell'
 
 class FakeEvents implements EventSource {
   readonly #listeners = new Set<(event: EndpointEvent) => void>()
@@ -101,12 +102,23 @@ function start(onRing = vi.fn(), settings: DoorbellOverlay = OVERLAY) {
 }
 
 describe('where the phone notice shows', () => {
-  it('only on a phone, and only when the dashboard has a doorbell', () => {
-    expect(phoneDoorbellSettings(DASHBOARD, false)).toBe(OVERLAY)
-    // The wall panel keeps its full-screen overlay.
-    expect(phoneDoorbellSettings(DASHBOARD, true)).toBeUndefined()
-    expect(phoneDoorbellSettings({ ...DASHBOARD, doorbell_overlay: undefined }, false)).toBeUndefined()
-    expect(phoneDoorbellSettings(null, false)).toBeUndefined()
+  it('follows the dashboard’s doorbell once the home is known and set up', () => {
+    expect(doorbellToShow(DASHBOARD, { set_up: true })).toBe(OVERLAY)
+    expect(doorbellToShow({ ...DASHBOARD, doorbell_overlay: undefined }, { set_up: true })).toBeUndefined()
+    expect(doorbellToShow(null, { set_up: true })).toBeUndefined()
+    // Not yet known, or still being set up (the phone says only that).
+    expect(doorbellToShow(DASHBOARD, null)).toBeUndefined()
+    expect(doorbellToShow(DASHBOARD, { set_up: false })).toBeUndefined()
+  })
+
+  it('only in the phone’s own shell: the wall panel keeps its overlay', () => {
+    const sources = import.meta.glob<string>('/src/**/*.tsx', { query: '?raw', import: 'default', eager: true })
+    const showing = Object.entries(sources)
+      .filter(([, source]) => source.includes("from '@/phone/DoorbellNotice'"))
+      .map(([path]) => path)
+    // `PhoneApp` is only loaded in the app built for a phone (`App.tsx`).
+    expect(showing).toEqual(['/src/phone/PhoneApp.tsx'])
+    expect(sources['/src/App.tsx']).toContain("lazy(() => import('@/phone/PhoneApp')")
   })
 })
 
@@ -315,6 +327,14 @@ describe('opening the door from the notice', () => {
 })
 
 describe('what the notice shows', () => {
+  it('runs its bar down from full to empty, and keeps it full when it stays until tapped', () => {
+    const shown = { visit: 1, at: ARRIVED, until: ARRIVED + 45_000 }
+    expect(timeLeft(shown, ARRIVED, 45)).toBe(1)
+    expect(timeLeft(shown, ARRIVED + 22_500, 45)).toBe(0.5)
+    expect(timeLeft(shown, ARRIVED + 50_000, 45)).toBe(0)
+    expect(timeLeft({ ...shown, until: null }, ARRIVED + 50_000, 0)).toBe(1)
+  })
+
   it('hides a ring past its time, even before its timer ran (VESTA was in the background)', () => {
     const shown = { visit: 1, at: ARRIVED, until: ARRIVED + 45_000 }
     expect(ringShowing(shown, ARRIVED + 44_999)).toBe(true)
