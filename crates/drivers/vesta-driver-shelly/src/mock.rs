@@ -225,6 +225,14 @@ impl MockDevice {
                 config["key"] = key.into();
             }
         }
+        // In `Shelly.GetConfig` too.
+        for (component, config) in &mut self.config {
+            if component.starts_with("bthomedevice:")
+                && config.get("addr").and_then(Value::as_str) == Some(addr)
+            {
+                config["key"] = key.into();
+            }
+        }
         for part in self
             .status
             .iter_mut()

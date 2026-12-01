@@ -128,8 +128,8 @@ impl DeviceDriver for BluDriver {
         let mut published: HashMap<Part, CapabilityState> = HashMap::new();
         loop {
             changes.mark_unchanged();
-            let view = self.hearing.view(&self.config.addr);
             let now = unix_now();
+            let view = self.hearing.view(&self.config.addr, now, self.max_silence);
             let until = self.fresh_until(&view, now);
             if view.gateways == 0 && view.troubled > 0 && !troubled {
                 tracing::warn!(

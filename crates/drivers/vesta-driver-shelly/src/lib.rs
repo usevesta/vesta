@@ -221,6 +221,15 @@ impl std::fmt::Debug for ShellyDriver {
     }
 }
 
+/// Forgets what a device's loop heard when the loop ends.
+struct Forget<'a>(&'a Hearing, u64);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.forget(self.1);
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -464,7 +473,10 @@ impl ShellyDriver {
         let now = Instant::now();
         if watch.ears.needs_map(&watch.status, now) {
             watch.ears.tried(now);
-            match blu::read_map(&self.http, &self.address()).await {
+            let id = self.known_id();
+            // Bounded: commands wait for the same connection meanwhile.
+            let limit = self.timing.request_timeout.saturating_mul(2);
+            match blu::read_map(&self.http, &self.address(), id.as_deref(), limit).await {
                 Ok(map) => {
                     tracing::debug!(
                         sensors = map.devices.len(),
@@ -476,6 +488,15 @@ impl ShellyDriver {
                     tracing::debug!(%failure, "could not read which Bluetooth sensors the Shelly device hears");
                 }
             }
+        }
+        if !watch.ears.current(&watch.status) {
+            // Which sensor is which may have changed: nothing is told
+            // until it is read again.
+            if watch.ears.told {
+                watch.ears.told = false;
+                self.hearing.forget(self.token);
+            }
+            return;
         }
         let heard = watch.ears.hear(&watch.status, blu::unix_now());
         self.hearing.tell(self.token, heard);
@@ -727,6 +748,9 @@ impl DeviceDriver for ShellyDriver {
         // One loop at a time; a restarted loop picks up where the last one
         // stopped.
         let mut refresh = self.refresh_rx.lock().await;
+        // What a loop heard counts only while it runs.
+        let _forget = Forget(&self.hearing, self.token);
+        self.hearing.forget(self.token);
         let mut watch = Watch::default();
         let mut push_at = Instant::now();
         let mut push_backoff = self.timing.push_retry_min;

@@ -19,7 +19,7 @@
 //! gives stamps nobody can date: a reading then counts only from the moment
 //! VESTA sees its stamp change, never from before.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -42,6 +42,10 @@ const MAX_PAGES: usize = 20;
 const REREAD_EVERY: Duration = Duration::from_secs(60);
 /// After a failed read of the settings, wait this long.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// A stamp at most this far ahead of the hub's clock is taken as now (the
+/// two clocks are a second apart at best); further ahead, it cannot be
+/// dated.
+const FUTURE_SLACK: f64 = 120.0;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -85,6 +89,9 @@ pub(crate) struct GatewayMap {
     pub devices: BTreeMap<String, BluDevice>,
     /// `bthomesensor:<id>` → its sensor, object id and index.
     pub sensors: BTreeMap<String, (BluAddr, u64, u64)>,
+    /// Every component the read listed, kept or not (so one that cannot be
+    /// read is not asked about again and again).
+    pub keys: BTreeSet<String>,
     /// The device's settings revision it was read at.
     pub rev: Option<u64>,
 }
@@ -106,6 +113,9 @@ impl GatewayMap {
             let Some(key) = component.get("key").and_then(Value::as_str) else {
                 continue;
             };
+            if self.keys.len() < 256 {
+                self.keys.insert(key.to_owned());
+            }
             let config = component.get("config").unwrap_or(&Value::Null);
             let Some(addr) = config
                 .get("addr")
@@ -175,14 +185,38 @@ impl GatewayMap {
 }
 
 /// Reads which sensor each BTHome component of the device at `address` is
-/// (`Shelly.GetComponents`, dynamic components only, every page).
-pub(crate) async fn read_map(http: &Http, address: &Address) -> Result<GatewayMap, Failure> {
+/// (`Shelly.GetComponents`, dynamic components only, every page), within
+/// `limit` in all. Every page must come from the device `expect` when it
+/// is known.
+pub(crate) async fn read_map(
+    http: &Http,
+    address: &Address,
+    expect: Option<&str>,
+    limit: Duration,
+) -> Result<GatewayMap, Failure> {
+    tokio::time::timeout(limit, read_pages(http, address, expect))
+        .await
+        .map_err(|_| Failure::Timeout)?
+}
+
+async fn read_pages(
+    http: &Http,
+    address: &Address,
+    expect: Option<&str>,
+) -> Result<GatewayMap, Failure> {
     let mut map = GatewayMap::default();
     let mut offset: u16 = 0;
     for _ in 0..MAX_PAGES {
         let answer = http
             .call(address, Request::GetComponents { offset })
             .await?;
+        if let (Some(expected), Some(src)) = (expect, answer.src.as_deref())
+            && expected != src
+        {
+            return Err(Failure::Protocol(
+                "a different device answers at this address".to_owned(),
+            ));
+        }
         let read = map.read_page(&answer.result);
         let total = answer
             .result
@@ -265,32 +299,50 @@ impl Ears {
         let Some(map) = &self.map else {
             return since(RETRY_AFTER);
         };
-        if map.rev.is_some() && rev(status).is_some() && map.rev != rev(status) {
+        if !self.current(status) {
             return since(RETRY_AFTER);
         }
-        let unknown = status.keys().any(|key| {
-            (key.starts_with("bthomedevice:") && !map.devices.contains_key(key))
-                || (key.starts_with("bthomesensor:") && !map.sensors.contains_key(key))
-        });
+        let unknown = status
+            .keys()
+            .any(|key| is_blu_key(key) && !map.keys.contains(key));
         unknown && since(REREAD_EVERY)
+    }
+
+    /// Whether the map read matches the device's settings now: a map read
+    /// before a sensor was swapped for another would put one sensor's
+    /// values on the other.
+    pub(crate) fn current(&self, status: &Map<String, Value>) -> bool {
+        self.map
+            .as_ref()
+            .is_some_and(|map| map.rev.is_none() || rev(status).is_none() || map.rev == rev(status))
     }
 
     pub(crate) fn tried(&mut self, now: Instant) {
         self.tried = Some(now);
     }
 
+    /// A map read after `status`: it holds at least the settings of that
+    /// status (its revision is the status's, so a revision the device
+    /// counts differently never makes it read again and again).
     pub(crate) fn set_map(&mut self, mut map: GatewayMap, status: &Map<String, Value>) {
-        if map.rev.is_none() {
-            map.rev = rev(status);
+        if let Some(rev) = rev(status) {
+            map.rev = Some(rev);
         }
+        self.seen.retain(|key, _| map.keys.contains(key));
         self.map = Some(map);
     }
 
     /// When (hub clock) the component `key` stamped `ts` was heard.
     fn heard_at(&mut self, key: &str, ts: Option<f64>, now: f64) -> Option<f64> {
         let ts = ts?;
-        let at = match self.offset {
-            Some(offset) => Some((ts - offset).min(now)),
+        // On the device's clock; a stamp far ahead of now cannot be dated
+        // (it would look heard "now" on every reading, forever).
+        let dated = self
+            .offset
+            .map(|offset| ts - offset)
+            .filter(|at| *at <= now + FUTURE_SLACK);
+        let at = match dated {
+            Some(at) => Some(at.min(now)),
             None => match self.seen.get(key) {
                 Some((before, at)) if (*before - ts).abs() < f64::EPSILON => *at,
                 // It changed while VESTA watched: heard just now.
@@ -311,9 +363,21 @@ impl Ears {
         now: f64,
     ) -> BTreeMap<BluAddr, Heard> {
         let mut heard: BTreeMap<BluAddr, Heard> = BTreeMap::new();
-        let Some(map) = self.map.clone() else {
+        let Some(map) = self.map.take() else {
             return heard;
         };
+        self.hear_with(&map, status, now, &mut heard);
+        self.map = Some(map);
+        heard
+    }
+
+    fn hear_with(
+        &mut self,
+        map: &GatewayMap,
+        status: &Map<String, Value>,
+        now: f64,
+        heard: &mut BTreeMap<BluAddr, Heard>,
+    ) {
         for (key, device) in &map.devices {
             let Some(part) = status.get(key) else {
                 continue;
@@ -356,7 +420,6 @@ impl Ears {
             sensor.at = Some(sensor.at.map_or(at, |known| known.max(at)));
             sensor.readings.entry(part).or_insert((reading, at));
         }
-        heard
     }
 }
 
@@ -381,13 +444,14 @@ pub struct Hearing {
 /// What every answering gateway hears from one sensor, together.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct View {
-    /// Answering gateways that know the sensor and can read it.
+    /// Answering gateways that can read the sensor and heard it recently
+    /// enough: only they count.
     pub gateways: usize,
     /// Answering gateways that know it but cannot read it.
     pub troubled: usize,
-    /// When it was last heard (hub clock), by any of them.
+    /// When it was last heard (hub clock), by any that counts.
     pub at: Option<f64>,
-    /// The newest reading of each part, by any of them.
+    /// The newest reading of each part, by any that counts.
     pub readings: BTreeMap<Part, (CapabilityState, f64)>,
 }
 
@@ -434,8 +498,11 @@ impl Hearing {
         self.changed.subscribe()
     }
 
-    /// Everything heard from `addr`, newest first.
-    pub(crate) fn view(&self, addr: &BluAddr) -> View {
+    /// Everything heard from `addr`, newest first, by the gateways that
+    /// heard it within `max_silence` of `now` (one that stopped hearing it
+    /// cannot vouch for an old value while another hears it).
+    pub(crate) fn view(&self, addr: &BluAddr, now: f64, max_silence: Duration) -> View {
+        let since = now - max_silence.as_secs_f64();
         let gateways = lock(&self.gateways);
         let mut view = View::default();
         for told in gateways.values() {
@@ -444,6 +511,9 @@ impl Hearing {
             };
             if heard.trouble {
                 view.troubled += 1;
+                continue;
+            }
+            if heard.at.is_none_or(|at| at <= since) {
                 continue;
             }
             view.gateways += 1;
@@ -505,6 +575,10 @@ mod tests {
             { "key": "bthomesensor:201", "config": sensor },
         ] });
         assert_eq!(map.read_page(&page), 2);
+        assert!(
+            map.keys.contains("boolean:201"),
+            "every key listed is known"
+        );
         map
     }
 
@@ -595,6 +669,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stamp_from_the_future_cannot_be_dated() {
+        let mut ears = Ears::default();
+        ears.set_map(documented_map(), &Map::new());
+        // A packet stamped an hour ahead of the device's own clock.
+        let mut status = object(json!({
+            "sys": { "unixtime": 2000 },
+            "bthomedevice:200": { "id": 200, "battery": 90, "last_updated_ts": 5600 }
+        }));
+        ears.clock(&status, 2000.0);
+        assert_eq!(ears.hear(&status, 2000.0)[&addr(0x01)].at, None);
+        // Read again later: still undated, never "just now".
+        status["sys"]["unixtime"] = json!(2030);
+        ears.clock(&status, 2030.0);
+        assert_eq!(ears.hear(&status, 2030.0)[&addr(0x01)].at, None);
+        // A new packet with a sane stamp is dated.
+        status["bthomedevice:200"]["last_updated_ts"] = json!(2025);
+        assert_eq!(ears.hear(&status, 2030.0)[&addr(0x01)].at, Some(2025.0));
+    }
+
+    #[test]
+    fn a_map_from_before_a_settings_change_tells_nothing() {
+        let mut ears = Ears::default();
+        let status = object(json!({ "sys": { "cfg_rev": 10 } }));
+        ears.set_map(documented_map(), &status);
+        assert!(ears.current(&status));
+        let mut changed = status.clone();
+        changed["sys"]["cfg_rev"] = json!(11);
+        assert!(!ears.current(&changed));
+        // A read whose own count differs takes the status's.
+        let mut map = documented_map();
+        map.rev = Some(99);
+        ears.set_map(map, &changed);
+        assert!(ears.current(&changed));
+    }
+
+    #[test]
     fn a_sensor_it_cannot_read_is_trouble() {
         let mut ears = Ears::default();
         ears.set_map(documented_map(), &Map::new());
@@ -626,6 +736,10 @@ mod tests {
             ears.needs_map(&changed, start + RETRY_AFTER),
             "settings changed"
         );
+        // A component the read listed but could not use is not unknown.
+        let mut listed = status.clone();
+        listed.insert("boolean:201".to_owned(), json!({ "value": true }));
+        assert!(!ears.needs_map(&listed, start + REREAD_EVERY));
         let mut new_sensor = status;
         new_sensor.insert("bthomesensor:205".to_owned(), json!({ "id": 205 }));
         assert!(!ears.needs_map(&new_sensor, start + RETRY_AFTER));
@@ -639,6 +753,8 @@ mod tests {
         )));
         assert!(!touches(&object(json!({ "switch:0": { "output": true } }))));
     }
+
+    const LONG: Duration = Duration::from_secs(3600);
 
     fn heard(at: f64, open: bool) -> Heard {
         Heard {
@@ -657,7 +773,7 @@ mod tests {
         hearing.tell(b, BTreeMap::from([(addr(1), heard(160.0, true))]));
         assert!(changes.has_changed().unwrap());
         changes.mark_unchanged();
-        let view = hearing.view(&addr(1));
+        let view = hearing.view(&addr(1), 200.0, LONG);
         assert_eq!(view.gateways, 2);
         assert_eq!(view.at, Some(160.0));
         assert_eq!(
@@ -669,18 +785,31 @@ mod tests {
         assert!(!changes.has_changed().unwrap());
         // One stops answering: the other still hears it.
         hearing.forget(b);
-        let view = hearing.view(&addr(1));
+        let view = hearing.view(&addr(1), 200.0, LONG);
         assert_eq!(view.gateways, 1);
         assert_eq!(view.readings[&Part::Contact].1, 100.0);
         // A gateway that cannot read it does not count.
         let mut troubled = heard(200.0, true);
         troubled.trouble = true;
         hearing.tell(b, BTreeMap::from([(addr(1), troubled)]));
-        let view = hearing.view(&addr(1));
+        let view = hearing.view(&addr(1), 200.0, LONG);
         assert_eq!((view.gateways, view.troubled), (1, 1));
         assert_eq!(view.at, Some(100.0));
         hearing.forget(a);
         hearing.forget(b);
-        assert_eq!(hearing.view(&addr(1)), View::default());
+        assert_eq!(hearing.view(&addr(1), 200.0, LONG), View::default());
+
+        // A device that stopped hearing it long ago cannot vouch for its
+        // old value while another hears it (without that value).
+        let fresh = Heard {
+            at: Some(5_000.0),
+            trouble: false,
+            readings: BTreeMap::new(),
+        };
+        hearing.tell(a, BTreeMap::from([(addr(1), fresh)]));
+        hearing.tell(b, BTreeMap::from([(addr(1), heard(100.0, true))]));
+        let view = hearing.view(&addr(1), 5_000.0, LONG);
+        assert_eq!(view.gateways, 1);
+        assert!(!view.readings.contains_key(&Part::Contact));
     }
 }

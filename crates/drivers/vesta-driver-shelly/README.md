@@ -236,7 +236,9 @@ The BTHome objects behind them (`src/blu/mod.rs`): window `0x2D`, door `0x1A`, o
 The same search as for Shelly devices: every device found that hears sensors (its status has
 `bthomedevice` components) is asked which they are (`Shelly.GetComponents`), and each sensor is
 listed next to the devices, **once**, even when two devices hear it. A device already in the home
-is asked too (its status, with its saved password), so sensors bought later show up.
+is asked too (its status), so sensors bought later show up, but only at the address the home has
+for it and only when it answers with its own id: its saved password is never used on something
+that merely claims its id elsewhere on the network.
 
 - Its name is the one given in the Shelly app, else its model's ("Shelly BLU DoorWindow"); the
   household can change it like any other.
@@ -274,23 +276,29 @@ Anything else (a `key`, a `host`) is refused.
   `last_updated_ts`) components come with the device's status (`Shelly.GetStatus`, "the status of
   all the components") and its `NotifyStatus`, so a door opening shows at once. Which sensor and
   which value each one is (`addr`, `obj_id`, `idx`) is read with `Shelly.GetComponents`, once,
-  and again only when the device's settings change. No connection of its own: one channel per
-  Shelly device, whatever the number of sensors (a device allows six).
+  and again only when the device's settings change (within twice the request timeout in all, and
+  only from the device with its own id). Until it is read again after a change, the device tells
+  nothing about its sensors: a sensor swapped for another in the Shelly app never gets the other
+  one's values. No connection of its own: one channel per Shelly device, whatever the number of
+  sensors (a device allows six).
 - **Shared by the home.** Every Shelly entry of the home is built by one factory
   (`vesta_driver_shelly::factory`) that holds a `blu::Hearing`: devices tell it what they hear,
   each sensor's driver (`blu::BluDriver`) asks it for its own address.
 - **Time.** A device stamps each packet with its own clock. The difference between its clock and
   the hub's comes with every full status (`sys.unixtime`), so "when was it heard" is right even
   when the two disagree. A device that does not know the time (`sys.unixtime: null`, as without
-  internet) gives stamps nobody can date: a reading then counts only from the moment VESTA sees
-  its stamp change, never from before (a door is not shown at all until it is next heard).
+  internet), or a stamp more than two minutes ahead of the hub's clock, cannot be dated: a reading
+  then counts only from the moment VESTA sees its stamp change, never from before (a door is not
+  shown at all until it is next heard).
 
 ### Responding, and not
 
 A sensor that only speaks when something happens cannot be asked how it is. VESTA's answer:
 
 - **Responding** while at least one Shelly device that answers knows the sensor, can read it,
-  and heard it within its longest documented silence, **twice over plus ten minutes**:
+  and heard it within its longest documented silence, **twice over plus ten minutes** (only
+  such devices count, so one that stopped hearing it cannot vouch for an old value while another
+  hears it):
 
   | Model | Documented to speak at least | Not responding after |
   |---|---|---|
@@ -390,7 +398,10 @@ below), but it is one more app for the installer.
 2. **Adding a sensor brings the device that hears it** when none is in the home: the list shows
    them side by side, and choosing only the door adds the door and the device (the count says 2).
    The other way would be to offer the sensor only once its device is chosen or in the home.
-   *Recommended: as built (the persona does not know what a gateway is).*
+   The cost: something on the home network that pretends to be a Shelly device hearing a real
+   sensor would come along unticked (as it could be ticked by mistake today). *Recommended: as
+   built (the persona does not know what a gateway is); the list of what was added could name the
+   device that came along, when the screens are built.*
 3. **Writing to a device to pair sensors from the panel** (above): four new requests in the
    closed list that change a device's settings. *Recommended: yes, for unencrypted sensors only,
    in its own pull request, with a reviewer.*

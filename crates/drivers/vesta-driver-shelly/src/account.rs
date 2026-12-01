@@ -154,6 +154,8 @@ struct Home {
 struct Known {
     name: String,
     components: Vec<Component>,
+    /// Where the home reaches it: its password is only ever used there.
+    host: String,
     /// Its password, to ask it which Bluetooth sensors it hears.
     password: Option<Password>,
 }
@@ -178,6 +180,7 @@ impl Home {
             let known = Known {
                 name: device.name.clone(),
                 components: config.components,
+                host: config.host.clone(),
                 password: config.password,
             };
             match config.device_id {
@@ -328,13 +331,19 @@ fn object(value: Value) -> Map<String, Value> {
 /// sensors it hears.
 type Read = (Map<String, Value>, Map<String, Value>, Vec<BluFound>);
 
-/// The Bluetooth sensors a device with this `status` hears (none when it
-/// does not say).
-async fn sensors(http: &Http, address: &Address, status: &Map<String, Value>) -> Vec<BluFound> {
+/// The Bluetooth sensors the device `id` with this `status` hears (none
+/// when it does not say).
+async fn sensors(
+    http: &Http,
+    address: &Address,
+    id: &str,
+    status: &Map<String, Value>,
+    request: Duration,
+) -> Vec<BluFound> {
     if !blu::has_blu(status) {
         return Vec::new();
     }
-    match blu::read_map(http, address).await {
+    match blu::read_map(http, address, Some(id), request.saturating_mul(2)).await {
         Ok(map) => BluFound::all(&map, status),
         Err(failure) => {
             tracing::debug!(%failure, "a Shelly device did not say which Bluetooth sensors it hears");
@@ -343,9 +352,10 @@ async fn sensors(http: &Http, address: &Address, status: &Map<String, Value>) ->
     }
 }
 
-/// Reads a device's status and settings, with `password` if given.
+/// Reads the device `id`'s status and settings, with `password` if given.
 async fn read(
     address: &Address,
+    id: &str,
     password: Option<Password>,
     request: Duration,
 ) -> Result<Read, Failure> {
@@ -360,21 +370,26 @@ async fn read(
             Map::new()
         }
     };
-    let blu = sensors(&http, address, &status).await;
+    let blu = sensors(&http, address, id, &status, request).await;
     Ok((status, settings, blu))
 }
 
-/// The Bluetooth sensors a device already in the home hears.
-async fn heard_by(
-    address: &Address,
-    password: Option<Password>,
-    request: Duration,
-) -> Vec<BluFound> {
-    let Ok(http) = Http::new(request, password, crate::source_name()) else {
+/// The Bluetooth sensors a device already in the home hears. Its saved
+/// password is only used at the address the home has for it, and only
+/// for the device that answers with its own id: something else claiming
+/// its id elsewhere on the network is never sent a proof of it.
+async fn heard_by(address: &Address, id: &str, known: &Known, request: Duration) -> Vec<BluFound> {
+    if Address::parse(&known.host).ok().as_ref() != Some(address) {
+        return Vec::new();
+    }
+    let Ok(http) = Http::new(request, known.password.clone(), crate::source_name()) else {
         return Vec::new();
     };
     match http.call(address, Request::GetStatus).await {
-        Ok(answer) => sensors(&http, address, &object(answer.result)).await,
+        Ok(answer) if answer.src.as_deref().is_none_or(|src| src == id) => {
+            sensors(&http, address, id, &object(answer.result), request).await
+        }
+        Ok(_) => Vec::new(),
         Err(failure) => {
             tracing::debug!(%failure, "a Shelly device of the home did not answer");
             Vec::new()
@@ -397,14 +412,14 @@ async fn probe(heard: Heard, timing: Timing, home: Home) -> Option<Probed> {
         return None;
     }
     if let Some(known) = home.has(&info, &address) {
-        let blu = heard_by(&address, known.password.clone(), timing.request).await;
+        let blu = heard_by(&address, &info.id, known, timing.request).await;
         return Some(Probed::Here {
             known: known.clone(),
             info,
             blu,
         });
     }
-    match read(&address, None, timing.request).await {
+    match read(&address, &info.id, None, timing.request).await {
         Ok((status, settings, blu)) => Some(Probed::Open {
             address,
             info,
@@ -867,11 +882,14 @@ impl AccountFlow for Flow {
         let password = Password::new(value);
         let mut tries = JoinSet::new();
         for (index, probed) in found.iter().enumerate() {
-            if let Probed::Locked { address, .. } = probed {
+            if let Probed::Locked { address, info } = probed {
                 let address = address.clone();
+                let id = info.id.clone();
                 let password = password.clone();
                 let request = self.timing.request;
-                tries.spawn(async move { (index, read(&address, Some(password), request).await) });
+                tries.spawn(
+                    async move { (index, read(&address, &id, Some(password), request).await) },
+                );
             }
         }
         let mut opened = 0;

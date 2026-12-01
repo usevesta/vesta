@@ -823,12 +823,10 @@ async fn finds_devices_and_hands_over_their_entries() {
         ],
         "sorted by name; the one already here under the home's name"
     );
-    // Only "who are you", and its status for the Bluetooth sensors it
-    // hears (none), for a device already here.
-    assert_eq!(
-        known.methods(),
-        ["Shelly.GetDeviceInfo", "Shelly.GetStatus"]
-    );
+    // Only "who are you" for a device already here that answers at
+    // another address than the home's for it (its saved password is never
+    // used there).
+    assert_eq!(known.methods(), ["Shelly.GetDeviceInfo"]);
 
     let chosen: Vec<String> = found
         .iter()
@@ -1184,7 +1182,8 @@ async fn one_sensor_heard_by_two_devices_is_one_thing() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     second.hear(DOOR, &[(45, json!(false))]);
     door.state("main", contact(false)).await;
-    assert_eq!(hearing.view(&BluAddr::parse(DOOR).unwrap()).gateways, 2);
+    let view = hearing.view(&BluAddr::parse(DOOR).unwrap(), crate::blu::unix_now(), LONG);
+    assert_eq!(view.gateways, 2);
 
     // One goes away: the other still hears it.
     first.set_away(true);
@@ -1322,7 +1321,7 @@ async fn finds_sensors_heard_by_devices() {
     let home: Vec<DeviceConfig> = vec![
         serde_json::from_value(json!({
             "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
-            "config": { "host": "192.0.2.40", "device_id": first.id(),
+            "config": { "host": first.host(), "device_id": first.id(),
                         "components": [{ "type": "switch", "id": 0, "power": true }] }
         }))
         .unwrap(),
@@ -1352,6 +1351,27 @@ async fn finds_sensors_heard_by_devices() {
     let entries = flow.finish(&[found[0].id.clone()]).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id, "front_door");
+
+    // Something else claiming a home device's id at another address is
+    // never asked anything with the home's password.
+    let impostor = MockShelly::start(MockDevice::gateway().with_id("shelly1pmminig3-000000000009"))
+        .await
+        .unwrap();
+    let home: Vec<DeviceConfig> = vec![
+        serde_json::from_value(json!({
+            "id": "hall_switch", "name": "Hall switch", "driver": "shelly",
+            "config": { "host": "192.0.2.40", "device_id": impostor.id(),
+                        "password": "saved-password",
+                        "components": [{ "type": "switch", "id": 0, "power": true }] }
+        }))
+        .unwrap(),
+    ];
+    let mut flow = provider(&[&impostor]).begin(home).await.unwrap();
+    let FlowStep::Review { found } = settled(flow.as_mut()).await else {
+        panic!("expected the list");
+    };
+    assert_eq!(found.len(), 1, "only the device, already here: {found:?}");
+    assert_eq!(impostor.methods(), ["Shelly.GetDeviceInfo"]);
     // Nothing was written to any device while looking.
     for mock in [&first, &second] {
         assert!(
