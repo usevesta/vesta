@@ -87,12 +87,24 @@ impl Lendings {
         self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stops the lending now, without waiting (Android's main thread).
+    /// Stops the lending now, without waiting (Android's main thread),
+    /// and one still being started.
     pub(super) fn stop_now(&self) -> Option<JoinHandle<()>> {
         let mut current = self.current();
         current.stops = current.stops.wrapping_add(1);
         // Dropping the sender stops it.
         current.running.take().map(|(_stop, done)| done)
+    }
+
+    /// Lets the running lending go before another starts, and waits until
+    /// its device is let go. Not a stop: the one starting goes on.
+    async fn replace(&self) {
+        let running = self.current().running.take();
+        if let Some((stop, done)) = running {
+            // Dropping the sender stops it.
+            drop(stop);
+            let _ = done.await;
+        }
     }
 
     /// Stops the lending and waits until the device is let go.
@@ -150,19 +162,28 @@ impl Lendings {
 }
 
 impl Phone {
-    /// Lends `radio` to the flow `session` of the home the page calls `id`.
+    /// Lends the radio `begin` opens to the flow `session` of the home the
+    /// page calls `id`. `begin` runs only once the last lending is let go
+    /// (one device at a time); a stop from now on, even before `begin`,
+    /// stops this one.
     pub(super) async fn lend_radio(
         &self,
         id: &str,
         session: &str,
-        radio: Arc<dyn Radio>,
+        begin: impl Future<Output = Result<Arc<dyn Radio>, RadioLend>> + Send,
     ) -> Result<RadioLend, PhoneError> {
         let lendings = &self.radio;
+        let stops = lendings.stops();
         let _one = lendings.starting.lock().await;
         let entry = self.entry(id)?;
-        // The last one is let go first: one device at a time.
-        lendings.stop().await;
-        let stops = lendings.stops();
+        lendings.replace().await;
+        let radio = match begin.await {
+            Ok(radio) => radio,
+            Err(answer) => return Ok(answer),
+        };
+        if lendings.stops() != stops {
+            return Ok(RadioLend::Stopped);
+        }
         let homes = self.proxy.homes().clone();
         let hub = entry.home.hub;
         let key = blocking(move || homes.key(&hub)).await.map_err(|error| {
@@ -229,12 +250,8 @@ pub async fn phone_radio_lend<R: Runtime>(
     #[cfg(target_os = "android")]
     {
         let phone = Arc::clone(shell.phone());
-        if let Some(answer) = android::ready(&app, ask).await {
-            return Ok(answer);
-        }
-        android::watch(&app, &phone);
-        let radio: Arc<dyn Radio> = Arc::new(android::PluginRadio::new(app));
-        phone.lend_radio(&home, &session, radio).await
+        let begin = android::begin(app, Arc::clone(&phone), ask);
+        phone.lend_radio(&home, &session, begin).await
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -270,19 +287,25 @@ mod android {
 
     use super::*;
 
+    /// The longest one call to the plugin may take: a scan listens 30 s
+    /// at most, and a connection takes three steps of 10 s at most.
+    const CALL_WAIT: Duration = Duration::from_secs(45);
+
     /// Runs `op` against the plugin, off the async threads (each call waits
-    /// for the Kotlin side).
+    /// for the Kotlin side), for at most [`CALL_WAIT`].
     async fn call<R: Runtime, T: Send + 'static>(
         app: &AppHandle<R>,
         op: impl FnOnce(&NativePhone<R>) -> Result<T, RadioCallError> + Send + 'static,
     ) -> Result<T, RadioError> {
         let app = app.clone();
-        tokio::task::spawn_blocking(move || {
+        let answer = tokio::task::spawn_blocking(move || {
             let native = app.try_state::<NativePhone<R>>().ok_or(RadioError::Gone)?;
             op(&native).map_err(|RadioCallError(code)| radio_error(&code))
-        })
-        .await
-        .unwrap_or(Err(RadioError::Gone))
+        });
+        match tokio::time::timeout(CALL_WAIT, answer).await {
+            Ok(answer) => answer.unwrap_or(Err(RadioError::Gone)),
+            Err(_) => Err(RadioError::Timeout),
+        }
     }
 
     /// Whether Bluetooth can be lent as the phone says it is; `None`: it can.
@@ -295,62 +318,79 @@ mod android {
         }
     }
 
-    /// Whether Bluetooth can be lent now; `None`: it can.
-    pub(super) async fn ready<R: Runtime>(app: &AppHandle<R>, ask: bool) -> Option<RadioLend> {
-        let app = app.clone();
+    /// Opens a lending of the phone's Bluetooth, once it may be used: with
+    /// `ask`, Android's own question first.
+    pub(super) async fn begin<R: Runtime>(
+        app: AppHandle<R>,
+        phone: Arc<Phone>,
+        ask: bool,
+    ) -> Result<Arc<dyn Radio>, RadioLend> {
+        let native = app.clone();
         let answer = tokio::task::spawn_blocking(move || {
-            app.try_state::<NativePhone<R>>()
+            native
+                .try_state::<NativePhone<R>>()
                 .map(|native| native.radio_permission(ask))
         })
         .await;
         match answer {
-            Ok(Some(Ok(ready))) => not_ready(ready.state, ready.on),
+            Ok(Some(Ok(ready))) => {
+                if let Some(answer) = not_ready(ready.state, ready.on) {
+                    return Err(answer);
+                }
+            }
             Ok(Some(Err(error))) => {
                 tracing::warn!(%error, "could not tell whether Bluetooth may be used");
-                Some(RadioLend::Unavailable)
+                return Err(RadioLend::Unavailable);
             }
-            _ => Some(RadioLend::Unavailable),
+            _ => return Err(RadioLend::Unavailable),
         }
+        watch(&app, &phone).await;
+        let lending = call(&app, |native| native.radio_begin())
+            .await
+            .map_err(|_| RadioLend::Unavailable)?;
+        Ok(Arc::new(PluginRadio { app, lending }))
     }
 
-    /// Stops lending when the app leaves the screen (`Radio.kt` has let the
-    /// device go already). Once per run.
-    pub(super) fn watch<R: Runtime>(app: &AppHandle<R>, phone: &Arc<Phone>) {
+    /// Stops lending when the lending ends on the Kotlin side (the app left
+    /// the screen, or a bond started). Once per run.
+    async fn watch<R: Runtime>(app: &AppHandle<R>, phone: &Arc<Phone>) {
         if phone.radio.watching.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(native) = app.try_state::<NativePhone<R>>() else {
-            return;
-        };
         let weak: Weak<Phone> = Arc::downgrade(phone);
-        let watched = native.watch_radio(move || {
-            if let Some(phone) = weak.upgrade() {
-                // Android's main thread: no waiting here.
-                drop(phone.radio.stop_now());
-            }
-        });
-        if let Err(error) = watched {
-            tracing::warn!(%error, "could not listen for the app leaving the screen");
+        let native = app.clone();
+        let watched = tokio::task::spawn_blocking(move || {
+            let native = native.try_state::<NativePhone<R>>()?;
+            Some(native.watch_radio(move || {
+                if let Some(phone) = weak.upgrade() {
+                    // Android's main thread: no waiting here.
+                    drop(phone.radio.stop_now());
+                }
+            }))
+        })
+        .await;
+        if !matches!(watched, Ok(Some(Ok(())))) {
+            tracing::warn!("could not listen for the lending ending on the phone's side");
             phone.radio.watching.store(false, Ordering::SeqCst);
         }
     }
 
-    /// The phone's Bluetooth through the plugin (`Radio.kt`).
-    pub(super) struct PluginRadio<R: Runtime>(AppHandle<R>);
-
-    impl<R: Runtime> PluginRadio<R> {
-        pub(super) fn new(app: AppHandle<R>) -> Self {
-            Self(app)
-        }
+    /// The phone's Bluetooth through the plugin (`Radio.kt`), for one
+    /// lending: every call names it, and one of a lending that ended is
+    /// refused.
+    struct PluginRadio<R: Runtime> {
+        app: AppHandle<R>,
+        lending: u64,
     }
 
     impl<R: Runtime> Drop for PluginRadio<R> {
-        /// The lending is over: the device is let go, and a scan ends.
+        /// The lending is over: a scan ends, the device is let go.
         fn drop(&mut self) {
-            let app = self.0.clone();
+            let app = self.app.clone();
+            let lending = self.lending;
             drop(tokio::task::spawn_blocking(move || {
                 if let Some(native) = app.try_state::<NativePhone<R>>() {
-                    native.radio_close();
+                    native.radio_end(lending);
                 }
             }));
         }
@@ -366,8 +406,9 @@ mod android {
             let ids = filter.manufacturer_ids.clone();
             let services: Vec<String> = filter.services.iter().map(ToString::to_string).collect();
             let listen_ms = u64::try_from(listen.as_millis()).unwrap_or(u64::MAX);
-            let heard = call(&self.0, move |native| {
-                native.radio_scan(&ids, &services, listen_ms)
+            let lending = self.lending;
+            let heard = call(&self.app, move |native| {
+                native.radio_scan(lending, &ids, &services, listen_ms)
             })
             .await?;
             Ok(heard
@@ -387,7 +428,11 @@ mod android {
 
         async fn connect(&self, device: &str) -> Result<Box<dyn RadioLink>, RadioError> {
             let device = device.to_owned();
-            let connected = call(&self.0, move |native| native.radio_connect(&device)).await?;
+            let lending = self.lending;
+            let connected = call(&self.app, move |native| {
+                native.radio_connect(lending, &device)
+            })
+            .await?;
             let services = connected
                 .services
                 .into_iter()
@@ -399,7 +444,8 @@ mod android {
                 })
                 .collect();
             Ok(Box::new(PluginLink {
-                app: self.0.clone(),
+                app: self.app.clone(),
+                lending,
                 services,
                 mtu: connected.mtu,
             }))
@@ -409,6 +455,7 @@ mod android {
     /// One device connected through the plugin.
     struct PluginLink<R: Runtime> {
         app: AppHandle<R>,
+        lending: u64,
         services: Vec<FoundService>,
         mtu: usize,
     }
@@ -430,8 +477,14 @@ mod android {
             bytes: &[u8],
         ) -> Result<(), RadioError> {
             let bytes = STANDARD.encode(bytes);
+            let lending = self.lending;
             call(&self.app, move |native| {
-                native.radio_write(&service.to_string(), &characteristic.to_string(), &bytes)
+                native.radio_write(
+                    lending,
+                    &service.to_string(),
+                    &characteristic.to_string(),
+                    &bytes,
+                )
             })
             .await
         }
@@ -441,8 +494,9 @@ mod android {
             service: GattUuid,
             characteristic: GattUuid,
         ) -> Result<Vec<u8>, RadioError> {
+            let lending = self.lending;
             let bytes = call(&self.app, move |native| {
-                native.radio_read(&service.to_string(), &characteristic.to_string())
+                native.radio_read(lending, &service.to_string(), &characteristic.to_string())
             })
             .await?;
             STANDARD.decode(bytes).map_err(|_| RadioError::Refused)
@@ -459,8 +513,9 @@ mod android {
         }
 
         async fn close(self: Box<Self>) {
-            let _ = call(&self.app, |native| {
-                native.radio_close();
+            let lending = self.lending;
+            let _ = call(&self.app, move |native| {
+                native.radio_close(lending);
                 Ok(())
             })
             .await;

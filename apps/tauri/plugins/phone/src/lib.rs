@@ -544,9 +544,20 @@ mod android {
             )
         }
 
+        /// Opens a lending of the radio, ending any other: its number,
+        /// which every operation names (one of a lending that ended is
+        /// refused).
+        pub fn radio_begin(&self) -> Result<u64, RadioCallError> {
+            self.0
+                .run_mobile_plugin::<Begun>("radioBegin", ())
+                .map(|answer| answer.lending)
+                .map_err(radio_error)
+        }
+
         /// The advertisements heard carrying one of `ids` or `services`.
         pub fn radio_scan(
             &self,
+            lending: u64,
             ids: &[u16],
             services: &[String],
             listen_ms: u64,
@@ -555,6 +566,7 @@ mod android {
                 .run_mobile_plugin::<HeardList>(
                     "radioScan",
                     RadioScanArgs {
+                        lending,
                         manufacturer_ids: ids,
                         services,
                         listen_ms,
@@ -565,15 +577,20 @@ mod android {
         }
 
         /// Connects to `device` without pairing; its services and MTU.
-        pub fn radio_connect(&self, device: &str) -> Result<RadioConnected, RadioCallError> {
+        pub fn radio_connect(
+            &self,
+            lending: u64,
+            device: &str,
+        ) -> Result<RadioConnected, RadioCallError> {
             self.0
-                .run_mobile_plugin("radioConnect", RadioConnectArgs { device })
+                .run_mobile_plugin("radioConnect", RadioConnectArgs { lending, device })
                 .map_err(radio_error)
         }
 
         /// Writes `bytes` (base64) to a characteristic, with its answer.
         pub fn radio_write(
             &self,
+            lending: u64,
             service: &str,
             characteristic: &str,
             bytes: &str,
@@ -582,6 +599,7 @@ mod android {
                 .run_mobile_plugin::<Empty>(
                     "radioWrite",
                     RadioOpArgs {
+                        lending,
                         service,
                         characteristic,
                         bytes: Some(bytes),
@@ -594,6 +612,7 @@ mod android {
         /// Reads a characteristic (base64).
         pub fn radio_read(
             &self,
+            lending: u64,
             service: &str,
             characteristic: &str,
         ) -> Result<String, RadioCallError> {
@@ -601,6 +620,7 @@ mod android {
                 .run_mobile_plugin::<ReadAnswer>(
                     "radioRead",
                     RadioOpArgs {
+                        lending,
                         service,
                         characteristic,
                         bytes: None,
@@ -610,15 +630,34 @@ mod android {
                 .map_err(radio_error)
         }
 
-        /// Lets the device go, and ends a scan.
-        pub fn radio_close(&self) {
-            let _ = self.0.run_mobile_plugin::<Empty>("radioClose", ());
+        /// Lets the device of `lending` go; the lending stays open.
+        pub fn radio_close(&self, lending: u64) {
+            let _ = self
+                .0
+                .run_mobile_plugin::<Empty>("radioClose", Lending { lending });
+        }
+
+        /// Ends `lending`: a scan ends, the device is let go.
+        pub fn radio_end(&self, lending: u64) {
+            let _ = self
+                .0
+                .run_mobile_plugin::<Empty>("radioEnd", Lending { lending });
         }
     }
 
     /// An answer with nothing in it.
     #[derive(Deserialize)]
     struct Empty {}
+
+    #[derive(Deserialize)]
+    struct Begun {
+        lending: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Lending {
+        lending: u64,
+    }
 
     #[derive(Serialize)]
     struct RadioPermissionArgs {
@@ -628,6 +667,7 @@ mod android {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct RadioScanArgs<'a> {
+        lending: u64,
         manufacturer_ids: &'a [u16],
         services: &'a [String],
         listen_ms: u64,
@@ -640,11 +680,13 @@ mod android {
 
     #[derive(Serialize)]
     struct RadioConnectArgs<'a> {
+        lending: u64,
         device: &'a str,
     }
 
     #[derive(Serialize)]
     struct RadioOpArgs<'a> {
+        lending: u64,
         service: &'a str,
         characteristic: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]

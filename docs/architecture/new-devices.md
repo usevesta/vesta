@@ -584,9 +584,10 @@ It is **not offered**: no provider list has it. It hands over the entry the way 
   - the answer is plain (`RadioLend`, exported to the page): lent, ask, refused, off, unavailable, not at home, not taken, busy, unreachable, or stopped (the app left the screen while the home was taking it).
 - `phone_radio_stop`: stops lending, and answers once the device is let go.
 
-One lending at a time: a new one stops the last first. It also stops when the flow ends (the home hangs up) and when the app leaves the screen. Not on Android: "unavailable".
+One lending at a time: a new one lets the last go first. It also stops when the flow ends (the home hangs up), when the app leaves the screen, and when a bond starts with one of its devices. A stop that arrives while the phone's question is open, or while the home is taking it, stops that lending too. Not on Android: "unavailable".
 
 **The Bluetooth itself** (the phone plugin: `Radio.kt`, its rules in `RadioRules.kt`), called from Rust only, never from the page:
+- **A numbered lending.** Each lending opens with a number. Every operation names it, and one for a lending that has ended is refused, wherever it was queued. That is checked again, under the radio's lock, where a scan or a connection starts.
 - **Permissions without location.**
   - Android 12 and later: `BLUETOOTH_SCAN` with `neverForLocation`, and `BLUETOOTH_CONNECT`.
   - Android 11 and older: `BLUETOOTH`, `BLUETOOTH_ADMIN` and `ACCESS_FINE_LOCATION`, each capped at API 30, as Android's "Bluetooth permissions" page says. Those phones cannot scan without it.
@@ -595,26 +596,37 @@ One lending at a time: a new one stops the last first. It also stops when the fl
   The merged manifest of the built APK was read to confirm all of this.
 - **Never pairs.**
   - A device the phone is already bonded with is refused.
+  - So is one that offers a standard profile beyond the generic ones (a keyboard's, a battery's), on this side too.
   - An operation that fails for want of authentication, authorization or encryption (GATT 5, 8 and 15, and 137, Android's own code for a failed authentication, which its documentation does not list) is refused and the device let go.
-  - A bond starting with the device, however it started, lets the device go. It is checked before and after every operation, and by Android's bond broadcast. The receiver is exported, because "Broadcasts overview" says a not-exported one never hears Bluetooth's. Only the system sends that broadcast, and a forged one could only make the phone let go.
+  - A bond starting with the device, however it started, lets the device go. It is checked before and after every operation.
+  - Android's bond broadcast ends the lending for any device connected during it, even one already let go. The receiver stays for as long as the app runs, and it is exported, because "Broadcasts overview" says a not-exported one never hears Bluetooth's. Only the system sends that broadcast, and a forged one could only end a lending.
+  - What it cannot do: undo a bond. Android offers apps no way to remove one. If one is ever left, only the phone's Bluetooth settings remove it ([Unverified](#unverified-without-real-hardware), item 21).
 - **The link's limits again, on its own side:**
   - one device at a time;
   - at most 512 bytes an operation;
   - scans of at most 30 s, filtered by the flow's ids and services on Android's side too;
-  - 10 s for each step, after which the device is let go, so a late answer cannot answer the next operation.
-- **Only while on screen.** When Android pauses the app (another app, the phone locked), any scan ends, the device is let go, and Rust stops lending. An operation that arrives while the app is off the screen is refused.
+  - scans keep at most 256 devices and answer at most 64, the strongest first, so a crowd of made-up devices does no harm. The link now gives ids only to the ones it answers;
+  - 10 s for each step, after which the device is let go. A callback from an earlier connection is ignored, so a late answer cannot answer the next operation;
+  - 45 s at most for any call from Rust, and every call is answered whatever goes wrong.
+- **Only while on screen.** When Android pauses the app (another app, the phone locked), the lending ends there and then. The operation under way is answered at once, any scan ends, the device is let go, and Rust stops lending. Nothing more is done for that lending, even when the app is back.
 - **Never logged:** only operation kinds, sizes and counts. Android's handle for a device (its address) stays on the phone; the link gives the home ids of its own.
 
 **Tests:**
 - `RadioRules` on the JVM (`reader-tests`, CI's Kotlin job): standard UUIDs told from vendor ones, the pairing statuses, bond states, the scan filter, sizes and times.
 - The plugin's answers read as the Kotlin side writes them.
-- The app on a real home on loopback: lent to the flow it names, stopped by the page and heard by the home, stopped while the home was taking it, a new one letting the last go, and a home that does not take it.
+- The app on a real home on loopback:
+  - lent to the flow it names, then stopped by the page, and the home hears it;
+  - stopped while the home was taking it;
+  - a new one letting the last go;
+  - a home that does not take it;
+  - Bluetooth not allowed yet, and a stop during the phone's question: the home hears nothing.
+- The link: a crowd of 300 made-up devices cannot push out the ids just answered.
 - The permission lists: the radio's commands on Android only.
 
 **Not yet:**
 - notifications (`subscribe`): refused on Android for now, because no flow uses them (Shelly's framing reads);
 - iOS: CoreBluetooth in the plugin's Swift, the same rules, and `NSBluetoothAlwaysUsageDescription` in `Info.ios.plist`. Until then the commands answer "unavailable" there, as on a computer;
-- the screens that call the commands (step 6).
+- the screens that call the commands (step 6). They should say "If your phone asks to pair, tap Cancel" while the radio is lent. A lending that a bond ended reaches the page only as "the radio is gone" so far.
 
 ### A "scan the code on the device" flow, later
 No Matter design here; what the shape leaves room for:
@@ -799,7 +811,10 @@ A first real device must confirm (step 0 asks most of it), and the driver's READ
     - neither is whether a pause is needed between the length and the request.
 
     The driver's README, unverified 31 to 36, has these, with how the probe answers each.
-21. **Android's pairing prompt.** A device that answers "insufficient authentication" may make Android's own Bluetooth start pairing, and show its prompt, before the app hears anything. The plugin lets go as soon as a bond starts and never accepts one. Only a real phone shows whether the prompt flashes up, and whether letting go leaves no bond behind.
+21. **Android's pairing prompt.** A device that answers "insufficient authentication" may make Android's own Bluetooth start pairing, and show its prompt, before the app hears anything. The step-5 review said Android's source retries such an operation with authentication; that was not checked here. The plugin ends the lending as soon as a bond starts and never accepts one. Only a real phone shows:
+    - whether the prompt flashes up;
+    - whether letting go leaves no bond behind;
+    - what happens if the person taps "Pair" in that moment.
 22. **The phone's radio on a real phone, end to end:**
     - Android 12 and later ask nothing about location;
     - older ones ask for location, and need it switched on;

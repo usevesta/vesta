@@ -17,6 +17,12 @@ object RadioRules {
     /** The longest a scan listens, whatever is asked. */
     const val MAX_SCAN_MS = 30_000L
 
+    /** Devices one scan keeps hearing; more are not kept (a flood). */
+    const val MAX_HEARD = 256
+
+    /** Advertisements one scan answers, the strongest first (the link's). */
+    const val MAX_ADVERTS = 64
+
     /** `BluetoothDevice.BOND_NONE`. */
     const val BOND_NONE = 10
 

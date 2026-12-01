@@ -60,20 +60,26 @@ class RadioPermissionArgs {
     var ask: Boolean = false
 }
 
+/** Which lending an operation is for (`radioBegin`'s number). */
 @InvokeArg
-class RadioScanArgs {
+open class RadioLendingArgs {
+    var lending: Long = 0
+}
+
+@InvokeArg
+class RadioScanArgs : RadioLendingArgs() {
     var manufacturerIds: IntArray = IntArray(0)
     var services: Array<String> = arrayOf()
     var listenMs: Long = 0
 }
 
 @InvokeArg
-class RadioConnectArgs {
+class RadioConnectArgs : RadioLendingArgs() {
     lateinit var device: String
 }
 
 @InvokeArg
-class RadioOpArgs {
+class RadioOpArgs : RadioLendingArgs() {
     lateinit var service: String
     lateinit var characteristic: String
     /** What is written, base64; absent for a read. */
@@ -155,22 +161,17 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
         const val LINK_EVENT = "link"
 
         /**
-         * Listened to by Rust: the radio was let go because the app left
-         * the screen (the person switched apps or locked the phone). The
-         * lending stops. No payload.
+         * Listened to by Rust: the lending ended on this side, because the
+         * app left the screen (the person switched apps or locked the
+         * phone) or a bond started with one of its devices. Rust stops
+         * lending. No payload.
          */
         const val RADIO_EVENT = "radio-stopped"
     }
 
     /** The Bluetooth lent to the home, and the thread its operations wait on. */
-    private val radio by lazy { Radio(context) }
+    private val radio by lazy { Radio(context) { trigger(RADIO_EVENT, JSObject()) } }
     private val radioThread = Executors.newSingleThreadExecutor()
-
-    /** Rust asked for the radio since the app was last on screen. */
-    private val lending = AtomicBoolean(false)
-
-    /** The app is on screen: the radio works only then. */
-    private val onScreen = AtomicBoolean(true)
 
     private val context = activity.applicationContext
 
@@ -216,19 +217,14 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun onResume(activity: AppCompatActivity) {
-        onScreen.set(true)
         holdMulticast(true)
     }
 
     override fun onPause(activity: AppCompatActivity) {
         holdMulticast(false)
-        // Off the screen: the radio is let go, and Rust stops lending.
-        onScreen.set(false)
-        if (lending.getAndSet(false)) {
-            radio.cancelScan()
-            radioThread.execute { radio.close() }
-            trigger(RADIO_EVENT, JSObject())
-        }
+        // Off the screen: the lending ends here and now (what is under way
+        // is answered at once), and Rust stops lending.
+        if (radio.end(null)) trigger(RADIO_EVENT, JSObject())
     }
 
     private fun bluetoothAlias(): String =
@@ -247,7 +243,6 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun radioPermission(invoke: Invoke) {
         val args = invoke.parseArgs(RadioPermissionArgs::class.java)
-        lending.set(true)
         if (args.ask && getPermissionState(bluetoothAlias()) != PermissionState.GRANTED) {
             requestPermissionForAlias(bluetoothAlias(), invoke, "radioPermissionAnswered")
         } else {
@@ -260,21 +255,35 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
         radioState(invoke)
     }
 
-    /** Runs one radio operation on its own thread; failures carry a code. */
-    private fun radioDo(invoke: Invoke, work: () -> JSObject) {
-        lending.set(true)
+    /** Opens a lending, ending any other: `{"lending": n}`, named by every operation. */
+    @Command
+    fun radioBegin(invoke: Invoke) {
+        try {
+            invoke.resolve(JSObject().put("lending", radio.begin()))
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+            invoke.reject(RadioFailure.REFUSED)
+        }
+    }
+
+    /**
+     * Runs one operation of `lending` on the radio's thread; failures carry
+     * a code. Every call is answered, whatever happens.
+     */
+    private fun radioDo(invoke: Invoke, lending: Long, work: () -> JSObject) {
+        if (!radio.isOpen(lending)) {
+            invoke.reject(RadioFailure.GONE)
+            return
+        }
         radioThread.execute {
-            if (!onScreen.get()) {
-                invoke.reject(RadioFailure.GONE)
-                return@execute
-            }
             try {
+                if (!radio.isOpen(lending)) throw RadioFailure(RadioFailure.GONE)
                 invoke.resolve(work())
             } catch (failure: RadioFailure) {
                 invoke.reject(failure.code)
             } catch (error: SecurityException) {
                 invoke.reject(RadioFailure.REFUSED)
-            } catch (error: RuntimeException) {
+            } catch (error: Throwable) {
                 Log.w(TAG, "radio: ${error.javaClass.simpleName}")
                 invoke.reject(RadioFailure.REFUSED)
             }
@@ -295,8 +304,9 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun radioScan(invoke: Invoke) {
         val args = invoke.parseArgs(RadioScanArgs::class.java)
-        radioDo(invoke) {
+        radioDo(invoke, args.lending) {
             val heard = radio.scan(
+                args.lending,
                 args.manufacturerIds.toSet(),
                 args.services.map(::uuid).toSet(),
                 args.listenMs,
@@ -325,8 +335,8 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun radioConnect(invoke: Invoke) {
         val args = invoke.parseArgs(RadioConnectArgs::class.java)
-        radioDo(invoke) {
-            val (services, mtu) = radio.connect(args.device)
+        radioDo(invoke, args.lending) {
+            val (services, mtu) = radio.connect(args.lending, args.device)
             val list = JSArray()
             for (service in services) {
                 val characteristics = JSArray()
@@ -344,8 +354,8 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun radioWrite(invoke: Invoke) {
         val args = invoke.parseArgs(RadioOpArgs::class.java)
-        radioDo(invoke) {
-            radio.write(uuid(args.service), uuid(args.characteristic), bytes(args.bytes))
+        radioDo(invoke, args.lending) {
+            radio.write(args.lending, uuid(args.service), uuid(args.characteristic), bytes(args.bytes))
             JSObject()
         }
     }
@@ -354,19 +364,34 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun radioRead(invoke: Invoke) {
         val args = invoke.parseArgs(RadioOpArgs::class.java)
-        radioDo(invoke) {
-            val value = radio.read(uuid(args.service), uuid(args.characteristic))
+        radioDo(invoke, args.lending) {
+            val value = radio.read(args.lending, uuid(args.service), uuid(args.characteristic))
             JSObject().put("bytes", Base64.encodeToString(value, Base64.NO_WRAP))
         }
     }
 
+    /** Lets the device of a lending go, at once; the lending stays open. */
     @Command
     fun radioClose(invoke: Invoke) {
-        radio.cancelScan()
-        radioThread.execute {
-            radio.close()
-            invoke.resolve(JSObject())
+        val args = invoke.parseArgs(RadioLendingArgs::class.java)
+        try {
+            radio.disconnect(args.lending)
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
         }
+        invoke.resolve(JSObject())
+    }
+
+    /** Ends a lending, at once: a scan ends, the device is let go. */
+    @Command
+    fun radioEnd(invoke: Invoke) {
+        val args = invoke.parseArgs(RadioLendingArgs::class.java)
+        try {
+            radio.end(args.lending)
+        } catch (error: Throwable) {
+            Log.w(TAG, "radio: ${error.javaClass.simpleName}")
+        }
+        invoke.resolve(JSObject())
     }
 
     private fun holdMulticast(on: Boolean) {

@@ -393,9 +393,16 @@ impl Lent {
         match op {
             Op::Scan { listen_ms } => {
                 let listen = Duration::from_millis(u64::from(listen_ms)).min(self.limits.scan);
-                let heard = self.radio.scan(&self.filter, listen).await?;
+                let mut heard = self.radio.scan(&self.filter, listen).await?;
+                // The strongest first, and only as many as are answered:
+                // ids are given to those alone, so a flood of made-up
+                // devices cannot push out the ids just answered.
+                heard.sort_by_key(|heard| std::cmp::Reverse(heard.rssi));
                 let mut adverts = Vec::new();
                 for heard in heard {
+                    if adverts.len() == MAX_ADVERTS {
+                        break;
+                    }
                     let profile = heard.services.iter().copied().any(profile_beyond_generic);
                     // Only what the filter names, whatever the radio passed.
                     let manufacturer_data: Vec<(u16, B64)> = heard
@@ -423,8 +430,6 @@ impl Lent {
                         rssi: heard.rssi,
                     });
                 }
-                adverts.sort_by_key(|advert| std::cmp::Reverse(advert.rssi));
-                adverts.truncate(MAX_ADVERTS);
                 Ok(Reply::Adverts { adverts })
             }
             Op::Connect { advert } => {

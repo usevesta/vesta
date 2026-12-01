@@ -723,9 +723,8 @@ fn lend(
     let home = home.to_owned();
     let session = session.to_owned();
     tokio::spawn(async move {
-        phone
-            .lend_radio(&home, &session, Arc::new(QuietBluetooth))
-            .await
+        let begin = async { Ok(Arc::new(QuietBluetooth) as Arc<dyn Radio>) };
+        phone.lend_radio(&home, &session, begin).await
     })
 }
 
@@ -800,6 +799,26 @@ async fn lending_the_bluetooth_to_the_home_and_taking_it_back() {
     let lending = lend(&phone, &id, "session-5");
     drop(next(&mut radios).await);
     assert_eq!(lending.await.unwrap(), Ok(RadioLend::NotTaken));
+    assert!(!phone.radio.running());
+
+    // Bluetooth not allowed yet: said so, and the home hears nothing.
+    let refused = async { Err(RadioLend::Ask) };
+    assert_eq!(
+        phone.lend_radio(&id, "session-6", refused).await,
+        Ok(RadioLend::Ask)
+    );
+    // Stopped while the phone's question was open: the home hears nothing.
+    let stopping = Arc::clone(&phone);
+    let stopped = async move {
+        drop(stopping.radio.stop_now());
+        Ok(Arc::new(QuietBluetooth) as Arc<dyn Radio>)
+    };
+    assert_eq!(
+        phone.lend_radio(&id, "session-7", stopped).await,
+        Ok(RadioLend::Stopped)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(radios.try_recv().is_err(), "nothing reached the home");
     assert!(!phone.radio.running());
 
     home.stop().await;
