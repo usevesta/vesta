@@ -3,10 +3,11 @@
 Matter devices, any brand: the Hub as a Matter **controller** with a fabric of its own, on
 [rs-matter](https://github.com/project-chip/rs-matter) 0.5.1 (pure Rust, `rustcrypto`). The design
 is [`docs/architecture/matter.md`](../../../docs/architecture/matter.md); this crate is steps 1
-and 2 of its plan.
+to 3 of its plan.
 
-**No build a household uses can add a Matter device yet:** the way in from the panel is step 3.
-`MatterController::commission` is ready for it, and checks that a device is genuine first.
+**A household's build has no Matter yet.** The wall tablet's app starts the controller only when
+built with its `matter` feature, until the screens exist. With it, a device already in another app
+can be added from "Connect an app" with the number that app shows.
 
 ## What it does
 - **The home's fabric** (`fabric.rs`): made the first time it is needed, kept in the home's folder
@@ -40,8 +41,8 @@ and 2 of its plan.
   - **Started again** with a growing delay (1 s to 2 min) if the stack stops by itself; requests
     caught in a restart are retried by the driver.
   - **Finding a device:** the stack asks where a node is, and the controller answers with the
-    address the driver knows (its config, or where it was added). Looking it up on the home
-    network with mDNS is step 3.
+    address the driver knows (its config, or where it was added) and, with
+    `ControllerOptions::home_network`, the address the device answers at on the home network.
 - **Adding a device** (`commission.rs`, `attest.rs`): VESTA's own first phase of commissioning, on
   rs-matter's public API, then rs-matter's second phase over CASE.
   1. PASE with the passcode. The PBKDF iteration count the device sends is bounded to the spec's
@@ -70,6 +71,21 @@ and 2 of its plan.
   The roots are `paa/production-roots.pem`: 73 PAAs from the CHIP SDK's mirror of the CSA's ledger,
   taken at the commit in `paa/SOURCE.md` and refreshed at release by `paa/refresh.sh`. Nothing is
   asked of the ledger at run time.
+- **"It's already in another app"** (`provider.rs`, `SharedDevices`): the way in for a device shared
+  from another app with its 11-digit number, on the Hub's provider seam.
+  1. The number is asked for; its check digit catches a typo before anything is sent.
+  2. The home network is listened to (`discover.rs`, `_matterc._udp` with the number's short
+     discriminator).
+  3. Each device that answers is tried until one takes the number, then checked and added as
+     above. Every one refusing it means "wrong number".
+  4. The device is listed with its maker's product name (cleaned) and handed to the Hub, `verified`
+     kept in its entry.
+
+  A device added but never handed over has VESTA taken off it again. What waits for
+  `new-devices.md`'s contract is listed in `matter.md`, step 3.
+- **Finding a device again** (`discover.rs`): the controller hands the stack the address it knows,
+  and looks the device up on the home network too (`_matter._tcp`, its operational name). The
+  address that answers is used from then on. Only a candidate: CASE decides.
 - **A device** (`device.rs`): a `DeviceDriver` built from its entry in `config.json` (`config.rs`:
   node id, the fabric index the device gave VESTA, whether it was verified, its last address and
   its endpoints; no secret).
@@ -109,13 +125,20 @@ and 2 of its plan.
   1. tries to add it against the shipped roots: not recognised, refused, nothing left on it. The
      household asked, answering no: the same. Another light, the household answering yes: added,
      marked unverified;
-  2. adds it, verified against the CHIP SDK's test root (`tests/support/data`), with the panels'
+  2. adds it, verified against the CHIP SDK's test root (`src/testing/data`), with the panels'
      tag, not the Hub's node id, as its administrator;
   3. reads its descriptor into a device entry;
   4. switches, dims and tones it through the `DeviceDriver`, each state coming back through the
      subscription;
   5. restarts the controller from the same folder (the same fabric reaches the same light);
   6. takes VESTA off the light with `RemoveFabric`.
+
+  A second test drives "It's already in another app" without the Hub: a well-formed wrong number
+  is refused by the light and asked again; the right one lists it; leaving releases it. The same
+  way in, through the Hub's API and then switched over the WebSocket, is
+  `crates/vesta-drivers/tests/matter_hub.rs`.
+- The virtual light and the test root are in `src/testing` (feature `test-support`), so the
+  composition root's tests use them too.
 
 ## Sources
 | Statement | Where |
@@ -134,10 +157,11 @@ These need real devices or later steps:
   stack fail), nor is the empty access list (the light never reads from the Hub).
 - Home networks on addresses that are public (a few ISPs and offices number their LAN from
   public ranges): their devices reach the stack only once their address is known.
-- Devices whose address changes: there is no mDNS lookup until step 3.
+- mDNS on a real home network: discovery is tested with known addresses only (no test talks to
+  the network). Devices whose address changes are looked up, untested.
 - A real device's attestation: only rs-matter's test credentials and one CHIP SDK test certificate
   went through the check. Revocation is not checked.
 - The PBKDF iteration bound is not exercised by a test; the compile-time mark only proves the
   patched copy is the one built.
-- The Keystore sealing of the fabric's keys on Android: the seam is here; the adapter comes when
-  the app starts the controller (step 3).
+- The Keystore sealing of the fabric's keys on Android: the adapter (`apps/tauri`,
+  `hub/matter.rs`) is built and linted for Android; on the emulator, see the pull request.

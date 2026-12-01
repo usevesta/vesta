@@ -273,3 +273,81 @@ async fn a_virtual_light_is_added_switched_kept_and_removed() {
     controller.stop();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The flow behind "It's already in another app", without the Hub: a
+/// number that is well formed but not the light's is refused by the light
+/// and asked again; the right one lists it; leaving at the list releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_light_wrong_number_then_left_at_the_list_is_released() {
+    use rs_matter::BasicCommData;
+    use rs_matter::pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
+    use rs_matter::dm::devices::test::TEST_BASIC_COMM;
+    use vesta_core::account::{AccountFailure, AccountProvider, FlowStep};
+    use vesta_driver_matter::SharedDevices;
+    use vesta_driver_matter::discover::Fixed;
+    use vesta_driver_matter::testing::light_code;
+
+    let light = VirtualLight::start();
+    let home = temp_home();
+    let controller =
+        MatterController::start(&home, Arc::new(Unsealed), ControllerOptions::loopback()).unwrap();
+    let provider = SharedDevices::for_test_devices(
+        controller.clone(),
+        Arc::new(Fixed {
+            commissionable: vec![light.address],
+        }),
+    );
+    let mut flow = provider.begin(Vec::new()).await.unwrap();
+    assert!(matches!(flow.step().await, FlowStep::Ask { error: None, .. }));
+
+    async fn settle(flow: &mut Box<dyn vesta_core::account::AccountFlow>) -> FlowStep {
+        for _ in 0..600 {
+            let step = flow.step().await;
+            if !matches!(step, FlowStep::Working { .. }) {
+                return step;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("still working after 30 s");
+    }
+
+    // Well formed, check digit right, not the light's passcode.
+    let other = BasicCommData {
+        password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
+            &20_202_024u32.to_le_bytes(),
+        )),
+        discriminator: TEST_BASIC_COMM.discriminator,
+    }
+    .compute_pairing_code();
+    flow.answer(other.as_str()).await.unwrap();
+    let step = settle(&mut flow).await;
+    assert!(
+        matches!(
+            step,
+            FlowStep::Ask {
+                error: Some(AccountFailure::WrongAnswer),
+                ..
+            }
+        ),
+        "{step:?}"
+    );
+    assert_eq!(light.fabrics(), 0);
+
+    // Its own number: listed, so on the home's fabric already.
+    flow.answer(&light_code()).await.unwrap();
+    let step = settle(&mut flow).await;
+    assert!(matches!(step, FlowStep::Review { .. }), "{step:?}");
+    assert_eq!(light.fabrics(), 1);
+
+    // The person leaves: VESTA is taken off the light again.
+    drop(flow);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while light.fabrics() != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the light released");
+    controller.stop();
+    std::fs::remove_dir_all(home).unwrap();
+}

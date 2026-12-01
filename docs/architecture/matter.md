@@ -1,6 +1,6 @@
 # Matter devices
 
-Status: **design, revised after an adversarial review (15 findings, each answered: [Adversarial review](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#13-the-plan).** Steps 0 (the hub's secrets on Android), 1 (the driver and the fabric) and 2 (VESTA's own commissioner and the attestation check) are built ([as built](#13-the-plan)); nothing a household can use with Matter exists yet. The riskiest part, a Matter stack living inside the Hub, is proved on a branch ([the proof](#the-proof), draft pull request #64, not for merging). Statements about Matter, a stack, a platform or the CSA say where they were verified on 2026-12-01 ([Sources](#sources-what-was-verified-and-where)); what could not be verified is [listed apart](#not-verified).
+Status: **design, revised after an adversarial review (15 findings, each answered: [Adversarial review](#adversarial-review)); decided by the owner on 2026-12-01, every decision as recommended ([Decisions](#decisions-taken-by-the-owner-2026-12-01)); being built, one pull request per step of [the plan](#13-the-plan).** Steps 0 (the hub's secrets on Android), 1 (the driver and the fabric), 2 (VESTA's own commissioner and the attestation check) and 3 (a device shared from another app with its number, all but its screens) are built ([as built](#13-the-plan)). A household's build has no Matter yet: the app starts the controller only when built with its `matter` feature, until the screens exist. The riskiest part, a Matter stack living inside the Hub, is proved on a branch ([the proof](#the-proof), draft pull request #64, not for merging). Statements about Matter, a stack, a platform or the CSA say where they were verified on 2026-12-01 ([Sources](#sources-what-was-verified-and-where)); what could not be verified is [listed apart](#not-verified).
 
 ## Why
 The owner wants what a household buys for VESTA to be as cheap and as simple as possible, from any brand: scan the code on the device and it appears. Matter is the standard that makes that possible: a light, a plug, a sensor or a lock from any maker carries the same kind of code and speaks the same language on the home network. IKEA's new range of bulbs, remotes and sensors is Matter over Thread ([IKEA, 6 November 2025](#sources-what-was-verified-and-where)), at a few euros each by the owner's account; the owner also names the newest Shelly generation and the door locks being considered for an office. VESTA's capabilities were modelled on Matter's data model from the start ([`capabilities.md`](capabilities.md), "Matter Mapping"), "so a future Matter bridge maps ~1:1". This document turns that "future" into a design the owner can decide on.
@@ -346,7 +346,34 @@ Each step is one pull request unless said otherwise; sizes are honest guesses fo
    - the Ask path's admin PIN and the other admins being told, which belong to the screens and the provider (step 3);
    - a bridge's parts counted as unverified (with the first bridge);
    - the iteration bound exercised by a test (only the compile-time mark proves the patch is in).
-3. **The screens** (about 1 week, on the redesign): [the screens](#the-screens-still-to-build), through `new-devices.md`'s contract.
+3. **The screens** (about 1 week, on the redesign): [the screens](#the-screens-still-to-build), through `new-devices.md`'s contract. **Built, all but the screens**: the way in for a device shared from another app with its number (D2), in Rust up to the Hub's API. **As built**:
+   - **The flow** (`provider.rs`, `SharedDevices`), on today's provider seam (`accounts.md`), which `new-devices.md`'s contract extends.
+     1. The number is asked for, with the words written down above (none says Matter). Its check digit catches a typo before anything is sent.
+     2. The home network is listened to for devices open to be added whose discriminator matches the number (`_matterc._udp`, subtype `_S<n>`, 6 s, at most 8 answers).
+     3. Each one that answers is tried in turn, until one takes the number. "Wrong number" is shown only when every one refused it.
+     4. The device is checked and added (step 2); its maker's product name, cleaned, is its first name, and its endpoints come from its descriptor.
+     5. The device is listed, and the entry is handed to the Hub with `verified` kept in it.
+
+     A device added but never handed over (the person left, the session timed out, a kind VESTA cannot show) has VESTA taken off it again when the flow is dropped.
+   - **Finding devices again** (`discover.rs`): when the stack needs a device, the controller hands it the address it knows at once and looks the device up on the home network too (`_matter._tcp`, by its operational name). The address that answers replaces the known one for the next try. Whatever answers is only a candidate: PASE and CASE decide who it is.
+   - **The app** (`apps/tauri`, feature `matter`, off by default) starts the controller with the home, from the home's folder. On the wall tablet the fabric's keys are sealed by the Keystore through the sealer of the home's own key (`hub/matter.rs`); without one there the controller does not start, never keeping the keys in the clear. It registers the driver and offers the way in. If the controller cannot start, the home runs without Matter devices.
+   - **Tests**:
+     - Through the Hub's own API (`vesta-drivers/tests/matter_hub.rs`): a typo refused; the virtual light's number; the light found, verified, listed, added, saved with `verified`; then switched on over the WebSocket, confirmed by its report. No session word says Matter.
+     - At the driver: a well-formed wrong number is refused by the light and asked again, with nothing left on it; leaving at the list releases the light.
+
+   **Stubbed until `new-devices.md`'s contract is merged** (its branch reserves `AddWay::Shared` and leaves these to this driver):
+   - the way (`way: shared`, "It's already in another app"), so the provider has a placeholder name and only `matter` builds offer it, under "Connect an app";
+   - the code as its own step (today an `ask` with the `code` input);
+   - Matter's outcomes (wrong number, window closed, device full, can't verify, refused by the device) as `AddProblem`s: today the closest `AccountFailure`, with the exact outcome in the log;
+   - "Add anyway" with the settings PIN (D3): a device that cannot be verified is refused, as no step can check the PIN yet;
+   - the contract's `cancel` for rollback, done for now when the flow is dropped;
+   - `recognises(code)`, for "Scan the code on the device".
+
+   **Not here**:
+   - the headless hub (`vesta-hubd`), whose `main.rs` is open in the redesign: a few lines when it is released;
+   - the screens;
+   - the admins told of a device added;
+   - "Remove" taking VESTA off the device (the controller can: `MatterController::remove`; the Hub's remove does not call drivers yet).
 4. **Sensors, covers, batteries** (about 1 week): contact, occupancy, temperature, humidity, power source, window covering; virtual devices for each.
 5. **Thread reachability** (a few days, with real hardware): the platform checks and their sentences; the Linux host settings in the headless hub's package.
 6. **Buttons** (about 1 week, `vesta-core` first): the `button` capability, Generic Switch events, scenes started by a button.
