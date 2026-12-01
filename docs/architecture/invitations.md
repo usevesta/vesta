@@ -450,10 +450,51 @@ Each is one pull request with its tests. **CI runs every test on loopback with i
        - the app's page, read over the WebView's debugging socket, saw the invitation in `phone_state` and "Not now" removed it.
 
        "Open" was not tried there: the made-up link's relay is not one to contact. Joining end to end is in the tests above.
+     - **Its screens**, and what both steps' screens still leave, are in [The screens still to build](#the-screens-still-to-build).
 
 5. **`AGENTS.md` and the docs**, in the pull request that makes invitations usable by a household (decision 1 accepted them): rule 8 as in [section 6](#6-the-new-wording-of-rule-8), `pairing.md`'s goal and threat model rows as built. Not before, so that the rules and the code agree at every commit.
 
 6. **The real test, by the owner**: an admin's phone on mobile data invites a second phone, also on mobile data, through a real messenger. The run writes down: the second tap after installing; the number read over a call; the seconds from "Join" to the home's screens; the panel's banner; a second phone answering the same invitation; the invitation cancelled and the person's phone saying it cannot reach the home; a stolen-phone drill (the invited phone removed, the inviting phone removed, "Remove them too?").
+
+## The screens still to build
+The screens of steps 3 and 4 wait for the interface's redesign. Step 3's (the panel's and admins' phones') are built in pull request #56, which waits as a draft to take the new look. Step 4's (the invited phone's) are not built. The phone's side under them is in place ([step 4 as built](#8-the-implementation-plan)). This section is what building them needs, so that it is a short job on the new design.
+
+### The invited phone (step 4)
+Every screen reads its invitation from the phone's view, `PhoneState.invitations`. Each entry is `{ id, step }`, newest last, and the field is absent when there are none. The screens call `web/src/platform/invitations.ts` (`shellInvitations(invoke)`: `paste`, `open`, `join`, `dismiss`), and `phone_show` (`web/src/platform/phone.ts`) for "Show {{name}}". The sentences are section 1's, except those marked **(proposed)**: new words for steps section 1 does not cover, waiting for the owner.
+
+| Where / step | What it shows (en) | (es) | Calls |
+|---|---|---|---|
+| First screen and "Add another home": the way in | Button "I have an invitation" | "Tengo una invitación" | opens the paste screen |
+| Paste screen | Field to paste into, button "Open" ((proposed) label "Paste the invitation here" / "Pega aquí la invitación") | | `paste(text)`; keep nothing |
+| paste → `arrived` | go to that invitation | | |
+| paste → `not_vesta` | (proposed) "This is not a VESTA invitation" | (proposed) "Esto no es una invitación de VESTA" | |
+| paste → `damaged` | "This invitation is damaged. Ask for it to be sent again." | "Esta invitación está dañada. Pide que te la vuelvan a enviar." | |
+| paste → `outdated` | "Something needs an update" (as today) | como hoy | |
+| paste → `code` | (a wall panel's code) | | `phone.join(text)`, as the scanner |
+| `arrived` | "You have an invitation to use a home with VESTA. Open it?" "Open" / "Not now" | "Tienes una invitación para usar una casa con VESTA. ¿Abrirla?" "Abrir" / "Ahora no" | `open(id)` / `dismiss(id)` |
+| `looking`, `joining` | "One moment…" | "Un momento…" | |
+| `offer {home, role, guest_until?}` | "Join {{home}}?"; "You're invited as someone who lives there." or "You're invited as a guest, until {{when}}." "Join" / "Not now" | "¿Unirte a {{home}}?"; "Te invitan como alguien de casa." o "Te invitan como invitado, hasta {{when}}." "Unirme" / "Ahora no" | `join(id)` / `dismiss(id)` |
+| `waiting {home, number?, unreachable}` | "Waiting to be let in". "Call the person who invited you and read them this number:" **number** (as given, "481 273"). "You can close VESTA. It checks again when you open it." Without `number`: "One moment…" in its place. With `unreachable`: also "Can't reach the home that invited you right now". "This phone keeps trying…" | "Esperando a que te dejen entrar". "Llama a quien te invitó y léele este número:" … "Puedes cerrar VESTA. Lo vuelve a comprobar al abrirlo." | none: the shell asks while VESTA is on screen; no "Not now" here (refused) |
+| `let_in {home, name}` | "{{name}} is ready", then "Show {{name}}" (as today) | "{{name}} ya está en este móvil", "Ver {{name}}" | `phone_show(home)`, then `dismiss(id)` |
+| `not_let_in {home}` | "{{home}} didn't let this phone in". "Ask the person who invited you to send a new invitation." OK | "{{home}} no ha dejado entrar a este móvil". "Pide a quien te invitó que te envíe otra invitación." | `dismiss(id)` |
+| `used` | "Someone else used this invitation". "Tell the person who invited you. They can send you a new one." | "Otra persona ha usado esta invitación". "Díselo a quien te invitó. Puede enviarte otra." | `dismiss(id)` |
+| `broken` | "This invitation didn't work". "Ask the person who invited you for a new one." | "Esta invitación no ha funcionado". "Pide a quien te invitó que te envíe otra." | `dismiss(id)` |
+| `ended {until}` | "This invitation has ended". "It worked until {{when}}. Ask for a new one." | "Esta invitación ha terminado". "Servía hasta {{when}}. Pide otra." | `dismiss(id)` |
+| `unreachable` (before or after "Join") | "Can't reach the home that invited you right now". "This phone keeps trying. The invitation may have been cancelled, or that home may have no internet right now." Buttons (proposed) "Try again" / "Not now" | "Ahora mismo no se puede conectar con la casa que te invitó". "Este móvil lo sigue intentando. Puede que hayan cancelado la invitación o que esa casa no tenga internet ahora." (proposed) "Reintentar" / "Ahora no" | `open(id)` (one "Try again" for both) / `dismiss(id)` |
+| `already_here {home}` | "This phone already uses {{home}}". "This invitation is for someone else. If you made it, send it to them." | "Este móvil ya usa {{home}}". "Esta invitación es para otra persona. Si la has hecho tú, envíasela." | `dismiss(id)` |
+| `spent` | (proposed) "This phone has already opened this invitation". "Ask for a new one if you still need it." | (proposed) "Este móvil ya abrió esta invitación". "Pide otra si aún la necesitas." | `dismiss(id)` |
+| `not_kept` | (proposed) "This phone couldn't keep the invitation". "Try again" / "Not now" | (proposed) "Este móvil no ha podido guardar la invitación". "Reintentar" / "Ahora no" | `join(id)` / `dismiss(id)` |
+
+- `{{home}}` can be empty when the home sent no usable name. The page then uses its own word, as for homes today.
+- `{{when}}` comes from the shell in RFC 3339 and is shown in the person's language.
+- With several invitations, show first the newest that is not `waiting`, and the waiting ones as a list.
+- "Not now" on a `waiting` invitation is refused by the shell: nobody stops waiting from the phone.
+
+### What both steps' screens still leave
+- **Step 3: Android's share sheet.** Android's WebView has no `navigator.share`, so the Android app offers "Copy" only. The fix is `ACTION_SEND` through the phone plugin: a plugin command, plus the line in `web/src/lib/share.ts` (in #56) that uses it where there is no `navigator.share`.
+- **An invitation scanned with the camera.** Today `phone_join` says "Something needs an update": `client::prepare` reads a version 2 link as one from a newer app. The screens give `JoinOutcome` a case for it, with its words, and hand the link to the invitation, as `Phone::receive` already does for links from the system. Until then, pasting covers it.
+- **iOS universal links.** An invitation opened from a message reaches the app on iOS only once the pairing domain serves Apple's association file and the app has the Associated Domains entitlement. Until then "I have an invitation" is the way in on iOS.
+- **The proposed sentences** above, and the sentences step 3 added (listed in #56's notes for step 3 as built), need the owner's eye before they ship.
 
 ## Decisions taken by the owner (2026-11-30)
 The owner read the six decisions below and answered: **all as recommended.** They are recorded here with their costs left as they were put to him, in the order they blocked the work.
