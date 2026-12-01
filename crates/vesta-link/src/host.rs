@@ -50,9 +50,11 @@ use crate::payload::{
     DEFAULT_PAIRING_DOMAIN, MAX_ADDR_HINTS, PairingPayload, in_own_prefix, is_home_hint,
     is_home_network, is_iroh_mapped,
 };
+use crate::seal::KeySealer;
 use crate::store::{
     AddInvitedError, Inviter, LINK_FILE, PhoneStore, RenameError, StoreError, load_link_port,
-    load_or_create_identity, load_or_create_lookup_secret, save_link_port,
+    load_or_create_identity, load_or_create_lookup_secret, load_or_create_sealed_identity,
+    save_link_port,
 };
 use crate::window::{Moment, OpenError, OsSecrets, Pairing, Presented, WindowView};
 use crate::wire::{
@@ -187,6 +189,13 @@ pub struct LinkOptions {
     /// network report of the endpoint for away. Off unless asked, never in
     /// a release build ([`crate::measure::wanted`]).
     pub measure: bool,
+    /// Seals the home's key at rest with a key the OS keystore holds
+    /// (`identity.sealed`, [`crate::store::load_or_create_sealed_identity`]):
+    /// the Android wall tablet's Keystore. A plain `identity.key` left by an
+    /// earlier version is moved into it, keeping the home's identity.
+    /// `None`: the key stays a `0600` file, `identity.key` (a headless hub
+    /// on Linux, macOS in development).
+    pub sealer: Option<Arc<dyn KeySealer>>,
     /// Tests only: the relay map the away endpoint uses instead of the
     /// one made from `away` (iroh's relay for tests, on loopback, with its
     /// own port for address discovery), trusted without checking its
@@ -212,6 +221,7 @@ impl LinkOptions {
             away: None,
             away_switched_off: false,
             measure: false,
+            sealer: None,
             #[cfg(test)]
             relays: None,
             #[cfg(test)]
@@ -1232,6 +1242,7 @@ impl LinkHost {
             away,
             away_switched_off,
             measure,
+            sealer,
             #[cfg(test)]
             relays,
             #[cfg(test)]
@@ -1243,7 +1254,10 @@ impl LinkHost {
         let mono = clock.monotonic();
         let (secret_key, store, last_port, lookup, (book, lost)) =
             tokio::task::spawn_blocking(move || {
-                let key = load_or_create_identity(&dir)?;
+                let key = match &sealer {
+                    Some(sealer) => load_or_create_sealed_identity(&dir, sealer.as_ref())?,
+                    None => load_or_create_identity(&dir)?,
+                };
                 let store = PhoneStore::open(&dir)?;
                 let lookup = load_or_create_lookup_secret(&dir)?;
                 // Only needed when the caller leaves the address to us.

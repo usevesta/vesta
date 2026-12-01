@@ -63,7 +63,10 @@ mod home {
         // Before the home starts: `netdev` decides once, for the process's
         // life, whether there is a context.
         let handed_over = hand_over_context(&mut env, &context);
-        jboolean::from(android_service::start(data_dir, handed_over))
+        // The Keystore, through this call's class loader, for the home's
+        // key at rest (safe code only: `hub::android_seal`).
+        let sealer = crate::hub::android_seal::from_java(&mut env);
+        jboolean::from(android_service::start(data_dir, handed_over, sealer))
     }
 
     /// Android's context for the native libraries that read it through

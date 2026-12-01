@@ -11,9 +11,12 @@
 //!
 //! Only IPv4 addresses are used: a device that is only reachable over IPv6
 //! is not offered.
+//!
+//! A device that asked for HTTPS when it was added is followed to a new
+//! address over HTTPS to its pinned key only ([`crate::tls`]): something
+//! else that claims its id there, or answers plain HTTP, is not it.
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -22,7 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use vesta_core::async_trait;
 
-use crate::config::{Address, valid_device_id};
+use crate::config::{Address, Https, Route, valid_device_id};
 use crate::http::Http;
 use crate::rpc::{Failure, Request};
 
@@ -167,9 +170,9 @@ pub(crate) struct DeviceInfo {
     pub auth_en: bool,
 }
 
-/// Asks the device at `address` who it is.
-pub(crate) async fn identify(http: &Http, address: &Address) -> Result<DeviceInfo, Failure> {
-    let answer = http.call(address, Request::GetDeviceInfo).await?;
+/// Asks the device by `route` who it is.
+pub(crate) async fn identify(http: &Http, route: &Route) -> Result<DeviceInfo, Failure> {
+    let answer = http.call(route, Request::GetDeviceInfo).await?;
     let info: DeviceInfo = serde_json::from_value(answer.result)
         .map_err(|_| Failure::Protocol("the device did not say who it is".to_owned()))?;
     if !valid_device_id(&info.id) {
@@ -181,19 +184,28 @@ pub(crate) async fn identify(http: &Http, address: &Address) -> Result<DeviceInf
 }
 
 /// Looks for the device `id` among those heard, asking a few at a time,
-/// each within `limit`.
-pub(crate) async fn find_again(heard: Vec<Heard>, id: &str, limit: Duration) -> Option<Address> {
-    // Who a device is needs no password.
-    let http = Arc::new(Http::new(limit, None, "vesta".to_owned()).ok()?);
+/// each within `limit`: over HTTPS to its key when it has one (`https`),
+/// else over plain HTTP, where a device that asks for HTTPS is not taken.
+pub(crate) async fn find_again(
+    heard: Vec<Heard>,
+    id: &str,
+    https: Option<Https>,
+    limit: Duration,
+) -> Option<Address> {
     for chunk in heard.chunks(PARALLEL) {
         let mut probes = JoinSet::new();
         for found in chunk {
-            let address = found.address();
-            let http = Arc::clone(&http);
+            let route = Route {
+                address: found.address(),
+                https,
+            };
             let id = id.to_owned();
             probes.spawn(async move {
-                let info = identify(&http, &address).await.ok()?;
-                (info.id == id).then_some(address)
+                // Who a device is needs no password. One client each: a
+                // changed key is told apart per connection.
+                let http = Http::new(limit, None, "vesta".to_owned()).ok()?;
+                let info = identify(&http, &route).await.ok()?;
+                (info.id == id).then_some(route.address)
             });
         }
         while let Some(done) = probes.join_next().await {
