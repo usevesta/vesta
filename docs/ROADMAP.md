@@ -70,3 +70,5 @@ End users pay nothing. Maintainers should expect:
 - Apple Developer Program (yearly fee) to distribute the iOS/iPadOS app.
 - Optionally, a domain for pairing universal links (a GitHub Pages subdomain also works).
 - Google's developer verification requirements for Android apps distributed outside Play — to be reviewed before the first Android release.
+
+<!-- CI test: a documents-only change (this pull request is closed without merging). -->
