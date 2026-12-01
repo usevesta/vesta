@@ -13,7 +13,9 @@
          (Radio.kt): looking for and connecting to a new device next to the
          person, while that flow is on screen. Never used to find where the
          phone is (`neverForLocation`). Android 11 and older can only look
-         for things nearby with location, so it is asked there only. -->
+         for things nearby with location, so it is asked there only. The
+         wall tablet's build declares them too (this plugin is in every
+         build) and never asks for them. -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation"

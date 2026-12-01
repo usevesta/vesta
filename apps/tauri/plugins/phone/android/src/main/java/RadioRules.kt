@@ -26,6 +26,9 @@ object RadioRules {
     /** `BluetoothDevice.BOND_NONE`. */
     const val BOND_NONE = 10
 
+    /** `BluetoothDevice.BOND_BONDED`. */
+    const val BOND_BONDED = 12
+
     /**
      * Standard profiles a device may offer besides its vendor's services:
      * Generic Access, Generic Attribute and Device Information.

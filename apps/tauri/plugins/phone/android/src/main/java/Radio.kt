@@ -166,10 +166,15 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
         val heard = LinkedHashMap<String, ScanResult>()
         fun hear(result: ScanResult) {
             synchronized(heard) {
-                // A flood of made-up devices is not kept.
-                if (heard.size < RadioRules.MAX_HEARD || result.device.address in heard) {
-                    heard[result.device.address] = result
+                // Bounded: when full, the weakest makes room for a stronger
+                // one, so a crowd heard first cannot keep a near device out.
+                val address = result.device.address
+                if (heard.size >= RadioRules.MAX_HEARD && address !in heard) {
+                    val weakest = heard.values.minByOrNull { it.rssi } ?: return
+                    if (weakest.rssi >= result.rssi) return
+                    heard.remove(weakest.device.address)
                 }
+                heard[address] = result
             }
         }
         val callback = object : ScanCallback() {
@@ -206,30 +211,33 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
             .take(RadioRules.MAX_ADVERTS)
     }
 
-    /** Whether `gatt` is the connection now (a late callback is not). */
-    private fun current(gatt: BluetoothGatt): Boolean = synchronized(lock) { gatt === this.gatt }
-
+    // Every callback acts only for the connection now, checked in the same
+    // section as it acts: a late one of an earlier connection is ignored.
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (!current(gatt)) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                complete(true)
+                complete(gatt, true)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                fail(RadioFailure.OUT_OF_REACH)
+                fail(gatt, RadioFailure.OUT_OF_REACH)
                 // Gone: later operations find nothing connected.
-                close()
+                close { this@Radio.gatt === gatt }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (!current(gatt)) return
-            if (status == BluetoothGatt.GATT_SUCCESS) synchronized(lock) { this@Radio.mtu = mtu }
-            complete(true)
+            synchronized(lock) {
+                if (gatt !== this@Radio.gatt) return
+                if (status == BluetoothGatt.GATT_SUCCESS) this@Radio.mtu = mtu
+                pending?.complete(true)
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (!current(gatt)) return
-            if (status == BluetoothGatt.GATT_SUCCESS) complete(true) else fail(RadioFailure.OUT_OF_REACH)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                complete(gatt, true)
+            } else {
+                fail(gatt, RadioFailure.OUT_OF_REACH)
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -237,7 +245,7 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (current(gatt)) answered(status, true)
+            answered(gatt, status, true)
         }
 
         override fun onCharacteristicRead(
@@ -246,7 +254,7 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
             value: ByteArray,
             status: Int,
         ) {
-            if (current(gatt)) answered(status, value)
+            answered(gatt, status, value)
         }
 
         @Deprecated("Android 12 and older")
@@ -256,31 +264,34 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && current(gatt)) {
-                answered(status, characteristic.value ?: ByteArray(0))
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                answered(gatt, status, characteristic.value ?: ByteArray(0))
             }
         }
     }
 
-    private fun answered(status: Int, value: Any) {
+    private fun answered(gatt: BluetoothGatt, status: Int, value: Any) {
         when {
-            status == BluetoothGatt.GATT_SUCCESS -> complete(value)
+            status == BluetoothGatt.GATT_SUCCESS -> complete(gatt, value)
             RadioRules.wantsPairing(status) -> {
                 // Never paired: let it go before anything asks to.
                 Log.w(TAG, "a device wanted pairing: refused, let go")
-                fail(RadioFailure.REFUSED)
-                close()
+                fail(gatt, RadioFailure.REFUSED)
+                close { this.gatt === gatt }
             }
-            else -> fail(RadioFailure.REFUSED)
+            else -> fail(gatt, RadioFailure.REFUSED)
         }
     }
 
-    private fun complete(value: Any?) {
-        synchronized(lock) { pending?.complete(value) }
+    /** Answers the operation waiting, if `gatt` is still the connection. */
+    private fun complete(gatt: BluetoothGatt, value: Any?) {
+        synchronized(lock) { if (gatt === this.gatt) pending?.complete(value) }
     }
 
-    private fun fail(code: String) {
-        synchronized(lock) { pending?.completeExceptionally(RadioFailure(code)) }
+    private fun fail(gatt: BluetoothGatt, code: String) {
+        synchronized(lock) {
+            if (gatt === this.gatt) pending?.completeExceptionally(RadioFailure(code))
+        }
     }
 
     /** Waits for `future`, at most [STEP_MS]; a late answer lets the device go. */
@@ -304,14 +315,16 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
     /** Starts `start` on the connection of `lending` and waits for its callback. */
     private fun step(lending: Long, start: (BluetoothGatt) -> Boolean): Any? {
         val future = CompletableFuture<Any?>()
-        val current = synchronized(lock) {
+        // Started under the lock: a lending that ended a moment ago never
+        // gets this sent. Android's answer comes on another thread, later.
+        synchronized(lock) {
             mustBeOpen(lending)
+            val current = gatt ?: throw RadioFailure(RadioFailure.OUT_OF_REACH)
             pending = future
-            gatt
-        } ?: throw RadioFailure(RadioFailure.OUT_OF_REACH)
-        if (!start(current)) {
-            synchronized(lock) { if (pending === future) pending = null }
-            throw RadioFailure(RadioFailure.REFUSED)
+            if (!start(current)) {
+                pending = null
+                throw RadioFailure(RadioFailure.REFUSED)
+            }
         }
         return await(future)
     }
@@ -417,12 +430,16 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
 
     /** Lets the device of `lending` go; the lending stays open. */
     fun disconnect(lending: Long) {
-        if (isOpen(lending)) close()
+        close { open == lending }
     }
 
-    /** Lets the device go, and answers what waits for it. */
-    private fun close() {
+    /**
+     * Lets the device go, and answers what waits for it; with `only`,
+     * only when it holds (checked under the lock, where it acts).
+     */
+    private fun close(only: (() -> Boolean)? = null) {
         val current = synchronized(lock) {
+            if (only != null && !only()) return
             val current = gatt
             gatt = null
             remote = null
@@ -436,9 +453,12 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
     }
 
     /**
-     * A bond with a device of the lending ends the lending. Registered at
-     * the first lending, for as long as the app runs, so a bond that
-     * completes after its device was let go is still seen.
+     * A bond with a device connected during the lending open ends it, even
+     * when that device was already let go. Registered at the first lending,
+     * for as long as the app runs. A bond that completes after the lending
+     * ended (the person tapped "Pair" on Android's own prompt) cannot be
+     * undone by an app: it is only noted, and the phone's Bluetooth
+     * settings remove it.
      */
     private fun watchBonds() {
         synchronized(lock) { if (bondWatch != null) return }
@@ -449,8 +469,13 @@ class Radio(private val context: Context, private val onBond: () -> Unit) {
                 val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, RadioRules.BOND_NONE)
                 val ours = synchronized(lock) { changed?.address in watched }
                 if (ours && RadioRules.mustStop(state)) {
-                    Log.w(TAG, "a bond with a device of the lending: ended, never paired")
-                    if (end(null)) onBond()
+                    val ended = end(null)
+                    if (state == RadioRules.BOND_BONDED) {
+                        Log.w(TAG, "a device of the lending is now paired with the phone, not by the app")
+                    } else {
+                        Log.w(TAG, "a device of the lending started pairing: lending ended")
+                    }
+                    if (ended) onBond()
                 }
             }
         }

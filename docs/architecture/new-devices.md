@@ -592,6 +592,7 @@ One lending at a time: a new one lets the last go first. It also stops when the 
   - Android 12 and later: `BLUETOOTH_SCAN` with `neverForLocation`, and `BLUETOOTH_CONNECT`.
   - Android 11 and older: `BLUETOOTH`, `BLUETOOTH_ADMIN` and `ACCESS_FINE_LOCATION`, each capped at API 30, as Android's "Bluetooth permissions" page says. Those phones cannot scan without it.
   - Bluetooth is not required: a phone without it installs and works the same.
+  - The wall tablet's build declares the same permissions, because the phone plugin is in every build. It never asks for them there, as with the camera today.
 
   The merged manifest of the built APK was read to confirm all of this.
 - **Never pairs.**
@@ -599,13 +600,13 @@ One lending at a time: a new one lets the last go first. It also stops when the 
   - So is one that offers a standard profile beyond the generic ones (a keyboard's, a battery's), on this side too.
   - An operation that fails for want of authentication, authorization or encryption (GATT 5, 8 and 15, and 137, Android's own code for a failed authentication, which its documentation does not list) is refused and the device let go.
   - A bond starting with the device, however it started, lets the device go. It is checked before and after every operation.
-  - Android's bond broadcast ends the lending for any device connected during it, even one already let go. The receiver stays for as long as the app runs, and it is exported, because "Broadcasts overview" says a not-exported one never hears Bluetooth's. Only the system sends that broadcast, and a forged one could only end a lending.
-  - What it cannot do: undo a bond. Android offers apps no way to remove one. If one is ever left, only the phone's Bluetooth settings remove it ([Unverified](#unverified-without-real-hardware), item 21).
+  - While a lending is open, Android's bond broadcast ends it for any device connected during it, even one already let go. The receiver stays for as long as the app runs, and it is exported, because "Broadcasts overview" says a not-exported one never hears Bluetooth's. Only the system sends that broadcast, and a forged one could only end a lending.
+  - What it cannot do: undo a bond. Android's pairing prompt takes the screen, which ends the lending. If the person then taps "Pair", the bond completes after the lending: the app only notes it in the phone's log. Android offers apps no way to remove a bond; only the phone's Bluetooth settings do ([Unverified](#unverified-without-real-hardware), item 21).
 - **The link's limits again, on its own side:**
   - one device at a time;
   - at most 512 bytes an operation;
   - scans of at most 30 s, filtered by the flow's ids and services on Android's side too;
-  - scans keep at most 256 devices and answer at most 64, the strongest first, so a crowd of made-up devices does no harm. The link now gives ids only to the ones it answers;
+  - scans keep at most 256 devices, a stronger one taking the place of the weakest when full, and answer at most 64, the strongest first. The link now gives ids only to the ones it answers. A crowd of made-up devices nearby, louder than the real one, can still hide it from the list: it can stop the flow, never more;
   - 10 s for each step, after which the device is let go. A callback from an earlier connection is ignored, so a late answer cannot answer the next operation;
   - 45 s at most for any call from Rust, and every call is answered whatever goes wrong.
 - **Only while on screen.** When Android pauses the app (another app, the phone locked), the lending ends there and then. The operation under way is answered at once, any scan ends, the device is let go, and Rust stops lending. Nothing more is done for that lending, even when the app is back.
