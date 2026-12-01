@@ -2509,6 +2509,7 @@ mod tests {
                     name: "Lamp".to_owned(),
                     kind: EndpointType::Light,
                     status: FoundStatus::Ready,
+                    note: None,
                 }],
             }
         }

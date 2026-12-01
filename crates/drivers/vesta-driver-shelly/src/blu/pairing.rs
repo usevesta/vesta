@@ -43,7 +43,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout_at};
-use vesta_core::account::FlowStep;
+use vesta_core::account::{AddWay, FlowStep};
 use vesta_core::{
     AccountFailure, AccountFlow, AccountProvider, AccountProviderInfo, DeviceConfig, DeviceId,
     EndpointType, FoundStatus, FoundThing, LocalizedText, async_trait,
@@ -460,6 +460,11 @@ impl AccountProvider for BluPairing {
                 "A new Shelly BLU door, motion or temperature sensor, paired with a Shelly device of your home",
                 "Un sensor Shelly BLU nuevo de puerta, movimiento o temperatura, emparejado con un dispositivo Shelly de tu casa",
             ),
+            // Through a Shelly already on the home network, from the panel:
+            // no phone's radio and no Wi-Fi password, so none of the rules
+            // of something new apply. Where it sits among the redesign's
+            // three choices is the redesign's to say.
+            way: Some(AddWay::OnNetwork),
         }
     }
 
