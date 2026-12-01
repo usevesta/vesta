@@ -318,6 +318,10 @@ A sensor that only speaks when something happens cannot be asked how it is. VEST
   `unencrypted_data`) does not count; with no other device hearing it, the sensor is not
   responding and the Hub's log says why, in plain words.
 - **Battery**: the device's `battery` for the sensor (percent), low at 20 % or less.
+- **Last heard**: each time a sensor is heard anew, and when it stops responding, its driver
+  tells the Hub when it was last heard (`EventSink::availability_heard`): the time a device heard
+  it, on that device's clock corrected to the hub's, not the time the Hub read the device. So
+  "Last heard 3 h ago" is right even just after the Hub starts, and stays on "Not responding".
 
 ### Two devices, one sensor
 

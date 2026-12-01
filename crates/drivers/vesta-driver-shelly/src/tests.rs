@@ -1382,3 +1382,42 @@ async fn finds_sensors_heard_by_devices() {
     }
     let _ = BUTTON;
 }
+
+#[tokio::test]
+async fn a_sensor_says_when_it_was_last_heard() {
+    let mock = MockShelly::start(MockDevice::gateway()).await.unwrap();
+    let hearing = Hearing::new();
+    let mut gateway = start_hearing(
+        config_for(&mock, PLUG.to_vec()),
+        nothing_heard(),
+        Arc::clone(&hearing),
+    );
+    let mut door = sensor(DOOR, &[Part::Contact], &hearing, LONG);
+    // Heard a minute ago, by the device's stamp: not when the Hub read it.
+    let BusEvent::Availability(first) = door
+        .until(|event| matches!(event, BusEvent::Availability(_)))
+        .await
+    else {
+        unreachable!();
+    };
+    assert!(first.online);
+    let heard = first.last_seen.expect("when it was heard").as_second();
+    #[allow(clippy::cast_possible_truncation)]
+    let ago = crate::blu::unix_now() as i64 - heard;
+    assert!((55..=70).contains(&ago), "heard {ago} s ago");
+    // Heard anew: the Hub is told.
+    mock.hear(DOOR, &[(45, json!(true))]);
+    door.until(|event| {
+        matches!(event, BusEvent::Availability(change)
+            if change.online && change.last_seen.is_some_and(|at| at.as_second() > heard))
+    })
+    .await;
+    // Not responding: when it was last heard is still told.
+    mock.set_away(true);
+    gateway.online(false).await;
+    door.until(|event| {
+        matches!(event, BusEvent::Availability(change)
+            if !change.online && change.last_seen.is_some_and(|at| at.as_second() > heard))
+    })
+    .await;
+}
