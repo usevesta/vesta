@@ -425,6 +425,7 @@ fn review(account: Account, discovery: &Discovery, existing: &Existing) -> Vec<F
                 name,
                 kind: model_kind.unwrap_or_else(|| kind_of_category(&device.category)),
                 status,
+                note: None,
             },
             config,
         });
