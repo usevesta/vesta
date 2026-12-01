@@ -21,7 +21,7 @@
 // Before Android 10 a WebView cannot be handed a cutout this way: there
 // the page is laid out inside the bars instead (`env()` reads 0, rightly).
 
-package com.usevesta.panel
+package org.usevesta.panel
 
 import android.graphics.Rect
 import android.os.Build

@@ -25,7 +25,7 @@
 //!   (`NativeHome.kt` in the panel plugin) starts the home without the
 //!   panel, waits for it to stop, stops it, and tells it the network
 //!   changed ([`crate::android_service`]). Java's names for them are
-//!   `com.usevesta.panel.NativeHome.<method>`.
+//!   `org.usevesta.panel.NativeHome.<method>`.
 
 #[tauri::mobile_entry_point]
 fn app() {
@@ -50,7 +50,7 @@ mod home {
     /// `NativeHome.start(dataDir: String, context: Context): Boolean`, with
     /// the application context (never the service itself).
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_usevesta_panel_NativeHome_start<'local>(
+    pub extern "system" fn Java_org_usevesta_panel_NativeHome_start<'local>(
         mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         data_dir: JString<'local>,
@@ -63,7 +63,10 @@ mod home {
         // Before the home starts: `netdev` decides once, for the process's
         // life, whether there is a context.
         let handed_over = hand_over_context(&mut env, &context);
-        jboolean::from(android_service::start(data_dir, handed_over))
+        // The Keystore, through this call's class loader, for the home's
+        // key at rest (safe code only: `hub::android_seal`).
+        let sealer = crate::hub::android_seal::from_java(&mut env);
+        jboolean::from(android_service::start(data_dir, handed_over, sealer))
     }
 
     /// Android's context for the native libraries that read it through
@@ -94,7 +97,7 @@ mod home {
 
     /// `NativeHome.waitUntilStopped()`.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_usevesta_panel_NativeHome_waitUntilStopped<'local>(
+    pub extern "system" fn Java_org_usevesta_panel_NativeHome_waitUntilStopped<'local>(
         _env: JNIEnv<'local>,
         _class: JClass<'local>,
     ) {
@@ -103,7 +106,7 @@ mod home {
 
     /// `NativeHome.stop()`.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_usevesta_panel_NativeHome_stop<'local>(
+    pub extern "system" fn Java_org_usevesta_panel_NativeHome_stop<'local>(
         _env: JNIEnv<'local>,
         _class: JClass<'local>,
     ) {
@@ -112,7 +115,7 @@ mod home {
 
     /// `NativeHome.networkChanged()`.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_usevesta_panel_NativeHome_networkChanged<'local>(
+    pub extern "system" fn Java_org_usevesta_panel_NativeHome_networkChanged<'local>(
         _env: JNIEnv<'local>,
         _class: JClass<'local>,
     ) {

@@ -34,7 +34,7 @@ function fakeShell(start: PhoneState = BASE) {
   const joined: string[] = []
   let access: CameraAccess = 'ask'
   let afterAsking: CameraAccess = 'granted'
-  let scanResult: ScanResult = { kind: 'read', text: 'https://pair.usevesta.com/p#secret' }
+  let scanResult: ScanResult = { kind: 'read', text: 'https://pair.usevesta.org/p#secret' }
   const calls: string[] = []
   const change = (patch: Partial<PhoneState>) => {
     view = { ...view, ...patch, version: view.version + 1 }
@@ -146,7 +146,7 @@ describe('the phone store', () => {
     // "Scan the code": the phone's own question first, then the camera.
     await scanCode()
     expect(shell.calls).toEqual(['ask', 'scan'])
-    expect(shell.joined).toEqual(['https://pair.usevesta.com/p#secret'])
+    expect(shell.joined).toEqual(['https://pair.usevesta.org/p#secret'])
     await settle()
     const now = usePhoneStore.getState()
     expect(now.scanning).toBe(false)
@@ -163,7 +163,7 @@ describe('the phone store', () => {
     await scanCode()
     expect(shell.calls).toEqual(['ask', 'own scan'])
     // Joined by the shell itself, not through the page's `join`.
-    expect(shell.joined).toEqual(['https://pair.usevesta.com/p#secret'])
+    expect(shell.joined).toEqual(['https://pair.usevesta.org/p#secret'])
     await settle()
     const now = usePhoneStore.getState()
     expect(now.scanning).toBe(false)

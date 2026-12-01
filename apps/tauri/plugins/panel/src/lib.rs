@@ -212,7 +212,7 @@ mod android {
     use super::{NetworkClass, PanelEvent};
 
     /// `android/src/main/java/PanelPlugin.kt`.
-    pub(super) const PACKAGE: &str = "com.usevesta.panel";
+    pub(super) const PACKAGE: &str = "org.usevesta.panel";
     pub(super) const CLASS: &str = "PanelPlugin";
     /// `PanelPlugin.PANEL_EVENT`.
     const PANEL_EVENT: &str = "panel";
@@ -342,6 +342,35 @@ mod android {
         ) -> Result<T, PluginInvokeError> {
             self.0.run_mobile_plugin("setOpenOnStart", On { on })
         }
+
+        /// Seals the home's own key with its Android Keystore key
+        /// (`KeySeal.kt`, in the phone plugin's library): base64 in and
+        /// out. For the home the panel starts; the home's service seals
+        /// through JNI. Call it off Android's main thread.
+        pub fn seal_hub_key(&self, key: &str) -> Result<String, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<HubKey>("sealHubKey", HubKeyArg { key })
+                .map(|answer| answer.key)
+        }
+
+        /// Opens what [`Panel::seal_hub_key`] sealed. Rejected with `gone`
+        /// when it never will (its Keystore key is gone, or it was
+        /// changed), `failed` otherwise.
+        pub fn open_hub_key(&self, sealed: &str) -> Result<String, PluginInvokeError> {
+            self.0
+                .run_mobile_plugin::<HubKey>("openHubKey", HubKeyArg { key: sealed })
+                .map(|answer| answer.key)
+        }
+    }
+
+    #[derive(Serialize)]
+    struct HubKeyArg<'a> {
+        key: &'a str,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct HubKey {
+        key: String,
     }
 }
 

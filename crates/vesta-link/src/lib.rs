@@ -57,6 +57,8 @@ pub mod homes;
 mod host;
 #[cfg(feature = "client")]
 pub mod proxy;
+#[cfg(any(feature = "hub", feature = "client"))]
+pub mod seal;
 #[cfg(feature = "hub")]
 pub mod store;
 #[cfg(feature = "test-relays")]
@@ -116,9 +118,7 @@ pub use host::{
     InviteError, LetInOutcome, LinkHost, LinkHostError, LinkOptions, MadeInvitation, SystemClock,
 };
 pub use iroh::{EndpointId, SecretKey};
-pub use payload::{
-    DEFAULT_PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network,
-};
+pub use payload::{PAIRING_DOMAIN, PairingPayload, PairingSecret, PayloadError, is_home_network};
 #[cfg(feature = "hub")]
 pub use store::Inviter;
 pub use wire::{ALPN_API, ALPN_PAIR};

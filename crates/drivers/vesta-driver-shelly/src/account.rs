@@ -5,7 +5,11 @@
 //! 1. **Looking** (`working`): listens for devices announcing themselves
 //!    (multicast DNS, [`crate::discovery`]) and asks each one who it is
 //!    and what it has (`Shelly.GetDeviceInfo`, `Shelly.GetStatus`,
-//!    `Shelly.GetConfig` for the names given in the Shelly app).
+//!    `Shelly.GetConfig` for the names given in the Shelly app). A device
+//!    that answers plain HTTP with a redirect to HTTPS (factory firmware
+//!    2.0.0 and later) is met over HTTPS: the key it shows now is the one
+//!    its entry pins ([`crate::tls`], trust on first use), and everything
+//!    after that first handshake goes to that key only.
 //! 2. **A password, only if needed** (`ask`): when a device not yet in the
 //!    home has a password, the panel asks for it once. It is tried on every
 //!    such device; it is accepted when it opens at least one. Devices with
@@ -18,8 +22,9 @@
 //!    once even when two of them hear it ([`crate::blu`]); a sensor that
 //!    only has a battery to report (a button) is `unsupported`.
 //! 4. The chosen ones become ordinary `config.json` entries for the `shelly`
-//!    driver, with the parts the device reported, the names it has and, if
-//!    set, its password. A sensor's entry holds its address and what it
+//!    driver, with the parts the device reported, the names it has, if set
+//!    its password, and for a device that asked for HTTPS its key
+//!    (`https`). A sensor's entry holds its address and what it
 //!    reports, never a key. A sensor is heard through a Shelly device of
 //!    the home: when none that hears it is in the home yet, the first one
 //!    that can be added comes along with it.
@@ -34,7 +39,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::task::{JoinHandle, JoinSet};
-use vesta_core::account::FlowStep;
+use vesta_core::account::{AddWay, FlowStep};
 use vesta_core::{
     AccountFailure, AccountFlow, AccountInput, AccountInputKind, AccountProvider,
     AccountProviderInfo, DeviceConfig, DeviceId, EndpointType, FoundStatus, FoundThing,
@@ -42,11 +47,11 @@ use vesta_core::{
 };
 
 use crate::blu::{self, BluAddr, BluConfig, BluEntry, GatewayMap, Part};
-use crate::config::{Address, Component, MAX_PASSWORD_CHARS, Password, ShellyConfig};
+use crate::config::{Address, Component, Https, MAX_PASSWORD_CHARS, Password, Route, ShellyConfig};
 use crate::discovery::{self, DeviceInfo, Finder, Heard, Mdns};
 use crate::http::Http;
-use crate::model;
 use crate::rpc::{Failure, Request};
+use crate::{model, tls};
 
 /// Opaque to the frontend; not the driver key.
 pub const PROVIDER_ID: &str = "shelly_devices";
@@ -116,6 +121,7 @@ impl AccountProvider for ShellyDevices {
                 "Shelly switches, plugs, dimmers, blinds, energy meters and door, motion and temperature sensors in your home",
                 "Interruptores, enchufes, reguladores, persianas, medidores de energía y sensores de puerta, movimiento y temperatura Shelly de tu casa",
             ),
+            way: Some(AddWay::OnNetwork),
         }
     }
 
@@ -158,6 +164,8 @@ struct Known {
     host: String,
     /// Its password, to ask it which Bluetooth sensors it hears.
     password: Option<Password>,
+    /// Its pinned HTTPS key: the password goes to that key only.
+    https: Option<Https>,
 }
 
 impl Home {
@@ -182,6 +190,7 @@ impl Home {
                 components: config.components,
                 host: config.host.clone(),
                 password: config.password,
+                https: config.https,
             };
             match config.device_id {
                 Some(id) => {
@@ -193,6 +202,16 @@ impl Home {
             }
         }
         home
+    }
+
+    /// The HTTPS of a device the home reaches at `address` with a pinned
+    /// key: the search asks it over HTTPS to that key, never plain HTTP.
+    fn pinned_at(&self, address: &Address) -> Option<Https> {
+        self.shelly
+            .values()
+            .chain(self.hosts.values())
+            .filter(|known| Address::parse(&known.host).ok().as_ref() == Some(address))
+            .find_map(|known| known.https)
     }
 
     /// The device as the home knows it, if it is already here.
@@ -259,7 +278,7 @@ impl BluFound {
 enum Probed {
     /// Read: its status and its settings (for names).
     Open {
-        address: Address,
+        route: Route,
         info: DeviceInfo,
         status: Map<String, Value>,
         settings: Map<String, Value>,
@@ -267,7 +286,7 @@ enum Probed {
         blu: Vec<BluFound>,
     },
     /// It has a password.
-    Locked { address: Address, info: DeviceInfo },
+    Locked { route: Route, info: DeviceInfo },
     /// Already in the home.
     Here {
         info: DeviceInfo,
@@ -335,7 +354,7 @@ type Read = (Map<String, Value>, Map<String, Value>, Vec<BluFound>);
 /// when it does not say).
 async fn sensors(
     http: &Http,
-    address: &Address,
+    route: &Route,
     id: &str,
     status: &Map<String, Value>,
     request: Duration,
@@ -343,7 +362,7 @@ async fn sensors(
     if !blu::has_blu(status) {
         return Vec::new();
     }
-    match blu::read_map(http, address, Some(id), request.saturating_mul(2)).await {
+    match blu::read_map(http, route, Some(id), request.saturating_mul(2)).await {
         Ok(map) => BluFound::all(&map, status),
         Err(failure) => {
             tracing::debug!(%failure, "a Shelly device did not say which Bluetooth sensors it hears");
@@ -354,40 +373,46 @@ async fn sensors(
 
 /// Reads the device `id`'s status and settings, with `password` if given.
 async fn read(
-    address: &Address,
+    route: &Route,
     id: &str,
     password: Option<Password>,
     request: Duration,
 ) -> Result<Read, Failure> {
     let http = Http::new(request, password, crate::source_name())
         .map_err(|e| Failure::Protocol(e.to_string()))?;
-    let status = object(http.call(address, Request::GetStatus).await?.result);
+    let status = object(http.call(route, Request::GetStatus).await?.result);
     // Only for names: a device that does not give them still works.
-    let settings = match http.call(address, Request::GetConfig).await {
+    let settings = match http.call(route, Request::GetConfig).await {
         Ok(answer) => object(answer.result),
         Err(failure) => {
             tracing::debug!(%failure, "a Shelly device did not give its names");
             Map::new()
         }
     };
-    let blu = sensors(&http, address, id, &status, request).await;
+    let blu = sensors(&http, route, id, &status, request).await;
     Ok((status, settings, blu))
 }
 
 /// The Bluetooth sensors a device already in the home hears. Its saved
-/// password is only used at the address the home has for it, and only
-/// for the device that answers with its own id: something else claiming
-/// its id elsewhere on the network is never sent a proof of it.
+/// password is only used at the address the home has for it, the way the
+/// home reaches it (to its pinned key when it has one), and only for the
+/// device that answers with its own id: something else claiming its id
+/// elsewhere on the network, or showing another key, is never sent a proof
+/// of it.
 async fn heard_by(address: &Address, id: &str, known: &Known, request: Duration) -> Vec<BluFound> {
     if Address::parse(&known.host).ok().as_ref() != Some(address) {
         return Vec::new();
     }
+    let route = Route {
+        address: address.clone(),
+        https: known.https,
+    };
     let Ok(http) = Http::new(request, known.password.clone(), crate::source_name()) else {
         return Vec::new();
     };
-    match http.call(address, Request::GetStatus).await {
+    match http.call(&route, Request::GetStatus).await {
         Ok(answer) if answer.src.as_deref().is_none_or(|src| src == id) => {
-            sensors(&http, address, id, &object(answer.result), request).await
+            sensors(&http, &route, id, &object(answer.result), request).await
         }
         Ok(_) => Vec::new(),
         Err(failure) => {
@@ -397,38 +422,82 @@ async fn heard_by(address: &Address, id: &str, known: &Known, request: Duration)
     }
 }
 
+/// Who answers at `address`, and how it is reached. Where the home already
+/// reaches a device with a pinned key, over HTTPS to that key only;
+/// elsewhere plain HTTP, or, when it asks for HTTPS, HTTPS to the key it
+/// shows at this first contact.
+async fn meet(
+    http: &Http,
+    address: Address,
+    pinned: Option<Https>,
+    limit: Duration,
+) -> Option<(Route, DeviceInfo)> {
+    if let Some(https) = pinned {
+        let route = Route {
+            address,
+            https: Some(https),
+        };
+        return match discovery::identify(http, &route).await {
+            Ok(info) => Some((route, info)),
+            Err(failure) => {
+                // A changed key, or not there: never met plain, never
+                // pinned again here (the driver says what to do).
+                tracing::info!(%failure, "a Shelly device of the home did not answer to its key");
+                None
+            }
+        };
+    }
+    let mut route = Route::plain(address);
+    let failure = match discovery::identify(http, &route).await {
+        Ok(info) => return Some((route, info)),
+        Err(Failure::AsksForHttps { port }) => {
+            match tls::first_contact(&route.address.host, port, limit).await {
+                Ok(pin) => {
+                    route.https = Some(Https::new(pin, port));
+                    match discovery::identify(http, &route).await {
+                        Ok(info) => return Some((route, info)),
+                        Err(failure) => failure,
+                    }
+                }
+                Err(failure) => {
+                    tracing::info!(%failure, "a Shelly device asks for HTTPS and could not be met there");
+                    return None;
+                }
+            }
+        }
+        Err(failure) => failure,
+    };
+    tracing::debug!(%failure, "something announced as a Shelly device did not say who it is");
+    None
+}
+
 /// Asks one device who it is and, if it lets VESTA, what it has.
 async fn probe(heard: Heard, timing: Timing, home: Home) -> Option<Probed> {
-    let address = heard.address();
     let http = Http::new(timing.request, None, crate::source_name()).ok()?;
-    let info = match discovery::identify(&http, &address).await {
-        Ok(info) => info,
-        Err(failure) => {
-            tracing::debug!(%failure, "something announced as a Shelly device did not say who it is");
-            return None;
-        }
-    };
+    let address = heard.address();
+    let pinned = home.pinned_at(&address);
+    let (route, info) = meet(&http, address, pinned, timing.request).await?;
     if info.generation.is_some_and(|generation| generation < 2) {
         return None;
     }
-    if let Some(known) = home.has(&info, &address) {
-        let blu = heard_by(&address, &info.id, known, timing.request).await;
+    if let Some(known) = home.has(&info, &route.address) {
+        let blu = heard_by(&route.address, &info.id, known, timing.request).await;
         return Some(Probed::Here {
             known: known.clone(),
             info,
             blu,
         });
     }
-    match read(&address, &info.id, None, timing.request).await {
+    match read(&route, &info.id, None, timing.request).await {
         Ok((status, settings, blu)) => Some(Probed::Open {
-            address,
+            route,
             info,
             status,
             settings,
             password: None,
             blu,
         }),
-        Err(Failure::NeedsPassword) => Some(Probed::Locked { address, info }),
+        Err(Failure::NeedsPassword) => Some(Probed::Locked { route, info }),
         Err(failure) => {
             tracing::info!(%failure, "a Shelly device found did not answer");
             None
@@ -443,7 +512,7 @@ async fn search(finder: Arc<dyn Finder>, timing: Timing, home: Home) -> Vec<Prob
         heard = heard.len(),
         "looked for Shelly devices on the home network"
     );
-    let mut found: Vec<Probed> = Vec::new();
+    let mut answered: Vec<Probed> = Vec::new();
     for chunk in heard
         .into_iter()
         .take(discovery::MAX_DEVICES)
@@ -455,12 +524,31 @@ async fn search(finder: Arc<dyn Finder>, timing: Timing, home: Home) -> Vec<Prob
             probes.spawn(probe(*heard, timing, home.clone()));
         }
         while let Some(done) = probes.join_next().await {
-            if let Ok(Some(probed)) = done
-                && !found.iter().any(|known| known.id() == probed.id())
-            {
-                found.push(probed);
+            if let Ok(Some(probed)) = done {
+                answered.push(probed);
             }
         }
+    }
+    // Every device answers at one address. Two answers with the same id are
+    // two things claiming to be one device (one of them pretending, or
+    // something between the Hub and it): neither is offered, rather than
+    // whichever answered first (a device that asks for HTTPS always answers
+    // after a plain one).
+    let mut found: Vec<Probed> = Vec::new();
+    let mut doubled: BTreeSet<String> = BTreeSet::new();
+    for probed in answered {
+        if found.iter().any(|known| known.id() == probed.id()) {
+            doubled.insert(probed.id().to_owned());
+        } else {
+            found.push(probed);
+        }
+    }
+    if !doubled.is_empty() {
+        tracing::warn!(
+            devices = doubled.len(),
+            "more than one thing on the home network answers as the same Shelly device; it is not offered"
+        );
+        found.retain(|probed| !doubled.contains(probed.id()));
     }
     // The same order every time.
     found.sort_by(|a, b| a.id().cmp(b.id()));
@@ -511,7 +599,7 @@ fn kind_of(components: &[Component], info: &DeviceInfo) -> EndpointType {
 fn entry(
     id: &DeviceId,
     name: &str,
-    address: &Address,
+    route: &Route,
     info: &DeviceInfo,
     components: Vec<Component>,
     settings: &Map<String, Value>,
@@ -539,9 +627,10 @@ fn entry(
             endpoints.insert(endpoint.to_string(), Value::Object(presentation));
         }
     }
-    let mut config = ShellyConfig::new(address.to_string(), components);
+    let mut config = ShellyConfig::new(route.address.to_string(), components);
     config.device_id = Some(info.id.clone());
     config.password = password;
+    config.https = route.https;
     let config = serde_json::to_value(&config).ok()?;
     let mut device = json!({
         "id": id.as_str(),
@@ -599,7 +688,7 @@ fn sensor_entry(id: &DeviceId, name: &str, found: &BluFound) -> Option<DeviceCon
 }
 
 /// A free device id from `name` (`living_room_plug`, then `_2`, …).
-fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
+pub(crate) fn free_id(name: &str, taken: &BTreeSet<String>) -> Option<DeviceId> {
     let room = vesta_core::room::id_for_name(name, |id: &RoomId| taken.contains(id.as_str()))?;
     DeviceId::new(room.as_str()).ok()
 }
@@ -611,7 +700,7 @@ impl Flow {
     fn review(&self, probed: Vec<Probed>) -> Vec<Found> {
         /// What a device's entry is written from.
         struct Addable {
-            address: Address,
+            route: Route,
             info: DeviceInfo,
             components: Vec<Component>,
             settings: Map<String, Value>,
@@ -672,7 +761,7 @@ impl Flow {
                 // Not opened by the password typed: left out this time.
                 Probed::Locked { .. } => {}
                 Probed::Open {
-                    address,
+                    route,
                     info,
                     status,
                     settings,
@@ -696,7 +785,7 @@ impl Flow {
                             kind: kind_of(&components, &info),
                             status: FoundStatus::Ready,
                             entry: Some(Entry::Device(Addable {
-                                address,
+                                route,
                                 info,
                                 components,
                                 settings,
@@ -763,7 +852,7 @@ impl Flow {
                     Entry::Device(addable) => self::entry(
                         &id,
                         &listed.name,
-                        &addable.address,
+                        &addable.route,
                         &addable.info,
                         addable.components,
                         &addable.settings,
@@ -786,6 +875,7 @@ impl Flow {
                     name: listed.name,
                     kind: listed.kind,
                     status,
+                    note: None,
                 },
                 needs: listed.needs.map(|needed| ids[needed].clone()),
                 config,
@@ -882,13 +972,13 @@ impl AccountFlow for Flow {
         let password = Password::new(value);
         let mut tries = JoinSet::new();
         for (index, probed) in found.iter().enumerate() {
-            if let Probed::Locked { address, info } = probed {
-                let address = address.clone();
+            if let Probed::Locked { route, info } = probed {
+                let route = route.clone();
                 let id = info.id.clone();
                 let password = password.clone();
                 let request = self.timing.request;
                 tries.spawn(
-                    async move { (index, read(&address, &id, Some(password), request).await) },
+                    async move { (index, read(&route, &id, Some(password), request).await) },
                 );
             }
         }
@@ -899,9 +989,9 @@ impl AccountFlow for Flow {
             };
             match result {
                 Ok((status, settings, blu)) => {
-                    if let Some(Probed::Locked { address, info }) = found.get(index).cloned() {
+                    if let Some(Probed::Locked { route, info }) = found.get(index).cloned() {
                         found[index] = Probed::Open {
-                            address,
+                            route,
                             info,
                             status,
                             settings,

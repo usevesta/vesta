@@ -4,7 +4,7 @@
 // moiré, a dim screen, a dark room, sensor noise). Deterministic: the same
 // shot always gives the same frame, on any computer (StrictMath).
 
-package com.usevesta.phone
+package org.usevesta.phone
 
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel

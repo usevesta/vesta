@@ -13,8 +13,8 @@ folder), `apps/hubd/src/main.rs` (`--home`), `apps/tauri/src-tauri/src/hub.rs` (
 ## What a home is on disk
 
 One folder ([`HomeFolder`](../../crates/vesta-hub/src/folder.rs)): `vesta-hubd --home DIR`, or
-the app's data folder (`~/Library/Application Support/com.usevesta.app/` on macOS,
-`/data/user/0/com.usevesta.app/` on Android).
+the app's data folder (`~/Library/Application Support/org.usevesta.app/` on macOS,
+`/data/user/0/org.usevesta.app/` on Android).
 
 The folder holds three kinds of file. Only the first kind is **the home**.
 

@@ -18,13 +18,13 @@ there are two ways into that library:
   created (`ProcessLifecycleOwner` → `Rust.onFirstActivityCreate`), and its setup starts the hub
   before opening the panel's window.
 - **The home's service** (`HomeService`), through a second entry point: Java's native methods
-  `com.usevesta.panel.NativeHome.start(dataDir)`, `waitUntilStopped()`, `stop()` and
+  `org.usevesta.panel.NativeHome.start(dataDir)`, `waitUntilStopped()`, `stop()` and
   `networkChanged()` ([below](#starting-the-home-from-the-service)). The service uses it when the
   tablet has started, when Android starts it again after the process died, and when the panel
   asks it to keep its home running.
 
 **One home per process** (`hub.rs`, `OneHome`): whichever comes first starts it, from the app's
-data folder (`/data/user/0/com.usevesta.app/`, the folder Tauri gives the panel); whoever comes
+data folder (`/data/user/0/org.usevesta.app/`, the folder Tauri gives the panel); whoever comes
 next uses the one running. A start waits for one in progress and uses it, never starts beside
 one that is still stopping (its folder, port and link still held), and a start that fails keeps
 nothing, so the next one tries again. The panel opened after the service started the home
@@ -213,7 +213,7 @@ the panel asks for is one of Android's reasons to allow it.
 **The second entry point.** `HomeService` calls the app's library directly: `NativeHome.kt`
 loads `libvesta_app_lib.so` (the library Tauri loads for the panel; loading it twice is a no-op)
 and declares four native methods; `apps/tauri/src-tauri/src/entry.rs` exports them as
-`Java_com_usevesta_panel_NativeHome_*`, and `android_service.rs` does the work in safe Rust.
+`Java_org_usevesta_panel_NativeHome_*`, and `android_service.rs` does the work in safe Rust.
 
 - **The workspace's one `unsafe` exception.** The workspace denies `unsafe_code`. A native method
   Java can call must be exported under its exact JNI name, `#[unsafe(no_mangle)]`, which Rust
@@ -308,7 +308,7 @@ a force-stop as a normal app, or stop the person from stopping it in "Active app
 
 The app runs the home's link to its phones in the same process and from the same folder as the
 hub (`apps/tauri/src-tauri/src/hub.rs`, as `vesta-hubd --home` does: `docs/architecture/pairing.md`):
-the home's key, its phones, the link's port and the lookup secret in `/data/user/0/com.usevesta.app/`,
+the home's key, its phones, the link's port and the lookup secret in `/data/user/0/org.usevesta.app/`,
 QUIC over UDP on every interface, and the home announced on the home network with multicast DNS
 (port 5353). It starts and stops with the hub, so the service and its notice cover it too. If it
 cannot start (the folder cannot be written, a damaged list of phones), the home runs without it,
@@ -333,7 +333,7 @@ port, and the phone on a computer can then join through it (the pairing rule hol
 sees the computer as `10.0.2.2`, an address of the home network):
 
 ```sh
-adb emu redir add udp:47734:<the link's port>   # in link.json: adb shell run-as com.usevesta.app cat link.json
+adb emu redir add udp:47734:<the link's port>   # in link.json: adb shell run-as org.usevesta.app cat link.json
 # read the code from a screenshot (adb exec-out screencap -p > code.png), point the link at the
 # forwarded port, and join with the phone example; then: adb emu redir del udp:47734
 ```

@@ -17,6 +17,11 @@ v2c = ["dep:vesta-driver-v2c"]
 tuya = ["dep:vesta-driver-tuya"]
 # Shelly devices, Gen2 and later (local RPC API), found on the home network.
 shelly = ["dep:vesta-driver-shelly"]
+# Matter devices, any brand (the Hub as a Matter controller). Registered only
+# with the home's controller (`Registry::register_matter`), which the apps do
+# not start yet: no build a household uses can add a Matter device before
+# the attestation check (`matter.md`, steps 2 and 3).
+matter = ["dep:vesta-driver-matter"]
 
 [dependencies]
 serde_json.workspace = true
@@ -29,12 +34,14 @@ vesta-driver-sim = { workspace = true, optional = true }
 vesta-driver-v2c = { workspace = true, optional = true }
 vesta-driver-tuya = { workspace = true, optional = true }
 vesta-driver-shelly = { workspace = true, optional = true }
+vesta-driver-matter = { path = "../drivers/vesta-driver-matter", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 # A Shelly device added through the Hub's session API and switched, end to
 # end (tests/shelly_hub.rs), and a Bluetooth sensor it hears
-# (tests/shelly_blu_hub.rs): the Hub, and the driver's pretend device.
+# (tests/shelly_blu_hub.rs), and one that asks for HTTPS
+# (tests/shelly_https_hub.rs): the Hub, and the driver's pretend device.
 vesta-driver-shelly = { workspace = true, features = ["mock"] }
 # The same for a V2C charger (tests/v2c_hub.rs): its pretend charger.
 vesta-driver-v2c = { workspace = true, features = ["mock"] }
@@ -57,6 +64,10 @@ required-features = ["shelly"]
 
 [[test]]
 name = "shelly_blu_hub"
+required-features = ["shelly"]
+
+[[test]]
+name = "shelly_https_hub"
 required-features = ["shelly"]
 
 [[test]]

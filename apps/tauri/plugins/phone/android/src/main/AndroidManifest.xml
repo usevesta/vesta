@@ -40,32 +40,49 @@
          screen (PhonePlugin.kt). -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <application>
+    <!-- The whole app, the phone's and the wall tablet's alike (both ship
+         this plugin's library): nothing is backed up and nothing moves to
+         another device. allowBackup="false" stops every backup and restore
+         (on Android 12 and later, cloud backup; some makers still transfer
+         device to device), and the rules stop both on Android 12 and later
+         (res/xml/vesta_data_extraction_rules.xml). What VESTA keeps is a
+         home's key, its phones and devices' passwords, or a phone's homes:
+         a copy without the Keystore's keys opens nothing, and Google's
+         servers must never hold one. pairing.md, "Data at rest". -->
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/vesta_data_extraction_rules">
         <!-- The link in the code on the wall panel ("Add a phone"), when the
-             phone's own camera app opens it: https://pair.usevesta.com/p#…
+             phone's own camera app opens it: https://pair.usevesta.org/p#…
              Enabled from installation, so the camera app can open VESTA
              before it was ever opened by hand. The wall tablet (the same app
              built with the home inside) declares it too, since Android
              libraries cannot depend on Cargo features, but never registers
              this plugin: there such a link just opens the panel.
 
-             autoVerify: Android opens the app for these links without asking
-             only once it has verified that the domain names this app, with
-             https://pair.usevesta.com/.well-known/assetlinks.json listing
-             com.usevesta.app and the certificate the app is signed with
-             (README, "The phone's app"). Until then the link opens in the
-             browser, or in VESTA if the person picks it. -->
+             The one host is the pairing domain, which the project holds
+             (PAIRING_DOMAIN in vesta-link; a test there checks this filter
+             against it). autoVerify: Android opens the app for these links
+             without asking only once it has verified that the domain names
+             this app, with https://pair.usevesta.org/.well-known/assetlinks.json
+             listing org.usevesta.app and the SHA-256 fingerprint of the
+             release signing certificate (pairing.md, "Opening the app from
+             the phone's own camera"). Neither exists yet: until then the
+             link opens in the browser, or in VESTA if the person picks it,
+             and scanning inside the app is the way in. Android asks the
+             domain for that file when the app is installed (and, depending on
+             its version, again on updates or in the background). -->
         <activity-alias
-            android:name="com.usevesta.phone.PairingLink"
+            android:name="org.usevesta.phone.PairingLink"
             android:enabled="true"
             android:exported="true"
-            android:targetActivity="com.usevesta.app.MainActivity">
+            android:targetActivity="org.usevesta.app.MainActivity">
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" />
-                <data android:host="pair.usevesta.com" />
+                <data android:host="pair.usevesta.org" />
                 <data android:path="/p" />
             </intent-filter>
         </activity-alias>

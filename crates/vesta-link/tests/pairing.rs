@@ -156,7 +156,7 @@ async fn a_phone_joins_by_scanning_the_code() {
         .open_window(grant(PhoneRole::Member))
         .await
         .unwrap();
-    assert!(ticket.link.starts_with("https://pair.usevesta.com/p#"));
+    assert!(ticket.link.starts_with("https://pair.usevesta.org/p#"));
     assert!(!format!("{ticket:?}").contains(&ticket.link));
     let payload = PairingPayload::from_link(&ticket.link).unwrap();
     assert_eq!(payload.hub, home.host.id());
@@ -231,8 +231,7 @@ async fn a_wrong_code_is_refused_and_does_not_block_the_right_one() {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     for _ in 0..3 {
         let err = client::pair(&forged, "Stranger", &phone())
             .await
@@ -334,8 +333,7 @@ async fn without_an_open_window_nobody_joins() {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&forged, "Stranger", &phone())
         .await
         .unwrap_err();
@@ -861,8 +859,7 @@ async fn pairing_is_only_tried_at_home_network_addresses() {
             "[2001:db8::5]:4433".parse().unwrap(),
         ],
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&outside, "Far away", &phone())
         .await
         .unwrap_err();
@@ -970,8 +967,7 @@ fn forged_link(home: &Home) -> String {
         secret: PairingSecret::generate().unwrap(),
         addrs: home.host.local_addrs(),
     }
-    .to_link("pair.usevesta.com")
-    .unwrap()
+    .to_link()
 }
 
 #[tokio::test]
@@ -1005,6 +1001,113 @@ async fn the_home_keeps_its_identity_and_phones_across_restarts() {
     let conn = client::connect(&known, joined.key, &phone()).await.unwrap();
     conn.close().await;
     home.stop().await;
+}
+
+/// Stands in for the Android Keystore's key (`KeySeal.kt`): seals with a
+/// pad and a check byte; `gone` is the keystore's key lost.
+struct TestKeystore {
+    pad: u8,
+    gone: bool,
+}
+
+impl vesta_link::seal::KeySealer for TestKeystore {
+    fn seal(&self, key: &[u8; 32]) -> Result<Vec<u8>, vesta_link::seal::KeyStoreError> {
+        let mut sealed: Vec<u8> = key.iter().map(|b| b ^ self.pad).collect();
+        sealed.push(self.pad);
+        Ok(sealed)
+    }
+    fn open(&self, sealed: &[u8]) -> Result<[u8; 32], vesta_link::seal::KeyStoreError> {
+        match sealed.split_last() {
+            Some((check, body)) if !self.gone && *check == self.pad && body.len() == 32 => {
+                let mut key = [0u8; 32];
+                for (out, b) in key.iter_mut().zip(body) {
+                    *out = b ^ self.pad;
+                }
+                Ok(key)
+            }
+            _ => Err(vesta_link::seal::KeyStoreError::Damaged),
+        }
+    }
+}
+
+fn sealed_options(dir: &std::path::Path, clock: &Arc<TestClock>, gone: bool) -> LinkOptions {
+    let mut options = LinkOptions::new(dir, "Test home");
+    options.bind = Some(loopback());
+    options.clock = clock.clone();
+    options.sealer = Some(Arc::new(TestKeystore { pad: 0x5a, gone }));
+    options
+}
+
+/// The wall tablet after the update that seals its key (`pairing.md`,
+/// "Identities"): a home made by an earlier version, with a phone, comes
+/// back with the same identity, its key sealed and no plain copy left, and
+/// the phone connects without being added again.
+#[tokio::test]
+async fn a_home_from_before_sealing_keeps_its_identity_and_its_phones() {
+    let home = start().await;
+    let link = home.open(PhoneRole::Member).await;
+    let joined = client::pair(&link, "Hall phone", &phone()).await.unwrap();
+    let id = home.host.id();
+    let (dir, clock) = (home.dir.clone(), home.clock.clone());
+    assert!(dir.join(vesta_link::store::IDENTITY_FILE).exists());
+    home.host.shutdown().await;
+    drop(home);
+
+    let host = LinkHost::start(sealed_options(&dir, &clock, false))
+        .await
+        .unwrap();
+    assert_eq!(host.id(), id);
+    assert!(!dir.join(vesta_link::store::IDENTITY_FILE).exists());
+    assert!(dir.join(vesta_link::store::IDENTITY_SEALED_FILE).exists());
+    let mut known = joined.home.clone();
+    known.addrs = host.local_addrs();
+    let conn = client::connect(&known, joined.key, &phone()).await.unwrap();
+    conn.close().await;
+    host.shutdown().await;
+
+    // Started again: the sealed key alone is the same home.
+    let host = LinkHost::start(sealed_options(&dir, &clock, false))
+        .await
+        .unwrap();
+    assert_eq!(host.id(), id);
+    host.shutdown().await;
+}
+
+/// The keystore's key is gone: the link does not start, and no new home is
+/// made over the old one (the sealed key and the phones stay as they were).
+#[tokio::test]
+async fn a_sealed_key_that_cannot_be_opened_never_becomes_a_new_home() {
+    let clock = TestClock::new();
+    let dir = temp_dir();
+    let host = LinkHost::start(sealed_options(&dir, &clock, false))
+        .await
+        .unwrap();
+    let link = host
+        .open_window(grant(PhoneRole::Member))
+        .await
+        .unwrap()
+        .link;
+    client::pair(&link, "Hall phone", &phone()).await.unwrap();
+    host.shutdown().await;
+    drop(host);
+    let sealed = std::fs::read(dir.join(vesta_link::store::IDENTITY_SEALED_FILE)).unwrap();
+    let phones = std::fs::read(dir.join(vesta_link::store::CLIENTS_FILE)).unwrap();
+
+    assert!(matches!(
+        LinkHost::start(sealed_options(&dir, &clock, true)).await,
+        Err(vesta_link::LinkHostError::Store(
+            vesta_link::store::StoreError::SealedKeyGone
+        ))
+    ));
+    assert_eq!(
+        std::fs::read(dir.join(vesta_link::store::IDENTITY_SEALED_FILE)).unwrap(),
+        sealed
+    );
+    assert_eq!(
+        std::fs::read(dir.join(vesta_link::store::CLIENTS_FILE)).unwrap(),
+        phones
+    );
+    assert!(!dir.join(vesta_link::store::IDENTITY_FILE).exists());
 }
 
 /// `pairing.md`, "Window rules": requests are never accepted as QUIC early
@@ -1141,8 +1244,7 @@ async fn an_older_home_without_a_lookup_secret_is_refused_clearly() {
         secret: PairingSecret::generate().unwrap(),
         addrs: vec![addr],
     }
-    .to_link("pair.usevesta.com")
-    .unwrap();
+    .to_link();
     let err = client::pair(&link, "Hall phone", &phone())
         .await
         .unwrap_err();

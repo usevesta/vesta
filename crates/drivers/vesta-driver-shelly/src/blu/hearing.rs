@@ -30,7 +30,7 @@ use tokio::time::Instant;
 use vesta_core::CapabilityState;
 
 use super::{BluAddr, Part};
-use crate::config::Address;
+use crate::config::Route;
 use crate::http::Http;
 use crate::rpc::{Failure, Request};
 
@@ -42,6 +42,9 @@ const MAX_PAGES: usize = 20;
 const REREAD_EVERY: Duration = Duration::from_secs(60);
 /// After a failed read of the settings, wait this long.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// After a good one, the settings change again (a sensor just paired): read
+/// them again, but never more often than this.
+const REREAD_AFTER: Duration = Duration::from_secs(2);
 /// A stamp at most this far ahead of the hub's clock is taken as now (the
 /// two clocks are a second apart at best); further ahead, it cannot be
 /// dated.
@@ -184,32 +187,30 @@ impl GatewayMap {
     }
 }
 
-/// Reads which sensor each BTHome component of the device at `address` is
-/// (`Shelly.GetComponents`, dynamic components only, every page), within
-/// `limit` in all. Every page must come from the device `expect` when it
-/// is known.
+/// Reads which sensor each BTHome component of the device reached by
+/// `route` is (`Shelly.GetComponents`, dynamic components only, every
+/// page), within `limit` in all. Every page must come from the device
+/// `expect` when it is known.
 pub(crate) async fn read_map(
     http: &Http,
-    address: &Address,
+    route: &Route,
     expect: Option<&str>,
     limit: Duration,
 ) -> Result<GatewayMap, Failure> {
-    tokio::time::timeout(limit, read_pages(http, address, expect))
+    tokio::time::timeout(limit, read_pages(http, route, expect))
         .await
         .map_err(|_| Failure::Timeout)?
 }
 
 async fn read_pages(
     http: &Http,
-    address: &Address,
+    route: &Route,
     expect: Option<&str>,
 ) -> Result<GatewayMap, Failure> {
     let mut map = GatewayMap::default();
     let mut offset: u16 = 0;
     for _ in 0..MAX_PAGES {
-        let answer = http
-            .call(address, Request::GetComponents { offset })
-            .await?;
+        let answer = http.call(route, Request::GetComponents { offset }).await?;
         if let (Some(expected), Some(src)) = (expect, answer.src.as_deref())
             && expected != src
         {
@@ -251,6 +252,8 @@ pub(crate) struct Heard {
 pub(crate) struct Ears {
     map: Option<GatewayMap>,
     tried: Option<Instant>,
+    /// The last read failed.
+    failed: bool,
     /// The device's clock minus the hub's, in seconds, from its last full
     /// status; `None` while it does not know the time.
     offset: Option<f64>,
@@ -296,11 +299,16 @@ impl Ears {
     /// never more often than a failure allows.
     pub(crate) fn needs_map(&self, status: &Map<String, Value>, now: Instant) -> bool {
         let since = |every: Duration| self.tried.is_none_or(|at| now.duration_since(at) >= every);
+        let pause = if self.failed {
+            RETRY_AFTER
+        } else {
+            REREAD_AFTER
+        };
         let Some(map) = &self.map else {
-            return since(RETRY_AFTER);
+            return since(pause);
         };
         if !self.current(status) {
-            return since(RETRY_AFTER);
+            return since(pause);
         }
         let unknown = status
             .keys()
@@ -321,6 +329,11 @@ impl Ears {
         self.tried = Some(now);
     }
 
+    /// The read just tried failed: wait longer before the next.
+    pub(crate) fn failed(&mut self) {
+        self.failed = true;
+    }
+
     /// A map read after `status`: it holds at least the settings of that
     /// status (its revision is the status's, so a revision the device
     /// counts differently never makes it read again and again).
@@ -330,6 +343,7 @@ impl Ears {
         }
         self.seen.retain(|key, _| map.keys.contains(key));
         self.map = Some(map);
+        self.failed = false;
     }
 
     /// When (hub clock) the component `key` stamped `ts` was heard.
@@ -727,13 +741,19 @@ mod tests {
         let start = Instant::now();
         assert!(ears.needs_map(&status, start), "never read");
         ears.tried(start);
-        assert!(!ears.needs_map(&status, start), "just failed");
+        ears.failed();
+        assert!(
+            !ears.needs_map(&status, start + REREAD_AFTER),
+            "just failed"
+        );
+        assert!(ears.needs_map(&status, start + RETRY_AFTER));
         ears.set_map(documented_map(), &status);
         assert!(!ears.needs_map(&status, start + RETRY_AFTER));
         let mut changed = status.clone();
         changed["sys"]["cfg_rev"] = json!(11);
+        assert!(!ears.needs_map(&changed, start), "not at once");
         assert!(
-            ears.needs_map(&changed, start + RETRY_AFTER),
+            ears.needs_map(&changed, start + REREAD_AFTER),
             "settings changed"
         );
         // A component the read listed but could not use is not unknown.
