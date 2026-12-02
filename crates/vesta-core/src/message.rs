@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::Timestamp;
+use crate::activity::ActivityUpdate;
 use crate::capability::CapabilityState;
 use crate::command::{CommandRequest, CommandResult};
 use crate::device::Device;
@@ -29,6 +30,9 @@ pub enum ServerMessage {
     PhonesChanged(PhonesChanged),
     /// Admins only: something about pairing the panel must show.
     PairingAlert(PairingAlert),
+    /// Something was added to the home's activity, or changed, as this
+    /// viewer sees it (`docs/architecture/activity.md`). Never to guests.
+    Activity(ActivityUpdate),
 }
 
 /// Client → Hub.
@@ -130,5 +134,11 @@ impl From<PhonesChanged> for ServerMessage {
 impl From<PairingAlert> for ServerMessage {
     fn from(value: PairingAlert) -> Self {
         Self::PairingAlert(value)
+    }
+}
+
+impl From<ActivityUpdate> for ServerMessage {
+    fn from(value: ActivityUpdate) -> Self {
+        Self::Activity(value)
     }
 }

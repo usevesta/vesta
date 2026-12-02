@@ -40,10 +40,10 @@ use vesta_core::config::room_name;
 use vesta_core::{
     AvailabilityChange, BusEvent, BusRecv, CommandError, CommandRequest, Confirmation,
     DeviceConfig, DeviceDescriptor, DeviceDriver, DeviceId, DeviceUpdate, DriverContext,
-    DriverError, Endpoint, EndpointOverride, EventBus, EventSink, HomeInfo, HubConfig,
-    MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room, RoomChoice,
-    RoomConfig, RoomId, SettingChange, SettingRefusal, SetupState, Snapshot, Subscription, Target,
-    Timestamp, typed_home_name, typed_name,
+    DriverError, Endpoint, EndpointId, EndpointOverride, EndpointType, EventBus, EventSink,
+    HomeInfo, HubConfig, MAX_DEVICE_NAME_CHARS, MAX_ROOM_NAME_CHARS, PhoneLink, RejectReason, Room,
+    RoomChoice, RoomConfig, RoomId, SettingChange, SettingRefusal, SetupState, Snapshot,
+    Subscription, Target, Timestamp, typed_home_name, typed_name,
 };
 use vesta_drivers::{BuildError, Registry};
 
@@ -834,6 +834,47 @@ impl Runtime {
         Updates {
             bus: self.bus.subscribe(),
             devices: self.changed.subscribe(),
+        }
+    }
+
+    /// The bus alone, without the resyncs a change of devices brings
+    /// ([`Runtime::subscribe`]): for the home's activity (`activity.rs`),
+    /// which must tell updates it missed from a new device.
+    pub(crate) fn subscribe_bus(&self) -> Subscription {
+        self.bus.subscribe()
+    }
+
+    /// The id of every device in the home now, whether it is online, and
+    /// what its parts are.
+    pub(crate) fn availability(&self) -> Vec<(DeviceId, bool, Vec<EndpointType>)> {
+        self.read()
+            .iter()
+            .map(|device| {
+                let types = device
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.endpoint_type)
+                    .collect();
+                (device.id.clone(), device.online, types)
+            })
+            .collect()
+    }
+
+    /// A device's name, or (with `endpoint`) the name of that part of it:
+    /// the device's own when it has one part only, as the household knows
+    /// it. `None` when it is not in the home.
+    pub(crate) fn name_of(
+        &self,
+        device: &DeviceId,
+        endpoint: Option<&EndpointId>,
+    ) -> Option<String> {
+        let devices = self.read();
+        let found = devices.iter().find(|candidate| &candidate.id == device)?;
+        match endpoint {
+            Some(endpoint) if found.endpoints.len() > 1 => {
+                found.endpoint(endpoint).map(|part| part.name.clone())
+            }
+            _ => Some(found.name.clone()),
         }
     }
 

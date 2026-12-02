@@ -483,7 +483,7 @@ async fn three_wrong_numbers_and_refusing_and_cancelling() {
 
 /// Each viewer has its own "seen": an admin phone marking everything seen
 /// (a thief's, say) hides nothing from the panel or another admin phone,
-/// and no route removes a notice. Kept in `notices.json` across a restart.
+/// and no route removes a notice. Kept in `activity.json` across a restart.
 #[tokio::test]
 async fn a_notice_stays_until_each_viewer_has_seen_it() {
     let dir = std::env::temp_dir().join(format!("vesta-notices-test-{}", std::process::id()));
@@ -586,10 +586,11 @@ async fn a_notice_stays_until_each_viewer_has_seen_it() {
 
     // Across a restart, with each viewer's marks: written by the Hub a
     // moment after each change.
+    let activity = dir.join("activity.json");
     for _ in 0..100 {
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if text.matches(r#""viewer": "panel""#).count() == 1
-            && text.matches(r#""viewer": "phone""#).count() == 4
+        let text = std::fs::read_to_string(&activity).unwrap_or_default();
+        if text.matches(r#""viewer":"panel""#).count() == 1
+            && text.matches(r#""viewer":"phone""#).count() == 4
         {
             break;
         }

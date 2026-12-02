@@ -13,6 +13,7 @@
 //! passwords) that must never reach a client.
 
 pub mod account;
+pub mod activity;
 pub mod bus;
 pub mod capability;
 pub mod command;
@@ -42,6 +43,10 @@ pub use account::{
     AccountInput, AccountInputKind, AccountProvider, AccountProviderInfo, AccountProviders,
     AccountSession, AccountStep, FlowStep, FoundStatus, FoundThing, LocalizedText,
     MAX_ACCOUNT_ANSWER_CHARS, MAX_ACCOUNT_SESSIONS,
+};
+pub use activity::{
+    ActivityChange, ActivityItem, ActivityKind, ActivityNotice, ActivityPage, ActivityThing,
+    ActivityUpdate, ActivityWeight, SeenActivity,
 };
 pub use bus::{BusEvent, BusRecv, EventBus, Subscription};
 pub use capability::{
