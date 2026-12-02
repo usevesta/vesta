@@ -70,7 +70,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, middleware};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::percent_decode_str;
@@ -379,6 +379,13 @@ impl Inner {
     /// panel marks keeps a mark of its own, and only when the panel showed
     /// it: a mark on what it did not show never lifts its protection.
     fn mark_through(&mut self, viewer: &Viewer, audience: Audience, through: u64, now: Timestamp) {
+        // What it showed, before its mark moves: a kept notice it has not
+        // seen is shown at any age, and is no longer once marked.
+        let shown: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| self.visible(item, audience, now))
+            .collect();
         match self
             .seen_through
             .iter_mut()
@@ -390,11 +397,6 @@ impl Inner {
                 through,
             }),
         }
-        let shown: Vec<bool> = self
-            .items
-            .iter()
-            .map(|item| self.visible(item, audience, now))
-            .collect();
         for (item, shown) in self.items.iter_mut().zip(shown) {
             if item.seq > through {
                 continue;
@@ -444,6 +446,20 @@ impl Inner {
         true
     }
 
+    /// A hold never ends more than [`HOLD_AFTER_JUMP`] after `now`: a
+    /// clock that jumped ahead (to 2036) and was put right holds removal
+    /// for a day, not for ten years. Whether the hold changed.
+    fn bound_hold(&mut self, now: Timestamp) -> bool {
+        let Ok(most) = now.checked_add(HOLD_AFTER_JUMP) else {
+            return false;
+        };
+        if self.hold_until.is_some_and(|held| held > most) {
+            self.hold_until = Some(most);
+            return true;
+        }
+        false
+    }
+
     /// Whether removal by age waits: held, or the clock moved more than
     /// [`JUMP`] further than the steady one since the watcher's last look
     /// (it will hold at its next).
@@ -456,7 +472,7 @@ impl Inner {
 
     /// Drops what is too old (unless the clock jumped), then, past each
     /// source's share, that source's oldest that are not kept, then, past
-    /// [`MAX_ITEMS`], the largest source's. Who could see what went.
+    /// [`MAX_ITEMS`], the largest thing's. Who could see what went.
     fn prune(&mut self, now: Timestamp) -> Removed {
         let mut removed = Removed::default();
         let mut items = std::mem::take(&mut self.items);
@@ -488,9 +504,13 @@ impl Inner {
                 *count -= 1;
             }
         }
+        // Past it, only things give way: the link's and the Hub's own
+        // shares (600 in all) are never cut, so a notice is never pushed
+        // out by things.
         while items.len() > MAX_ITEMS {
             let Some(source) = counts
                 .iter()
+                .filter(|(source, _)| matches!(source, Source::Thing(..)))
                 .max_by_key(|(_, count)| **count)
                 .map(|(source, _)| source.clone())
             else {
@@ -684,9 +704,10 @@ impl Record {
             inner.seen_through = file.seen_through;
             inner.hold_until = file.hold_until;
             inner.items = items;
+            let now = Timestamp::now();
+            inner.bound_hold(now);
             // Off (or the clock set wrong) for more than a day since it was
             // written: removal by age waits a day.
-            let now = Timestamp::now();
             if let Some(saved) = file.saved_at
                 && saved.checked_add(JUMP).is_ok_and(|jump| now > jump)
                 && let Ok(until) = now.checked_add(HOLD_AFTER_JUMP)
@@ -726,6 +747,12 @@ impl Record {
                 });
             }
             inner.moved_from = Some(from);
+            // The first start of this version has no earlier look at the
+            // clock: what was let in is not removed for its age for a day,
+            // in case the clock starts ahead.
+            if let Ok(until) = now.checked_add(HOLD_AFTER_JUMP) {
+                inner.hold(until);
+            }
             inner.prune(now);
         }
         self.changed(None);
@@ -1063,7 +1090,8 @@ impl Record {
                 .looked
                 .map_or(0, |(wall, last)| drift(wall, last, now, steady));
             inner.looked = Some((now, steady));
-            if drifted > JUMP_MS {
+            let bounded = inner.bound_hold(now);
+            let jumped = if drifted > JUMP_MS {
                 tracing::warn!(
                     "the clock jumped ahead: nothing in the activity is removed for its age \
                      for a day"
@@ -1075,7 +1103,8 @@ impl Record {
                     tracing::warn!("the clock went back");
                 }
                 false
-            }
+            };
+            bounded || jumped
         };
         if held {
             self.changed(None);
@@ -1194,7 +1223,14 @@ impl Record {
                     .iter()
                     .find(|item| item.id == id && inner.visible(item, audience, now))
                     .map(|item| item.seq),
-                Marks::All => Some(inner.next_seq.saturating_sub(1)),
+                // Everything this viewer may see: a mark past a newer item
+                // it may not see would tell it that one was recorded.
+                Marks::All => inner
+                    .items
+                    .iter()
+                    .filter(|item| inner.visible(item, audience, now))
+                    .map(|item| item.seq)
+                    .max(),
             };
             match (marks, through) {
                 (Marks::Ids(_), marked) => marked.is_some(),
@@ -1410,6 +1446,7 @@ where
         .route("/api/v1/activity", get(list))
         .route("/api/v1/activity/seen", post(seen))
         .route("/api/v1/activity/{id}", get(one))
+        .layer(middleware::map_response(no_store))
         .with_state(record)
 }
 
@@ -1418,9 +1455,9 @@ fn not_allowed() -> Response {
     error(StatusCode::FORBIDDEN, "not_allowed", None)
 }
 
-/// What happened at home is nobody's cache.
-fn private(response: impl IntoResponse) -> Response {
-    let mut response = response.into_response();
+/// What happened at home is nobody's cache: every answer of these routes,
+/// refusals included.
+async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1484,7 +1521,7 @@ async fn list(
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_activity", None);
     };
     match record.page(&Viewer::of(&identity), audience, &query, Timestamp::now()) {
-        Some(page) => private(Json(page)),
+        Some(page) => Json(page).into_response(),
         None => error(StatusCode::NOT_FOUND, "unknown_item", None),
     }
 }
@@ -1499,7 +1536,7 @@ async fn one(
         return not_allowed();
     };
     match record.item(&id, &Viewer::of(&identity), audience, Timestamp::now()) {
-        Some(item) => private(Json(item)),
+        Some(item) => Json(item).into_response(),
         None => error(StatusCode::NOT_FOUND, "unknown_item", None),
     }
 }

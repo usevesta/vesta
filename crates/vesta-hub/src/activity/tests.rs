@@ -960,3 +960,135 @@ fn leftovers_are_removed_at_start() {
     assert!(other.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The adversarial review of #96.
+
+/// A kept notice older than a day that the panel has not seen is shown
+/// there; the panel's "Seen" covers it (it was shown), so it goes with its
+/// 30 days, not 90.
+#[test]
+fn the_panel_marks_the_old_notices_it_showed() {
+    let now = Timestamp::now();
+    for marks in ["all", "through"] {
+        let record = Record::default();
+        record.notice(
+            notice(PairingAlertKind::InvitationLetIn),
+            ago(now, HOUR * 48),
+        );
+        let shown = page(&record, &Viewer::Panel, Audience::Panel, now);
+        assert_eq!(kinds(&shown), [ActivityKind::Notice]);
+        let id = shown.items[0].id.clone();
+        let marks = match marks {
+            "all" => Marks::All,
+            _ => Marks::Through(&id),
+        };
+        record.seen(&Viewer::Panel, Audience::Panel, marks, now);
+        assert!(
+            page(&record, &Viewer::Panel, Audience::Panel, now)
+                .items
+                .is_empty()
+        );
+        record.prune_now(later(now, Duration::from_secs(29 * 24 * 60 * 60)));
+        assert_eq!(record.len(), 0);
+    }
+}
+
+/// A clock that jumped ahead (years) and was put right holds removal for
+/// a day from then, not until the wrong date; nor does a hold read from
+/// the file.
+#[test]
+fn a_clock_put_right_holds_removal_for_a_day_only() {
+    let record = Record::default();
+    let now = Timestamp::now();
+    let steady = Instant::now();
+    record.look_at_clock(now, steady);
+    record.ring(thing("front_doorbell"), ago(now, HOUR * 24 * 29));
+    let years = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+    record.look_at_clock(later(now, years), steady + Duration::from_secs(15));
+    let right = later(now, Duration::from_secs(30));
+    record.look_at_clock(right, steady + Duration::from_secs(30));
+    record.look_at_clock(later(right, HOUR * 23), steady + HOUR * 23);
+    assert_eq!(record.count_of(ActivityKind::Ring), 1, "held for a day");
+    record.look_at_clock(later(right, HOUR * 49), steady + HOUR * 49);
+    assert_eq!(record.count_of(ActivityKind::Ring), 0);
+
+    let dir = scratch("hold");
+    let path = dir.join(ACTIVITY_FILE);
+    let first = Record::default();
+    first.load(path.clone());
+    first.ring(thing("front_doorbell"), ago(now, HOUR * 24 * 29));
+    first.save_now();
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["hold_until"] = later(now, years).to_string().into();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let again = Record::default();
+    again.load(path);
+    again.prune_now(later(now, HOUR * 49));
+    assert_eq!(again.count_of(ActivityKind::Ring), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Everything" is everything this viewer may see: a member's mark never
+/// passes a notice, so marking everything twice says nothing about one
+/// recorded in between, and the member made an admin finds them unseen.
+#[test]
+fn marking_everything_tells_nothing_of_what_is_hidden() {
+    let record = Record::default();
+    let now = Timestamp::now();
+    let member = phone("m");
+    record.ring(thing("front_doorbell"), now);
+    record.notice(notice(PairingAlertKind::UsedAway), now);
+    let mut updates = record.subscribe();
+    record.seen(&member, Audience::Member, Marks::All, now);
+    assert_eq!(updates.try_recv().ok(), Some(Update::Seen(member.clone())));
+    record.notice(notice(PairingAlertKind::InvitationLetIn), now);
+    assert!(matches!(updates.try_recv(), Ok(Update::Added(_))));
+    record.seen(&member, Audience::Member, Marks::All, now);
+    assert!(
+        updates.try_recv().is_err(),
+        "nothing new for a member to mark"
+    );
+    assert_eq!(page(&record, &member, Audience::Admin, now).unseen, 2);
+}
+
+/// Past [`MAX_ITEMS`], only things give way: the link's notices keep their
+/// own share however many things fill theirs.
+#[test]
+fn the_cap_never_cuts_the_notices() {
+    let record = Record::default();
+    let now = Timestamp::now();
+    for n in 0..LINK_SHARE {
+        let at = later(now, Duration::from_secs(u64::try_from(n).unwrap()));
+        record.notice(notice(PairingAlertKind::InvitationAnswered), at);
+    }
+    let mut n = 0u32;
+    for bell in 0..7 {
+        for _ in 0..THING_SHARE {
+            n += 1;
+            record.ring(thing(&format!("bell_{bell}")), later(now, MINUTE * 2 * n));
+        }
+    }
+    assert_eq!(record.len(), MAX_ITEMS);
+    assert_eq!(record.count_of(ActivityKind::Notice), LINK_SHARE);
+}
+
+/// The move from `notices.json` holds removal by age for a day: a clock
+/// ahead at the first start of this version cannot remove who was let in.
+#[test]
+fn the_move_holds_removal_for_a_day() {
+    let record = Record::default();
+    let now = Timestamp::now();
+    let old = OldNotice {
+        id: "old".to_owned(),
+        at: ago(now, HOUR * 24 * 100),
+        notice: notice(PairingAlertKind::InvitationLetIn),
+        seen_by: Vec::new(),
+    };
+    record.take_notices(vec![old], PathBuf::from("notices.json"), now);
+    assert_eq!(record.count_of(ActivityKind::Notice), 1);
+    record.prune_now(later(now, HOUR * 23));
+    assert_eq!(record.count_of(ActivityKind::Notice), 1);
+    record.prune_now(later(now, HOUR * 25));
+    assert_eq!(record.count_of(ActivityKind::Notice), 0);
+}
