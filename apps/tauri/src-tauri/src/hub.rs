@@ -139,8 +139,16 @@ pub fn home(
     by: StartedBy,
     sealer: Option<Arc<dyn KeySealer>>,
 ) -> anyhow::Result<Arc<InProcessHub>> {
-    HOME.get_or_start(data_dir, by, || start(data_dir, sealer))
+    let home = HOME.get_or_start(data_dir, by, || start(data_dir, sealer))?;
+    // PROOF, NOT FOR MERGING: go2rtc inside the app (proofs/go2rtc-android).
+    #[cfg(all(feature = "go2rtc-spike", target_os = "android"))]
+    go2rtc_spike::start_once(data_dir);
+    Ok(home)
 }
+
+#[cfg(all(feature = "go2rtc-spike", target_os = "android"))]
+#[path = "go2rtc_spike.rs"]
+mod go2rtc_spike;
 
 /// The home running in this process, if one runs.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]

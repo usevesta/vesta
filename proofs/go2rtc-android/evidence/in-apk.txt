@@ -1,0 +1,4 @@
+19:53:19 SPIKE start: pid 4992
+19:53:19 SPIKE the app's libraries are mapped from /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/base.apk: not extracted; /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/lib/arm64 exists: true
+19:53:19 SPIKE native library folder: /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/lib/arm64
+19:53:19 SPIKE failed: libgo2rtc.so is not in the native library folder

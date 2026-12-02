@@ -1,0 +1,315 @@
+12-01 19:41:46.990  3405  3446 I  SPIKE start: pid 3405
+12-01 19:41:46.991  3405  3446 I  SPIKE native library folder: /data/app/~~lJvIUQTvjXFdxWG8uR1F8g==/org.usevesta.app-k5QQyphQm7KfIoMFzb-7Pg==/lib/arm64
+12-01 19:41:46.991  3405  3446 I  SPIKE   libgo2rtc.so 19267744 bytes, mode 755
+12-01 19:41:46.991  3405  3446 I  SPIKE   libvesta_app_lib.so 522670008 bytes, mode 755
+12-01 19:41:46.991  3405  3446 I  SPIKE   libsurface_util_jni.so 4896 bytes, mode 755
+12-01 19:41:46.991  3405  3446 I  SPIKE   libimage_processing_util_jni.so 32544 bytes, mode 755
+12-01 19:41:47.015  3405  3446 I  SPIKE W^X: a copy in the app's folder cannot start: Permission denied (os error 13)
+12-01 19:41:47.063  3405  3446 I  SPIKE from the native library folder: go2rtc version 1.10.0 (e220416) linux/arm64 (exit exit status: 0)
+12-01 19:41:47.102  3405  3446 I  SPIKE go2rtc started: pid 3532
+12-01 19:41:47.143  3405  3446 I  GO2RTC 18:41:47.143 INF go2rtc platform=linux/arm64 revision=e220416 version=1.10.0
+12-01 19:41:47.144  3405  3446 I  GO2RTC 18:41:47.143 INF config path=/data/data/org.usevesta.app/no_backup/go2rtc/go2rtc.json
+12-01 19:41:47.144  3405  3446 I  GO2RTC 18:41:47.144 INF [webrtc] listen tcp addr=10.0.2.16:8555
+12-01 19:41:47.144  3405  3446 I  GO2RTC 18:41:47.144 INF [webrtc] listen udp addr=10.0.2.16:8555
+12-01 19:41:47.145  3405  3446 I  GO2RTC 18:41:47.145 INF [api] listen addr=g.sock
+12-01 19:41:47.211  3405  3446 I  SPIKE folder /data/user/0/org.usevesta.app/no_backup/go2rtc mode 700; socket mode 700; config mode 600
+12-01 19:41:47.211  3405  3446 I  SPIKE the camera's password in the configuration file: false
+12-01 19:41:47.213  3405  3446 I  SPIKE check no password: /api -> 401
+12-01 19:41:47.214  3405  3446 I  SPIKE check with password: /api -> 200 (182 bytes)
+12-01 19:41:47.214  3405  3446 I  SPIKE check with password: /api/webrtc?src=cam -> 405 (1 bytes)
+12-01 19:41:47.215  3405  3446 I  GO2RTC 18:41:47.214 ERR github.com/AlexxIT/go2rtc/internal/api/ws/ws.go:106 > host=x origin= error="websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header"
+12-01 19:41:47.215  3405  3446 I  SPIKE check with password: /api/ws?src=cam -> 400 (12 bytes)
+12-01 19:41:47.412  3405  3446 I  SPIKE check with password: /api/frame.mp4?src=cam -> 200 (85258 bytes, an MP4)
+12-01 19:41:47.412  3405  3446 I  SPIKE check with password: /api/config -> 404 (19 bytes)
+12-01 19:41:47.412  3405  3446 I  SPIKE check with password: /api/exit -> 404 (19 bytes)
+12-01 19:41:47.413  3405  3446 I  SPIKE check with password: /api/streams -> 404 (19 bytes)
+12-01 19:41:47.413  3405  3446 I  SPIKE check with password: /api/stream.mp4?src=cam -> 404 (19 bytes)
+12-01 19:41:47.413  3405  3446 I  SPIKE check with password: /api/frame.jpeg?src=cam -> 404 (19 bytes)
+12-01 19:41:47.413  3405  3446 I  SPIKE check with password: /api/restart -> 404 (19 bytes)
+12-01 19:41:47.414  3405  3446 I  SPIKE check with password: /onvif/device_service -> 404 (19 bytes)
+12-01 19:41:47.414  3405  3446 I  SPIKE memory (idle, no viewer): go2rtc VmRSS 17536 kB VmHWM 17536 kB Pss 17872 kB threads 8; the app's process VmRSS 245872 kB
+12-01 19:41:47.485  3405  3446 I  SPIKE viewer: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D4028\""}
+12-01 19:41:57.415  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21192 kB VmHWM 21376 kB Pss 21496 kB threads 10; the app's process VmRSS 306492 kB
+12-01 19:41:58.579  3405  3446 I  SPIKE viewer: 2312 kbit/s over the last 11 s, 3 MB and 123 messages since it began 11 s ago
+12-01 19:42:07.416  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21532 kB VmHWM 21532 kB Pss 21736 kB threads 10; the app's process VmRSS 306836 kB
+12-01 19:42:08.639  3405  3446 I  SPIKE viewer: 3426 kbit/s over the last 10 s, 7 MB and 297 messages since it began 21 s ago
+12-01 19:42:17.416  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21116 kB VmHWM 21532 kB Pss 21548 kB threads 10; the app's process VmRSS 303512 kB
+12-01 19:42:18.647  3405  3446 I  SPIKE viewer: 3022 kbit/s over the last 10 s, 11 MB and 447 messages since it began 31 s ago
+12-01 19:42:27.422  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21476 kB VmHWM 22004 kB Pss 21596 kB threads 10; the app's process VmRSS 304240 kB
+12-01 19:42:28.705  3405  3446 I  SPIKE viewer: 3031 kbit/s over the last 10 s, 15 MB and 598 messages since it began 41 s ago
+12-01 19:42:37.425  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21760 kB VmHWM 22004 kB Pss 21724 kB threads 10; the app's process VmRSS 304068 kB
+12-01 19:42:38.708  3405  3446 I  SPIKE viewer: 3012 kbit/s over the last 10 s, 18 MB and 748 messages since it began 51 s ago
+12-01 19:42:47.431  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21476 kB VmHWM 22004 kB Pss 21712 kB threads 10; the app's process VmRSS 305068 kB
+12-01 19:42:48.716  3405  3446 I  SPIKE viewer: 3008 kbit/s over the last 10 s, 22 MB and 898 messages since it began 61 s ago
+12-01 19:42:57.438  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21428 kB VmHWM 22004 kB Pss 21468 kB threads 10; the app's process VmRSS 304232 kB
+12-01 19:42:58.718  3405  3446 I  SPIKE viewer: 3023 kbit/s over the last 10 s, 26 MB and 1048 messages since it began 71 s ago
+12-01 19:43:07.443  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21316 kB VmHWM 22004 kB Pss 21464 kB threads 10; the app's process VmRSS 304080 kB
+12-01 19:43:08.780  3405  3446 I  SPIKE viewer: 3013 kbit/s over the last 10 s, 30 MB and 1199 messages since it began 81 s ago
+12-01 19:43:17.447  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21468 kB VmHWM 22004 kB Pss 21564 kB threads 10; the app's process VmRSS 304080 kB
+12-01 19:43:18.781  3405  3446 I  SPIKE viewer: 3018 kbit/s over the last 10 s, 33 MB and 1349 messages since it began 91 s ago
+12-01 19:43:27.448  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21360 kB VmHWM 22004 kB Pss 21760 kB threads 10; the app's process VmRSS 304080 kB
+12-01 19:43:28.850  3405  3446 I  SPIKE viewer: 3015 kbit/s over the last 10 s, 37 MB and 1500 messages since it began 101 s ago
+12-01 19:43:37.451  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21540 kB VmHWM 22004 kB Pss 21632 kB threads 10; the app's process VmRSS 303936 kB
+12-01 19:43:38.915  3405  3446 I  SPIKE viewer: 3013 kbit/s over the last 10 s, 41 MB and 1651 messages since it began 111 s ago
+12-01 19:43:47.452  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21708 kB VmHWM 22032 kB Pss 21692 kB threads 10; the app's process VmRSS 303936 kB
+12-01 19:43:48.986  3405  3446 I  SPIKE viewer: 3087 kbit/s over the last 10 s, 45 MB and 1802 messages since it began 122 s ago
+12-01 19:43:57.453  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21552 kB VmHWM 22032 kB Pss 21856 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:43:59.039  3405  3446 I  SPIKE viewer: 3007 kbit/s over the last 10 s, 49 MB and 1953 messages since it began 132 s ago
+12-01 19:44:07.455  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21616 kB VmHWM 22032 kB Pss 21972 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:44:09.040  3405  3446 I  SPIKE viewer: 3011 kbit/s over the last 10 s, 53 MB and 2103 messages since it began 142 s ago
+12-01 19:44:17.459  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21248 kB VmHWM 22032 kB Pss 21408 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:44:19.044  3405  3446 I  SPIKE viewer: 3017 kbit/s over the last 10 s, 56 MB and 2253 messages since it began 152 s ago
+12-01 19:44:27.461  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21528 kB VmHWM 22032 kB Pss 21680 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:44:29.109  3405  3446 I  SPIKE viewer: 2999 kbit/s over the last 10 s, 60 MB and 2404 messages since it began 162 s ago
+12-01 19:44:37.462  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21936 kB VmHWM 22192 kB Pss 22268 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:44:39.183  3405  3446 I  SPIKE viewer: 3006 kbit/s over the last 10 s, 64 MB and 2555 messages since it began 172 s ago
+12-01 19:44:47.463  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21640 kB VmHWM 22220 kB Pss 21640 kB threads 10; the app's process VmRSS 304448 kB
+12-01 19:44:49.245  3405  3446 I  SPIKE viewer: 3014 kbit/s over the last 10 s, 68 MB and 2706 messages since it began 182 s ago
+12-01 19:44:57.471  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21272 kB VmHWM 22220 kB Pss 21268 kB threads 10; the app's process VmRSS 304448 kB
+12-01 19:44:59.245  3405  3446 I  SPIKE viewer: 3015 kbit/s over the last 10 s, 71 MB and 2856 messages since it began 192 s ago
+12-01 19:45:07.476  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21584 kB VmHWM 22220 kB Pss 21564 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:09.252  3405  3446 I  SPIKE viewer: 3013 kbit/s over the last 10 s, 75 MB and 3006 messages since it began 202 s ago
+12-01 19:45:17.478  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21664 kB VmHWM 22220 kB Pss 21728 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:19.309  3405  3446 I  SPIKE viewer: 3014 kbit/s over the last 10 s, 79 MB and 3157 messages since it began 212 s ago
+12-01 19:45:27.481  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21552 kB VmHWM 22220 kB Pss 21696 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:29.316  3405  3446 I  SPIKE viewer: 3016 kbit/s over the last 10 s, 83 MB and 3307 messages since it began 222 s ago
+12-01 19:45:37.482  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21748 kB VmHWM 22220 kB Pss 21672 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:39.380  3405  3446 I  SPIKE viewer: 3009 kbit/s over the last 10 s, 87 MB and 3458 messages since it began 232 s ago
+12-01 19:45:47.484  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21732 kB VmHWM 22220 kB Pss 21820 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:49.382  3405  3446 I  SPIKE viewer: 3013 kbit/s over the last 10 s, 90 MB and 3608 messages since it began 242 s ago
+12-01 19:45:57.486  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21504 kB VmHWM 22220 kB Pss 21444 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:45:59.438  3405  3446 I  SPIKE viewer: 3009 kbit/s over the last 10 s, 94 MB and 3759 messages since it began 252 s ago
+12-01 19:46:07.487  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21780 kB VmHWM 22220 kB Pss 21792 kB threads 10; the app's process VmRSS 304320 kB
+12-01 19:46:09.441  3405  3446 I  SPIKE viewer: 3016 kbit/s over the last 10 s, 98 MB and 3909 messages since it began 262 s ago
+12-01 19:46:17.491  3405  3446 I  SPIKE memory (running): go2rtc VmRSS 21464 kB VmHWM 22220 kB Pss 21732 kB threads 10; the app's process VmRSS 304448 kB
+12-01 19:46:19.441  3405  3446 I  SPIKE viewer: 3020 kbit/s over the last 10 s, 102 MB and 4059 messages since it began 272 s ago
+12-01 19:46:23.613   575   631 I ActivityManager: Process PhantomProcessRecord {cd276e8 3532:3405:libgo2rtc.so/u0a208} died
+12-01 19:46:24.241  4504  4523 I  SPIKE start: pid 4504
+12-01 19:46:24.247  4504  4523 I  SPIKE native library folder: /data/app/~~YtIbnkJVfHV93msuHMbkJQ==/org.usevesta.app-8n0Xc3-iQfDzvOL0AVXrdA==/lib/arm64
+12-01 19:46:24.247  4504  4523 I  SPIKE   libgo2rtc.so 19267744 bytes, mode 755
+12-01 19:46:24.247  4504  4523 I  SPIKE   libvesta_app_lib.so 522670008 bytes, mode 755
+12-01 19:46:24.247  4504  4523 I  SPIKE   libsurface_util_jni.so 4896 bytes, mode 755
+12-01 19:46:24.247  4504  4523 I  SPIKE   libimage_processing_util_jni.so 32544 bytes, mode 755
+12-01 19:46:24.270  4504  4523 I  SPIKE W^X: a copy in the app's folder cannot start: Permission denied (os error 13)
+12-01 19:46:24.301  4504  4523 I  SPIKE from the native library folder: go2rtc version 1.10.0 (e220416) linux/arm64 (exit exit status: 0)
+12-01 19:46:24.329  4504  4523 I  SPIKE go2rtc started: pid 4550
+12-01 19:46:24.333  4504  4523 I  GO2RTC 18:46:24.333 INF go2rtc platform=linux/arm64 revision=e220416 version=1.10.0
+12-01 19:46:24.333  4504  4523 I  GO2RTC 18:46:24.333 INF config path=/data/data/org.usevesta.app/no_backup/go2rtc/go2rtc.json
+12-01 19:46:24.334  4504  4523 I  GO2RTC 18:46:24.334 INF [api] listen addr=g.sock
+12-01 19:46:24.335  4504  4523 I  GO2RTC 18:46:24.334 INF [webrtc] listen tcp addr=10.0.2.16:8555
+12-01 19:46:24.335  4504  4523 I  GO2RTC 18:46:24.334 INF [webrtc] listen udp addr=10.0.2.16:8555
+12-01 19:46:24.430  4504  4523 I  SPIKE folder /data/user/0/org.usevesta.app/no_backup/go2rtc mode 700; socket mode 700; config mode 600
+12-01 19:46:24.430  4504  4523 I  SPIKE the camera's password in the configuration file: false
+12-01 19:46:24.431  4504  4523 I  SPIKE check no password: /api -> 401
+12-01 19:46:24.432  4504  4523 I  SPIKE check with password: /api -> 200 (182 bytes)
+12-01 19:46:24.433  4504  4523 I  SPIKE check with password: /api/webrtc?src=cam -> 405 (1 bytes)
+12-01 19:46:24.434  4504  4523 I  GO2RTC 18:46:24.434 ERR github.com/AlexxIT/go2rtc/internal/api/ws/ws.go:106 > host=x origin= error="websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header"
+12-01 19:46:24.435  4504  4523 I  SPIKE check with password: /api/ws?src=cam -> 400 (12 bytes)
+12-01 19:46:24.522  4504  4523 I  SPIKE check with password: /api/frame.mp4?src=cam -> 200 (120097 bytes, an MP4)
+12-01 19:46:24.525  4504  4523 I  SPIKE check with password: /api/config -> 404 (19 bytes)
+12-01 19:46:24.525  4504  4523 I  SPIKE check with password: /api/exit -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE check with password: /api/streams -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE check with password: /api/stream.mp4?src=cam -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE check with password: /api/frame.jpeg?src=cam -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE check with password: /api/restart -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE check with password: /onvif/device_service -> 404 (19 bytes)
+12-01 19:46:24.526  4504  4523 I  SPIKE memory (idle, no viewer): go2rtc VmRSS 17792 kB VmHWM 17792 kB Pss 18200 kB threads 9; the app's process VmRSS 184084 kB
+12-01 19:46:24.585  4504  4523 I  SPIKE viewer: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D4028\""}
+12-01 19:46:25.179  4504  4523 I  GO2RTC exit with signal: terminated
+12-01 19:46:25.180  4504  4523 I WARN SPIKE viewer: failed to fill whole buffer
+12-01 19:46:28.186  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:46:31.188  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:46:34.193  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:46:34.527  4504  4523 I WARN SPIKE go2rtc exited after 10 s: exit status: 0; restarting it (restart 1)
+12-01 19:46:36.536  4504  4523 I  SPIKE go2rtc started: pid 4607
+12-01 19:46:36.540  4504  4523 I  GO2RTC 18:46:36.539 INF go2rtc platform=linux/arm64 revision=e220416 version=1.10.0
+12-01 19:46:36.540  4504  4523 I  GO2RTC 18:46:36.539 INF config path=/data/data/org.usevesta.app/no_backup/go2rtc/go2rtc.json
+12-01 19:46:36.541  4504  4523 I  GO2RTC 18:46:36.540 INF [api] listen addr=g.sock
+12-01 19:46:36.541  4504  4523 I  GO2RTC 18:46:36.540 INF [webrtc] listen tcp addr=10.0.2.16:8555
+12-01 19:46:36.541  4504  4523 I  GO2RTC 18:46:36.540 INF [webrtc] listen udp addr=10.0.2.16:8555
+12-01 19:46:37.702  4504  4523 I  SPIKE viewer: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D4028\""}
+12-01 19:46:46.641  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21424 kB VmHWM 21424 kB Pss 21548 kB threads 9; the app's process VmRSS 181508 kB
+12-01 19:46:47.220  4504  4523 I  SPIKE viewer: 2685 kbit/s over the last 10 s, 3 MB and 129 messages since it began 10 s ago
+12-01 19:46:56.647  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21392 kB VmHWM 21580 kB Pss 21484 kB threads 9; the app's process VmRSS 181636 kB
+12-01 19:46:56.647  4504  4523 I  SPIKE starting 40 extra child processes (/system/bin/sleep)
+12-01 19:46:57.017  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:46:57.222  4504  4523 I  SPIKE viewer: 3022 kbit/s over the last 10 s, 7 MB and 279 messages since it began 20 s ago
+12-01 19:47:07.024  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21480 kB VmHWM 21736 kB Pss 21584 kB threads 9; the app's process VmRSS 181156 kB
+12-01 19:47:07.024  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:07.234  4504  4523 I  SPIKE viewer: 3004 kbit/s over the last 10 s, 10 MB and 429 messages since it began 30 s ago
+12-01 19:47:17.029  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21900 kB VmHWM 21900 kB Pss 21828 kB threads 9; the app's process VmRSS 180976 kB
+12-01 19:47:17.029  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:17.295  4504  4523 I  SPIKE viewer: 3024 kbit/s over the last 10 s, 14 MB and 580 messages since it began 40 s ago
+12-01 19:47:27.030  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21720 kB VmHWM 21900 kB Pss 21792 kB threads 9; the app's process VmRSS 180976 kB
+12-01 19:47:27.030  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:27.296  4504  4523 I  SPIKE viewer: 3012 kbit/s over the last 10 s, 18 MB and 730 messages since it began 50 s ago
+12-01 19:47:37.032  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21380 kB VmHWM 21900 kB Pss 21628 kB threads 9; the app's process VmRSS 180848 kB
+12-01 19:47:37.032  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:37.298  4504  4523 I  SPIKE viewer: 3010 kbit/s over the last 10 s, 22 MB and 880 messages since it began 60 s ago
+12-01 19:47:47.033  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21600 kB VmHWM 21900 kB Pss 21880 kB threads 9; the app's process VmRSS 180848 kB
+12-01 19:47:47.033  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:47.361  4504  4523 I  SPIKE viewer: 3018 kbit/s over the last 10 s, 26 MB and 1031 messages since it began 70 s ago
+12-01 19:47:57.035  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21484 kB VmHWM 22036 kB Pss 21656 kB threads 9; the app's process VmRSS 180848 kB
+12-01 19:47:57.036  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:47:57.365  4504  4523 I  SPIKE viewer: 3012 kbit/s over the last 10 s, 29 MB and 1181 messages since it began 80 s ago
+12-01 19:48:07.036  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21320 kB VmHWM 22036 kB Pss 21580 kB threads 9; the app's process VmRSS 180848 kB
+12-01 19:48:07.036  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:07.430  4504  4523 I  SPIKE viewer: 3009 kbit/s over the last 10 s, 33 MB and 1332 messages since it began 90 s ago
+12-01 19:48:17.044  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21232 kB VmHWM 22036 kB Pss 21364 kB threads 9; the app's process VmRSS 181104 kB
+12-01 19:48:17.044  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:17.430  4504  4523 I  SPIKE viewer: 3015 kbit/s over the last 10 s, 37 MB and 1482 messages since it began 100 s ago
+12-01 19:48:27.047  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21440 kB VmHWM 22036 kB Pss 21552 kB threads 10; the app's process VmRSS 181104 kB
+12-01 19:48:27.047  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:27.493  4504  4523 I  SPIKE viewer: 3023 kbit/s over the last 10 s, 41 MB and 1633 messages since it began 110 s ago
+12-01 19:48:37.052  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21724 kB VmHWM 22036 kB Pss 22016 kB threads 10; the app's process VmRSS 181104 kB
+12-01 19:48:37.052  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:37.501  4504  4523 I  SPIKE viewer: 3003 kbit/s over the last 10 s, 44 MB and 1783 messages since it began 120 s ago
+12-01 19:48:47.052  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21500 kB VmHWM 22036 kB Pss 21756 kB threads 10; the app's process VmRSS 181208 kB
+12-01 19:48:47.052  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:47.565  4504  4523 I  SPIKE viewer: 3012 kbit/s over the last 10 s, 48 MB and 1934 messages since it began 130 s ago
+12-01 19:48:57.053  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21560 kB VmHWM 22036 kB Pss 21716 kB threads 10; the app's process VmRSS 181076 kB
+12-01 19:48:57.053  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:48:57.628  4504  4523 I  SPIKE viewer: 3016 kbit/s over the last 10 s, 52 MB and 2085 messages since it began 140 s ago
+12-01 19:49:07.054  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 20804 kB VmHWM 22036 kB Pss 21176 kB threads 10; the app's process VmRSS 181076 kB
+12-01 19:49:07.054  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:07.630  4504  4523 I  SPIKE viewer: 3017 kbit/s over the last 10 s, 56 MB and 2235 messages since it began 150 s ago
+12-01 19:49:17.055  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21864 kB VmHWM 22036 kB Pss 21960 kB threads 10; the app's process VmRSS 181076 kB
+12-01 19:49:17.055  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:17.690  4504  4523 I  SPIKE viewer: 3015 kbit/s over the last 10 s, 60 MB and 2386 messages since it began 160 s ago
+12-01 19:49:27.057  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21584 kB VmHWM 22036 kB Pss 21968 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:49:27.057  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:27.698  4504  4523 I  SPIKE viewer: 3017 kbit/s over the last 10 s, 63 MB and 2536 messages since it began 170 s ago
+12-01 19:49:37.059  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21336 kB VmHWM 22036 kB Pss 21652 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:49:37.059  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:37.699  4504  4523 I  SPIKE viewer: 3019 kbit/s over the last 10 s, 67 MB and 2686 messages since it began 180 s ago
+12-01 19:49:47.060  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21848 kB VmHWM 22036 kB Pss 22124 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:49:47.060  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:47.766  4504  4523 I  SPIKE viewer: 3003 kbit/s over the last 10 s, 71 MB and 2837 messages since it began 191 s ago
+12-01 19:49:57.062  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21472 kB VmHWM 22036 kB Pss 21696 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:49:57.062  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:49:57.769  4504  4523 I  SPIKE viewer: 3014 kbit/s over the last 10 s, 75 MB and 2987 messages since it began 201 s ago
+12-01 19:50:07.063  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21628 kB VmHWM 22036 kB Pss 21760 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:50:07.063  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:07.831  4504  4523 I  SPIKE viewer: 3018 kbit/s over the last 10 s, 78 MB and 3138 messages since it began 211 s ago
+12-01 19:50:17.064  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21828 kB VmHWM 22036 kB Pss 22128 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:50:17.064  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:17.898  4504  4523 I  SPIKE viewer: 3019 kbit/s over the last 10 s, 82 MB and 3289 messages since it began 221 s ago
+12-01 19:50:27.065  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21400 kB VmHWM 22212 kB Pss 21624 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:50:27.065  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:27.899  4504  4523 I  SPIKE viewer: 3012 kbit/s over the last 10 s, 86 MB and 3439 messages since it began 231 s ago
+12-01 19:50:37.066  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21324 kB VmHWM 22212 kB Pss 21584 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:50:37.066  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:37.962  4504  4523 I  SPIKE viewer: 3016 kbit/s over the last 10 s, 90 MB and 3590 messages since it began 241 s ago
+12-01 19:50:47.067  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21552 kB VmHWM 22212 kB Pss 21752 kB threads 10; the app's process VmRSS 181204 kB
+12-01 19:50:47.067  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:47.964  4504  4523 I  SPIKE viewer: 3013 kbit/s over the last 10 s, 94 MB and 3740 messages since it began 251 s ago
+12-01 19:50:57.068  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21464 kB VmHWM 22212 kB Pss 21748 kB threads 10; the app's process VmRSS 181072 kB
+12-01 19:50:57.068  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:50:58.040  4504  4523 I  SPIKE viewer: 3008 kbit/s over the last 10 s, 97 MB and 3891 messages since it began 261 s ago
+12-01 19:51:07.069  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21532 kB VmHWM 22212 kB Pss 21724 kB threads 10; the app's process VmRSS 181072 kB
+12-01 19:51:07.069  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:51:08.090  4504  4523 I  SPIKE viewer: 3024 kbit/s over the last 10 s, 101 MB and 4042 messages since it began 271 s ago
+12-01 19:51:17.072  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21304 kB VmHWM 22212 kB Pss 21512 kB threads 10; the app's process VmRSS 181200 kB
+12-01 19:51:17.072  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:51:18.155  4504  4523 I  SPIKE viewer: 3016 kbit/s over the last 10 s, 105 MB and 4193 messages since it began 281 s ago
+12-01 19:51:27.074  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21628 kB VmHWM 22212 kB Pss 21920 kB threads 10; the app's process VmRSS 181200 kB
+12-01 19:51:27.074  4504  4523 I  SPIKE phantoms: 40 of 40 extra children alive; go2rtc pid 4607 alive: true
+12-01 19:51:28.159  4504  4523 I  SPIKE viewer: 3005 kbit/s over the last 10 s, 109 MB and 4343 messages since it began 291 s ago
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {e12d649 4607:4504:libgo2rtc.so/u0a208}: Trimming phantom processes
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {c5ab4e 4634:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {aafe46f 4635:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {158457c 4636:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {1a98e05 4637:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.718   575   629 I ActivityManager: Killing PhantomProcessRecord {b552e5a 4638:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.719   575   629 I ActivityManager: Killing PhantomProcessRecord {b00588b 4639:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.719   575   629 I ActivityManager: Killing PhantomProcessRecord {a23d68 4640:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.720   575   629 I ActivityManager: Killing PhantomProcessRecord {a3a0581 4641:4504:sleep/u0a208}: Trimming phantom processes
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {c5ab4e 4634:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {1a98e05 4637:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {158457c 4636:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {aafe46f 4635:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {b00588b 4639:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {b552e5a 4638:4504:sleep/u0a208} died
+12-01 19:51:28.720   575   631 I ActivityManager: Process PhantomProcessRecord {a23d68 4640:4504:sleep/u0a208} died
+12-01 19:51:28.721  4504  4523 I WARN SPIKE viewer: failed to fill whole buffer
+12-01 19:51:28.722   575   631 I ActivityManager: Process PhantomProcessRecord {e12d649 4607:4504:libgo2rtc.so/u0a208} died
+12-01 19:51:28.722   575   631 I ActivityManager: Process PhantomProcessRecord {a3a0581 4641:4504:sleep/u0a208} died
+12-01 19:51:31.725  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:51:34.726  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:51:37.075  4504  4523 I WARN SPIKE go2rtc exited after 312 s: signal: 9 (SIGKILL); restarting it (restart 2)
+12-01 19:51:37.727  4504  4523 I WARN SPIKE viewer: Connection refused (os error 111)
+12-01 19:51:39.086  4504  4523 I  SPIKE go2rtc started: pid 4909
+12-01 19:51:39.089  4504  4523 I  GO2RTC 18:51:39.088 INF go2rtc platform=linux/arm64 revision=e220416 version=1.10.0
+12-01 19:51:39.089  4504  4523 I  GO2RTC 18:51:39.089 INF config path=/data/data/org.usevesta.app/no_backup/go2rtc/go2rtc.json
+12-01 19:51:39.089  4504  4523 I  GO2RTC 18:51:39.089 INF [api] listen addr=g.sock
+12-01 19:51:39.090  4504  4523 I  GO2RTC 18:51:39.089 INF [webrtc] listen tcp addr=10.0.2.16:8555
+12-01 19:51:39.090  4504  4523 I  GO2RTC 18:51:39.089 INF [webrtc] listen udp addr=10.0.2.16:8555
+12-01 19:51:39.187  4504  4523 I  SPIKE phantoms: 32 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:51:41.233  4504  4523 I  SPIKE viewer: {"type":"mse","value":"video/mp4; codecs=\"avc1.4D4028\""}
+12-01 19:51:49.191  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 20712 kB VmHWM 21148 kB Pss 20988 kB threads 9; the app's process VmRSS 181196 kB
+12-01 19:51:49.191  4504  4523 I  SPIKE phantoms: 32 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:51:50.763  4504  4523 I  SPIKE viewer: 2682 kbit/s over the last 10 s, 3 MB and 129 messages since it began 10 s ago
+12-01 19:51:59.194  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21436 kB VmHWM 21608 kB Pss 21608 kB threads 9; the app's process VmRSS 181184 kB
+12-01 19:51:59.194  4504  4523 I  SPIKE phantoms: 32 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:00.764  4504  4523 I  SPIKE viewer: 3018 kbit/s over the last 10 s, 7 MB and 279 messages since it began 20 s ago
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {c0078bd 4642:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {2b2eb2 4643:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {ff605ac 4650:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {4d5180 4645:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {8c0e3b9 4646:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {108c75f 4649:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {a494e03 4644:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {11c7a7b 4653:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {e05e20a 4652:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {99983fe 4648:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {7260b2d 4659:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {830275 4651:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {2ee4357 4657:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {75c31dc 4666:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {c93d098 4654:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {8852d29 4663:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {1a9bdf3 4661:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {59a72e5 4667:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {a181ab0 4662:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {4415e44 4658:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {b2ce8ae 4664:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {20e50f1 4655:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {468a862 4660:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {c045861 4671:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {82814d6 4656:4504:sleep/u0a208} died
+12-01 19:52:02.169   575   631 I ActivityManager: Process PhantomProcessRecord {598464f 4665:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {ccd5f86 4672:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {3688fc8 4670:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {83cf86b 4669:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {3e2e1ba 4668:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {e5ae074 4674:4504:sleep/u0a208} died
+12-01 19:52:02.170   575   631 I ActivityManager: Process PhantomProcessRecord {e30b047 4673:4504:sleep/u0a208} died
+12-01 19:52:09.197  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21528 kB VmHWM 21692 kB Pss 21520 kB threads 9; the app's process VmRSS 181184 kB
+12-01 19:52:09.198  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:10.766  4504  4523 I  SPIKE viewer: 3011 kbit/s over the last 10 s, 10 MB and 429 messages since it began 30 s ago
+12-01 19:52:19.201  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21144 kB VmHWM 21692 kB Pss 21416 kB threads 9; the app's process VmRSS 181312 kB
+12-01 19:52:19.201  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:20.830  4504  4523 I  SPIKE viewer: 3022 kbit/s over the last 10 s, 14 MB and 580 messages since it began 40 s ago
+12-01 19:52:29.203  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21388 kB VmHWM 21692 kB Pss 21556 kB threads 9; the app's process VmRSS 181312 kB
+12-01 19:52:29.203  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:30.899  4504  4523 I  SPIKE viewer: 3011 kbit/s over the last 10 s, 18 MB and 731 messages since it began 50 s ago
+12-01 19:52:39.205  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21292 kB VmHWM 21692 kB Pss 21624 kB threads 9; the app's process VmRSS 181440 kB
+12-01 19:52:39.205  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:40.963  4504  4523 I  SPIKE viewer: 3011 kbit/s over the last 10 s, 22 MB and 882 messages since it began 60 s ago
+12-01 19:52:49.210  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21532 kB VmHWM 21692 kB Pss 21840 kB threads 9; the app's process VmRSS 181300 kB
+12-01 19:52:49.210  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:52:50.964  4504  4523 I  SPIKE viewer: 3010 kbit/s over the last 10 s, 26 MB and 1032 messages since it began 70 s ago
+12-01 19:52:59.211  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21488 kB VmHWM 21692 kB Pss 21624 kB threads 10; the app's process VmRSS 181300 kB
+12-01 19:52:59.211  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:53:01.033  4504  4523 I  SPIKE viewer: 3010 kbit/s over the last 10 s, 29 MB and 1183 messages since it began 80 s ago
+12-01 19:53:09.213  4504  4523 I  SPIKE memory (running): go2rtc VmRSS 21512 kB VmHWM 21692 kB Pss 21828 kB threads 10; the app's process VmRSS 181300 kB
+12-01 19:53:09.213  4504  4523 I  SPIKE phantoms: 0 of 40 extra children alive; go2rtc pid 4909 alive: true
+12-01 19:53:11.033  4504  4523 I  SPIKE viewer: 3018 kbit/s over the last 10 s, 33 MB and 1333 messages since it began 90 s ago
+12-01 19:53:19.381  4992  5028 I  SPIKE start: pid 4992
+12-01 19:53:19.392  4992  5028 I  SPIKE the app's libraries are mapped from /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/base.apk: not extracted; /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/lib/arm64 exists: true
+12-01 19:53:19.392  4992  5028 I  SPIKE native library folder: /data/app/~~5Jsz4DI2kgg0fGjElhkVLA==/org.usevesta.app-gYN_xhadsCH6YvaVt8aNXA==/lib/arm64
+12-01 19:53:19.393  4992  5028 I ERROR SPIKE failed: libgo2rtc.so is not in the native library folder
+12-01 19:46:36.536  4607  4607 W libgo2rtc.so: type=1400 audit(0.0:181): avc:  denied  { ioctl } for  path="pipe:[31011]" dev="pipefs" ino=31011 ioctlcmd=0x5413 scontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tcontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tclass=fifo_file permissive=0 app=org.usevesta.app
+12-01 19:46:36.536  4607  4607 W libgo2rtc.so: type=1400 audit(0.0:182): avc:  denied  { read } for  name="somaxconn" dev="proc" ino=28320 scontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tcontext=u:object_r:proc_net:s0 tclass=file permissive=0 app=org.usevesta.app
+12-01 19:51:39.084  4909  4909 W libgo2rtc.so: type=1400 audit(0.0:185): avc:  denied  { ioctl } for  path="pipe:[35853]" dev="pipefs" ino=35853 ioctlcmd=0x5413 scontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tcontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tclass=fifo_file permissive=0 app=org.usevesta.app
+12-01 19:51:39.084  4909  4909 W libgo2rtc.so: type=1400 audit(0.0:186): avc:  denied  { read } for  name="somaxconn" dev="proc" ino=28320 scontext=u:r:untrusted_app:s0:c208,c256,c512,c768 tcontext=u:object_r:proc_net:s0 tclass=file permissive=0 app=org.usevesta.app

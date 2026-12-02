@@ -57,6 +57,13 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // PROOF, NOT FOR MERGING (proofs/go2rtc-android): extract native
+    // libraries at install, so that libgo2rtc.so is a file in
+    // nativeLibraryDir that can be started. VESTA_LEGACY_PACKAGING=false
+    // builds the default (libraries left inside the APK) for comparison.
+    packaging {
+        jniLibs.useLegacyPackaging = System.getenv("VESTA_LEGACY_PACKAGING") != "false"
+    }
 }
 
 kotlin {
