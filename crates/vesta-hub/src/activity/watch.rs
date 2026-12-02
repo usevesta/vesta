@@ -11,6 +11,17 @@
 //!   [`LONG`] straight makes the item worth knowing. A thing that has
 //!   never answered is kept [`START_GRACE`] after the watcher first heard
 //!   of it (at start, or when it was added).
+//! - **What a thing says about itself** ([`States`]): a battery turning
+//!   low, a lock jammed, a robot or a charger in error (each until it no
+//!   longer is; again within [`BATTERY_AGAIN`] or [`NEEDS_AGAIN`] counts on
+//!   the same item), the car finished charging (`charging` then
+//!   `connected`, once per plug-in), the robot back on its base after
+//!   cleaning. Read from the bus, and from the snapshot at start and after
+//!   falling behind.
+//! - **VESTA not running** ([`Alive`]): a heartbeat file beside the
+//!   record's, written every minute. At start, a gap of
+//!   [`NOT_RUNNING_AFTER`] or more is kept, unless the clock is behind the
+//!   heartbeat (then it is only logged: the clock is not sure).
 //! - **Falling behind the bus** is said ([`Record::missed`]); the things'
 //!   states are then read again from the snapshot.
 //! - **The clock**: every [`TICK`] the record looks at it
@@ -20,14 +31,19 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch as tokio_watch;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use vesta_core::{
-    ActivityThing, BusEvent, BusRecv, DeviceId, EndpointId, EndpointType, EventKind,
-    MAX_DEVICE_NAME_CHARS, Target, Timestamp, clean_name,
+    ActivityKind, ActivityNeed, ActivityThing, BusEvent, BusRecv, CapabilityState, Device,
+    DeviceId, EndpointId, EndpointType, EvChargerStatus, EventKind, LockStatus,
+    MAX_DEVICE_NAME_CHARS, RobotVacuumStatus, Target, Timestamp, clean_name,
 };
 
 use super::Record;
+use crate::dashboard::write_private;
 use crate::runtime::Runtime;
 
 /// How often the watcher looks at the clock and at things not answering.
@@ -43,6 +59,14 @@ pub(super) const AGAIN_WITHIN: Duration = Duration::from_secs(60 * 60);
 pub(super) const START_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Not answering this long straight is worth knowing.
 pub(super) const LONG: Duration = Duration::from_secs(30 * 60);
+/// A battery low again within this of recovering counts on the same item.
+pub(super) const BATTERY_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+/// A thing that needs help again within this of recovering: the same item.
+pub(super) const NEEDS_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// The heartbeat is written every this many ticks (a minute).
+const ALIVE_EVERY_TICKS: u32 = 4;
+/// Not running this long is kept.
+pub(super) const NOT_RUNNING_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Runs until `stop`: one of the Hub's tasks.
 pub(crate) async fn watch(
@@ -52,6 +76,10 @@ pub(crate) async fn watch(
 ) {
     // Listen before looking, so nothing falls in between.
     let mut bus = runtime.subscribe_bus();
+    let mut alive = record.alive_path().map(Alive::new);
+    if let Some(alive) = &alive {
+        alive.check(&record, Timestamp::now());
+    }
     let mut things = Things::default();
     things.look(
         &watched(&runtime),
@@ -60,6 +88,14 @@ pub(crate) async fn watch(
         Timestamp::now(),
         Instant::now(),
     );
+    let mut states = States::default();
+    states.look(
+        &runtime.snapshot().devices,
+        &record,
+        &names(&runtime),
+        Timestamp::now(),
+    );
+    let mut ticks: u32 = 0;
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -80,11 +116,15 @@ pub(crate) async fn watch(
                         Instant::now(),
                     );
                 }
+                Some(BusRecv::Event(BusEvent::State(change))) => {
+                    states.observe(&record, &names(&runtime), &change.target, &change.state, Timestamp::now());
+                }
                 Some(BusRecv::Event(_)) => {}
                 Some(BusRecv::Resync) => {
                     tracing::warn!("the activity fell behind the things; some of it may be missing");
                     record.missed(Timestamp::now());
                     things.look(&watched(&runtime), &record, &names(&runtime), Timestamp::now(), Instant::now());
+                    states.look(&runtime.snapshot().devices, &record, &names(&runtime), Timestamp::now());
                 }
                 None => return,
             },
@@ -93,6 +133,12 @@ pub(crate) async fn watch(
                 record.look_at_clock(now, steady.into_std());
                 let present = watched(&runtime);
                 things.tick(&record, &names(&runtime), &present, now, steady);
+                if ticks.is_multiple_of(ALIVE_EVERY_TICKS)
+                    && let Some(alive) = &mut alive
+                {
+                    alive.beat(now).await;
+                }
+                ticks = ticks.wrapping_add(1);
             }
             _ = stop.changed() => return,
         }
@@ -292,6 +338,202 @@ impl Things {
                 let first = thing.drops.front().map_or(at, |(first, _)| *first);
                 record.stopped_responding(name(device, None), first, count, now);
             }
+        }
+    }
+}
+
+/// What the watcher remembers of one part's state.
+#[derive(Debug, Default)]
+struct Part {
+    charger: Option<EvChargerStatus>,
+    /// This plug-in's charge is already kept.
+    charge_kept: bool,
+    robot: Option<RobotVacuumStatus>,
+}
+
+/// The parts whose state says something about the thing itself.
+#[derive(Default)]
+pub(super) struct States {
+    parts: HashMap<Target, Part>,
+}
+
+impl States {
+    /// Reads every part's state (at start, and after falling behind).
+    pub(super) fn look(
+        &mut self,
+        devices: &[Device],
+        record: &Record,
+        name: &impl Fn(&DeviceId, Option<&EndpointId>) -> ActivityThing,
+        now: Timestamp,
+    ) {
+        for device in devices {
+            for endpoint in &device.endpoints {
+                let target = Target::new(device.id.clone(), endpoint.id.clone());
+                let caps = &endpoint.capabilities;
+                let states = [
+                    caps.battery
+                        .as_ref()
+                        .and_then(|c| c.state)
+                        .map(CapabilityState::Battery),
+                    caps.lock
+                        .as_ref()
+                        .and_then(|c| c.state)
+                        .map(CapabilityState::Lock),
+                    caps.ev_charger
+                        .as_ref()
+                        .and_then(|c| c.state.clone())
+                        .map(CapabilityState::EvCharger),
+                    caps.robot_vacuum
+                        .as_ref()
+                        .and_then(|c| c.state.clone())
+                        .map(CapabilityState::RobotVacuum),
+                ];
+                for state in states.iter().flatten() {
+                    self.observe(record, name, &target, state, now);
+                }
+            }
+        }
+    }
+
+    /// A part's new state.
+    pub(super) fn observe(
+        &mut self,
+        record: &Record,
+        name: &impl Fn(&DeviceId, Option<&EndpointId>) -> ActivityThing,
+        target: &Target,
+        state: &CapabilityState,
+        now: Timestamp,
+    ) {
+        let (device, endpoint) = (target.device(), target.endpoint());
+        let thing = || name(device, Some(endpoint));
+        let needs = |need: Option<ActivityNeed>| match need {
+            Some(need) => record.began(
+                ActivityKind::NeedsAttention,
+                thing(),
+                NEEDS_AGAIN,
+                now,
+                |item| item.needs = Some(need),
+            ),
+            None => record.ended(ActivityKind::NeedsAttention, device, endpoint, now),
+        };
+        match state {
+            CapabilityState::Battery(battery) if battery.low => {
+                record.began(
+                    ActivityKind::BatteryLow,
+                    thing(),
+                    BATTERY_AGAIN,
+                    now,
+                    |item| item.battery = Some(battery.percent),
+                );
+            }
+            CapabilityState::Battery(_) => {
+                record.ended(ActivityKind::BatteryLow, device, endpoint, now);
+            }
+            CapabilityState::Lock(lock) => match lock.lock_state {
+                LockStatus::Jammed => needs(Some(ActivityNeed::Jammed)),
+                LockStatus::Locked | LockStatus::Unlocked => needs(None),
+                LockStatus::Unknown => {}
+            },
+            CapabilityState::RobotVacuum(robot) => {
+                let part = self.parts.entry(target.clone()).or_default();
+                let before = part.robot.replace(robot.status);
+                needs((robot.status == RobotVacuumStatus::Error).then_some(ActivityNeed::Error));
+                let was_cleaning = matches!(
+                    before,
+                    Some(RobotVacuumStatus::Cleaning | RobotVacuumStatus::Returning)
+                );
+                let home = matches!(
+                    robot.status,
+                    RobotVacuumStatus::Docked | RobotVacuumStatus::Charging
+                );
+                if was_cleaning && home {
+                    record.cleaning_finished(
+                        thing(),
+                        robot.cleaned_area_m2,
+                        robot.cleaning_duration_s,
+                        now,
+                    );
+                }
+            }
+            CapabilityState::EvCharger(charger) => {
+                let part = self.parts.entry(target.clone()).or_default();
+                let before = part.charger.replace(charger.status);
+                needs((charger.status == EvChargerStatus::Error).then_some(ActivityNeed::Error));
+                match charger.status {
+                    EvChargerStatus::Disconnected => part.charge_kept = false,
+                    EvChargerStatus::Connected
+                        if before == Some(EvChargerStatus::Charging) && !part.charge_kept =>
+                    {
+                        part.charge_kept = true;
+                        record.charge_finished(thing(), charger.session_energy_wh, now);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `activity-alive.json`: only a time.
+#[derive(Debug, Serialize, Deserialize)]
+struct AliveFile {
+    alive_at: Timestamp,
+}
+
+/// The heartbeat beside the record's file.
+pub(super) struct Alive {
+    path: PathBuf,
+    /// A failed write is logged once, until one succeeds.
+    failed: bool,
+}
+
+impl Alive {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            failed: false,
+        }
+    }
+
+    /// At start: how long VESTA was not running, from the last heartbeat.
+    pub(super) fn check(&self, record: &Record, now: Timestamp) {
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return;
+        };
+        let Ok(file) = serde_json::from_slice::<AliveFile>(&bytes) else {
+            return;
+        };
+        if now < file.alive_at {
+            tracing::warn!(
+                "the clock is behind the last time VESTA was running: how long it was off is \
+                 not kept"
+            );
+            return;
+        }
+        if file
+            .alive_at
+            .checked_add(NOT_RUNNING_AFTER)
+            .is_ok_and(|after| now >= after)
+        {
+            record.not_running(file.alive_at, now, now);
+        }
+    }
+
+    /// VESTA is running now.
+    pub(super) async fn beat(&mut self, now: Timestamp) {
+        let Ok(bytes) = serde_json::to_vec(&AliveFile { alive_at: now }) else {
+            return;
+        };
+        let path = self.path.clone();
+        let written = tokio::task::spawn_blocking(move || write_private(&path, &bytes)).await;
+        match written {
+            Ok(Ok(())) => self.failed = false,
+            Ok(Err(err)) if !self.failed => {
+                self.failed = true;
+                tracing::warn!("could not write the activity's heartbeat ({err})");
+            }
+            _ => {}
         }
     }
 }

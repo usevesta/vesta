@@ -77,9 +77,9 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch as tokio_watch};
 use vesta_core::{
-    ActivityChange, ActivityItem, ActivityKind, ActivityNotice, ActivityPage, ActivityThing,
-    ActivityUpdate, ActivityWeight, DeviceId, Notice, NoticeList, PairingAlertKind, SeenActivity,
-    Timestamp,
+    ActivityChange, ActivityCharge, ActivityCleaning, ActivityItem, ActivityKind, ActivityNeed,
+    ActivityNotice, ActivityPage, ActivityThing, ActivityUpdate, ActivityWeight, DeviceId,
+    EndpointId, Notice, NoticeList, PairingAlertKind, Percent, SeenActivity, Timestamp,
 };
 
 use crate::auth::{Identity, IdentityKind, Role};
@@ -90,6 +90,8 @@ pub(crate) use watch::watch;
 
 /// The file, beside `notices.json` in the home's folder.
 pub const ACTIVITY_FILE: &str = "activity.json";
+/// The last time VESTA was running, beside it: only a time.
+pub const ALIVE_FILE: &str = "activity-alive.json";
 /// Version of `activity.json`.
 const SCHEMA_VERSION: u32 = 1;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -192,6 +194,14 @@ struct Stored {
     thing: Option<ActivityThing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<ActivityNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battery: Option<Percent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs: Option<ActivityNeed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charge: Option<ActivityCharge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleaning: Option<ActivityCleaning>,
     /// Viewers that marked this one item (not through [`SeenThrough`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     seen_by: Vec<Viewer>,
@@ -231,9 +241,7 @@ impl Stored {
     fn source(&self) -> Source {
         match (self.kind, &self.thing) {
             (ActivityKind::Notice, _) => Source::Link,
-            (ActivityKind::Ring | ActivityKind::NotResponding, Some(thing)) => {
-                Source::Thing(thing.device.clone(), self.kind)
-            }
+            (_, Some(thing)) => Source::Thing(thing.device.clone(), self.kind),
             _ => Source::Hub,
         }
     }
@@ -243,7 +251,7 @@ impl Stored {
     /// per event the household must see.
     fn kept(&self) -> bool {
         match self.kind {
-            ActivityKind::ActivityMissed => true,
+            ActivityKind::ActivityMissed | ActivityKind::NotRunning => true,
             ActivityKind::Notice => self.notice.as_ref().is_some_and(|notice| {
                 matches!(
                     notice.kind,
@@ -253,13 +261,26 @@ impl Stored {
                         | PairingAlertKind::NoticesMissed
                 )
             }),
-            ActivityKind::Ring | ActivityKind::NotResponding => false,
+            ActivityKind::Ring
+            | ActivityKind::NotResponding
+            | ActivityKind::BatteryLow
+            | ActivityKind::NeedsAttention
+            | ActivityKind::ChargeFinished
+            | ActivityKind::CleaningFinished => false,
         }
     }
 
-    /// Something still going on: a thing that has not answered again.
+    /// Something still going on: a thing that has not answered again, a
+    /// battery still low, a thing that still needs help.
     fn ongoing(&self) -> bool {
-        self.kind == ActivityKind::NotResponding && self.until.is_none()
+        lasts(self.kind) && self.until.is_none()
+    }
+
+    /// About this part of a thing.
+    fn about_part(&self, device: &DeviceId, endpoint: &EndpointId) -> bool {
+        self.thing.as_ref().is_some_and(|thing| {
+            &thing.device == device && thing.endpoint.as_ref() == Some(endpoint)
+        })
     }
 
     /// When it last happened.
@@ -283,9 +304,21 @@ impl Stored {
             count: (self.count != 1).then_some(self.count),
             thing: self.thing.clone(),
             notice: self.notice.clone(),
+            battery: self.battery,
+            needs: self.needs,
+            charge: self.charge,
+            cleaning: self.cleaning,
             seen,
         }
     }
+}
+
+/// Kinds that go on until something ends them (`until`).
+const fn lasts(kind: ActivityKind) -> bool {
+    matches!(
+        kind,
+        ActivityKind::NotResponding | ActivityKind::BatteryLow | ActivityKind::NeedsAttention
+    )
 }
 
 /// "Everything up to this one is seen" for one viewer.
@@ -722,6 +755,10 @@ impl Record {
                     count: 1,
                     thing: None,
                     notice: Some(old.notice),
+                    battery: None,
+                    needs: None,
+                    charge: None,
+                    cleaning: None,
                     seen_by: old.seen_by,
                 });
             }
@@ -850,6 +887,10 @@ impl Record {
             count: 1,
             thing: None,
             notice: None,
+            battery: None,
+            needs: None,
+            charge: None,
+            cleaning: None,
             seen_by: Vec::new(),
         }
     }
@@ -963,10 +1004,9 @@ impl Record {
 
     /// Whether `device` has a `not_responding` item still going on.
     pub(crate) fn not_responding_now(&self, device: &DeviceId) -> bool {
-        self.lock()
-            .items
-            .iter()
-            .any(|item| item.ongoing() && item.about(device))
+        self.lock().items.iter().any(|item| {
+            item.kind == ActivityKind::NotResponding && item.ongoing() && item.about(device)
+        })
     }
 
     /// `device` stopped again within `within` of answering: its last
@@ -1020,11 +1060,10 @@ impl Record {
         self.add(item, now);
     }
 
-    /// `device` answered again (or left the home): its item going on ends
-    /// now.
+    /// `device` answered again: its `not_responding` going on ends now.
     pub(crate) fn answered(&self, device: &DeviceId, now: Timestamp) {
         self.change(
-            |item| item.ongoing() && item.about(device),
+            |item| item.kind == ActivityKind::NotResponding && item.ongoing() && item.about(device),
             |item| item.until = Some(now),
         );
     }
@@ -1033,7 +1072,10 @@ impl Record {
     /// knowing (a weight rises, never falls).
     pub(crate) fn not_responding_for_long(&self, device: &DeviceId) {
         let rising = |item: &Stored| {
-            item.ongoing() && item.about(device) && item.weight < ActivityWeight::WorthKnowing
+            item.kind == ActivityKind::NotResponding
+                && item.ongoing()
+                && item.about(device)
+                && item.weight < ActivityWeight::WorthKnowing
         };
         self.change(rising, |item| item.weight = ActivityWeight::WorthKnowing);
     }
@@ -1049,8 +1091,116 @@ impl Record {
             .filter(|device| !present.contains(device))
             .collect();
         for device in gone {
-            self.answered(&device, now);
+            while self.change(
+                |item| item.ongoing() && item.about(&device),
+                |item| item.until = Some(now),
+            ) {}
         }
+    }
+
+    /// Something that lasts began on a part of a thing (a battery low, a
+    /// lock jammed): a new item, unless one is still going on; within
+    /// `again_within` of the last one ending, that one counts it and goes
+    /// on again.
+    fn began(
+        &self,
+        kind: ActivityKind,
+        thing: ActivityThing,
+        again_within: Duration,
+        now: Timestamp,
+        fill: impl FnOnce(&mut Stored),
+    ) {
+        let Some(endpoint) = thing.endpoint.clone() else {
+            return;
+        };
+        let device = thing.device.clone();
+        let mine = |item: &Stored| item.kind == kind && item.about_part(&device, &endpoint);
+        let (going_on, recent) = {
+            let inner = self.lock();
+            let newest = inner
+                .items
+                .iter()
+                .filter(|item| mine(item))
+                .max_by_key(|item| item.seq);
+            (
+                newest.is_some_and(Stored::ongoing),
+                newest.is_some_and(|item| {
+                    item.until
+                        .is_some_and(|until| within(until, now, again_within))
+                }),
+            )
+        };
+        if going_on {
+            return;
+        }
+        if recent {
+            self.change(mine, |item| {
+                item.count = item.count.saturating_add(1);
+                item.until = None;
+            });
+            return;
+        }
+        let mut item = Self::new_item(kind, ActivityWeight::WorthKnowing, now);
+        item.thing = Some(thing);
+        fill(&mut item);
+        self.add(item, now);
+    }
+
+    /// Something that lasts ended on a part of a thing.
+    fn ended(&self, kind: ActivityKind, device: &DeviceId, endpoint: &EndpointId, now: Timestamp) {
+        self.change(
+            |item| item.kind == kind && item.ongoing() && item.about_part(device, endpoint),
+            |item| item.until = Some(now),
+        );
+    }
+
+    /// The car finished charging: its energy in whole kWh, its time to the
+    /// hour (with the energy, the minute would say when it was plugged in).
+    fn charge_finished(&self, thing: ActivityThing, energy_wh: f64, now: Timestamp) {
+        let hour = Timestamp::from_second(now.as_second() - now.as_second().rem_euclid(3600))
+            .unwrap_or(now);
+        let mut item = Self::new_item(ActivityKind::ChargeFinished, ActivityWeight::Recorded, hour);
+        item.thing = Some(thing);
+        item.charge = Some(ActivityCharge {
+            energy_kwh: whole(energy_wh / 1000.0),
+        });
+        self.add(item, now);
+    }
+
+    /// The robot finished cleaning.
+    fn cleaning_finished(
+        &self,
+        thing: ActivityThing,
+        area_m2: Option<f64>,
+        duration_s: Option<u64>,
+        now: Timestamp,
+    ) {
+        let mut item = Self::new_item(
+            ActivityKind::CleaningFinished,
+            ActivityWeight::Recorded,
+            now,
+        );
+        item.thing = Some(thing);
+        item.cleaning = Some(ActivityCleaning {
+            area_m2: area_m2.map(whole),
+            minutes: duration_s.map(|s| u32::try_from((s + 30) / 60).unwrap_or(u32::MAX)),
+        });
+        self.add(item, now);
+    }
+
+    /// VESTA was not running from `from` to `to`.
+    fn not_running(&self, from: Timestamp, to: Timestamp, now: Timestamp) {
+        let mut item = Self::new_item(ActivityKind::NotRunning, ActivityWeight::WorthKnowing, from);
+        item.until = Some(to);
+        self.add(item, now);
+    }
+
+    /// Where the heartbeat is kept: beside the record's file.
+    fn alive_path(&self) -> Option<PathBuf> {
+        self.lock()
+            .path
+            .as_ref()
+            .map(|path| path.with_file_name(ALIVE_FILE))
     }
 
     /// The watcher's look, every 15 seconds: compares the wall clock
@@ -1329,6 +1479,16 @@ fn drift(wall: Timestamp, steady: Instant, wall_now: Timestamp, steady_now: Inst
 const JUMP_MS: i128 = JUMP.as_millis() as i128;
 #[allow(clippy::cast_possible_wrap)]
 const BACK_MS: i128 = BACK.as_millis() as i128;
+
+/// A reading as a whole number, never negative.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole(value: f64) -> u32 {
+    if value.is_finite() && value > 0.0 {
+        value.round().min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
 
 /// Whether `a` and `b` are at most `span` apart, either way (a clock that
 /// went back included).

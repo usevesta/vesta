@@ -14,6 +14,7 @@ use crate::Timestamp;
 use crate::id::{DeviceId, EndpointId};
 use crate::invitation::{InvitationAlert, Inviter, NoticePhone};
 use crate::pairing::PairingAlertKind;
+use crate::units::Percent;
 
 /// What happened. New kinds are additions: an app that meets a kind it
 /// does not know shows nothing for it.
@@ -32,15 +33,34 @@ pub enum ActivityKind {
     Notice,
     /// The Hub fell behind the things and may have missed something.
     ActivityMissed,
+    /// A thing's battery is low (`battery`): `until` is when it was no
+    /// longer low, absent while it still is.
+    BatteryLow,
+    /// A thing needs help (`needs`): a robot or a charger in error, a lock
+    /// jammed. `until` is when it recovered, absent while it has not.
+    NeedsAttention,
+    /// The car finished charging (`charge`): once per plug-in, its time to
+    /// the hour.
+    ChargeFinished,
+    /// The robot finished cleaning and went back to its base (`cleaning`).
+    CleaningFinished,
+    /// VESTA was not running from `at` to `until`: anything that happened
+    /// then is not here.
+    NotRunning,
 }
 
 impl ActivityKind {
     /// Every kind, in the order of the docs.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 9] = [
         Self::Ring,
         Self::NotResponding,
         Self::Notice,
         Self::ActivityMissed,
+        Self::BatteryLow,
+        Self::NeedsAttention,
+        Self::ChargeFinished,
+        Self::CleaningFinished,
+        Self::NotRunning,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -49,6 +69,11 @@ impl ActivityKind {
             Self::NotResponding => "not_responding",
             Self::Notice => "notice",
             Self::ActivityMissed => "activity_missed",
+            Self::BatteryLow => "battery_low",
+            Self::NeedsAttention => "needs_attention",
+            Self::ChargeFinished => "charge_finished",
+            Self::CleaningFinished => "cleaning_finished",
+            Self::NotRunning => "not_running",
         }
     }
 
@@ -113,6 +138,36 @@ pub struct ActivityNotice {
     pub by: Option<Inviter>,
 }
 
+/// Kind `needs_attention`: what the thing needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityNeed {
+    /// A robot or a charger reports an error.
+    Error,
+    /// A lock is jammed.
+    Jammed,
+}
+
+/// Kind `charge_finished`: what the car took. In whole kWh, so it does not
+/// say how long the car was plugged in (the energy over the charger's
+/// power would).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ActivityCharge {
+    pub energy_kwh: u32,
+}
+
+/// Kind `cleaning_finished`: what the robot reported, when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct ActivityCleaning {
+    /// Square metres, whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2: Option<u32>,
+    /// Whole minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
 /// One thing that happened, as this viewer sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(optional_fields)]
@@ -137,6 +192,18 @@ pub struct ActivityItem {
     /// Kind `notice` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<ActivityNotice>,
+    /// Kind `battery_low`: the battery's charge when it was found low.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<Percent>,
+    /// Kind `needs_attention` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<ActivityNeed>,
+    /// Kind `charge_finished` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge: Option<ActivityCharge>,
+    /// Kind `cleaning_finished` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleaning: Option<ActivityCleaning>,
     /// This viewer (the panel, or this phone) has seen it.
     pub seen: bool,
 }
@@ -244,6 +311,10 @@ mod tests {
                 name: "Front door".to_owned(),
             }),
             notice: None,
+            battery: None,
+            needs: None,
+            charge: None,
+            cleaning: None,
             seen: false,
         };
         assert_eq!(

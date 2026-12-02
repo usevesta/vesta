@@ -970,8 +970,10 @@ impl Runtime {
                 }
             }
             // Where the confirmation came from, for whoever reads the log:
-            // the phone's own prompt, or a "yes" on a screen.
-            tracing::info!(target = %request.target, ?confirmation, from_away, "sensitive command confirmed");
+            // the phone's own prompt, or a "yes" on a screen. `debug`: at
+            // `info`, a headless hub's journal would be a record of every
+            // door opened and from where (`docs/architecture/activity.md`).
+            tracing::debug!(target = %request.target, ?confirmation, from_away, "sensitive command confirmed");
         }
         if !online {
             return Err(CommandError::Offline);
@@ -1082,8 +1084,10 @@ impl Runtime {
                 }
                 let changed = device.online != change.online;
                 device.online = change.online;
+                // `debug`: at `info`, the journal would record when every
+                // light goes off at its wall switch.
                 if changed {
-                    tracing::info!(device = %device.id, online = change.online, "availability changed");
+                    tracing::debug!(device = %device.id, online = change.online, "availability changed");
                 }
                 // Clients learn a new "last heard" too.
                 changed || (change.last_seen.is_some() && device.last_seen != before)
