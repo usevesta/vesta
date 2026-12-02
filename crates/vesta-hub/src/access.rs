@@ -12,6 +12,7 @@
 //! | Set up a phone's face or fingerprint check, at home: `POST /api/v1/phone-check` (`phone_check.rs`) | yes | yes | **no** |
 //! | Settings: every other route (dashboard edits, saving, renaming and deleting scenes, phones and pairing, the settings PIN, "connect an app", renaming, moving and removing things: `PATCH`/`DELETE /api/v1/devices/{id}`, naming the home and finishing its first run: `PATCH /api/v1/home`) | yes | no | no |
 //! | `phones_changed` and `pairing_alert` on the WebSocket | yes | no | no |
+//! | The home's activity: `GET /api/v1/activity`, `GET /api/v1/activity/{id}`, `POST /api/v1/activity/seen`, `activity` on the WebSocket (`activity.rs`; members never see the notices about phones and invitations) | yes | yes | **no** |
 //!
 //! - Sensitive commands also need a confirmation from everyone
 //!   (`docs/architecture/capabilities.md`): `"confirmed": true`, or on a
@@ -86,6 +87,9 @@ pub(crate) enum Access {
 /// The route table (see the module docs). `path` is the route as it was
 /// declared (axum's `MatchedPath`), e.g. `/api/v1/phones/{id}`.
 pub(crate) fn route_access(method: &Method, path: &str) -> Access {
+    if crate::activity::for_the_household(method, path) {
+        return Access::Household;
+    }
     if PUBLIC.contains(&path) {
         Access::Public
     } else if ((method == Method::GET || method == Method::HEAD) && HOME.contains(&path))

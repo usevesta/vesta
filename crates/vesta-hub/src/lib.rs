@@ -80,6 +80,7 @@ pub use vesta_drivers::Registry;
 
 mod access;
 mod accounts;
+mod activity;
 mod api;
 mod assets;
 mod auth;
@@ -302,6 +303,7 @@ impl Hub {
         // while nobody listened (at start) is kept too. It only puts notices
         // in memory; another task writes the file, so this one keeps up.
         tasks.spawn(Arc::clone(&notices).keep_saving(shutdown.subscribe()));
+        tasks.spawn(notices.watch(&runtime, shutdown.subscribe()));
         if let Some(mut events) = phones.subscribe() {
             let notices = Arc::clone(&notices);
             let mut stop = shutdown.subscribe();

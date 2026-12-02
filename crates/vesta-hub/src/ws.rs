@@ -6,6 +6,12 @@
 //!   `phones.rs`; the settings PIN's alerts come from the Hub itself, with
 //!   or without a link). A session that falls behind those gets a bare
 //!   `phones_changed`: reload the list.
+//! - Admins, members and the panel receive `activity`: what was added to
+//!   the home's activity or changed, as that viewer sees it (`activity.rs`;
+//!   members never about the notices, guests nothing, the role looked up
+//!   again for each). A session that falls behind gets `"change":
+//!   "reload"`: read the list again. After reconnecting, a client reads
+//!   the list again too: the snapshot does not carry it.
 //! - A paired phone's role is looked up again for every command and every
 //!   admin message (`access.rs`), so promoting or demoting it takes effect
 //!   on its open socket. Once the phone is removed (or its time as a guest
@@ -38,6 +44,7 @@ use vesta_core::{
 };
 
 use crate::access::{self, CommandRights, Roles};
+use crate::activity::{self, Audience, Viewer};
 use crate::api::AppState;
 use crate::auth::{Identity, IdentityKind, Role};
 use crate::dashboard;
@@ -113,6 +120,7 @@ async fn session(
         dashboards,
         phones,
         roles,
+        notices,
         mut shutdown,
         ..
     } = state;
@@ -128,6 +136,10 @@ async fn session(
         None
     };
     let mut pin_alerts = may_hear_about_phones(&identity).then(|| phones.pin_alerts());
+    // Every session but a guest's may hear of the activity; a phone's role
+    // is looked up again for each update.
+    let mut activity_updates = Some(notices.activity().subscribe());
+    let viewer = Viewer::of(&identity);
     send(&mut tx, &ServerMessage::Snapshot(runtime.snapshot())).await?;
 
     let mut keepalive = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -202,6 +214,24 @@ async fn session(
                     }
                 }
             }
+            update = activity_update(&mut activity_updates), if activity_updates.is_some() => {
+                if let Some(update) = update {
+                    let Some(role) = roles.current(&identity).await else {
+                        return close_removed(&mut tx).await;
+                    };
+                    let told = Audience::of(&identity, role).and_then(|audience| {
+                        notices.activity().update_for(
+                            &viewer,
+                            audience,
+                            &update,
+                            vesta_core::Timestamp::now(),
+                        )
+                    });
+                    if let Some(told) = told {
+                        send(&mut tx, &ServerMessage::from(told)).await?;
+                    }
+                }
+            }
             Some(done) = commands.join_next() => match done {
                 Ok(result) => send(&mut tx, &ServerMessage::CommandResult(result)).await?,
                 Err(error) => tracing::warn!(%error, "command task failed"),
@@ -244,6 +274,24 @@ async fn phone_message(
         }
         Err(broadcast::error::RecvError::Closed) => {
             *events = None;
+            None
+        }
+    }
+}
+
+/// The next change to the home's activity. A session that fell behind
+/// is told to read the list again; `None`, with `updates` cleared, once
+/// the record is gone (shutting down).
+async fn activity_update(
+    updates: &mut Option<broadcast::Receiver<activity::Update>>,
+) -> Option<activity::Update> {
+    match updates.as_mut()?.recv().await {
+        Ok(update) => Some(update),
+        Err(broadcast::error::RecvError::Lagged(_)) => {
+            Some(activity::Update::Reload(activity::Removed::LAGGED))
+        }
+        Err(broadcast::error::RecvError::Closed) => {
+            *updates = None;
             None
         }
     }

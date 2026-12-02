@@ -8,8 +8,14 @@
 //! | `GET /api/v1/notices` | `NoticeList`, newest first, `seen` for this viewer |
 //! | `POST /api/v1/notices/seen` | `SeenNotices` → `204` (no PIN) |
 //!
-//! - **Kept in `notices.json`** in the home's folder (`0600`, written
-//!   atomically), or in memory without one. What the link reports is kept
+//! - **Kept in the home's activity** (`activity.rs`,
+//!   `docs/architecture/activity.md`): today's notices are one kind of it
+//!   (`notice`), and these two routes answer as before, read from it. It
+//!   lives in `activity.json` beside the path given for `notices.json`
+//!   (`0600`, written atomically), or in memory without one. A
+//!   `notices.json` an earlier version wrote is moved into it at the
+//!   first start (ids, times, who did it and the marks kept) and removed
+//!   once the activity is written. What the link reports is kept
 //!   here (an invitation made, answered, tried again, let in, not let in,
 //!   ended, cancelled, all lost at start; a phone's first use from away),
 //!   with who did it when someone did.
@@ -28,15 +34,15 @@
 //!   refused it or cancelled it, the panel or an admin's phone.
 //! - **Recorded at once, written apart**: the task that hears the link only
 //!   puts a notice in memory; another writes the file when something
-//!   changed (one write at a time, always the latest list). If the Hub
-//!   ever falls behind the link, it keeps a `notices_missed` notice.
+//!   changed (one write at a time, always the latest record, at most every
+//!   two seconds). If the Hub ever falls behind the link, it keeps a
+//!   `notices_missed` notice.
 //! - Admins hear each one live as a `pairing_alert` (from the link's event,
 //!   as for every admin session); this module only keeps them.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-use tokio::sync::watch;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -45,314 +51,179 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use tokio::sync::watch;
 use vesta_core::{
-    InvitationAlert, InvitationNotice, Inviter, LinkEvent, Notice, NoticeList, NoticePhone,
+    ActivityNotice, InvitationAlert, InvitationNotice, Inviter, LinkEvent, NoticeList, NoticePhone,
     PairingAlertKind, Phone, SeenNotices, Timestamp,
 };
 
-use crate::auth::{Identity, IdentityKind};
-use crate::dashboard::{error, write_private};
+use crate::activity::{self, ACTIVITY_FILE, OldNotice, Record, Viewer};
+use crate::auth::Identity;
+use crate::dashboard::error;
 use crate::phones::{admins_only, body};
+use crate::runtime::Runtime;
 
-/// The file in the home's folder.
+/// The file an earlier version kept the notices in, in the home's folder;
+/// the activity is kept beside it ([`ACTIVITY_FILE`]).
 pub const NOTICES_FILE: &str = "notices.json";
 /// Version of `notices.json`.
 const NOTICES_SCHEMA_VERSION: u32 = 1;
-/// How long a notice is kept, whatever anyone marks.
-const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
-/// Most notices kept.
-pub const MAX_NOTICES: usize = 500;
+/// Most notices kept (the link's share of the activity).
+pub const MAX_NOTICES: usize = activity::LINK_SHARE;
 /// Most ids in one `POST /api/v1/notices/seen`.
 const MAX_SEEN_IDS: usize = MAX_NOTICES;
 
-/// Who looks at the notices: the panel, or an admin phone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "viewer", rename_all = "snake_case")]
-enum Viewer {
-    Panel,
-    Phone { id: String },
-}
-
-impl Viewer {
-    fn of(identity: &Identity) -> Self {
-        match &identity.kind {
-            IdentityKind::Phone { id, .. } => Self::Phone { id: id.clone() },
-            IdentityKind::LocalPanel | IdentityKind::Dev => Self::Panel,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A notice as `notices.json` kept it.
+#[derive(Debug, Deserialize)]
 struct Stored {
     id: String,
     kind: PairingAlertKind,
     at: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     invitation: Option<InvitationAlert>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     phone: Option<NoticePhone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     by: Option<Inviter>,
     #[serde(default)]
     seen_by: Vec<Viewer>,
 }
 
-impl Stored {
-    fn for_viewer(&self, viewer: &Viewer) -> Notice {
-        Notice {
-            id: self.id.clone(),
-            kind: self.kind,
-            at: self.at,
-            invitation: self.invitation.clone(),
-            phone: self.phone.clone(),
-            by: self.by.clone(),
-            seen: self.seen_by.contains(viewer),
-        }
-    }
-
-    /// Kinds never pushed out by too many others: who was let in, a
-    /// phone's first use from away, invitations lost, notices missed. Each
-    /// happens at most once per phone or per event the household must see;
-    /// every other kind (made, answered, tried again, not let in, ended,
-    /// cancelled) anyone with the PIN can make as many of as they like.
-    fn kept(&self) -> bool {
-        matches!(
-            self.kind,
-            PairingAlertKind::InvitationLetIn
-                | PairingAlertKind::UsedAway
-                | PairingAlertKind::InvitationsLost
-                | PairingAlertKind::NoticesMissed
-        )
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NoticesFile {
     schema_version: u32,
     notices: Vec<Stored>,
 }
 
-#[derive(Default)]
-struct Inner {
-    path: Option<PathBuf>,
-    notices: Vec<Stored>,
-}
-
-/// The home's notices: kept in memory at once, written to their file by
-/// [`Notices::keep_saving`], off the path that records them.
+/// The home's notices: a view of its activity ([`Record`]), which keeps
+/// them in memory at once and writes them, off the path that records.
 pub(crate) struct Notices {
-    inner: Mutex<Inner>,
-    /// Counts up with every change, for the writer.
-    changes: watch::Sender<u64>,
+    record: Arc<Record>,
 }
 
 impl Default for Notices {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
-            changes: watch::channel(0).0,
+            record: Arc::new(Record::default()),
         }
     }
 }
 
 impl Notices {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The whole record, of which the notices are one kind.
+    pub(crate) fn activity(&self) -> &Arc<Record> {
+        &self.record
     }
 
-    fn changed(&self) {
-        self.changes.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// Keeps notices in `path` from now on, starting from what it holds. A
-    /// file this version cannot read is set aside as `notices.json.damaged`
-    /// (never silently lost) and the list starts empty; a file that cannot
-    /// be read at all (permissions, a disk error) is left alone, and the
-    /// notices are kept in memory only.
+    /// Keeps the activity beside `path` ([`ACTIVITY_FILE`]) from now on,
+    /// starting from what it holds, and moves in the notices an earlier
+    /// version kept in `path`. A `notices.json` this version cannot read
+    /// is set aside as `notices.json.damaged` (never silently lost); one
+    /// that cannot be read at all (permissions, a disk error) is left
+    /// alone.
     pub(crate) fn load(&self, path: PathBuf) {
-        let (notices, path) = match std::fs::read(&path) {
+        self.record.load(path.with_file_name(ACTIVITY_FILE));
+        let file = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<NoticesFile>(&bytes) {
-                Ok(file) if file.schema_version <= NOTICES_SCHEMA_VERSION => {
-                    (file.notices, Some(path))
-                }
+                Ok(file) if file.schema_version <= NOTICES_SCHEMA_VERSION => file,
                 _ => {
-                    tracing::warn!(
-                        "{NOTICES_FILE} could not be read: set aside, starting a new list"
-                    );
+                    tracing::warn!("{NOTICES_FILE} could not be read: set aside");
                     let _ = std::fs::rename(&path, path.with_extension("json.damaged"));
-                    (Vec::new(), Some(path))
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Some(path)),
-            Err(err) => {
-                tracing::warn!(
-                    "could not read {NOTICES_FILE} ({err}): it is left as it is, and notices are \
-                     kept in memory only until the hub starts again"
-                );
-                (Vec::new(), None)
-            }
-        };
-        let mut inner = self.lock();
-        inner.notices = notices;
-        inner.path = path;
-    }
-
-    /// Writes the notices whenever they change, one write at a time (each
-    /// with the latest list), until `stop` says the Hub is going; then once
-    /// more. Runs as one of the Hub's tasks.
-    pub(crate) async fn keep_saving(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut changes = self.changes.subscribe();
-        loop {
-            tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                }
-                _ = stop.changed() => {
-                    self.save_now();
                     return;
                 }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!("could not read {NOTICES_FILE} ({err}): it is left as it is");
+                return;
             }
-            let notices = Arc::clone(&self);
-            let _ = tokio::task::spawn_blocking(move || notices.save_now()).await;
-        }
+        };
+        let notices = file
+            .notices
+            .into_iter()
+            .map(|stored| OldNotice {
+                id: stored.id,
+                at: stored.at,
+                notice: ActivityNotice {
+                    kind: stored.kind,
+                    invitation: stored.invitation,
+                    phone: stored.phone,
+                    by: stored.by,
+                },
+                seen_by: stored.seen_by,
+            })
+            .collect();
+        self.record.take_notices(notices, path, Timestamp::now());
     }
 
-    /// Writes the list now, when there is a file. A failed write is logged;
-    /// the list in memory stays as it is and is written with the next
-    /// change.
+    /// Writes the activity whenever it changes until `stop` says the Hub
+    /// is going ([`Record::keep_saving`]). Runs as one of the Hub's tasks.
+    pub(crate) async fn keep_saving(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        Arc::clone(&self.record).keep_saving(stop).await;
+    }
+
+    /// Writes the activity now ([`Record::save_now`]).
+    #[cfg(test)]
     pub(crate) fn save_now(&self) {
-        let (path, file) = {
-            let inner = self.lock();
-            let Some(path) = inner.path.clone() else {
-                return;
-            };
-            let file = NoticesFile {
-                schema_version: NOTICES_SCHEMA_VERSION,
-                notices: inner.notices.clone(),
-            };
-            (path, file)
-        };
-        let written = serde_json::to_vec_pretty(&file)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| write_private(&path, &bytes));
-        if let Err(err) = written {
-            tracing::warn!("could not save {}: {err}", file_name(&path));
-        }
+        self.record.save_now();
+    }
+
+    /// What the record hears from the things, until `stop`
+    /// ([`activity::watch`]): one of the Hub's tasks.
+    pub(crate) fn watch(
+        &self,
+        runtime: &Arc<Runtime>,
+        stop: watch::Receiver<bool>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        activity::watch(Arc::clone(&self.record), Arc::clone(runtime), stop)
     }
 
     /// Keeps what the link reported, if it is something to keep.
     pub(crate) fn record(&self, event: &LinkEvent, now: Timestamp) {
-        match event {
+        let notice = match event {
             LinkEvent::Invitation(InvitationNotice {
                 kind,
                 invitation,
                 phone,
                 by,
-            }) => self.add(
-                *kind,
-                invitation.clone(),
-                phone.as_ref().map(notice_phone),
-                by.clone(),
-                now,
-            ),
-            LinkEvent::UsedAway(phone) => self.add(
-                PairingAlertKind::UsedAway,
-                None,
-                Some(notice_phone(phone)),
-                None,
-                now,
-            ),
-            _ => {}
-        }
+            }) => ActivityNotice {
+                kind: *kind,
+                invitation: invitation.clone(),
+                phone: phone.as_ref().map(notice_phone),
+                by: by.clone(),
+            },
+            LinkEvent::UsedAway(phone) => ActivityNotice {
+                kind: PairingAlertKind::UsedAway,
+                invitation: None,
+                phone: Some(notice_phone(phone)),
+                by: None,
+            },
+            _ => return,
+        };
+        self.record.notice(notice, now);
     }
 
     /// Some of what the link reported was missed (the Hub fell behind):
     /// said so, once until someone has seen it.
     pub(crate) fn record_missed(&self, now: Timestamp) {
-        let already = self.lock().notices.last().is_some_and(|last| {
-            last.kind == PairingAlertKind::NoticesMissed && last.seen_by.is_empty()
-        });
-        if !already {
-            self.add(PairingAlertKind::NoticesMissed, None, None, None, now);
-        }
-    }
-
-    fn add(
-        &self,
-        kind: PairingAlertKind,
-        invitation: Option<InvitationAlert>,
-        phone: Option<NoticePhone>,
-        by: Option<Inviter>,
-        now: Timestamp,
-    ) {
-        let Some(id) = notice_id() else {
-            tracing::warn!("could not make an id for a notice; it was not kept");
-            return;
-        };
-        {
-            let mut inner = self.lock();
-            inner.notices.push(Stored {
-                id,
-                kind,
-                at: now,
-                invitation,
-                phone,
-                by,
-                seen_by: Vec::new(),
-            });
-            prune(&mut inner.notices, now);
-        }
-        self.changed();
+        self.record
+            .notice_once(PairingAlertKind::NoticesMissed, now);
     }
 
     /// The notices as `viewer` sees them, newest first.
     fn list(&self, viewer: &Viewer, now: Timestamp) -> NoticeList {
-        let (list, pruned) = {
-            let mut inner = self.lock();
-            let before = inner.notices.len();
-            prune(&mut inner.notices, now);
-            let list = NoticeList {
-                notices: inner
-                    .notices
-                    .iter()
-                    .rev()
-                    .map(|notice| notice.for_viewer(viewer))
-                    .collect(),
-            };
-            (list, inner.notices.len() != before)
-        };
-        if pruned {
-            self.changed();
-        }
-        list
+        self.record.notices(viewer, now)
     }
 
     /// Marks `ids` (every notice when `None`) seen by `viewer` only.
     fn seen(&self, viewer: &Viewer, ids: Option<&[String]>) {
-        let mut changed = false;
-        {
-            let mut inner = self.lock();
-            for notice in &mut inner.notices {
-                let wanted = ids.is_none_or(|ids| ids.contains(&notice.id));
-                if wanted && !notice.seen_by.contains(viewer) {
-                    notice.seen_by.push(viewer.clone());
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.changed();
-        }
+        self.record.notices_seen(viewer, ids);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lock().notices.len()
+        self.list(&Viewer::Panel, Timestamp::now()).notices.len()
     }
 }
 
@@ -363,49 +234,18 @@ fn notice_phone(phone: &Phone) -> NoticePhone {
     }
 }
 
-/// 96 random bits as text.
-fn notice_id() -> Option<String> {
-    let mut bytes = [0u8; 12];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(URL_SAFE_NO_PAD.encode(bytes))
-}
-
-/// Drops what is older than [`KEEP_FOR`], then, past [`MAX_NOTICES`], the
-/// oldest that are not [`Stored::kept`]. A kept kind the panel has not
-/// seen is never dropped for its age: a clock that jumps ahead cannot wipe
-/// who was let in before anyone at home saw it.
-fn prune(notices: &mut Vec<Stored>, now: Timestamp) {
-    if let Ok(oldest) = now.checked_sub(KEEP_FOR) {
-        notices.retain(|notice| {
-            notice.at >= oldest || (notice.kept() && !notice.seen_by.contains(&Viewer::Panel))
-        });
-    }
-    while notices.len() > MAX_NOTICES {
-        let at = notices
-            .iter()
-            .position(|notice| !notice.kept())
-            .unwrap_or(0);
-        notices.remove(at);
-    }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || NOTICES_FILE.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    )
-}
-
-/// The routes of the module docs.
+/// The routes of the module docs, and the activity's (`activity.rs`).
 pub(crate) fn routes<S>(notices: Arc<Notices>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    let activity = activity::routes(Arc::clone(notices.activity()));
     Router::new()
         .route("/api/v1/notices", get(list))
         .route("/api/v1/notices/seen", post(seen))
         .route_layer(middleware::from_fn(admins_only))
         .with_state(notices)
+        .merge(activity)
 }
 
 /// `GET /api/v1/notices`.
@@ -571,18 +411,34 @@ mod tests {
         assert_eq!(notices.len(), 2);
     }
 
-    /// Kept across a restart, marks included; a damaged file is set aside.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vesta-notices-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Kept across a restart, marks included, in the activity beside
+    /// `notices.json` (`0600`); a damaged file is set aside.
     #[test]
     fn notices_are_kept_in_their_file() {
-        let dir = std::env::temp_dir().join(format!("vesta-notices-{}", notice_id().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("kept");
         let path = dir.join(NOTICES_FILE);
+        let activity = dir.join(ACTIVITY_FILE);
         let now = Timestamp::now();
         let first = Notices::default();
         first.load(path.clone());
         first.record(&invitation(PairingAlertKind::InvitationAnswered), now);
         first.seen(&Viewer::Panel, None);
         first.save_now();
+        assert!(
+            !path.exists(),
+            "nothing is written to notices.json any more"
+        );
         let again = Notices::default();
         again.load(path.clone());
         assert!(again.list(&Viewer::Panel, now).notices[0].seen);
@@ -595,14 +451,84 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&activity).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        std::fs::write(&path, b"{ damaged").unwrap();
+        std::fs::write(&activity, b"{ damaged").unwrap();
+        std::fs::write(&path, b"{ damaged too").unwrap();
         let damaged = Notices::default();
         damaged.load(path.clone());
         assert_eq!(damaged.len(), 0);
+        assert!(activity.with_extension("json.damaged").exists());
         assert!(path.with_extension("json.damaged").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What an earlier version kept in `notices.json` is moved into the
+    /// activity: ids, times, who did it and each viewer's marks, so an old
+    /// app's "seen" still matches. `notices.json` goes once the activity
+    /// is written; a stop in between moves nothing twice.
+    #[test]
+    fn an_earlier_notices_file_is_moved_in() {
+        let dir = scratch("moved");
+        let path = dir.join(NOTICES_FILE);
+        let now = Timestamp::now();
+        let earlier = now
+            .checked_sub(std::time::Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+        let later = now
+            .checked_sub(std::time::Duration::from_secs(60 * 60))
+            .unwrap();
+        let old = serde_json::json!({
+            "schema_version": 1,
+            "notices": [
+                {
+                    "id": "old-1",
+                    "kind": "invitation_made",
+                    "at": earlier.to_string(),
+                    "invitation": { "id": "inv", "name": "Sam" },
+                    "by": { "by": "panel" },
+                    "seen_by": [{ "viewer": "panel" }]
+                },
+                {
+                    "id": "old-2",
+                    "kind": "used_away",
+                    "at": later.to_string(),
+                    "phone": { "id": "p", "name": "Sam's phone" },
+                    "seen_by": [{ "viewer": "phone", "id": "admin" }]
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let admin = Viewer::Phone {
+            id: "admin".to_owned(),
+        };
+
+        // Moved in, but the Hub stops before writing: nothing is lost.
+        let first = Notices::default();
+        first.load(path.clone());
+        assert!(path.exists());
+        // Started again: the same two, never four.
+        let notices = Notices::default();
+        notices.load(path.clone());
+        let list = notices.list(&Viewer::Panel, now).notices;
+        let ids: Vec<&str> = list.iter().map(|notice| notice.id.as_str()).collect();
+        assert_eq!(ids, ["old-2", "old-1"]);
+        assert_eq!(list[1].kind, PairingAlertKind::InvitationMade);
+        assert_eq!(list[1].by, Some(Inviter::Panel));
+        assert_eq!(list[1].invitation.as_ref().unwrap().name, "Sam");
+        assert_eq!(list[0].phone.as_ref().unwrap().name, "Sam's phone");
+        assert!(list[1].seen && !list[0].seen, "the panel's marks");
+        let list = notices.list(&admin, now).notices;
+        assert!(list[0].seen && !list[1].seen, "the admin phone's marks");
+
+        // Written: notices.json is gone, and the activity holds them.
+        notices.save_now();
+        assert!(!path.exists());
+        assert!(dir.join(ACTIVITY_FILE).exists());
+        let after = Notices::default();
+        after.load(path.clone());
+        assert_eq!(after.list(&admin, now), notices.list(&admin, now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

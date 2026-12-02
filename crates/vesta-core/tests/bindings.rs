@@ -103,6 +103,8 @@ fn export_into(into: &Path) -> Result<Generated, Box<dyn Error>> {
     LetInResult::export_all(&cfg)?;
     NoticeList::export_all(&cfg)?;
     SeenNotices::export_all(&cfg)?;
+    vesta_core::ActivityPage::export_all(&cfg)?;
+    vesta_core::SeenActivity::export_all(&cfg)?;
 
     let mut files = Vec::new();
     files_under(into, &mut files)?;
