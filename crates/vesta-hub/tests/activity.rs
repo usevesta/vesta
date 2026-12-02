@@ -110,16 +110,23 @@ async fn start(notices_file: Option<PathBuf>) -> Home {
 struct Reply {
     status: StatusCode,
     json: Value,
+    cache_control: Option<String>,
 }
 
 async fn reply(response: axum::response::Response) -> Reply {
     let status = response.status();
+    let cache_control = response
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
     Reply {
         status,
         json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        cache_control,
     }
 }
 
@@ -282,6 +289,23 @@ async fn a_ring_is_in_the_list() {
         .phone(ADMIN, Method::GET, "/api/v1/activity?limit=0", None)
         .await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let marked = home
+        .phone(
+            MEMBER,
+            Method::POST,
+            "/api/v1/activity/seen",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(marked.status, StatusCode::NO_CONTENT);
+    // Every answer of these routes is nobody's cache, refusals included.
+    for answer in [&panel, &one, &none, &bad, &marked] {
+        assert_eq!(
+            answer.cache_control.as_deref(),
+            Some("no-store"),
+            "{answer:?}"
+        );
+    }
 }
 
 /// Today's notices are in the same list, for admins only; the old route
@@ -294,6 +318,7 @@ async fn notices_are_in_the_same_list_for_admins_only() {
     let mut admin = Reply {
         status: StatusCode::OK,
         json: Value::Null,
+        cache_control: None,
     };
     for _ in 0..100 {
         admin = home

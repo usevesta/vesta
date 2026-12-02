@@ -825,6 +825,8 @@ async fn lagging_clients_get_a_fresh_snapshot() {
                 return;
             }
             ServerMessage::State(_) => {}
+            // The activity falls behind the same bus, and says so.
+            ServerMessage::Activity(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
