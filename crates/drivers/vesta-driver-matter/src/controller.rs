@@ -71,7 +71,7 @@ use rs_matter::tlv::Nullable;
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::mdns::{DottedName, MdnsRemoteService};
-use rs_matter::transport::network::{IpAddr, MatterRemoteService, NoNetwork};
+use rs_matter::transport::network::{MatterRemoteService, NoNetwork};
 use rs_matter::utils::futures::{Coalesce, Either, select, select4};
 use rs_matter::utils::init::InPlaceInit;
 use rs_matter::utils::storage::String as MatterString;
@@ -79,6 +79,8 @@ use rs_matter::utils::timers::{Duration as MatterDuration, Timer};
 use rs_matter::{BasicCommData, DevCommData, Matter, root_endpoint};
 use tokio::sync::oneshot;
 
+use crate::attest::{Policy, Roots};
+use crate::commission::{Added, NotAdded, Unverified};
 use crate::fabric::{Fabric, FabricError, FabricStore};
 use crate::mapping::{COLOR_FEATURE_COLOR_TEMPERATURE, attr, cluster};
 use crate::seal::SecretSealer;
@@ -101,20 +103,26 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct ControllerOptions {
     pub bind: SocketAddr,
+    /// Look devices up on the home network (mDNS) when the address they
+    /// were added on does not answer.
+    pub mdns: bool,
 }
 
 impl ControllerOptions {
-    /// Every interface, any free port, IPv6 and IPv4: a home's Hub.
+    /// Every interface, any free port, IPv6 and IPv4, devices looked up on
+    /// the home network: a home's Hub.
     pub fn home_network() -> Self {
         Self {
             bind: SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+            mdns: true,
         }
     }
 
-    /// Loopback only: tests, with virtual devices.
+    /// Loopback only, nothing looked up: tests, with virtual devices.
     pub fn loopback() -> Self {
         Self {
             bind: SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), 0),
+            mdns: false,
         }
     }
 }
@@ -128,6 +136,9 @@ pub enum ControllerError {
     /// The request was dropped while the stack started again: try again.
     #[error("the Matter controller was starting again")]
     Interrupted,
+    /// Another controller runs from the same home folder.
+    #[error("another Matter controller uses this home's folder")]
+    Busy,
     #[error("the device did not answer in time")]
     Timeout,
     #[error("the device refused ({0})")]
@@ -254,15 +265,6 @@ pub struct Described {
     pub mireds_range: Option<(u16, u16)>,
 }
 
-/// A device just added to the home's fabric.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Commissioned {
-    pub node_id: u64,
-    /// The index the device gave the home's fabric.
-    pub fabric_index: u8,
-    pub address: SocketAddr,
-}
-
 type Reply<T> = oneshot::Sender<Result<T, ControllerError>>;
 
 enum Request {
@@ -290,11 +292,13 @@ enum Request {
         node_id: u64,
         reply: Reply<()>,
     },
-    #[cfg(feature = "test-support")]
-    CommissionUnverified {
+    Commission {
         address: SocketAddr,
         passcode: u32,
-        reply: Reply<Commissioned>,
+        roots: Arc<Roots>,
+        policy: Policy,
+        unverified: Unverified,
+        reply: oneshot::Sender<Result<Added, NotAdded>>,
     },
     Stop,
 }
@@ -326,10 +330,16 @@ impl MatterController {
         let (requests, inbox) = async_channel::unbounded();
         let (ready, started) = std::sync::mpsc::channel();
         let store = FabricStore::new(home, sealer);
+        // One controller per home folder: two would hand out the same node
+        // ids. Held until the controller's thread ends.
+        let lock = lock_folder(store.dir())?;
         let thread = std::thread::Builder::new()
             .name("vesta-matter".to_owned())
             .stack_size(THREAD_STACK)
-            .spawn(move || run_thread(store, options, inbox, ready))
+            .spawn(move || {
+                let _lock = lock;
+                run_thread(store, options, inbox, ready);
+            })
             .map_err(|error| ControllerError::Matter(error.to_string()))?;
         let controller_node_id = match started.recv() {
             Ok(Ok(node_id)) => node_id,
@@ -419,21 +429,64 @@ impl MatterController {
         self.ask(|reply| Request::Remove { node_id, reply }).await
     }
 
-    /// Adds the device at `address` to the home's fabric **without checking
-    /// that it is genuine**. Tests with virtual devices only: attestation is
-    /// step 2 of the plan, and no build a household uses has this.
-    #[cfg(feature = "test-support")]
-    pub async fn commission_unverified(
+    /// Adds the device at `address` to the home's fabric with its
+    /// `passcode`, checked against the roots shipped with this version
+    /// ([`crate::commission`]). `unverified` says what to do with a device
+    /// that is not verified (D3).
+    pub async fn commission(
         &self,
         address: SocketAddr,
         passcode: u32,
-    ) -> Result<Commissioned, ControllerError> {
-        self.ask(|reply| Request::CommissionUnverified {
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        self.commission_against(
             address,
             passcode,
-            reply,
-        })
+            production_roots(),
+            Policy::Production,
+            unverified,
+        )
         .await
+    }
+
+    /// [`Self::commission`] against other roots and policy: tests with
+    /// virtual devices (the CHIP SDK's test root, [`Policy::TestDevices`]).
+    #[cfg(feature = "test-support")]
+    pub async fn commission_with(
+        &self,
+        address: SocketAddr,
+        passcode: u32,
+        roots: Roots,
+        policy: Policy,
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        self.commission_against(address, passcode, Arc::new(roots), policy, unverified)
+            .await
+    }
+
+    async fn commission_against(
+        &self,
+        address: SocketAddr,
+        passcode: u32,
+        roots: Arc<Roots>,
+        policy: Policy,
+        unverified: Unverified,
+    ) -> Result<Added, NotAdded> {
+        let (reply, answer) = oneshot::channel();
+        self.requests
+            .send(Request::Commission {
+                address,
+                passcode,
+                roots,
+                policy,
+                unverified,
+                reply,
+            })
+            .await
+            .map_err(|_| NotAdded::Controller(ControllerError::Stopped))?;
+        answer
+            .await
+            .map_err(|_| NotAdded::Controller(ControllerError::Interrupted))?
     }
 
     /// Stops the controller and waits for its thread.
@@ -496,6 +549,36 @@ impl rs_matter::attest::DeviceAttestation for NoAttestation {
     fn dac_priv_key(&self) -> CanonPkcSecretKeyRef<'_> {
         CanonPkcSecretKeyRef::new(self.key)
     }
+}
+
+/// Locks the home's `matter/` folder for this controller, or says another
+/// one holds it (`Busy`: try again once it has stopped).
+fn lock_folder(dir: &Path) -> Result<std::fs::File, ControllerError> {
+    crate::fabric::create_private_dir(dir)
+        .map_err(|error| ControllerError::Matter(error.to_string()))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .map_err(|error| ControllerError::Matter(error.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ControllerError::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(ControllerError::Matter(error.to_string())),
+    }
+}
+
+/// The roots shipped with this version, read once.
+fn production_roots() -> Arc<Roots> {
+    static ROOTS: OnceLock<Arc<Roots>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let roots = Roots::production();
+            tracing::info!(roots = roots.len(), "the makers' roots VESTA trusts");
+            Arc::new(roots)
+        })
+        .clone()
 }
 
 /// A random key for the stack's "singleton" slot (the attestation key of a
@@ -663,10 +746,7 @@ pub(crate) struct Ctx<'a, C: Crypto> {
     pub(crate) matter: &'a Matter<'a>,
     pub(crate) crypto: &'a C,
     pub(crate) fab_idx: NonZeroU8,
-    // Adding a device (only `test-support` until attestation, step 2).
-    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) store: &'a FabricStore,
-    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) fabric: &'a RefCell<Fabric>,
     pub(crate) addresses: &'a RefCell<HashMap<u64, SocketAddr>>,
     routes: &'a Routes,
@@ -820,7 +900,13 @@ fn run_once(
         matter.run(&crypto, &socket, receive, NoNetwork),
         responder.run::<4, 4>(),
         im.run(),
-        resolve_by_known_address(&matter, addresses),
+        resolve(
+            &matter,
+            addresses,
+            options
+                .mdns
+                .then_some(&crate::discover::Mdns as &dyn crate::discover::Finder),
+        ),
     )
     .coalesce();
     let outcome = futures_lite::future::block_on(async {
@@ -845,6 +931,16 @@ fn run_once(
 }
 
 impl ControllerError {
+    /// A start that will not succeed by trying again: one of the fabric's
+    /// keys will never open, or is missing. Nothing is made in its place.
+    pub fn is_lasting(&self) -> bool {
+        matches!(
+            self,
+            Self::Fabric(FabricError::Seal(crate::seal::SealError::Gone))
+                | Self::Fabric(FabricError::KeyMissing(_))
+        )
+    }
+
     /// For the start's answer: the error, without what cannot cross threads.
     fn clone_shallow(&self) -> Self {
         match self {
@@ -889,6 +985,7 @@ impl HomeOnly<'_> {
             return false;
         };
         is_home_network(from.ip())
+            || crate::discover::on_link(from.ip())
             || self
                 .known
                 .borrow()
@@ -968,38 +1065,95 @@ fn install_fabric<C: Crypto>(
     Ok(fab_idx)
 }
 
-/// Answers the stack's "where is this node?" from the addresses the driver
-/// knows.
-async fn resolve_by_known_address(
+/// How long a device is looked up on the home network.
+const LOOKUP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Answers the stack's "where is this node?": at once from the address the
+/// driver knows, and, with `finder`, from the home network too (the address
+/// it answers at now replaces the known one for the next try).
+async fn resolve(
     matter: &Matter<'_>,
     addresses: &RefCell<HashMap<u64, SocketAddr>>,
+    finder: Option<&dyn crate::discover::Finder>,
 ) -> Result<(), MatterError> {
     let responder = matter.transport().mdns_responder();
+    let mut lookups = FuturesUnordered::new();
     loop {
-        let service = responder.wait_resolve_request().await;
-        let MatterRemoteService::Operational { node_id, .. } = &service else {
-            continue;
+        let request = if lookups.is_empty() {
+            Either::First(responder.wait_resolve_request().await)
+        } else {
+            match select(pin!(responder.wait_resolve_request()), lookups.next()).await {
+                Either::First(service) => Either::First(service),
+                Either::Second(Some(found)) => Either::Second(found),
+                Either::Second(None) => continue,
+            }
         };
-        let Some(address) = addresses.borrow().get(node_id).copied() else {
-            continue;
-        };
-        let mut name = MatterString::<128>::new();
-        service.instance_name(&mut name);
-        let scope_id = match address {
-            SocketAddr::V6(v6) => v6.scope_id(),
-            SocketAddr::V4(_) => 0,
-        };
-        matter.transport().try_deposit_mdns_resolve(
-            &MdnsRemoteService {
-                instance_name: DottedName(name.as_str()),
-                port: Some(address.port()),
-                addrs: core::iter::once::<IpAddr>(address.ip()),
-                txt: core::iter::empty(),
-                scope_id,
-            },
-            &[],
-        );
+        match request {
+            Either::First(service) => {
+                let MatterRemoteService::Operational { node_id, .. } = &service else {
+                    continue;
+                };
+                let node_id = *node_id;
+                let mut name = MatterString::<128>::new();
+                service.instance_name(&mut name);
+                let known = addresses.borrow().get(&node_id).copied();
+                if let Some(address) = known {
+                    deposit(matter, name.as_str(), &[address]);
+                }
+                if let Some(finder) = finder {
+                    let instance = name.as_str().to_owned();
+                    let answered = known.is_some();
+                    lookups.push(async move {
+                        let found = finder.operational(&instance, LOOKUP).await;
+                        (node_id, instance, found, answered)
+                    });
+                }
+            }
+            Either::Second((node_id, instance, found, answered)) => {
+                let Some(first) = found.first().copied() else {
+                    continue;
+                };
+                // Used from the next try on. Handed to the stack only when
+                // nothing was: a late answer could otherwise be merged into
+                // another lookup the stack is waiting on.
+                addresses.borrow_mut().insert(node_id, first);
+                if !answered {
+                    deposit(matter, &instance, &found);
+                }
+            }
+        }
     }
+}
+
+/// Hands the stack where `instance` answers (one interface's addresses).
+fn deposit(matter: &Matter<'_>, instance: &str, found: &[SocketAddr]) {
+    let Some(first) = found.first() else {
+        return;
+    };
+    let scope_id = match first {
+        SocketAddr::V6(v6) => v6.scope_id(),
+        SocketAddr::V4(_) => 0,
+    };
+    matter.transport().try_deposit_mdns_resolve(
+        &MdnsRemoteService {
+            instance_name: DottedName(instance),
+            port: Some(first.port()),
+            // One interface's addresses: those with the first one's scope.
+            addrs: found
+                .iter()
+                .filter(|a| {
+                    a.port() == first.port()
+                        && match a {
+                            SocketAddr::V6(v6) => v6.scope_id() == scope_id,
+                            SocketAddr::V4(_) => true,
+                        }
+                })
+                .map(|a| a.ip()),
+            txt: core::iter::empty(),
+            scope_id,
+        },
+        &[],
+    );
 }
 
 /// Runs the requests, several at a time, until told to stop.
@@ -1050,13 +1204,20 @@ async fn handle<C: Crypto>(ctx: &Ctx<'_, C>, request: Request) {
         Request::Remove { node_id, reply } => {
             let _ = reply.send(timed(run_remove(ctx, node_id)).await);
         }
-        #[cfg(feature = "test-support")]
-        Request::CommissionUnverified {
+        Request::Commission {
             address,
             passcode,
+            roots,
+            policy,
+            unverified,
             reply,
         } => {
-            let _ = reply.send(run_commission_unverified(ctx, address, passcode).await);
+            // Each part has its own time, and the cleanup always runs
+            // (`commission.rs`): never cancelled from here.
+            let outcome =
+                crate::commission::commission(ctx, address, passcode, &roots, policy, &unverified)
+                    .await;
+            let _ = reply.send(outcome);
         }
         Request::KnowAddress { .. } | Request::Stop => {}
     }
@@ -1314,64 +1475,6 @@ async fn run_remove<C: Crypto>(ctx: &Ctx<'_, C>, node_id: u64) -> Result<(), Con
         return Err(ControllerError::Refused(format!("{status:?}")));
     }
     Ok(())
-}
-
-#[cfg(feature = "test-support")]
-async fn run_commission_unverified<C: Crypto>(
-    ctx: &Ctx<'_, C>,
-    address: SocketAddr,
-    passcode: u32,
-) -> Result<Commissioned, ControllerError> {
-    use rs_matter::cert::r#gen::VALID_FOREVER;
-    use rs_matter::cert::{MAX_CERT_TLV_AND_ASN1_LEN, MAX_CERT_TLV_LEN};
-    use rs_matter::onboard::noc::NocGenerator;
-    use rs_matter::onboard::{CommissionOptions, Commissioner};
-    use rs_matter::transport::network::Address;
-
-    let node_id = {
-        let mut fabric = ctx.fabric.borrow_mut();
-        ctx.store.next_node_id(&mut fabric)?
-    };
-    ctx.addresses.borrow_mut().insert(node_id, address);
-    let (icac_key, rcac, icac) = {
-        let fabric = ctx.fabric.borrow();
-        (
-            *fabric.icac_key.bytes(),
-            fabric.rcac.clone(),
-            fabric.icac.clone(),
-        )
-    };
-    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut nocs = NocGenerator::create(
-        CanonPkcSecretKeyRef::new(&icac_key),
-        &rcac,
-        &icac,
-        &mut noc_buf,
-    )?;
-    let mut scratch = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner =
-        Commissioner::new(ctx.matter, ctx.crypto, ctx.fab_idx, &mut nocs, &mut scratch);
-    let options = CommissionOptions {
-        // No attestation: tests with virtual devices only (`test-support`).
-        allow_test_attestation: true,
-        ..CommissionOptions::default()
-    };
-    let phase1 = commissioner
-        .commission(
-            Address::Udp(address),
-            passcode,
-            &options,
-            node_id,
-            VALID_FOREVER,
-            &(),
-        )
-        .await?;
-    commissioner.complete_via_case(&phase1, &()).await?;
-    Ok(Commissioned {
-        node_id,
-        fabric_index: phase1.fabric_index.get(),
-        address,
-    })
 }
 
 #[cfg(test)]

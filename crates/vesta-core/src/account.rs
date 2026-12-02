@@ -443,6 +443,22 @@ pub enum AddProblem {
     WifiFailed,
     /// There is no radio to reach it (no phone lent one).
     NoRadio,
+    /// Shared from another app: it has no room for one more app; remove
+    /// it from an app no longer used, then try again.
+    DeviceFull,
+    /// Its maker could not be confirmed: it may be newer than this version
+    /// of VESTA ("Update VESTA and try again"). Nothing was left on it.
+    CantVerify,
+    /// It did not pass VESTA's check: it may not be genuine. Nothing was
+    /// left on it.
+    FailedCheck,
+    /// A door lock or an opener whose maker could not be confirmed: never
+    /// added. Nothing was left on it.
+    LockNotVerified,
+    /// The panel's date and time are wrong, so nothing can be checked.
+    WrongClock,
+    /// The device said no while being added. Nothing was left on it.
+    RefusedByDevice,
 }
 
 /// `POST /api/v1/account-sessions/{id}/wifi`: the network for the device,

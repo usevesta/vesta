@@ -204,6 +204,25 @@ impl AccountProvider for OwnDevicesOnly {
     }
 }
 
+/// The Matter driver's types an app needs to start the home's controller.
+#[cfg(feature = "matter")]
+pub use vesta_driver_matter as matter;
+
+/// The way in for a device shared from another app with the number that app
+/// shows, added through the home's Matter controller, found on the home
+/// network (`matter.md`, D2). Not in [`account_providers`]: it needs the
+/// controller, and it waits for `new-devices.md`'s ways in (`AddWay::Shared`)
+/// to be offered in its own place on the panel.
+#[cfg(feature = "matter")]
+pub fn matter_provider(
+    controller: Arc<vesta_driver_matter::MatterController>,
+) -> Arc<dyn AccountProvider> {
+    Arc::new(vesta_driver_matter::SharedDevices::new(
+        controller,
+        Arc::new(vesta_driver_matter::Mdns),
+    ))
+}
+
 /// A made-up app with made-up devices, for the development loop and tests
 /// (`vesta-hubd --dev`). Never offered by a real hub.
 #[cfg(feature = "sim")]

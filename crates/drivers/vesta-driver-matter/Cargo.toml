@@ -25,10 +25,19 @@ async-channel = "2"
 async-io = "2"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-128"] }
+mdns-sd.workspace = true
+# The Hub's own interfaces' prefixes (already in the build through mdns-sd).
+if-addrs = "0.15"
 futures-lite = "2"
 futures-util = { workspace = true, features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 async-trait.workspace = true
+# Device attestation's X.509 checks: RustCrypto, the same family rs-matter's
+# own crypto already brings (der 0.8, p256 0.14).
+der = "0.8"
+flagset = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+x509-cert = { version = "0.3.1", default-features = false, features = ["pem", "std"] }
 zeroize = "1"
 base64.workspace = true
 getrandom.workspace = true
@@ -36,7 +45,7 @@ serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 vesta-core.workspace = true
 

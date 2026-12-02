@@ -77,6 +77,10 @@ use crate::panel::Panel;
 #[cfg(target_os = "android")]
 pub(crate) mod android_seal;
 
+/// The home's Matter controller (builds with the `matter` feature).
+#[cfg(feature = "matter")]
+mod matter;
+
 /// Where the dev Hub listens unless `VESTA_HUB_ORIGIN` says otherwise.
 /// Must match the default in `web/vite.config.ts`.
 const DEV_HUB_ORIGIN: &str = "http://127.0.0.1:8181";
@@ -449,6 +453,8 @@ async fn start_home(
     announcer: Arc<dyn Announcer>,
     sealer: Option<Arc<dyn KeySealer>>,
 ) -> anyhow::Result<(Hub, Option<Arc<LinkHost>>)> {
+    #[cfg(feature = "matter")]
+    let matter = matter::start(home.dir(), sealer.clone()).await;
     let link = start_link(&home, announcer, sealer).await;
     // Phones it keeps but cannot list now may be of people who live here:
     // the settings PIN then fails closed.
@@ -460,7 +466,13 @@ async fn start_home(
     // home's name, the settings PIN with its count of wrong guesses) is
     // saved in the same folder. A PIN file the app cannot read does not
     // stop the panel: only the PIN stays locked.
-    let hub = match home.start(&Registry::builtin(), options).await {
+    #[cfg_attr(not(feature = "matter"), allow(unused_mut))]
+    let mut registry = Registry::builtin();
+    #[cfg(feature = "matter")]
+    if let Some(controller) = &matter {
+        registry.register_matter(Arc::clone(controller));
+    }
+    let hub = match home.start(&registry, options).await {
         Ok(hub) => hub,
         Err(error) => {
             if let Some(link) = link {
@@ -477,7 +489,13 @@ async fn start_home(
     // The apps this build can bring things in from: none unless one is
     // registered (`vesta_drivers::account_providers`). Never the made-up
     // one: the sample home is the panel's own.
-    Ok((hub.with_accounts(vesta_drivers::account_providers()), link))
+    #[cfg_attr(not(feature = "matter"), allow(unused_mut))]
+    let mut accounts = vesta_drivers::account_providers();
+    // A device shared from another app with its number: offered by this
+    // build until the panel has its own place for it (`matter.md`, step 3).
+    #[cfg(feature = "matter")]
+    accounts.extend(matter.map(vesta_drivers::matter_provider));
+    Ok((hub.with_accounts(accounts), link))
 }
 
 /// Starts the home's link to its phones, kept in the home's folder, as

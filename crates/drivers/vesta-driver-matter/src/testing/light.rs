@@ -4,8 +4,6 @@
 //! cluster handlers, wired as rs-matter's examples wire them, with its test
 //! credentials (the CHIP SDK's example ones, no real device's).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
-
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::pin;
 use std::sync::Arc;
@@ -196,6 +194,7 @@ pub struct VirtualLight {
     pub address: SocketAddr,
     stop: Arc<AtomicBool>,
     fabrics: Arc<std::sync::atomic::AtomicUsize>,
+    admins: Arc<std::sync::Mutex<Vec<u64>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -206,18 +205,20 @@ impl VirtualLight {
         let address = socket.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let fabrics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (stop2, fabrics2) = (stop.clone(), fabrics.clone());
+        let admins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (stop2, fabrics2, admins2) = (stop.clone(), fabrics.clone(), admins.clone());
         let thread = std::thread::Builder::new()
             .name("virtual-light".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let _ = futures_lite::future::block_on(run(socket, stop2, fabrics2));
+                let _ = futures_lite::future::block_on(run(socket, stop2, fabrics2, admins2));
             })
             .unwrap();
         Self {
             address,
             stop,
             fabrics,
+            admins,
             thread: Some(thread),
         }
     }
@@ -225,6 +226,11 @@ impl VirtualLight {
     /// How many fabrics the light has (its own count, checked every 100 ms).
     pub fn fabrics(&self) -> usize {
         self.fabrics.load(Ordering::SeqCst)
+    }
+
+    /// The subjects its access lists give Administer to, on every fabric.
+    pub fn admins(&self) -> Vec<u64> {
+        self.admins.lock().unwrap().clone()
     }
 }
 
@@ -241,6 +247,7 @@ async fn run(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
     fabrics: Arc<std::sync::atomic::AtomicUsize>,
+    admins: Arc<std::sync::Mutex<Vec<u64>>>,
 ) -> Result<(), Error> {
     let port = socket.local_addr().map(|a| a.port()).unwrap_or(5540);
     let matter = Box::<Matter>::init(Matter::init(
@@ -300,6 +307,20 @@ async fn run(
             }
             let count = matter.with_state(|s| s.fabrics.iter().count());
             fabrics.store(count, Ordering::SeqCst);
+            let subjects = matter.with_state(|s| {
+                s.fabrics
+                    .iter()
+                    .flat_map(|f| f.acl_iter())
+                    .filter(|e| e.privilege().contains(rs_matter::dm::Privilege::A))
+                    .flat_map(|e| {
+                        e.subjects()
+                            .into_option()
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<u64>>()
+            });
+            *admins.lock().unwrap() = subjects;
             async_io::Timer::after(std::time::Duration::from_millis(100)).await;
         }
     };

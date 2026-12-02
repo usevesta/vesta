@@ -530,9 +530,11 @@ impl Accounts {
         if at_home_only && away(identity) {
             return Err(Refused::NotAtHome);
         }
-        if at_home_only && starter == Starter::Panel {
-            // The panel starts none in the first version: it has no radio,
-            // and a session of its own would hold the home's one slot.
+        if at_home_only && starter == Starter::Panel && info.way() != AddWay::Shared {
+            // The panel starts none that needs a radio in the first
+            // version: it has none, and a session of its own would hold the
+            // home's one slot. A device shared from another app needs only
+            // its number, typed on the panel (`matter.md`, section 1).
             return Err(Refused::UsePhone);
         }
         // Something new, one caller at a time from the check to the new
@@ -567,6 +569,26 @@ impl Accounts {
             retire(dropped);
             Some(guard)
         } else {
+            if at_home_only {
+                // Its own earlier one of the same way goes (the panel, left
+                // on another screen, would otherwise hold every slot).
+                // Retiring it cancels it: a device it added is released.
+                let mut sessions = self.sessions();
+                let own: Vec<String> = sessions
+                    .list
+                    .iter()
+                    .filter(|session| {
+                        session.at_home_only
+                            && session.starter == starter
+                            && session.provider.way() == info.way()
+                            && !ended(session)
+                    })
+                    .map(|session| session.id.clone())
+                    .collect();
+                let dropped = sessions.take(&own);
+                drop(sessions);
+                retire(dropped);
+            }
             None
         };
         let id = new_session_id()?;
@@ -2324,6 +2346,90 @@ mod tests {
         );
         link.remove_phone("phone-1").await.unwrap();
         accounts.begin(DemoNewThing::ID, &two).await.unwrap();
+    }
+
+    /// A device shared from another app: only its number, no radio.
+    struct SharedByNumber;
+
+    struct AskingForTheNumber;
+
+    #[vesta_core::async_trait]
+    impl AccountProvider for SharedByNumber {
+        fn info(&self) -> AccountProviderInfo {
+            AccountProviderInfo {
+                id: "shared_by_number".to_owned(),
+                name: "Shared".to_owned(),
+                summary: LocalizedText::new("Test", "Prueba"),
+                way: Some(AddWay::Shared),
+            }
+        }
+
+        async fn begin(
+            &self,
+            _existing: Vec<DeviceConfig>,
+        ) -> Result<Box<dyn AccountFlow>, AccountFailure> {
+            Ok(Box::new(AskingForTheNumber))
+        }
+    }
+
+    #[vesta_core::async_trait]
+    impl AccountFlow for AskingForTheNumber {
+        async fn step(&mut self) -> FlowStep {
+            FlowStep::Working {
+                title: LocalizedText::new("Looking", "Buscando"),
+            }
+        }
+
+        async fn answer(&mut self, _value: &str) -> Result<(), AccountFailure> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            _chosen: &[String],
+        ) -> Result<Vec<DeviceConfig>, AccountFailure> {
+            Err(AccountFailure::Other)
+        }
+    }
+
+    /// The panel types the number another app shows (no radio needed), as
+    /// a phone at home can; from away, nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_device_shared_by_number_is_started_on_the_panel_at_home_only() {
+        let mut tasks = JoinSet::new();
+        let accounts = accounts(&mut tasks);
+        accounts.set_demo_providers(vec![Arc::new(SharedByNumber)]);
+        let first = accounts
+            .begin("shared_by_number", &Identity::LOCAL_PANEL)
+            .await
+            .unwrap();
+        accounts
+            .begin("shared_by_number", &phone("phone-1", false))
+            .await
+            .unwrap();
+        // The panel starting again replaces its own: it never holds every
+        // slot.
+        for _ in 0..MAX_ACCOUNT_SESSIONS {
+            accounts
+                .begin("shared_by_number", &Identity::LOCAL_PANEL)
+                .await
+                .unwrap();
+        }
+        assert_eq!(accounts.sessions().list.len(), 2);
+        assert!(
+            accounts
+                .ask(&first.id, Ask::Show, &Identity::LOCAL_PANEL)
+                .await
+                .is_err(),
+            "the panel's first one was replaced"
+        );
+        assert_eq!(
+            accounts
+                .begin("shared_by_number", &phone("phone-2", true))
+                .await
+                .err(),
+            Some(Refused::NotAtHome)
+        );
     }
 
     #[tokio::test(start_paused = true)]
