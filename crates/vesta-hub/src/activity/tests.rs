@@ -1214,6 +1214,25 @@ fn a_finished_charge_is_kept_once_per_plug_in() {
     let items = items_of(&record, ActivityKind::ChargeFinished, later(now, HOUR));
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].charge, Some(ActivityCharge { energy_kwh: 0 }));
+
+    // Locked mid-charge (a charger reports `connected` then): not finished.
+    let locked = |status| {
+        let mut state = charger(status, 3_000.0);
+        if let CapabilityState::EvCharger(charger) = &mut state {
+            charger.locked = Some(true);
+        }
+        state
+    };
+    let other = part("drive_charger");
+    states.observe(&record, &named, &other, &charger(Charging, 3_000.0), now);
+    states.observe(
+        &record,
+        &named,
+        &other,
+        &locked(Connected),
+        later(now, MINUTE),
+    );
+    assert_eq!(record.count_of(ActivityKind::ChargeFinished), 2);
 }
 
 /// The robot back on its base after cleaning, with what it reported in

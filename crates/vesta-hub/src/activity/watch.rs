@@ -15,7 +15,7 @@
 //!   low, a lock jammed, a robot or a charger in error (each until it no
 //!   longer is; again within [`BATTERY_AGAIN`] or [`NEEDS_AGAIN`] counts on
 //!   the same item), the car finished charging (`charging` then
-//!   `connected`, once per plug-in), the robot back on its base after
+//!   `connected`, not locked, once per plug-in), the robot back on its base after
 //!   cleaning. Read from the bus, and from the snapshot at start and after
 //!   falling behind.
 //! - **VESTA not running** ([`Alive`]): a heartbeat file beside the
@@ -461,8 +461,12 @@ impl States {
                 needs((charger.status == EvChargerStatus::Error).then_some(ActivityNeed::Error));
                 match charger.status {
                     EvChargerStatus::Disconnected => part.charge_kept = false,
+                    // Locked mid-charge is not finished: nobody can charge
+                    // until it is unlocked.
                     EvChargerStatus::Connected
-                        if before == Some(EvChargerStatus::Charging) && !part.charge_kept =>
+                        if before == Some(EvChargerStatus::Charging)
+                            && !part.charge_kept
+                            && charger.locked != Some(true) =>
                     {
                         part.charge_kept = true;
                         record.charge_finished(thing(), charger.session_energy_wh, now);
