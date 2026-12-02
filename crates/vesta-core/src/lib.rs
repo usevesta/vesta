@@ -48,6 +48,7 @@ pub use activity::{
     ActivityChange, ActivityItem, ActivityKind, ActivityNotice, ActivityPage, ActivityThing,
     ActivityUpdate, ActivityWeight, SeenActivity,
 };
+pub use activity::{ActivityCharge, ActivityCleaning, ActivityNeed};
 pub use bus::{BusEvent, BusRecv, EventBus, Subscription};
 pub use capability::{
     BatteryCapability, BatteryState, CameraCapability, CameraFeatures, CameraState, Capabilities,

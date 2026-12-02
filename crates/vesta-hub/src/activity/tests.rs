@@ -3,9 +3,12 @@
 
 use std::time::{Duration, Instant};
 
-use vesta_core::{InvitationAlert, PairingAlertKind};
+use vesta_core::{CapabilityState, InvitationAlert, PairingAlertKind, Target};
 
-use super::watch::{AGAIN_WITHIN, DROPS, GRACE, LONG, START_GRACE, Things};
+use super::watch::{
+    AGAIN_WITHIN, Alive, BATTERY_AGAIN, DROPS, GRACE, LONG, NEEDS_AGAIN, NOT_RUNNING_AFTER,
+    START_GRACE, States, Things,
+};
 use super::*;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -958,6 +961,445 @@ fn leftovers_are_removed_at_start() {
     assert!(!temp.exists());
     assert!(damaged.exists(), "set aside today: kept for now");
     assert!(other.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Step 3: what a thing says about itself, and VESTA not running.
+
+fn part(id: &str) -> Target {
+    Target::new(device(id), EndpointId::new("main").unwrap())
+}
+
+fn named(device: &DeviceId, endpoint: Option<&EndpointId>) -> ActivityThing {
+    ActivityThing {
+        device: device.clone(),
+        endpoint: endpoint.cloned(),
+        name: "Hall thing".to_owned(),
+    }
+}
+
+fn battery(percent: u8, low: bool) -> CapabilityState {
+    CapabilityState::Battery(vesta_core::BatteryState {
+        percent: Percent::new(percent).unwrap(),
+        low,
+    })
+}
+
+fn lock(state: vesta_core::LockStatus) -> CapabilityState {
+    CapabilityState::Lock(vesta_core::LockState { lock_state: state })
+}
+
+fn robot(status: vesta_core::RobotVacuumStatus) -> CapabilityState {
+    CapabilityState::RobotVacuum(vesta_core::RobotVacuumState {
+        status,
+        cleaned_area_m2: Some(41.6),
+        cleaning_duration_s: Some(50 * 60 + 40),
+    })
+}
+
+fn charger(status: vesta_core::EvChargerStatus, energy_wh: f64) -> CapabilityState {
+    CapabilityState::EvCharger(vesta_core::EvChargerState {
+        status,
+        waiting_for: None,
+        power_w: 0.0,
+        session_energy_wh: energy_wh,
+        session_duration_s: None,
+        current_a: 0.0,
+        auto_current: None,
+        phase_current_a: None,
+        min_current_a: None,
+        max_current_a: None,
+        mode: None,
+        locked: None,
+        schedule_enabled: None,
+        charging_schedule: None,
+    })
+}
+
+fn items_of(record: &Record, kind: ActivityKind, now: Timestamp) -> Vec<ActivityItem> {
+    page(record, &phone("a"), Audience::Admin, now)
+        .items
+        .into_iter()
+        .filter(|item| item.kind == kind)
+        .collect()
+}
+
+/// A battery turning low is worth knowing, once while it stays low; it
+/// ends when it is no longer low; low again within a day counts on the
+/// same item, later it is a new one.
+#[test]
+fn a_low_battery_is_kept_until_it_is_not() {
+    let record = Record::default();
+    let mut states = States::default();
+    let now = Timestamp::now();
+    let sensor = part("hall_sensor");
+    states.observe(&record, &named, &sensor, &battery(40, false), now);
+    assert_eq!(record.len(), 0);
+    states.observe(&record, &named, &sensor, &battery(9, true), now);
+    states.observe(
+        &record,
+        &named,
+        &sensor,
+        &battery(8, true),
+        later(now, MINUTE),
+    );
+    let items = items_of(&record, ActivityKind::BatteryLow, later(now, MINUTE));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].weight, ActivityWeight::WorthKnowing);
+    assert_eq!(items[0].battery, Some(Percent::new(9).unwrap()));
+    assert_eq!(items[0].until, None);
+    let thing = items[0].thing.as_ref().unwrap();
+    assert_eq!(thing.name, "Hall thing");
+    assert_eq!(
+        thing.endpoint.as_ref().map(EndpointId::as_str),
+        Some("main")
+    );
+    // Going on, so the panel shows it past its 24 hours.
+    let days = later(now, HOUR * 30);
+    assert_eq!(
+        kinds(&page(&record, &Viewer::Panel, Audience::Panel, days)),
+        [ActivityKind::BatteryLow]
+    );
+
+    let changed = later(now, HOUR * 31);
+    states.observe(&record, &named, &sensor, &battery(100, false), changed);
+    assert_eq!(
+        items_of(&record, ActivityKind::BatteryLow, changed)[0].until,
+        Some(changed)
+    );
+    assert!(
+        page(
+            &record,
+            &Viewer::Panel,
+            Audience::Panel,
+            later(changed, HOUR * 25)
+        )
+        .items
+        .is_empty()
+    );
+
+    // Low again within a day: the same item, counted, going on again.
+    let again = later(changed, BATTERY_AGAIN - HOUR);
+    states.observe(&record, &named, &sensor, &battery(9, true), again);
+    let items = items_of(&record, ActivityKind::BatteryLow, again);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].count, Some(2));
+    assert_eq!(items[0].until, None);
+
+    // Past a day after it was changed: a new item.
+    let next = later(again, HOUR);
+    states.observe(&record, &named, &sensor, &battery(100, false), next);
+    let much_later = later(next, BATTERY_AGAIN + MINUTE);
+    states.observe(&record, &named, &sensor, &battery(9, true), much_later);
+    assert_eq!(
+        items_of(&record, ActivityKind::BatteryLow, much_later).len(),
+        2
+    );
+}
+
+/// A jammed lock, a robot or a charger in error: worth knowing, until it
+/// recovers; again within an hour is the same item. An unknown lock
+/// state says nothing.
+#[test]
+fn a_thing_that_needs_help_is_kept_until_it_recovers() {
+    use vesta_core::{EvChargerStatus, LockStatus, RobotVacuumStatus};
+    let record = Record::default();
+    let mut states = States::default();
+    let now = Timestamp::now();
+    let door = part("front_lock");
+    states.observe(&record, &named, &door, &lock(LockStatus::Jammed), now);
+    states.observe(
+        &record,
+        &named,
+        &door,
+        &lock(LockStatus::Unknown),
+        later(now, MINUTE),
+    );
+    states.observe(
+        &record,
+        &named,
+        &door,
+        &lock(LockStatus::Jammed),
+        later(now, MINUTE * 2),
+    );
+    let items = items_of(
+        &record,
+        ActivityKind::NeedsAttention,
+        later(now, MINUTE * 2),
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].needs, Some(ActivityNeed::Jammed));
+    assert_eq!(items[0].weight, ActivityWeight::WorthKnowing);
+    let fixed = later(now, MINUTE * 3);
+    states.observe(&record, &named, &door, &lock(LockStatus::Locked), fixed);
+    assert_eq!(
+        items_of(&record, ActivityKind::NeedsAttention, fixed)[0].until,
+        Some(fixed)
+    );
+    let again = later(fixed, NEEDS_AGAIN - MINUTE);
+    states.observe(&record, &named, &door, &lock(LockStatus::Jammed), again);
+    let items = items_of(&record, ActivityKind::NeedsAttention, again);
+    assert_eq!((items.len(), items[0].count), (1, Some(2)));
+
+    states.observe(
+        &record,
+        &named,
+        &part("robot"),
+        &robot(RobotVacuumStatus::Error),
+        now,
+    );
+    states.observe(
+        &record,
+        &named,
+        &part("garage_charger"),
+        &charger(EvChargerStatus::Error, 0.0),
+        now,
+    );
+    let items = items_of(&record, ActivityKind::NeedsAttention, again);
+    assert_eq!(items.len(), 3);
+    assert!(
+        items[..2]
+            .iter()
+            .all(|item| item.needs == Some(ActivityNeed::Error))
+    );
+    states.observe(
+        &record,
+        &named,
+        &part("robot"),
+        &robot(RobotVacuumStatus::Docked),
+        again,
+    );
+    let robot_item = items_of(&record, ActivityKind::NeedsAttention, again)
+        .into_iter()
+        .find(|item| item.thing.as_ref().unwrap().device.as_str() == "robot")
+        .unwrap();
+    assert_eq!(robot_item.until, Some(again));
+}
+
+/// The car finished charging: once per plug-in, in whole kWh, its time
+/// to the hour; a top-up before it is unplugged adds nothing.
+#[test]
+fn a_finished_charge_is_kept_once_per_plug_in() {
+    use vesta_core::EvChargerStatus::{Charging, Connected, Disconnected, Paused};
+    let record = Record::default();
+    let mut states = States::default();
+    let charger_part = part("garage_charger");
+    let now = Timestamp::from_second(1_800_000_000 + 37 * 60 + 12).unwrap();
+    let mut at = now;
+    let mut step = |status, wh| {
+        at = later(at, MINUTE);
+        states.observe(&record, &named, &charger_part, &charger(status, wh), at);
+    };
+    step(Disconnected, 0.0);
+    step(Connected, 0.0);
+    step(Charging, 2_000.0);
+    // Paused and back: not finished.
+    step(Paused, 6_000.0);
+    step(Charging, 6_000.0);
+    step(Connected, 12_640.0);
+    // A top-up.
+    step(Charging, 12_800.0);
+    step(Connected, 13_900.0);
+    let items = items_of(&record, ActivityKind::ChargeFinished, later(now, HOUR));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].charge, Some(ActivityCharge { energy_kwh: 13 }));
+    assert_eq!(items[0].weight, ActivityWeight::Recorded);
+    assert_eq!(items[0].at.as_second() % 3600, 0, "to the hour");
+    assert!(items[0].at <= now);
+    // Unplugged, plugged in again: a new one.
+    step(Disconnected, 0.0);
+    step(Connected, 0.0);
+    step(Charging, 400.0);
+    step(Connected, 400.0);
+    let items = items_of(&record, ActivityKind::ChargeFinished, later(now, HOUR));
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].charge, Some(ActivityCharge { energy_kwh: 0 }));
+
+    // Locked mid-charge (a charger reports `connected` then): not finished.
+    let locked = |status| {
+        let mut state = charger(status, 3_000.0);
+        if let CapabilityState::EvCharger(charger) = &mut state {
+            charger.locked = Some(true);
+        }
+        state
+    };
+    let other = part("drive_charger");
+    states.observe(&record, &named, &other, &charger(Charging, 3_000.0), now);
+    states.observe(
+        &record,
+        &named,
+        &other,
+        &locked(Connected),
+        later(now, MINUTE),
+    );
+    assert_eq!(record.count_of(ActivityKind::ChargeFinished), 2);
+}
+
+/// The robot back on its base after cleaning, with what it reported in
+/// whole numbers; on its base again without cleaning adds nothing.
+#[test]
+fn a_finished_cleaning_is_kept_once() {
+    use vesta_core::RobotVacuumStatus::{Charging, Cleaning, Docked, Idle, Returning};
+    let record = Record::default();
+    let mut states = States::default();
+    let robot_part = part("robot");
+    let now = Timestamp::now();
+    for (minute, status) in [Docked, Cleaning, Returning, Charging, Docked, Idle, Docked]
+        .into_iter()
+        .enumerate()
+    {
+        let at = later(now, MINUTE * u32::try_from(minute).unwrap());
+        states.observe(&record, &named, &robot_part, &robot(status), at);
+    }
+    let items = items_of(&record, ActivityKind::CleaningFinished, later(now, HOUR));
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].cleaning,
+        Some(ActivityCleaning {
+            area_m2: Some(42),
+            minutes: Some(51),
+        })
+    );
+    assert_eq!(items[0].weight, ActivityWeight::Recorded);
+}
+
+/// At start, what each part says is read from the snapshot: a battery
+/// already low is kept once, however many times the Hub starts.
+#[test]
+fn states_are_read_at_start() {
+    let record = Record::default();
+    let now = Timestamp::now();
+    let mut sensor: vesta_core::Device = serde_json::from_value(serde_json::json!({
+        "id": "hall_sensor", "name": "Hall sensor", "online": true,
+        "endpoints": [{ "id": "main", "name": "Hall sensor", "type": "sensor",
+            "capabilities": { "battery": { "state": { "percent": 7, "low": true } } } }]
+    }))
+    .unwrap();
+    States::default().look(std::slice::from_ref(&sensor), &record, &named, now);
+    States::default().look(
+        std::slice::from_ref(&sensor),
+        &record,
+        &named,
+        later(now, MINUTE),
+    );
+    assert_eq!(record.count_of(ActivityKind::BatteryLow), 1);
+    sensor.endpoints[0].capabilities.battery = None;
+    States::default().look(&[sensor], &record, &named, later(now, MINUTE * 2));
+    assert_eq!(record.count_of(ActivityKind::BatteryLow), 1);
+}
+
+/// Who sees the new kinds: members and admins all of them (a guest
+/// nothing, whatever the kind: `who_sees_what`); the panel the last 24
+/// hours and what is still going on.
+#[test]
+fn the_new_kinds_are_for_the_household() {
+    use vesta_core::EvChargerStatus::{Charging, Connected};
+    let record = Record::default();
+    let mut states = States::default();
+    let now = Timestamp::now();
+    let earlier = ago(now, HOUR * 30);
+    let charger_part = part("garage_charger");
+    states.observe(
+        &record,
+        &named,
+        &charger_part,
+        &charger(Charging, 1.0),
+        earlier,
+    );
+    states.observe(
+        &record,
+        &named,
+        &charger_part,
+        &charger(Connected, 9_000.0),
+        earlier,
+    );
+    states.observe(
+        &record,
+        &named,
+        &part("hall_sensor"),
+        &battery(5, true),
+        earlier,
+    );
+    record.not_running(ago(now, HOUR), ago(now, MINUTE), now);
+    let member = page(&record, &phone("m"), Audience::Member, now);
+    assert_eq!(
+        kinds(&member),
+        [
+            ActivityKind::NotRunning,
+            ActivityKind::BatteryLow,
+            ActivityKind::ChargeFinished
+        ]
+    );
+    assert_eq!(member.unseen, 2);
+    assert_eq!(
+        kinds(&page(&record, &Viewer::Panel, Audience::Panel, now)),
+        [ActivityKind::NotRunning, ActivityKind::BatteryLow]
+    );
+}
+
+/// VESTA not running: kept at start from the heartbeat when the gap is
+/// five minutes or more; not when shorter, when the file is missing or
+/// damaged, or when the clock is behind it. The heartbeat is `0600` and
+/// holds only a time.
+#[tokio::test]
+async fn not_running_is_kept_from_the_heartbeat() {
+    let dir = scratch("alive");
+    let path = dir.join(ALIVE_FILE);
+    let now = Timestamp::now();
+    let mut alive = Alive::new(path.clone());
+    let record = Record::default();
+    alive.check(&record, now);
+    assert_eq!(record.len(), 0, "no heartbeat yet");
+
+    alive.beat(ago(now, NOT_RUNNING_AFTER - MINUTE)).await;
+    alive.check(&record, now);
+    assert_eq!(record.len(), 0, "a short restart");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(file.as_object().unwrap().len(), 1, "only a time: {file}");
+
+    let off_since = ago(now, HOUR * 3);
+    alive.beat(off_since).await;
+    alive.check(&record, now);
+    let items = items_of(&record, ActivityKind::NotRunning, now);
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].at, items[0].until), (off_since, Some(now)));
+    assert_eq!(items[0].weight, ActivityWeight::WorthKnowing);
+    assert!(items[0].thing.is_none());
+
+    // A clock behind the heartbeat is not sure: nothing kept.
+    alive.beat(later(now, HOUR)).await;
+    alive.check(&record, now);
+    std::fs::write(&path, b"{ damaged").unwrap();
+    alive.check(&record, later(now, HOUR * 5));
+    assert_eq!(record.count_of(ActivityKind::NotRunning), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The new kinds' fields are kept across a restart.
+#[test]
+fn the_new_kinds_are_kept_in_the_file() {
+    use vesta_core::RobotVacuumStatus::{Cleaning, Docked};
+    let dir = scratch("kinds");
+    let path = dir.join(ACTIVITY_FILE);
+    let now = Timestamp::now();
+    let first = Record::default();
+    first.load(path.clone());
+    let mut states = States::default();
+    states.observe(&first, &named, &part("hall_sensor"), &battery(6, true), now);
+    states.observe(&first, &named, &part("robot"), &robot(Cleaning), now);
+    states.observe(&first, &named, &part("robot"), &robot(Docked), now);
+    first.not_running(ago(now, HOUR), ago(now, MINUTE), now);
+    first.save_now();
+    let before = page(&first, &phone("a"), Audience::Admin, now);
+    let again = Record::default();
+    again.load(path.clone());
+    assert_eq!(page(&again, &phone("a"), Audience::Admin, now), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

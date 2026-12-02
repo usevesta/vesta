@@ -4,4 +4,4 @@
  * What happened. New kinds are additions: an app that meets a kind it
  * does not know shows nothing for it.
  */
-export type ActivityKind = "ring" | "not_responding" | "notice" | "activity_missed";
+export type ActivityKind = "ring" | "not_responding" | "notice" | "activity_missed" | "battery_low" | "needs_attention" | "charge_finished" | "cleaning_finished" | "not_running";
